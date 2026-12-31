@@ -933,6 +933,11 @@ impl Client {
         self.client_id
     }
 
+    /// Whether a notification entry asks this viewer a question.
+    pub(crate) fn has_waiting_question(&self) -> bool {
+        self.notification_history.has_question_entry()
+    }
+
     /// Record `client_id`, the identifier the session minted for this viewer's
     /// current attach.
     /// Every command this viewer submits afterwards carries it, and every entry

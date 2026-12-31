@@ -140,6 +140,18 @@ enum DownloadAttemptError {
 }
 
 impl PaneDownload {
+    /// Whether a download has started and not ended.
+    pub(super) fn is_receiving(&self) -> bool {
+        self.offered_download_by_id
+            .values()
+            .any(|offered_download| {
+                matches!(
+                    offered_download.download_step,
+                    DownloadStep::Receiving | DownloadStep::WaitingForLink { .. }
+                )
+            })
+    }
+
     /// Pane downloads with no offer, from `remote_session`, whose workers
     /// report on `incoming_sender`.
     pub(super) fn from_remote_session(

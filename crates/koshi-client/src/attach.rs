@@ -263,8 +263,7 @@ use access_end::AccessEndWatch;
 use koshi_core::ids::{format_session_target, parse_owned_session_id, parse_prefixed_uuid};
 use koshi_ipc::endpoint::RESTART_WINDOW_DURATION;
 use koshi_link::config::{
-    load_app_config_file, read_viewer_config_files,
-    resolve_shared_sessions_base_directory_for_layer, LoadedAppConfig,
+    read_viewer_config_files, resolve_shared_sessions_base_directory_for_layer, LoadedAppConfig,
 };
 use koshi_link::discovery::{self, SessionRow};
 use koshi_link::error::CliError;
@@ -310,6 +309,7 @@ mod remote_server_list_save;
 mod send_enter_question;
 mod sent_input;
 mod session_folder_follow;
+mod session_move;
 mod viewer_config_watch;
 mod viewer_open_request;
 mod viewer_socket_request;
@@ -2097,6 +2097,24 @@ impl<B: Backend> Screen<B> {
         self.floating_pane_minimize_animations.clear();
     }
 
+    /// Forget the session on the screen. The next paint draws the next
+    /// session over the cells that the terminal holds, and clears the images
+    /// the terminal shows. The window title, the cursor style and the Shift
+    /// mouse request stay what the terminal holds.
+    fn forget_session(&mut self) {
+        self.reset_connection();
+        self.shown_frame_inputs = None;
+        self.last_snapshot = None;
+        self.shown_tab_snapshot = None;
+        self.shown_animated_floating_pane_slots.clear();
+        self.committed_regions =
+            CommittedRegions::build_core(self.committed_regions.viewport_size, 0);
+        self.shown_viewer_paint = None;
+        self.pending_snapshot = None;
+        self.predicted_echo = None;
+        self.shown_predicted_echo = None;
+    }
+
     /// Select the compiled-in region solve for a painted frame's viewport.
     ///
     /// A changed frame viewport is a new region input. The revision increases
@@ -2198,14 +2216,8 @@ enum AttachmentEnding {
     /// This terminal went away, or this process took a termination signal,
     /// while the session kept running.
     TerminalGone,
-    /// The session moved this client to the session named here.
-    SwitchSession {
-        /// The session to attach to next.
-        session_id: SessionId,
-        /// The user id whose folder of the shared directory advertises
-        /// `session_id`, or `None` for a session looked up by its id alone.
-        owner_user_id: Option<u32>,
-    },
+    /// The session moved this client, and the target showed its first frame.
+    SwitchSession(Box<session_move::MovedSession>),
     /// The session is replacing its own process image. The loop waits for the
     /// session's new socket and attaches again on it. A loop that cannot reach
     /// the session's new image ends here, and the report names the restart and
@@ -2248,8 +2260,7 @@ enum AttachmentEnding {
 }
 
 /// Two endings are equal when they are the same variant carrying the same
-/// fields. A [`AttachmentEnding::SwitchSession`] compares its [`SessionId`] and
-/// its user id. A [`AttachmentEnding::RestartedIntoIncompatibleBuild`]
+/// fields. A [`AttachmentEnding::SwitchSession`] compares its [`SessionId`]. A [`AttachmentEnding::RestartedIntoIncompatibleBuild`]
 /// compares its claim: the client id and the resume token. A
 /// [`AttachmentEnding::RemoteRefusedThisBuild`] compares its claim and the text
 /// its refusal prints. A [`AttachmentEnding::LinkLost`] and a
@@ -2288,17 +2299,9 @@ impl PartialEq for AttachmentEnding {
                     && first_rejoin_claim == second_rejoin_claim
             }
             (
-                AttachmentEnding::SwitchSession {
-                    session_id: first_session_id,
-                    owner_user_id: first_owner_user_id,
-                },
-                AttachmentEnding::SwitchSession {
-                    session_id: second_session_id,
-                    owner_user_id: second_owner_user_id,
-                },
-            ) => {
-                first_session_id == second_session_id && first_owner_user_id == second_owner_user_id
-            }
+                AttachmentEnding::SwitchSession(first_moved_session),
+                AttachmentEnding::SwitchSession(second_moved_session),
+            ) => first_moved_session.session_id == second_moved_session.session_id,
             (AttachmentEnding::LinkLost(first_cause), AttachmentEnding::LinkLost(second_cause)) => {
                 first_cause.to_string() == second_cause.to_string()
             }
@@ -2485,6 +2488,9 @@ enum Incoming {
     /// A worker ended its write of this machine's clipboard
     /// (`clipboard_copy::ClipboardCopies::settle_host_write`).
     HostClipboardWriteEnded,
+    /// A report of a move to another session
+    /// ([`session_move::SessionMover::handle_report`]).
+    SessionMove(session_move::SessionMoveReport),
 }
 
 /// What one attempt to get the link back ended with, as its
@@ -2510,29 +2516,72 @@ enum RejoinAnswer {
 /// the loop's channel says `Leaving` when the channel is dropped. A join whose
 /// rejoin attempt finds the loop's channel gone, and the first join of a
 /// terminal that cannot be set up, say `Leaving` the same way.
-struct JoinedSessionGuard {
+struct JoinedSessionGuard<Reader = FrameReader> {
     /// The joined connection. `None` once the viewer took it.
-    joined_session: Option<JoinedSession>,
+    joined_session: Option<JoinedSession<Reader>>,
+    /// The `is_returning` of the `Leaving` that an untaken connection sends.
+    is_returning: bool,
 }
 
-impl JoinedSessionGuard {
+impl JoinedSession {
+    /// Split the frames the session sends off this connection.
+    fn split_reader(self) -> (FrameReader, JoinedSession<()>) {
+        let JoinedSession {
+            reader,
+            writer,
+            connection_token,
+            attach_answer,
+            attach_answered_at,
+            transfer_ticket,
+            attach_viewer_consent,
+            local_address,
+            server_access,
+        } = self;
+        (
+            reader,
+            JoinedSession {
+                reader: (),
+                writer,
+                connection_token,
+                attach_answer,
+                attach_answered_at,
+                transfer_ticket,
+                attach_viewer_consent,
+                local_address,
+                server_access,
+            },
+        )
+    }
+}
+
+impl<Reader> JoinedSessionGuard<Reader> {
     /// Hold `joined_session` until the viewer takes it.
-    fn from_joined_session(joined_session: JoinedSession) -> Self {
+    fn from_joined_session(joined_session: JoinedSession<Reader>) -> Self {
         JoinedSessionGuard {
             joined_session: Some(joined_session),
+            is_returning: true,
         }
     }
 
     /// Hand the joined connection to the viewer. Nothing is sent on it.
-    fn release_joined_session(mut self) -> JoinedSession {
+    fn release_joined_session(mut self) -> JoinedSession<Reader> {
         self.joined_session
             .take()
             .expect("the guard holds its connection until it is released")
     }
+
+    /// The client the session minted for this connection.
+    fn get_client_id(&self) -> ClientId {
+        self.joined_session
+            .as_ref()
+            .expect("the guard holds its connection until it is released")
+            .attach_answer
+            .client_id
+    }
 }
 
-impl Drop for JoinedSessionGuard {
-    /// Send `Leaving { is_returning: true }`, under the request id
+impl<Reader> Drop for JoinedSessionGuard<Reader> {
+    /// Send `Leaving` with [`is_returning`](JoinedSessionGuard::is_returning), under the request id
     /// [`FIRST_POST_ATTACH_REQUEST_ID`], on a connection that the viewer did
     /// not take. A connection that the viewer took sends nothing here. A failed
     /// write is logged.
@@ -2542,7 +2591,9 @@ impl Drop for JoinedSessionGuard {
         };
         let leaving_request = IpcRequest {
             request_id: FIRST_POST_ATTACH_REQUEST_ID,
-            request_kind: IpcRequestKind::Leaving { is_returning: true },
+            request_kind: IpcRequestKind::Leaving {
+                is_returning: self.is_returning,
+            },
         };
         if let Err(write_error) = joined_session.writer.send(&leaving_request) {
             tracing::warn!(
@@ -2672,6 +2723,11 @@ struct Uplink {
     /// The session folder of the server, or `None` when this terminal follows
     /// none. It lives across links.
     session_folder_follow: Option<session_folder_follow::SessionFolderFollow>,
+    /// The move of this terminal to another session.
+    session_mover: session_move::SessionMover,
+    /// The events the move read before this attachment started, oldest first.
+    /// The loop takes them before its channel.
+    replayed_events: VecDeque<Incoming>,
 }
 
 /// One item the writer thread writes: a numbered JSON request, or one viewer
@@ -3872,9 +3928,9 @@ enum Home {
 }
 
 /// One open connection into a session, past the join.
-struct JoinedSession {
-    /// The frames the session sends.
-    reader: FrameReader,
+struct JoinedSession<Reader = FrameReader> {
+    /// The frames the session sends, or `()` once a thread reads them.
+    reader: Reader,
     /// The frames this client sends.
     writer: FrameWriter,
     /// The token this connection was opened under: on this machine the
@@ -4579,17 +4635,17 @@ pub(crate) fn initialize_session_log(
 /// `opened_connection` is a connection to the server of `home` that the first
 /// attachment dials with in place of a new one.
 fn attach_home(
-    mut home: Home,
+    home: Home,
     session_selector: SessionSelector,
     config_directory: Option<&Path>,
     loaded_app_config: LoadedAppConfig,
     rejoin_claim_reading: Result<Option<RejoinClaim>, CliError>,
-    mut opened_connection: Option<(RemoteLink, SavedServer)>,
+    opened_connection: Option<(RemoteLink, SavedServer)>,
 ) -> Result<(), CliError> {
     if let SessionSelector::SessionId(session_id) = session_selector {
         initialize_session_log(loaded_app_config.find_app_config_layer(), session_id);
     }
-    let mut rejoin_claim = match rejoin_claim_reading {
+    let rejoin_claim = match rejoin_claim_reading {
         Ok(rejoin_claim) => rejoin_claim,
         Err(rejoin_claim_error) => {
             tracing::warn!(
@@ -4608,55 +4664,42 @@ fn attach_home(
                     env!("CARGO_PKG_VERSION"),
                 )
             });
-    let mut next_session_selector = session_selector;
-    let mut first_loaded_app_config = Some(loaded_app_config);
-    loop {
-        let attachment_app_config = match first_loaded_app_config.take() {
-            Some(loaded_app_config) => loaded_app_config,
-            None => load_app_config_file(config_directory),
-        };
-        let attach_result = attach_once(
-            &home,
-            &next_session_selector,
-            rejoin_claim.take().as_ref(),
-            client_executable_watch.as_ref(),
-            config_directory,
-            attachment_app_config,
-            opened_connection.take(),
-        );
-        end_process_after_termination_signal();
-        let Some((next_session_id, next_owner_user_id)) = attach_result? else {
-            return Ok(());
-        };
-        next_session_selector = SessionSelector::SessionId(next_session_id);
-        if let Home::Local { owner_user_id, .. } = &mut home {
-            *owner_user_id = next_owner_user_id;
-        }
-    }
+    attach_terminal(
+        home,
+        &session_selector,
+        rejoin_claim.as_ref(),
+        client_executable_watch.as_ref(),
+        config_directory,
+        loaded_app_config,
+        opened_connection,
+    )
 }
 
-/// Join the session `session_selector` names in `home` and run one attachment of it,
-/// handing back the session to attach to next, and the user id whose shared
-/// folder advertises it, when this one moved the client on.
+/// Join the session `session_selector` names in `home` and show it in this
+/// terminal, then each session this terminal moves to, until one ends the
+/// attachment for another reason.
 ///
 /// The terminal enters raw mode for its capability probe, then enters the
-/// alternate screen after Attach succeeds. This call owns both states and
-/// leaves them before it returns, so the terminal is restored between one
-/// session and the next. A terminal that cannot be set up after the session
-/// accepted the client returns the error, and the connection sends `Leaving`
-/// with `is_returning` `true` before it closes: the session keeps running.
+/// alternate screen after the first Attach succeeds. It stays there across
+/// every move, and this call leaves both states before it returns. A terminal
+/// that cannot be set up after the session accepted the client returns the
+/// error, and the connection sends `Leaving` with `is_returning` `true` before
+/// it closes: the session keeps running.
 ///
-/// A session that replaces its own process image is handled inside this one
+/// The keys of this terminal go through one [`session_move::InputRelay`], and
+/// every attachment draws on one [`Screen`].
+///
+/// A session that replaces its own process image is handled inside its
 /// attachment: the client comes back as the same client — on the session's new
 /// socket on this machine, and through a fresh dial of the server otherwise —
 /// and the terminal keeps every mode it is in, so nothing on the screen
 /// flickers.
 ///
-/// `rejoin_claim` names the client the dial asks for ([`dial_session`]). A
-/// session that answers with another client logs one warning, and this
+/// `rejoin_claim` names the client the first dial asks for ([`dial_session`]).
+/// A session that answers with another client logs one warning, and the
 /// attachment goes on as that client.
 ///
-/// Once the dial returns, the log subscriber of the joined session is installed
+/// Once a session is joined, its log subscriber is installed
 /// ([`initialize_session_log`]). The config warnings and the warning above are
 /// logged after it.
 ///
@@ -4665,22 +4708,21 @@ fn attach_home(
 /// restarted into a build that refused this client's protocol version, and when
 /// a server refused this build and the path holds another program file.
 ///
-/// The attachment runs on `loaded_app_config`, the `koshi.kdl` already read
-/// for it, and on the theme it names and the `keybinding.kdl` read here from
-/// `config_directory`. The layer of `loaded_app_config` names the shared
-/// directory the dial on this machine searches. While the attachment runs,
+/// The first attachment runs on `loaded_app_config`, the `koshi.kdl` already
+/// read for it, and on the theme it names and the `keybinding.kdl` read here
+/// from `config_directory`. A move reads them again. While an attachment runs,
 /// those files are read again each time one changes
 /// ([`viewer_config_watch::start_viewer_config_watch`]). A watch that cannot
 /// start posts one `Warning` naming why.
-fn attach_once(
-    home: &Home,
+fn attach_terminal(
+    mut home: Home,
     session_selector: &SessionSelector,
     rejoin_claim: Option<&RejoinClaim>,
     client_executable_watch: Option<&ExecutableWatch>,
     config_directory: Option<&Path>,
     loaded_app_config: LoadedAppConfig,
     opened_connection: Option<(RemoteLink, SavedServer)>,
-) -> Result<Option<(SessionId, Option<u32>)>, CliError> {
+) -> Result<(), CliError> {
     let viewer_config_reading = read_viewer_config_files(config_directory, loaded_app_config, None);
     let client_config = koshi_link::config::resolve_client_config(
         viewer_config_reading
@@ -4700,7 +4742,7 @@ fn attach_once(
         viewer_config_reading.find_startup_app_config_layer(),
     );
     let joined_session = dial_session(
-        home,
+        &home,
         session_selector,
         rejoin_claim,
         attach_settings,
@@ -4710,15 +4752,13 @@ fn attach_once(
         &client_config.remote_servers,
         client_config.notifications.should_show_system_notifications,
         opened_connection,
+        true,
     )?;
-    let client_id = joined_session.attach_answer.client_id;
+    let mut client_id = joined_session.attach_answer.client_id;
     initialize_session_log(
         viewer_config_reading.find_startup_app_config_layer(),
         joined_session.attach_answer.session_id,
     );
-    for warning in &viewer_config_reading.config_warnings {
-        tracing::warn!("{warning}");
-    }
     if let Some(rejoin_claim) =
         rejoin_claim.filter(|rejoin_claim| rejoin_claim.client_id != client_id)
     {
@@ -4743,13 +4783,15 @@ fn attach_once(
         koshi_paths::resolve_data_directory(),
     );
 
-    let (incoming_sender, incoming_receiver) = build_incoming_channel();
-    let (input_sender, input_receiver) = build_input_channel();
+    let mut arrived_session = session_move::ArrivedSession::from_joined_session(
+        joined_session_guard.release_joined_session(),
+    );
+    let input_relay = session_move::InputRelay::start(arrived_session.incoming_sender.clone());
     // A terminal that closes, or a termination signal, ends the attachment as
     // `TerminalGone`, whose last request says this viewer does not return.
     // With no watch, either one ends the process at once.
     let terminal_close_watch =
-        match TerminalCloseWatch::start_terminal_close_watch(incoming_sender.clone()) {
+        match TerminalCloseWatch::start_terminal_close_watch(input_relay.get_input_sender()) {
             Ok(terminal_close_watch) => terminal_close_watch,
             Err(watch_error) => {
                 tracing::warn!(%watch_error, "could not watch for this terminal closing");
@@ -4759,211 +4801,291 @@ fn attach_once(
     let should_read_input = io::stdin().is_tty();
     let input_read_clock = terminal_owner.get_input_read_clock();
     terminal_owner
-        .activate_terminal(input_sender, client_id, should_read_input)
+        .activate_terminal(input_relay.get_input_sender(), client_id, should_read_input)
         .map_err(|activation_detail| CliError::Runtime {
             detail: activation_detail,
         })?;
-    let JoinedSession {
-        reader,
-        writer,
-        connection_token,
-        attach_answer:
-            SessionAttachAnswer {
-                client_id: _,
-                session_id,
-                resume_token,
-                notification_queue,
-                held_panes,
-                client_origin,
-                session_os_family,
-                last_taken_request_id,
-                session_uptime,
-            },
-        attach_answered_at,
-        transfer_ticket,
-        attach_viewer_consent,
-        local_address,
-        server_access,
-    } = joined_session_guard.release_joined_session();
-    if should_read_input {
-        spawn_input_relay(input_receiver, incoming_sender.clone());
-    } else {
-        drop(input_receiver);
+    if !should_read_input {
         tracing::info!("standard input is not a terminal, so this client reads no keys");
     }
 
-    // One channel, many producers: the reading half of every connection this
-    // attachment holds in turn, this terminal's input thread, the terminal
-    // close watch, each attempt to get a link back, the paste upload and pane
-    // download workers, the image output, the config watch, the save of this
-    // person's answer about the server, and the loop itself, which keeps a
-    // sender to start the reader and the attempts it comes back on. A broken
-    // connection reaches the loop as the failed read its own reader writes
-    // here, so the link ends on that frame, not on the channel closing.
-    let (reader, link_check) = start_link_check(reader, local_address);
-    spawn_frame_reader(reader, INITIAL_CONNECTION_INDEX, incoming_sender.clone());
-
-    // The viewer half: this terminal's own keymap, colors and hint bar, read
-    // from this user's config files. Its frames arrive over the connection,
-    // and the delivery receiver it holds has no sender. It holds the cleanup
-    // guard that restores this outer terminal.
-    let mut viewer_config_reading = viewer_config_reading;
-    let config_file_watch = match config_directory {
-        Some(config_directory) => match viewer_config_watch::start_viewer_config_watch(
-            config_directory,
-            viewer_config_reading.clone(),
-            incoming_sender.clone(),
-        ) {
-            Ok(config_file_watch) => Some(config_file_watch),
-            Err(watch_start_failure_text) => {
-                tracing::warn!("{watch_start_failure_text}");
-                viewer_config_reading
-                    .config_warnings
-                    .push(watch_start_failure_text);
-                None
-            }
-        },
-        None => None,
-    };
-    let mut client = terminal::build_client_with_config_reading(
-        client_id,
-        get_terminal_viewport_size(),
-        terminal_cleanup_guard,
-        viewer_config_reading,
-        input_read_clock,
-    );
-    client.set_session_id(session_id);
-    client.set_session_local(matches!(home, Home::Local { .. }));
-    client.set_output_terminal(terminal_owner.is_output_terminal());
-    client.set_border_glyph_set(console_glyphs::detect_border_glyph_set());
-    client.set_color_depth(console_colors::detect_color_depth());
-    apply_session_notification_queue(
-        &mut client,
-        session_id,
-        &notification_queue,
-        &held_panes,
-        &|_| false,
-    );
-    let upload_destination =
-        find_upload_destination(home, session_id, shared_sessions_base_directory);
-    let remote_session = match &upload_destination {
-        Some(UploadDestination::Remote(remote_session)) => Some(remote_session.clone()),
-        Some(UploadDestination::OtherAccount { .. }) | None => None,
-    };
-    let mut uplink = Uplink {
-        uplink_writer: Some(spawn_uplink_writer(writer)),
-        registry: ActionRegistry::new(),
-        next_request_id: FIRST_POST_ATTACH_REQUEST_ID
-            .max(last_taken_request_id.map_or(0, |last_taken| last_taken + 1)),
-        untaken_inputs: VecDeque::new(),
-        offline_hold: None,
-        held_input_typed_at: None,
-        lost_input: LostInput::default(),
-        answered_input_refusal_count: 0,
-        session_clock: SessionClock::default(),
-        session_answered_at: None,
-        link_check,
-        line_check: LineCheck::default(),
-        sent_placement_preview_target: None,
-        is_sent_viewer_local_input_mode_on: false,
-        sent_viewer_consent: attach_viewer_consent,
-        sent_is_terminal_focused: None,
-        session_name: session_id.to_string(),
-        server_label: None,
-        access_end_watch: AccessEndWatch::default(),
-        is_linked: true,
-        link_serial: 0,
-        transfer_ticket,
-        remote_link_timeout_ms: client_config.remote_link_timeout_ms,
-        paste_upload: PasteUpload::from_destination(upload_destination, incoming_sender.clone()),
-        pane_download: PaneDownload::from_remote_session(remote_session, incoming_sender.clone()),
-        forward_job_sender: None,
-        forwarded_port_reader: None,
-        transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
-        incoming_sender: incoming_sender.clone(),
-        is_automatic_forwarding_on: false,
-        local_echo: LocalEcho::new(
-            matches!(home, Home::Remote { .. }),
-            client.get_client_config().local_echo,
-        ),
-        can_find_pane_links: client_origin.has_session_account_access(),
-        session_os_family,
-        waiting_link_click: None,
-        session_folder_follow: session_folder_follow::start_session_folder_follow(
-            home,
-            client_origin,
-            &incoming_sender,
-        ),
-    };
-    uplink.take_attach_uptime(&mut client, session_uptime, attach_answered_at);
-    uplink.take_server_access(&mut client, server_access);
-    uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
-    let saved_server = find_home_saved_server(home);
-    uplink.send_viewer_consent(build_home_viewer_consent(
-        home,
-        saved_server.as_ref(),
-        client.get_client_config(),
-    ));
-    remote_action_question::ask_remote_action_question(
-        &mut client,
-        saved_server.as_ref(),
-        client_origin,
-        should_read_input,
-        config_directory.is_some(),
-    );
     // Every frame is drawn at the client's viewport size, read here and on
     // each resize event. A terminal that reports no size, which is what a
     // `koshi join` with redirected output finds, draws at
     // [`FALLBACK_VIEWPORT`], the size this client told the session it has.
     let frame_output = terminal::TerminalOutput::from_terminal_sink(Box::new(io::stdout()));
+    let viewport_size = get_terminal_viewport_size();
     let paint_driver = terminal::PaintDriver::from_backend(
         terminal::TerminalOutputBackend::from_terminal_output(&frame_output),
-        client.get_viewport_size(),
+        viewport_size,
     );
-    let image_output_ready_sender = incoming_sender.clone();
+    // The image output reports to the channel of the attachment on the screen.
+    let image_output_ready_sender = Arc::new(std::sync::Mutex::new(
+        arrived_session.incoming_sender.clone(),
+    ));
+    let shown_image_output_ready_sender = Arc::clone(&image_output_ready_sender);
     let mut screen = Screen::with_graphics_support(
         paint_driver,
         frame_output,
-        client.get_viewport_size(),
+        viewport_size,
         graphics_support,
         cell_size_query.get_current_cell_size(),
         Arc::new(move || {
-            let _ = image_output_ready_sender.try_send(Incoming::ImageOutputReady);
+            let _ = shown_image_output_ready_sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .try_send(Incoming::ImageOutputReady);
         }),
     );
-
     let mut terminal_writer = io::stdout();
-    let ending = run_attachment(
-        home,
-        session_id,
-        client_id,
-        connection_token,
-        resume_token,
-        &mut client,
-        &mut screen,
-        &mut uplink,
-        attach_settings,
-        &mut cell_size_query,
-        &mut terminal_writer,
-        incoming_sender,
-        incoming_receiver,
-        config_directory,
-    );
+    let mut viewer_config_reading = viewer_config_reading;
+    let mut move_notices: Vec<String> = Vec::new();
+    // `Some` once this terminal moved: what the left attachment knew of the
+    // terminal's focus.
+    let mut moved_terminal_focus: Option<Option<bool>> = None;
+
+    let (ending, session_id) = loop {
+        let shared_sessions_base_directory = resolve_shared_sessions_base_directory_for_layer(
+            viewer_config_reading.find_startup_app_config_layer(),
+        );
+        let client_config = koshi_link::config::resolve_client_config(
+            viewer_config_reading
+                .find_startup_app_config_layer()
+                .cloned(),
+        );
+        for warning in &viewer_config_reading.config_warnings {
+            tracing::warn!("{warning}");
+        }
+        let JoinedSession {
+            reader: (),
+            writer,
+            connection_token,
+            attach_answer:
+                SessionAttachAnswer {
+                    client_id: _,
+                    session_id,
+                    resume_token,
+                    notification_queue,
+                    held_panes,
+                    client_origin,
+                    session_os_family,
+                    last_taken_request_id,
+                    session_uptime,
+                },
+            attach_answered_at,
+            transfer_ticket,
+            attach_viewer_consent,
+            local_address: _,
+            server_access,
+        } = arrived_session.joined_session.release_joined_session();
+        let session_mover = session_move::SessionMover::from_input_relay(input_relay.clone());
+        let incoming_sender = arrived_session.incoming_sender;
+        let incoming_receiver = arrived_session.incoming_receiver;
+        let link_check = arrived_session.link_check;
+
+        // The viewer half: this terminal's own keymap, colors and hint bar, read
+        // from this user's config files. Its frames arrive over the connection,
+        // and the delivery receiver it holds has no sender. It holds the cleanup
+        // guard that restores this outer terminal.
+        let config_file_watch = match config_directory {
+            Some(config_directory) => match viewer_config_watch::start_viewer_config_watch(
+                config_directory,
+                viewer_config_reading.clone(),
+                incoming_sender.clone(),
+            ) {
+                Ok(config_file_watch) => Some(config_file_watch),
+                Err(watch_start_failure_text) => {
+                    tracing::warn!("{watch_start_failure_text}");
+                    viewer_config_reading
+                        .config_warnings
+                        .push(watch_start_failure_text);
+                    None
+                }
+            },
+            None => None,
+        };
+        let mut client = terminal::build_client_with_config_reading(
+            client_id,
+            get_terminal_viewport_size(),
+            // This terminal's own guard restores it once, after the last
+            // attachment.
+            TerminalCleanupGuard::default(),
+            viewer_config_reading.clone(),
+            Arc::clone(&input_read_clock),
+        );
+        client.set_session_id(session_id);
+        client.set_session_local(matches!(&home, Home::Local { .. }));
+        client.set_output_terminal(terminal_owner.is_output_terminal());
+        client.set_border_glyph_set(console_glyphs::detect_border_glyph_set());
+        client.set_color_depth(console_colors::detect_color_depth());
+        for notice in move_notices.drain(..) {
+            client.post_core_notification(
+                NotificationSeverity::Warning,
+                &notice,
+                NonZeroU32::MIN,
+                SystemTime::now(),
+            );
+        }
+        apply_session_notification_queue(
+            &mut client,
+            session_id,
+            &notification_queue,
+            &held_panes,
+            &|_| false,
+        );
+        let upload_destination =
+            find_upload_destination(&home, session_id, shared_sessions_base_directory);
+        let remote_session = match &upload_destination {
+            Some(UploadDestination::Remote(remote_session)) => Some(remote_session.clone()),
+            Some(UploadDestination::OtherAccount { .. }) | None => None,
+        };
+        let mut uplink = Uplink {
+            uplink_writer: Some(spawn_uplink_writer(writer)),
+            registry: ActionRegistry::new(),
+            next_request_id: FIRST_POST_ATTACH_REQUEST_ID
+                .max(last_taken_request_id.map_or(0, |last_taken| last_taken + 1)),
+            untaken_inputs: VecDeque::new(),
+            offline_hold: None,
+            held_input_typed_at: None,
+            lost_input: LostInput::default(),
+            answered_input_refusal_count: 0,
+            session_clock: SessionClock::default(),
+            session_answered_at: None,
+            link_check,
+            line_check: LineCheck::default(),
+            sent_placement_preview_target: None,
+            is_sent_viewer_local_input_mode_on: false,
+            sent_viewer_consent: attach_viewer_consent,
+            sent_is_terminal_focused: None,
+            session_name: session_id.to_string(),
+            server_label: None,
+            access_end_watch: AccessEndWatch::default(),
+            is_linked: true,
+            link_serial: 0,
+            transfer_ticket,
+            remote_link_timeout_ms: client_config.remote_link_timeout_ms,
+            paste_upload: PasteUpload::from_destination(
+                upload_destination,
+                incoming_sender.clone(),
+            ),
+            pane_download: PaneDownload::from_remote_session(
+                remote_session,
+                incoming_sender.clone(),
+            ),
+            forward_job_sender: None,
+            forwarded_port_reader: None,
+            transfer_ticket_slot: Arc::new(std::sync::Mutex::new(None)),
+            incoming_sender: incoming_sender.clone(),
+            is_automatic_forwarding_on: false,
+            local_echo: LocalEcho::new(
+                matches!(&home, Home::Remote { .. }),
+                client.get_client_config().local_echo,
+            ),
+            can_find_pane_links: client_origin.has_session_account_access(),
+            session_os_family,
+            waiting_link_click: None,
+            session_folder_follow: session_folder_follow::start_session_folder_follow(
+                &home,
+                client_origin,
+                &incoming_sender,
+            ),
+            session_mover,
+            replayed_events: arrived_session.first_events,
+        };
+        uplink.take_attach_uptime(&mut client, session_uptime, attach_answered_at);
+        uplink.take_server_access(&mut client, server_access);
+        uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
+        // A session this terminal moved to joined at the size of the moment the
+        // move started, and heard of no focus change.
+        if let Some(is_terminal_focused) = moved_terminal_focus {
+            report_terminal_size_with_cell_size(
+                &mut client,
+                &mut uplink,
+                &mut cell_size_query,
+                terminal::read_local_cell_size(),
+            );
+            if let Some(is_terminal_focused) = is_terminal_focused {
+                uplink.send_terminal_focus(is_terminal_focused);
+            }
+        }
+        let saved_server = find_home_saved_server(&home);
+        uplink.send_viewer_consent(build_home_viewer_consent(
+            &home,
+            saved_server.as_ref(),
+            client.get_client_config(),
+        ));
+        remote_action_question::ask_remote_action_question(
+            &mut client,
+            saved_server.as_ref(),
+            client_origin,
+            should_read_input,
+            config_directory.is_some(),
+        );
+        let shown_attach_settings = AttachSettings {
+            graphics_support,
+            max_frames_per_second: client.get_client_config().max_frames_per_second,
+        };
+        let ending = run_attachment(
+            &home,
+            session_id,
+            client_id,
+            connection_token,
+            resume_token,
+            &mut client,
+            &mut screen,
+            &mut uplink,
+            shown_attach_settings,
+            &mut cell_size_query,
+            &mut terminal_writer,
+            incoming_sender,
+            incoming_receiver,
+            config_directory,
+        );
+        drop(uplink);
+        drop(client);
+        drop(config_file_watch);
+        let moved_session = match ending {
+            AttachmentEnding::SwitchSession(moved_session) => *moved_session,
+            ending => break (ending, session_id),
+        };
+        let session_move::MovedSession {
+            home: next_home,
+            session_id: next_session_id,
+            arrived_session: next_arrived_session,
+            viewer_config_reading: next_viewer_config_reading,
+            notices,
+            is_terminal_focused,
+        } = moved_session;
+        moved_terminal_focus = Some(is_terminal_focused);
+        home = next_home;
+        arrived_session = next_arrived_session;
+        viewer_config_reading = next_viewer_config_reading;
+        move_notices = notices;
+        client_id = arrived_session.joined_session.get_client_id();
+        initialize_session_log(
+            viewer_config_reading.find_startup_app_config_layer(),
+            next_session_id,
+        );
+        *image_output_ready_sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            arrived_session.incoming_sender.clone();
+        screen.forget_session();
+    };
 
     // The terminal is restored before the ending message is printed, and the
     // message lands on the shell's own screen. The screen holds no unwritten
     // byte: each frame ends with a flush of its output. Shutting the terminal
     // owner down writes the mode cleanup, which leaves the alternate screen
-    // and shows the cursor. Dropping the client then runs its cleanup guard.
+    // and shows the cursor. Dropping the guard then runs its cleanup hooks.
     // The watch stops after that, and a termination signal it took ends the
     // process before anything is printed.
     drop(screen);
     terminal_owner.shutdown_terminal();
-    drop(client);
+    drop(terminal_cleanup_guard);
     drop(terminal_close_watch);
-    drop(config_file_watch);
     end_process_after_termination_signal();
-    report_attachment_ending(home, ending, session_id, client_executable_watch)
+    report_attachment_ending(&home, ending, session_id, client_executable_watch)
 }
 
 /// Where a paste upload of an attachment of `home` to the session
@@ -5063,6 +5185,16 @@ fn is_other_account(owner_user_id: u32) -> bool {
 /// ([`link_check::LinkCheck`]). A link that the check finds dead after a change
 /// of the network counts as dropped, and its forwards, uploads and downloads
 /// leave it too ([`Uplink::end_silent_connections`]).
+///
+/// A `SwitchTo` of the session starts a move
+/// ([`session_move::SessionMover::start_move`]): the loop goes on with this
+/// session, and ends as [`AttachmentEnding::SwitchSession`] once the target
+/// showed its first frame and the input was handed to it. A session of this
+/// machine that ends while a move runs ends the loop only if the move fails.
+///
+/// A loop that ends as [`AttachmentEnding::SwitchSession`] ends the drag on
+/// this session first, and names on [`session_move::MovedSession::notices`] an
+/// upload, a download and a question that it leaves.
 ///
 /// A loop that ends as [`AttachmentEnding::TerminalGone`],
 /// [`AttachmentEnding::SwitchSession`] or
@@ -5288,7 +5420,10 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             ),
         );
         let sleep_clock = MachineSleepClock::start(next_wakeup_duration);
-        let incoming_event = match deferred_incoming_event.take() {
+        let incoming_event = match deferred_incoming_event
+            .take()
+            .or_else(|| uplink.replayed_events.pop_front())
+        {
             Some(incoming_event) => Some(incoming_event),
             None => match next_wakeup_duration {
                 Some(wakeup_duration) => match incoming_receiver.recv_timeout(wakeup_duration) {
@@ -5314,8 +5449,17 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         // Take a bounded group of queued events. A full group leaves the next
         // event in the channel, so the next pass starts without waiting and
         // image output, input timers, and outbound requests run between groups.
-        let (incoming_batch_events, deferred_event) =
-            build_incoming_batch(incoming_event, &incoming_receiver);
+        // The events a move read before this attachment go first, with nothing
+        // of the channel among them.
+        let (incoming_batch_events, deferred_event) = if uplink.replayed_events.is_empty() {
+            build_incoming_batch(incoming_event, &incoming_receiver)
+        } else {
+            let replayed_batch = incoming_event
+                .into_iter()
+                .chain(uplink.replayed_events.drain(..))
+                .collect();
+            (replayed_batch, None)
+        };
         deferred_incoming_event = deferred_event;
 
         let mut incoming_batch_events = incoming_batch_events.into_iter().peekable();
@@ -5526,10 +5670,47 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                     ..
                 } => {
                     if let Some(frame_ending) = classify_session_event(&session_event_result) {
-                        attachment_ending = Some(frame_ending);
-                        break;
+                        // A session of this machine that ends while a move
+                        // runs ends the attachment only if the move fails.
+                        let can_move_outlive_ending = matches!(
+                            (home, &frame_ending),
+                            (_, AttachmentEnding::SessionEnded)
+                                | (Home::Local { .. }, AttachmentEnding::ConnectionDied)
+                        );
+                        attachment_ending = if can_move_outlive_ending {
+                            uplink.session_mover.hold_ending(frame_ending)
+                        } else {
+                            Some(frame_ending)
+                        };
+                        if attachment_ending.is_some() {
+                            break;
+                        }
+                        continue;
                     }
                     match session_event_result {
+                        Ok(SessionEvent::SwitchTo {
+                            session_id: target_session_id,
+                            owner_user_id,
+                        }) => {
+                            let mut target_home = home.clone();
+                            if let Home::Local {
+                                owner_user_id: home_owner_user_id,
+                                ..
+                            } = &mut target_home
+                            {
+                                *home_owner_user_id = owner_user_id;
+                            }
+                            uplink.session_mover.start_move(
+                                session_move::MoveRequest {
+                                    home: target_home,
+                                    session_id: target_session_id,
+                                    attach_settings,
+                                    cell_size: cell_size_query.get_current_cell_size(),
+                                    config_directory: config_directory.map(Path::to_path_buf),
+                                },
+                                incoming_sender.clone(),
+                            );
+                        }
                         Ok(SessionEvent::ImageCacheReset) => {
                             image_cache.clear_image_cache();
                             screen.reset_connection();
@@ -5907,6 +6088,14 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 // The answer of an attempt that another one overtook. A join it
                 // holds leaves the session as it drops.
                 Incoming::RejoinAttemptEnded { .. } => {}
+                Incoming::SessionMove(session_move_report) => {
+                    attachment_ending = uplink
+                        .session_mover
+                        .handle_report(client, session_move_report);
+                    if attachment_ending.is_some() {
+                        break;
+                    }
+                }
                 Incoming::NetworkChanged => has_network_changed = true,
                 Incoming::PasteUpload(paste_upload_event) => {
                     uplink.handle_paste_upload_event(client, paste_upload_event);
@@ -6241,6 +6430,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             }
             continue;
         }
+        uplink.session_mover.send_waiting_marker();
         let current_time = Instant::now();
         viewer_socket_requests.expire_viewer_socket_questions(uplink, client, current_time);
         clipboard_read_requests.expire_clipboard_reads(uplink, client, current_time);
@@ -6323,6 +6513,34 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             uplink.send_request(IpcRequestKind::PaintedUpdate { update_sequence });
         }
     };
+    let mut attachment_ending = attachment_ending;
+    if let AttachmentEnding::SwitchSession(moved_session) = &mut attachment_ending {
+        // A drag ends on the session it started on.
+        moved_session.is_terminal_focused = client.find_reported_terminal_focus();
+        client.end_mouse_gestures();
+        pending_mouse_actions.clear();
+        queue_mouse_actions(
+            &mut pending_mouse_actions,
+            client.take_mouse_capture_release().into_iter().collect(),
+        );
+        flush_mouse_round(uplink, &mut sent_border_moves, &mut pending_mouse_actions);
+        let left_session_name = &uplink.session_name;
+        if uplink.paste_upload.is_uploading() {
+            moved_session.notices.push(format!(
+                "the upload to session {left_session_name} stopped when this terminal left it"
+            ));
+        }
+        if uplink.pane_download.is_receiving() {
+            moved_session.notices.push(format!(
+                "a download from session {left_session_name} stopped when this terminal left it"
+            ));
+        }
+        if client.has_waiting_question() {
+            moved_session.notices.push(format!(
+                "a question of session {left_session_name} was left without an answer"
+            ));
+        }
+    }
     // The forwards end before another session, or the koshi build this terminal
     // starts next, takes their ports.
     if matches!(
@@ -6409,6 +6627,7 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         Incoming::Frame { .. }
         | Incoming::Painted { .. }
         | Incoming::Input(_)
+        | Incoming::SessionMove(_)
         | Incoming::RejoinAttemptEnded { .. }
         | Incoming::NetworkChanged
         | Incoming::PasteUpload(_)
@@ -6490,6 +6709,7 @@ fn dial_session(
     remote_servers: &[RemoteServerConfig],
     should_show_system_notifications: bool,
     mut opened_connection: Option<(RemoteLink, SavedServer)>,
+    should_show_progress: bool,
 ) -> Result<JoinedSession, CliError> {
     let resume_client_id = rejoin_claim.map(|rejoin_claim| rejoin_claim.client_id);
     let resume_token = rejoin_claim.map(|rejoin_claim| &rejoin_claim.resume_token);
@@ -6557,7 +6777,7 @@ fn dial_session(
         Home::Remote {
             saved_server_handle,
         } => {
-            let mut dial_progress_line = ProgressLine::from_stderr();
+            let mut dial_progress_line = should_show_progress.then(ProgressLine::from_stderr);
             let mut dial_over = |connection: Option<(RemoteLink, SavedServer)>| {
                 dial_remote(
                     saved_server_handle,
@@ -6573,7 +6793,7 @@ fn dial_session(
                     should_show_system_notifications,
                     remote_link_timeout_ms,
                     &AtomicBool::new(false),
-                    Some(&mut dial_progress_line),
+                    dial_progress_line.as_mut(),
                     connection,
                 )
             };
@@ -7800,6 +8020,7 @@ fn run_without_link<B: Backend, W: Write>(
             LinkRecovery::RestartRejoin => LinkStatus::AwaitingRestartedSession,
         };
         client.set_link_status(link_status);
+        uplink.session_mover.send_waiting_marker();
         uplink.expire_paste_upload_timers(client, current_time);
         uplink.post_due_access_end_warning(client);
         let input_judge_time = client.get_input_read_clock().find_input_judge_time();
@@ -7910,6 +8131,22 @@ fn run_without_link<B: Backend, W: Write>(
             }
             // The next iteration starts with the refresh that paints the result.
             Incoming::ImageOutputReady => {}
+            Incoming::SessionMove(session_move_report) => {
+                if let Some(mut move_ending) = uplink
+                    .session_mover
+                    .handle_report(client, session_move_report)
+                {
+                    if let AttachmentEnding::SwitchSession(moved_session) = &mut move_ending {
+                        if uplink.offline_hold.is_some() {
+                            moved_session.notices.push(format!(
+                                "keys typed while the link to session {} was down did not reach it",
+                                uplink.session_name
+                            ));
+                        }
+                    }
+                    break Err(move_ending);
+                }
+            }
             // No link stands to carry an answer to the session; a scheme
             // that could not be trusted still posts.
             Incoming::ViewerOpenFinished {
@@ -9122,28 +9359,6 @@ fn spawn_uplink_writer(mut writer: FrameWriter) -> UplinkWriter {
     }
 }
 
-/// Move every event the terminal-input thread produces onto the loop's own
-/// channel, so the session's frames and this terminal's input arrive on one
-/// receiver.
-fn spawn_input_relay(
-    input_receiver: mpsc::Receiver<TerminalInput>,
-    incoming_sender: mpsc::SyncSender<Incoming>,
-) {
-    let _ = thread::Builder::new()
-        .name("koshi-attach-input".to_string())
-        .spawn(move || {
-            for terminal_input in input_receiver {
-                if incoming_sender
-                    .send(Incoming::Input(Box::new(terminal_input)))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .expect("spawn attach input relay thread");
-}
-
 /// How long the console control handler holds the process open on Windows
 /// while the attachment ends: 3 seconds. Windows ends the process when the
 /// handler returns, and 5 seconds after a console close at the latest.
@@ -9153,7 +9368,7 @@ const CONSOLE_CLOSE_WAIT_DURATION: Duration = Duration::from_secs(3);
 /// The channel of the attachment that a console control event reaches on
 /// Windows, or `None` while no [`TerminalCloseWatch`] runs.
 #[cfg(windows)]
-static CONSOLE_CLOSE_INCOMING_SENDER: std::sync::Mutex<Option<mpsc::SyncSender<Incoming>>> =
+static CONSOLE_CLOSE_INPUT_SENDER: std::sync::Mutex<Option<mpsc::SyncSender<TerminalInput>>> =
     std::sync::Mutex::new(None);
 
 /// Whether a Ctrl+C or Ctrl+Break signal reached [`handle_console_control`]
@@ -9256,7 +9471,7 @@ impl TerminalCloseWatch {
     /// a signal, or to start the thread. On Windows, the failure of
     /// `SetConsoleCtrlHandler`.
     fn start_terminal_close_watch(
-        incoming_sender: mpsc::SyncSender<Incoming>,
+        input_sender: mpsc::SyncSender<TerminalInput>,
     ) -> io::Result<Option<TerminalCloseWatch>> {
         #[cfg(unix)]
         {
@@ -9284,13 +9499,13 @@ impl TerminalCloseWatch {
                 .spawn(move || {
                     for _ in termination_signals.forever() {
                         should_run_default_action.store(true, Ordering::SeqCst);
-                        let _ = incoming_sender.send(Incoming::Input(Box::new(TerminalInput {
+                        let _ = input_sender.send(TerminalInput {
                             runtime_events: vec![RuntimeEvent::Quit],
                             read_stamp: InputReadStamp {
                                 read_at: Instant::now(),
                                 painted_input_pane_moved_by_others_count: 0,
                             },
-                        })));
+                        });
                     }
                 });
             if let Err(thread_start_error) = signal_thread {
@@ -9305,9 +9520,9 @@ impl TerminalCloseWatch {
         }
         #[cfg(windows)]
         {
-            *CONSOLE_CLOSE_INCOMING_SENDER
+            *CONSOLE_CLOSE_INPUT_SENDER
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(incoming_sender);
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(input_sender);
             // SAFETY: `handle_console_control` is a `HandlerRoutine` with the
             // signature `SetConsoleCtrlHandler` takes, and it lives for the
             // whole process.
@@ -9318,7 +9533,7 @@ impl TerminalCloseWatch {
                 )
             } != 0;
             if !is_handler_added {
-                *CONSOLE_CLOSE_INCOMING_SENDER
+                *CONSOLE_CLOSE_INPUT_SENDER
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 return Err(io::Error::last_os_error());
@@ -9346,7 +9561,7 @@ impl Drop for TerminalCloseWatch {
                     0,
                 );
             }
-            *CONSOLE_CLOSE_INCOMING_SENDER
+            *CONSOLE_CLOSE_INPUT_SENDER
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
@@ -9402,7 +9617,7 @@ fn end_process_after_termination_signal() {
 /// The console control handler on Windows.
 ///
 /// A console close, Ctrl+C or Ctrl+Break puts [`RuntimeEvent::Quit`] on the
-/// channel in [`CONSOLE_CLOSE_INCOMING_SENDER`] and waits
+/// channel in [`CONSOLE_CLOSE_INPUT_SENDER`] and waits
 /// [`CONSOLE_CLOSE_WAIT_DURATION`]. A close then returns `1`, after which
 /// Windows ends the process. A Ctrl+C or Ctrl+Break sets
 /// [`HAS_RECEIVED_CONSOLE_BREAK`] first, and returns `0` after the wait, which
@@ -9419,24 +9634,24 @@ unsafe extern "system" fn handle_console_control(control_type: u32) -> windows_s
     if !is_console_break && control_type != CTRL_CLOSE_EVENT {
         return 0;
     }
-    let incoming_sender = CONSOLE_CLOSE_INCOMING_SENDER
+    let input_sender = CONSOLE_CLOSE_INPUT_SENDER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let Some(incoming_sender) = incoming_sender else {
+    let Some(input_sender) = input_sender else {
         return 0;
     };
     if is_console_break && HAS_RECEIVED_CONSOLE_BREAK.swap(true, Ordering::SeqCst) {
         return 0;
     }
-    let is_quit_sent = incoming_sender
-        .send(Incoming::Input(Box::new(TerminalInput {
+    let is_quit_sent = input_sender
+        .send(TerminalInput {
             runtime_events: vec![RuntimeEvent::Quit],
             read_stamp: InputReadStamp {
                 read_at: Instant::now(),
                 painted_input_pane_moved_by_others_count: 0,
             },
-        })))
+        })
         .is_ok();
     if !is_quit_sent && !is_console_break {
         return 0;
@@ -10492,22 +10707,14 @@ fn classify_session_event(
         Ok(SessionEvent::Detached) => Some(AttachmentEnding::Detached),
         Ok(SessionEvent::Quit) => Some(AttachmentEnding::SessionEnded),
         Ok(SessionEvent::Restarting) => Some(AttachmentEnding::Restarting),
-        Ok(SessionEvent::SwitchTo {
-            session_id,
-            owner_user_id,
-        }) => Some(AttachmentEnding::SwitchSession {
-            session_id: *session_id,
-            owner_user_id: *owner_user_id,
-        }),
         Ok(_) => None,
         Err(_) => Some(AttachmentEnding::ConnectionDied),
     }
 }
 
-/// Print how the stream ended and hand back both the process outcome and the
-/// session to attach to next: a broken connection names the cause and how to
-/// reattach, and exits non-zero; a switch names the session and prints
-/// nothing.
+/// Print how the stream ended and hand back the process outcome: a broken
+/// connection names the cause and how to reattach, and exits non-zero; a move
+/// prints nothing.
 ///
 /// The way back names the machine the session runs on, so a session on another
 /// machine names that server rather than this one.
@@ -10538,20 +10745,18 @@ fn report_attachment_ending(
     ending: AttachmentEnding,
     session_id: SessionId,
     client_executable_watch: Option<&ExecutableWatch>,
-) -> Result<Option<(SessionId, Option<u32>)>, CliError> {
+) -> Result<(), CliError> {
     match ending {
         AttachmentEnding::Detached => {
             println!("Detached from session {session_id}.");
-            Ok(None)
+            Ok(())
         }
         AttachmentEnding::SessionEnded => {
             println!("The session ended.");
-            Ok(None)
+            Ok(())
         }
-        AttachmentEnding::SwitchSession {
-            session_id: next_session_id,
-            owner_user_id,
-        } => Ok(Some((next_session_id, owner_user_id))),
+        // A move prints nothing: the terminal shows the next session.
+        AttachmentEnding::SwitchSession(_) => Ok(()),
         AttachmentEnding::ConnectionDied => Err(CliError::Runtime {
             detail: format!(
                 "The session ended unexpectedly.\n  {}",
@@ -10599,7 +10804,7 @@ fn report_attachment_ending(
         AttachmentEnding::LinkLost(cause) => match *cause {
             CliError::RemoteSessionNotRunning { detail } => {
                 println!("The session ended while the link was down.\n  {detail}");
-                Ok(None)
+                Ok(())
             }
             cause => Err(build_link_lost_error(home, session_id, &cause)),
         },
@@ -10608,13 +10813,13 @@ fn report_attachment_ending(
                 "Left session {session_id} while reconnecting.\n  The session continues without you.\n  {}",
                 build_reattach_instructions(home, session_id)
             );
-            Ok(None)
+            Ok(())
         }
         // This ending is logged and prints nothing. The session drops this
         // client when the connection closes behind it.
         AttachmentEnding::TerminalGone => {
             tracing::info!(%session_id, "this terminal went away; leaving the session running");
-            Ok(None)
+            Ok(())
         }
     }
 }
@@ -10653,7 +10858,7 @@ fn attach_again_from_client_executable(
     relaunch_reason: &str,
     rejoin_claim: Option<&RejoinClaim>,
     client_executable_path: Option<&Path>,
-) -> Result<Option<(SessionId, Option<u32>)>, CliError> {
+) -> Result<(), CliError> {
     let start_failure_reason = match client_executable_path {
         None => String::from("this client could not read the path it was started from"),
         Some(client_executable_path) => {

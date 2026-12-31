@@ -636,22 +636,6 @@ fn the_quit_frame_ends_the_stream_with_the_session() {
         Some(AttachmentEnding::SessionEnded)
     );
 }
-
-#[test]
-fn the_switch_frame_ends_the_stream_with_the_session_and_user_to_join_next() {
-    let session_id = SessionId::new();
-    assert_eq!(
-        classify_session_event(&Ok(SessionEvent::SwitchTo {
-            session_id,
-            owner_user_id: Some(1001),
-        })),
-        Some(AttachmentEnding::SwitchSession {
-            session_id,
-            owner_user_id: Some(1001),
-        })
-    );
-}
-
 #[test]
 fn a_closed_socket_ends_the_stream_as_a_death() {
     assert_eq!(
@@ -1206,7 +1190,7 @@ fn a_restarted_remote_session_still_unreachable_past_the_deadline_ends_the_redia
 }
 
 #[test]
-fn a_detach_and_a_session_end_both_succeed_and_name_no_session_to_join_next() {
+fn a_detach_and_a_session_end_both_succeed() {
     let session_id = SessionId::new();
     assert_eq!(
         report_attachment_ending(
@@ -1216,7 +1200,7 @@ fn a_detach_and_a_session_end_both_succeed_and_name_no_session_to_join_next() {
             None
         )
         .expect("a detach is a success"),
-        None
+        ()
     );
     assert_eq!(
         report_attachment_ending(
@@ -1226,28 +1210,9 @@ fn a_detach_and_a_session_end_both_succeed_and_name_no_session_to_join_next() {
             None,
         )
         .expect("a session ending is a success"),
-        None
+        ()
     );
 }
-
-#[test]
-fn a_switch_names_the_session_and_user_to_join_next() {
-    let target_session_id = SessionId::new();
-    assert_eq!(
-        report_attachment_ending(
-            &build_local_home(),
-            AttachmentEnding::SwitchSession {
-                session_id: target_session_id,
-                owner_user_id: Some(1001),
-            },
-            SessionId::new(),
-            None,
-        )
-        .expect("a switch is a success"),
-        Some((target_session_id, Some(1001)))
-    );
-}
-
 #[test]
 fn the_restarting_frame_ends_the_stream_to_come_back_on_the_new_socket() {
     assert_eq!(
@@ -3377,6 +3342,7 @@ fn a_dial_refused_for_the_old_token_joins_once_the_session_advertises_its_own() 
         &[],
         false,
         None,
+        false,
     )
     .expect("the second dial presents the session's own token");
 
@@ -3434,6 +3400,7 @@ fn a_first_join_whose_connection_ends_after_its_commit_reports_the_lost_connecti
         &[],
         false,
         None,
+        false,
     )
     .map(|joined_session| joined_session.attach_answer.client_id)
     .expect_err("the session closes the connection with no answer");
@@ -4221,6 +4188,7 @@ fn a_first_dial_with_a_claim_names_the_client_and_presents_its_token() {
         &[],
         false,
         None,
+        false,
     )
     .expect("the session accepts the attach");
 
@@ -4475,6 +4443,13 @@ struct TestControlSocket {
     uplink: Uplink,
 }
 
+/// A mover whose input relay feeds a channel that nothing reads.
+fn build_test_session_mover() -> session_move::SessionMover {
+    session_move::SessionMover::from_input_relay(session_move::InputRelay::start(
+        build_incoming_channel().0,
+    ))
+}
+
 /// An uplink numbered from [`FIRST_POST_ATTACH_REQUEST_ID`] that queues every
 /// request on `request_sender`, and whose writer thread reads as ended at once.
 pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Uplink {
@@ -4509,6 +4484,8 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         session_os_family: OsFamily::Posix,
         waiting_link_click: None,
         session_folder_follow: None,
+        session_mover: build_test_session_mover(),
+        replayed_events: VecDeque::new(),
         untaken_inputs: VecDeque::new(),
         offline_hold: None,
         held_input_typed_at: None,
@@ -4587,6 +4564,8 @@ fn build_test_control_socket() -> TestControlSocket {
             session_os_family: OsFamily::Posix,
             waiting_link_click: None,
             session_folder_follow: None,
+            session_mover: build_test_session_mover(),
+            replayed_events: VecDeque::new(),
             untaken_inputs: VecDeque::new(),
             offline_hold: None,
             held_input_typed_at: None,
@@ -8744,6 +8723,29 @@ fn a_failed_native_frame_keeps_an_idle_retry_wakeup() {
 }
 
 #[test]
+fn a_screen_that_forgot_its_session_draws_no_frame_of_it_again() {
+    let mut screen = Screen::from_backend_with_graphics_support(
+        FailingBackend::from_terminal_size(TEST_VIEWPORT_SIZE),
+        TEST_VIEWPORT_SIZE,
+        terminal::GraphicsSupport::Unsupported,
+        None,
+    );
+    let mut client = build_test_client();
+    let render_snapshot = build_native_image_snapshot();
+    let active_tab_id = render_snapshot.client_snapshot.active_tab_id;
+    screen
+        .draw_snapshot(&mut client, render_snapshot)
+        .expect("the frame paints");
+
+    screen.forget_session();
+
+    assert!(screen.shown_tab_snapshot.is_none());
+    assert!(screen
+        .refresh(&mut build_test_client(), Some(active_tab_id))
+        .is_none());
+}
+
+#[test]
 fn a_repeated_native_frame_failure_uses_capped_retry_delay() {
     let mut screen = Screen::from_backend_with_graphics_support(
         FailingBackend::from_terminal_size(TEST_VIEWPORT_SIZE),
@@ -12211,7 +12213,7 @@ fn build_blocked_attempt() -> (AttemptRejoin, mpsc::Receiver<()>, mpsc::Sender<(
 
 /// A session that `client_id` joined on a fresh local connection, and the
 /// session end of that connection.
-fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
+pub(super) fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
     let (session_connection, reader, writer) = build_test_event_stream();
     let session_id = SessionId::new();
     let joined_session = JoinedSession {
@@ -14455,6 +14457,8 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         session_os_family: OsFamily::Posix,
         waiting_link_click: None,
         session_folder_follow: None,
+        session_mover: build_test_session_mover(),
+        replayed_events: VecDeque::new(),
         untaken_inputs: VecDeque::new(),
         offline_hold: None,
         held_input_typed_at: None,
@@ -14750,7 +14754,7 @@ fn a_released_image_leaves_the_encode_cache_and_gives_its_bytes_back() {
 }
 
 #[test]
-fn leaving_while_reconnecting_exits_zero_and_names_no_next_session() {
+fn leaving_while_reconnecting_exits_zero() {
     let report_result = report_attachment_ending(
         &build_local_home(),
         AttachmentEnding::LeftWhileReconnecting,
@@ -14758,10 +14762,7 @@ fn leaving_while_reconnecting_exits_zero_and_names_no_next_session() {
         None,
     );
 
-    let Ok(next_session_id) = report_result else {
-        panic!("leaving while reconnecting is no error");
-    };
-    assert_eq!(next_session_id, None);
+    report_result.expect("leaving while reconnecting is no error");
 }
 
 #[test]
@@ -16925,6 +16926,49 @@ fn an_attach_request_carries_the_link_timeout_it_is_given() {
     }
 }
 
+/// The frame that moves a viewer to a session that does not run.
+fn build_switch_to_no_session() -> Incoming {
+    build_session_event_incoming(SessionEvent::SwitchTo {
+        session_id: SessionId::new(),
+        owner_user_id: None,
+    })
+}
+
+#[test]
+fn a_detach_while_a_move_runs_ends_the_attachment() {
+    let (attachment_ending, _) = run_attachment_until_the_terminal_goes(
+        build_local_home(),
+        30_000,
+        vec![
+            build_switch_to_no_session(),
+            build_session_event_incoming(SessionEvent::Detached),
+        ],
+        Duration::ZERO,
+    );
+
+    assert_eq!(attachment_ending, AttachmentEnding::Detached);
+}
+
+#[test]
+fn a_session_that_ends_while_a_move_fails_ends_the_attachment_after_the_move() {
+    let (incoming_sender, _request_receiver, attachment_ending_receiver) = start_test_attachment(
+        build_local_home(),
+        30_000,
+        vec![
+            build_switch_to_no_session(),
+            build_session_event_incoming(SessionEvent::Quit),
+        ],
+    );
+
+    // No other event reaches the loop: the report of the failed move ends it.
+    let attachment_ending = attachment_ending_receiver
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the attachment ended");
+    drop(incoming_sender);
+
+    assert_eq!(attachment_ending, AttachmentEnding::SessionEnded);
+}
+
 /// Run one attachment in `home` with `remote_link_timeout_ms`, with
 /// `first_incoming_events` queued before it starts, then after
 /// `terminal_gone_delay` tell it this terminal went away. Returns how it ended
@@ -17327,35 +17371,6 @@ fn a_local_link_sends_no_ping() {
         }]
     );
 }
-
-#[test]
-fn a_viewer_the_session_moves_away_says_it_does_not_return() {
-    let next_session_id = SessionId::new();
-    let (attachment_ending, sent_request_kinds) = run_attachment_until_the_terminal_goes(
-        build_local_home(),
-        30_000,
-        vec![build_session_event_incoming(SessionEvent::SwitchTo {
-            session_id: next_session_id,
-            owner_user_id: None,
-        })],
-        Duration::ZERO,
-    );
-
-    assert_eq!(
-        attachment_ending,
-        AttachmentEnding::SwitchSession {
-            session_id: next_session_id,
-            owner_user_id: None,
-        }
-    );
-    assert_eq!(
-        sent_request_kinds,
-        vec![IpcRequestKind::Leaving {
-            is_returning: false
-        }]
-    );
-}
-
 #[test]
 fn a_remote_viewer_leaving_a_dropped_link_to_dial_again_says_it_returns() {
     // Both events wait in the queue before the loop starts, so the loop reads
@@ -17394,15 +17409,12 @@ pub(crate) fn set_signal_actions(signals: &[libc::c_int], signal_action: libc::s
     }
 }
 
-/// Wait for the quit a termination signal puts on the loop's channel.
+/// Wait for the quit a termination signal puts on the input channel.
 #[cfg(unix)]
-fn receive_signal_quit(incoming_receiver: &mpsc::Receiver<Incoming>) {
-    let Incoming::Input(terminal_input) = incoming_receiver
+fn receive_signal_quit(input_receiver: &mpsc::Receiver<TerminalInput>) {
+    let terminal_input = input_receiver
         .recv_timeout(Duration::from_secs(10))
-        .expect("the signal reaches the attachment channel")
-    else {
-        panic!("the channel contained a session event");
-    };
+        .expect("the signal reaches the input channel");
     let [RuntimeEvent::Quit] = terminal_input.runtime_events.as_slice() else {
         panic!("the channel contained another input event");
     };
@@ -17413,12 +17425,12 @@ fn receive_signal_quit(incoming_receiver: &mpsc::Receiver<Incoming>) {
 fn a_termination_signal_ends_the_attachment_and_is_recorded_unless_this_process_ignores_it() {
     // This is the only test that starts a watch or raises a termination
     // signal: the signals' actions belong to the whole test process.
-    let (incoming_sender, incoming_receiver) = mpsc::sync_channel(INCOMING_QUEUE_CAPACITY);
+    let (input_sender, input_receiver) = mpsc::sync_channel(INCOMING_QUEUE_CAPACITY);
     let should_run_default_action = &TERMINATION_SIGNAL_ACTIONS.should_run_default_action;
 
     set_signal_actions(&TERMINATION_SIGNALS, libc::SIG_IGN);
     let watch_of_ignored_signals =
-        TerminalCloseWatch::start_terminal_close_watch(incoming_sender.clone())
+        TerminalCloseWatch::start_terminal_close_watch(input_sender.clone())
             .expect("the signal actions are read");
     assert!(
         watch_of_ignored_signals.is_none(),
@@ -17426,14 +17438,13 @@ fn a_termination_signal_ends_the_attachment_and_is_recorded_unless_this_process_
     );
 
     set_signal_actions(&[libc::SIGTERM, libc::SIGINT, libc::SIGQUIT], libc::SIG_DFL);
-    let watch_without_hangup =
-        TerminalCloseWatch::start_terminal_close_watch(incoming_sender.clone())
-            .expect("the termination signals are registered")
-            .expect("a process that ignores only SIGHUP starts a watch");
+    let watch_without_hangup = TerminalCloseWatch::start_terminal_close_watch(input_sender.clone())
+        .expect("the termination signals are registered")
+        .expect("a process that ignores only SIGHUP starts a watch");
     assert!(!should_run_default_action.load(Ordering::SeqCst));
     signal_hook::low_level::raise(libc::SIGHUP).expect("SIGHUP is raised");
     signal_hook::low_level::raise(libc::SIGTERM).expect("SIGTERM is raised");
-    receive_signal_quit(&incoming_receiver);
+    receive_signal_quit(&input_receiver);
     assert_eq!(
         take_received_termination_signal(),
         Some(libc::SIGTERM),
@@ -17447,20 +17458,19 @@ fn a_termination_signal_ends_the_attachment_and_is_recorded_unless_this_process_
 
     set_signal_actions(&[libc::SIGHUP], libc::SIG_DFL);
     let watch_of_every_signal =
-        TerminalCloseWatch::start_terminal_close_watch(incoming_sender.clone())
+        TerminalCloseWatch::start_terminal_close_watch(input_sender.clone())
             .expect("the termination signals are registered")
             .expect("a process that ignores no termination signal starts a watch");
     assert!(!should_run_default_action.load(Ordering::SeqCst));
     signal_hook::low_level::raise(libc::SIGHUP).expect("SIGHUP is raised");
-    receive_signal_quit(&incoming_receiver);
+    receive_signal_quit(&input_receiver);
     assert_eq!(take_received_termination_signal(), Some(libc::SIGHUP));
     assert_eq!(take_received_termination_signal(), None);
     drop(watch_of_every_signal);
 
-    let watch_that_takes_no_signal =
-        TerminalCloseWatch::start_terminal_close_watch(incoming_sender)
-            .expect("the termination signals are registered")
-            .expect("a process that ignores no termination signal starts a watch");
+    let watch_that_takes_no_signal = TerminalCloseWatch::start_terminal_close_watch(input_sender)
+        .expect("the termination signals are registered")
+        .expect("a process that ignores no termination signal starts a watch");
     assert!(!should_run_default_action.load(Ordering::SeqCst));
     drop(watch_that_takes_no_signal);
     assert!(
@@ -17468,9 +17478,7 @@ fn a_termination_signal_ends_the_attachment_and_is_recorded_unless_this_process_
         "a stopped watch lets the default action run"
     );
     assert_eq!(
-        incoming_receiver
-            .recv_timeout(Duration::from_secs(10))
-            .err(),
+        input_receiver.recv_timeout(Duration::from_secs(10)).err(),
         Some(mpsc::RecvTimeoutError::Disconnected),
         "each stopped watch ends its thread and sends nothing more"
     );

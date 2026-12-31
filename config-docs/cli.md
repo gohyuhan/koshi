@@ -833,7 +833,15 @@ A session that another user started gets the request to end alone. If that
 session does not answer, the command exits 4.
 
 `koshi join` run outside koshi opens that session in this terminal. Run inside a
-koshi pane, it moves this terminal to the named session instead. With no
+koshi pane, it moves this terminal to the named session instead. The terminal
+joins that session first, and shows it at its first frame. Until then the screen
+shows the session you are in, and your keys go to it. A move that takes more
+than half a second says so in a notification. A move to another session while
+one runs takes its place. If the session cannot be joined, or does not show a
+frame within 30 seconds, you stay where you are and a warning says why, such as
+`could not move to session session-3f2a…: it did not answer within 30
+seconds`. An upload, a download or a question that the left session still had is
+named in a warning on the new screen. With no
 argument it lists the sessions running for this user and the sessions on every
 saved server that answered, numbers them, and reads your answer. A session that
 another user of this machine started shows as `<user id>/<session id>`, and a

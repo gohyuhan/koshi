@@ -413,6 +413,11 @@ impl PasteUpload {
         }
     }
 
+    /// Whether an upload runs.
+    pub(super) fn is_uploading(&self) -> bool {
+        self.upload_flow.is_some()
+    }
+
     /// Whether a flow holds every key, binding and paste.
     pub(super) fn is_holding_input(&self) -> bool {
         self.upload_flow.is_some()
