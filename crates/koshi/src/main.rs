@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use clap::Parser;
+use koshi::autostart;
 use koshi::cli::{
     self, parse_session_reference, ActionsCommand, Cli, CliCommand, DebugCommand, InspectTarget,
     KeysCommand, OutputFormat,
@@ -238,6 +239,10 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         );
     }
 
+    if let Some(CliCommand::Autostart { command }) = &cli.command {
+        return autostart::run_autostart_command(command, InSessionContext::from_env()?.as_ref());
+    }
+
     if let Some(CliCommand::Invite {
         invited_identity,
         session_reference,
@@ -414,6 +419,8 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     if let Some(CliCommand::ServeRouter {
         runtime_directory,
         should_wait_for_lock,
+        is_autostarted,
+        registration_file,
         original_soft_open_file_limit,
     }) = &cli.command
     {
@@ -423,20 +430,32 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             Some(runtime_directory_path) => runtime_directory_path.clone(),
             None => ipc_client::resolve_runtime_directory()?,
         };
-        return router::run_router(
-            &runtime_directory,
-            config_directory.as_deref(),
-            loaded_app_config.into_app_config_layer(),
-            *should_wait_for_lock,
-            config_migration_error.as_ref(),
-            *original_soft_open_file_limit,
-        )
-        .map_err(|runtime_error| {
-            tracing::error!(%runtime_error, "the router ends");
-            CliError::Runtime {
-                detail: runtime_error.to_string(),
-            }
-        });
+        let app_config_layer = loaded_app_config.into_app_config_layer();
+        let serve_router = || {
+            router::run_router(
+                &runtime_directory,
+                config_directory.as_deref(),
+                app_config_layer.clone(),
+                *should_wait_for_lock,
+                config_migration_error.as_ref(),
+                *original_soft_open_file_limit,
+            )
+            .map_err(|runtime_error| {
+                tracing::error!(%runtime_error, "the router ends");
+                runtime_error.to_string()
+            })
+        };
+        let router_outcome = if *is_autostarted {
+            autostart::run_autostarted_program(
+                &runtime_directory,
+                registration_file.as_deref(),
+                app_config_layer.as_ref(),
+                serve_router,
+            )
+        } else {
+            serve_router()
+        };
+        return router_outcome.map_err(|detail| CliError::Runtime { detail });
     }
 
     if let Some(CliCommand::ServeSession {

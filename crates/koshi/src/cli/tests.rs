@@ -1042,6 +1042,7 @@ fn the_command_tree_lists_exactly_the_declared_subcommands() {
     let mut expected_subcommand_names: Vec<String> = [
         "actions",
         "attach",
+        "autostart",
         "close-pane",
         "close-tab",
         "config",
@@ -1119,12 +1120,47 @@ fn start_router_takes_the_runtime_directory_and_needs_it() {
 }
 
 #[test]
+fn autostart_takes_on_with_yes_off_and_status() {
+    for (arguments, expected_command) in [
+        (
+            &["koshi", "autostart", "on"][..],
+            AutostartCommand::On {
+                is_confirmed: false,
+            },
+        ),
+        (
+            &["koshi", "autostart", "on", "--yes"][..],
+            AutostartCommand::On { is_confirmed: true },
+        ),
+        (&["koshi", "autostart", "off"][..], AutostartCommand::Off),
+        (
+            &["koshi", "autostart", "status"][..],
+            AutostartCommand::Status,
+        ),
+    ] {
+        assert_eq!(
+            parse_cli_command(arguments),
+            CliCommand::Autostart {
+                command: expected_command
+            },
+            "{arguments:?}"
+        );
+    }
+    assert_eq!(
+        parse_cli_error(&["koshi", "serve-router", "--registration-file", "F"]).kind(),
+        ErrorKind::MissingRequiredArgument
+    );
+}
+
+#[test]
 fn serve_router_takes_the_wait_for_lock_flag() {
     assert_eq!(
         parse_cli_arguments(&["koshi", "serve-router", "--runtime-dir", "X"]).command,
         Some(CliCommand::ServeRouter {
             runtime_directory: Some(PathBuf::from("X")),
             should_wait_for_lock: false,
+            is_autostarted: false,
+            registration_file: None,
             original_soft_open_file_limit: None,
         })
     );
@@ -1140,6 +1176,8 @@ fn serve_router_takes_the_wait_for_lock_flag() {
         Some(CliCommand::ServeRouter {
             runtime_directory: Some(PathBuf::from("X")),
             should_wait_for_lock: true,
+            is_autostarted: false,
+            registration_file: None,
             original_soft_open_file_limit: None,
         })
     );
@@ -1148,6 +1186,8 @@ fn serve_router_takes_the_wait_for_lock_flag() {
         Some(CliCommand::ServeRouter {
             runtime_directory: None,
             should_wait_for_lock: false,
+            is_autostarted: false,
+            registration_file: None,
             original_soft_open_file_limit: None,
         })
     );

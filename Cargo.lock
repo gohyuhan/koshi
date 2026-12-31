@@ -1097,6 +1097,7 @@ dependencies = [
 name = "koshi"
 version = "0.7.0"
 dependencies = [
+ "base64",
  "clap",
  "flate2",
  "koshi-client",

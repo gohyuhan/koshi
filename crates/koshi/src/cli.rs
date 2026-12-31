@@ -854,6 +854,14 @@ pub enum CliCommand {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Start koshi with this machine: other machines can connect after a
+    /// restart. On Linux with systemd, koshi starts before anyone logs in; on
+    /// macOS and Windows, when you log in. Off until you turn it on.
+    Autostart {
+        /// What to do.
+        #[command(subcommand)]
+        command: AutostartCommand,
+    },
     /// Let one device in: print one code that works once, for 10 minutes. On the
     /// other machine, `koshi join --invite` takes it. Opens the port remote clients
     /// connect to, on the address koshi.kdl names. With no address named and no
@@ -1154,6 +1162,18 @@ pub enum CliCommand {
         /// first one it started ended with no router answering.
         #[arg(long = "wait-for-lock")]
         should_wait_for_lock: bool,
+        /// Run as the program that `koshi autostart on` registers: wait while
+        /// another router runs, and count the ends of the router.
+        #[arg(long = "autostart")]
+        is_autostarted: bool,
+        /// The file that registers this program. With the file gone, the
+        /// program ends at the next end of the router.
+        #[arg(
+            long = "registration-file",
+            value_name = "FILE",
+            requires = "is_autostarted"
+        )]
+        registration_file: Option<PathBuf>,
         /// The soft open-file limit the router held before it raised
         /// its own, handed over by an exec restart on macOS.
         #[arg(long = "original-soft-nofile", value_name = "LIMIT")]
@@ -1226,6 +1246,21 @@ pub enum CliCommand {
     /// starts.
     #[command(hide = true)]
     PrintEnvironment,
+}
+
+/// What `koshi autostart` does.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum AutostartCommand {
+    /// Say what is registered and when koshi starts, ask once, then register.
+    On {
+        /// Register with no question.
+        #[arg(long = "yes")]
+        is_confirmed: bool,
+    },
+    /// Remove the registration. Running sessions and the router keep running.
+    Off,
+    /// Ask the system whether koshi is registered.
+    Status,
 }
 
 /// Local config operations.
@@ -1596,6 +1631,7 @@ impl CliCommand {
             | CliCommand::Doctor { .. }
             | CliCommand::Config { .. }
             | CliCommand::Invite { .. }
+            | CliCommand::Autostart { .. }
             | CliCommand::Join { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
@@ -1646,7 +1682,7 @@ impl CliCommand {
     /// read-only discovery and local queries (`inspect`, the `list-*` verbs,
     /// `actions list`, `actions explain`, `keys`, `config`, and the `debug`
     /// dumps), `update`,
-    /// `restart-servers`, `version`, `server-version`, `invite`, `remote`, and the
+    /// `restart-servers`, `version`, `server-version`, `invite`, `autostart`, `remote`, and the
     /// hidden `serve-router`, `start-router`, `serve-session`,
     /// `serve-pty-supervisor`, `resume-support` and `print-environment`.
     #[must_use]
@@ -2013,6 +2049,7 @@ impl CliCommand {
             | CliCommand::Doctor { .. }
             | CliCommand::Config { .. }
             | CliCommand::Invite { .. }
+            | CliCommand::Autostart { .. }
             | CliCommand::Join { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
@@ -2271,6 +2308,7 @@ impl CliCommand {
             | CliCommand::Doctor { .. }
             | CliCommand::Config { .. }
             | CliCommand::Invite { .. }
+            | CliCommand::Autostart { .. }
             | CliCommand::Join { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }

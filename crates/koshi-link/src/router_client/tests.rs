@@ -1302,9 +1302,41 @@ fn no_running_router_yields_no_version() {
 
 // --- Making a session -------------------------------------------------------
 
+#[test]
+fn session_variables_over_the_limit_are_refused_and_at_the_limit_pass() {
+    let variables_of = |value_byte_count: usize| {
+        vec![(
+            OsString::from("A"),
+            OsString::from("x".repeat(value_byte_count)),
+        )]
+    };
+    let runtime_directory = Path::new("/tmp/koshi-1000");
+
+    let at_limit = build_session_variables(
+        variables_of(MAX_SESSION_ENVIRONMENT_BYTE_COUNT - 1),
+        runtime_directory,
+    );
+    let over_limit = build_session_variables(
+        variables_of(MAX_SESSION_ENVIRONMENT_BYTE_COUNT),
+        runtime_directory,
+    );
+
+    assert_eq!(at_limit.map(|variables| variables.0.len()).ok(), Some(1));
+    let CliError::IpcUnavailable { detail } = over_limit.expect_err("over the limit") else {
+        panic!("expected IpcUnavailable");
+    };
+    assert_eq!(
+        detail,
+        "no session was started: the environment of this command holds 3145729 bytes, and a \
+         session takes at most 3145728. Unset the large variables, then run the command again"
+    );
+}
+
 /// The create request [`request_new_session`] sends for `profile_name` and
-/// `is_other_user_access_allowed`, from this test process's directory.
+/// `is_other_user_access_allowed`, from this test process's directory and
+/// environment.
 fn build_expected_create_session_request(
+    runtime_directory: &Path,
     profile_name: Option<&str>,
     is_other_user_access_allowed: Option<bool>,
 ) -> RouterRequestKind {
@@ -1314,6 +1346,10 @@ fn build_expected_create_session_request(
             std::env::current_dir().expect("this test process has a directory"),
         ),
         is_other_user_access_allowed,
+        environment: Some(SessionVariables(remove_pane_variables(
+            std::env::vars_os(),
+            runtime_directory,
+        ))),
     }
 }
 
@@ -1339,7 +1375,7 @@ fn a_create_sends_this_directory_and_hands_back_the_id_the_router_made() {
     assert_eq!(returned_session_id, created_session_id);
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
-        build_expected_create_session_request(None, None)
+        build_expected_create_session_request(runtime_directory.path(), None, None)
     );
 }
 
@@ -1372,7 +1408,7 @@ fn a_refused_create_sends_its_profile_and_other_users_answer_and_reports_the_rea
     );
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
-        build_expected_create_session_request(Some("desk"), Some(true))
+        build_expected_create_session_request(runtime_directory.path(), Some("desk"), Some(true))
     );
 }
 
@@ -1401,7 +1437,7 @@ fn a_reply_that_creates_nothing_names_what_the_router_answered() {
     );
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
-        build_expected_create_session_request(None, None)
+        build_expected_create_session_request(runtime_directory.path(), None, None)
     );
 }
 

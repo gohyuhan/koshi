@@ -143,6 +143,10 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// `InviteCreated` and `InvitesCancelled` answers, and the
 /// `FindTailscaleDevice` request and its `TailscaleDeviceFound` answer.
 ///
+/// Version 4 adds `environment` to `CreateSession`: the variables the new
+/// session starts with. A router speaking 3 ignores it, and a request without
+/// it starts the session with the environment of the router.
+///
 /// Version 4 adds the session folder requests: `OpenSessionFolder`,
 /// `CloseSessionFolder`, `FollowSessionFolder` and `AnswerWaitingEdit`, with
 /// their `SessionFolderOpened`, `SessionFolderClosed`, `SessionFolderChanged`,

@@ -144,7 +144,7 @@ fn run_router_watch(
 ///
 /// # Errors
 /// As [`run_router_watch`] states.
-fn wait_for_router_end(
+pub(crate) fn wait_for_router_end(
     runtime_directory: &Path,
     last_router_token: &mut Option<ConnectionToken>,
 ) -> io::Result<Option<ConnectionToken>> {
@@ -211,7 +211,7 @@ fn wait_for_router_end(
 ///
 /// # Errors
 /// The error of a [`RouterEndLog`] that could not be locked, read or written.
-fn start_router_after_end(
+pub(crate) fn start_router_after_end(
     runtime_directory: &Path,
     ended_router_token: Option<&ConnectionToken>,
     start_next_router: &mut impl FnMut() -> io::Result<()>,

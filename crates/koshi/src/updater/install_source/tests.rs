@@ -144,3 +144,44 @@ fn a_release_binary_placed_by_the_install_script_or_by_hand_is_standalone() {
         ]
     );
 }
+
+#[test]
+fn the_path_that_survives_an_update_of_a_keg_is_the_opt_link() {
+    let (_install_root, install_root_path) = build_install_root();
+    let keg_program = write_empty_file(install_root_path.join("Cellar/koshi/0.8.0/bin/koshi"));
+    write_empty_file(install_root_path.join("Cellar/koshi/0.8.0/INSTALL_RECEIPT.json"));
+    // With no `opt` link, the program path stays.
+    assert_eq!(find_update_surviving_path(&keg_program), keg_program);
+
+    let opt_program = write_empty_file(install_root_path.join("opt/koshi/bin/koshi"));
+
+    assert_eq!(find_update_surviving_path(&keg_program), opt_program);
+}
+
+#[test]
+fn the_path_that_survives_an_update_of_scoop_is_the_current_folder() {
+    let (_install_root, install_root_path) = build_install_root();
+    let version_program = write_empty_file(install_root_path.join("apps/koshi/0.8.0/koshi.exe"));
+    write_empty_file(install_root_path.join("apps/koshi/0.8.0/install.json"));
+    assert_eq!(
+        find_update_surviving_path(&version_program),
+        version_program
+    );
+
+    let current_program = write_empty_file(install_root_path.join("apps/koshi/current/koshi.exe"));
+
+    assert_eq!(
+        find_update_surviving_path(&version_program),
+        current_program
+    );
+}
+
+#[test]
+fn the_path_that_survives_an_update_of_any_other_program_is_its_own() {
+    let (_install_root, install_root_path) = build_install_root();
+    let program_path = write_empty_file(install_root_path.join("bin/koshi"));
+    let missing_path = install_root_path.join("gone/koshi");
+
+    assert_eq!(find_update_surviving_path(&program_path), program_path);
+    assert_eq!(find_update_surviving_path(&missing_path), missing_path);
+}

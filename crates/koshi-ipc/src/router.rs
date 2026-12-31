@@ -25,6 +25,7 @@
 //! A session server is a router client too, so a command issued inside one
 //! session that targets another travels the same way.
 
+use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -206,6 +207,18 @@ pub enum SessionSelector {
 /// does not have arrives as [`MaybeKnown::Unknown`].
 pub type RouterRequest<RequestKind = RouterRequestKind> = Envelope<RequestKind>;
 
+/// The environment variables of the command that asks for a session, names
+/// and values as the system holds them. `Debug` prints their count and no name
+/// or value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionVariables(pub Vec<(OsString, OsString)>);
+
+impl std::fmt::Debug for SessionVariables {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "SessionVariables({} variables)", self.0.len())
+    }
+}
+
 /// What a control-plane request asks for.
 ///
 /// A field this build does not know is ignored.
@@ -242,6 +255,11 @@ pub enum RouterRequestKind {
         /// session, whatever that session's `koshi.kdl` says. Any other value
         /// leaves the answer to the file.
         is_other_user_access_allowed: Option<bool>,
+        /// The environment the new session starts with: the variables of the
+        /// command that asks, without the ones a koshi pane adds. `None`, as
+        /// a caller of koshi 0.7.0 sends, starts the session with the
+        /// environment of the router.
+        environment: Option<SessionVariables>,
     },
     /// Look up a running session's control-socket address, so the caller can
     /// connect to that session directly.

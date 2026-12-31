@@ -1779,7 +1779,8 @@ seconds, and the port opens again. The terminals of other machines come back by
 themselves. After the router ended 3 times in 5 minutes, no session starts it
 again: each session shows a notification, and the next `koshi list-sessions`
 starts the router. A router that ends while no session runs starts at the next
-koshi command. Koshi does not start with the machine.
+koshi command. Koshi does not start with the machine until you run
+`koshi autostart on` ([cli.md](cli.md#starting-koshi-with-the-machine)).
 
 The router reads the `koshi.kdl` of the environment that started it, and only
 that file gives the address of the port. When the `koshi` command you run reads

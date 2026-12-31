@@ -5654,6 +5654,7 @@ fn a_request_that_would_wait_is_refused_while_a_restart_is_pending() {
                 profile: None,
                 working_directory: None,
                 is_other_user_access_allowed: None,
+                environment: None,
             }
         ),
         Ok(restarting_refusal)

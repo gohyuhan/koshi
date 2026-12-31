@@ -31,6 +31,7 @@ use koshi_ipc::remote_state::is_remote_access_enabled;
 use koshi_ipc::remote_tokens::TokenStore;
 use koshi_ipc::tls::format_certificate_fingerprint;
 
+use crate::autostart;
 use crate::cli::OutputFormat;
 use crate::output::{self, ConfigMismatch};
 use crate::remote_access::is_router_on_named_address;
@@ -182,6 +183,10 @@ const DOCTOR_CHECKS: &[DoctorCheck] = &[
         run_check: DoctorCheckRun::One(check_remote_connections),
     },
     DoctorCheck {
+        check_name: "autostart",
+        run_check: DoctorCheckRun::One(check_autostart),
+    },
+    DoctorCheck {
         check_name: "uploads",
         run_check: DoctorCheckRun::One(check_uploads),
     },
@@ -300,6 +305,11 @@ pub struct DoctorContext {
     pub attached_clients: Option<AttachedClientCensus>,
     /// Variable names every session gives a fixed viewer socket path.
     pub viewer_socket_variables: Vec<String>,
+    /// The program path that the autostart registration names, `None` when
+    /// nothing is registered, or the reason why the system cannot say.
+    pub autostart_program: Option<Result<PathBuf, String>>,
+    /// The program this koshi runs, or `None` when it cannot be read.
+    pub program_path: Option<PathBuf>,
 }
 
 /// The clients one discovery request found attached to the sessions of this
@@ -340,8 +350,9 @@ impl DoctorContext {
     /// read it at start, and from this machine the platform directories, the
     /// rule that produced the runtime directory, the environment, the grant
     /// file, the running router, and the `koshi.kdl` the running router names
-    /// when it is not this one. Format 1 grants are counted in memory. Creates
-    /// nothing and starts no router.
+    /// when it is not this one, and the autostart registration the system holds.
+    /// Format 1 grants are counted in memory. Creates nothing and starts no
+    /// router.
     #[must_use]
     pub fn from_current_machine(loaded_app_config: LoadedAppConfig) -> DoctorContext {
         let config_directory = koshi_paths::resolve_config_directory();
@@ -478,6 +489,8 @@ impl DoctorContext {
             upload_cleanup_days,
             attached_clients,
             viewer_socket_variables: server_config.viewer_socket_variables,
+            autostart_program: autostart::find_registered_program(),
+            program_path: koshi_host::program_path::resolve_program_path().ok(),
         }
     }
 }
@@ -1429,6 +1442,48 @@ fn format_single_line(message_text: String) -> String {
         return message_text;
     }
     message_text.replace(['\n', '\r'], " ")
+}
+
+/// The autostart check: whether the registration of `koshi autostart` names
+/// the program this koshi runs.
+///
+/// Nothing registered is `ok`. A named program that is gone, or that is another
+/// file than this koshi, is `fail`. A system that cannot say is `warn`.
+fn check_autostart(doctor_context: &DoctorContext) -> DoctorOutcome {
+    const REGISTER_AGAIN: &str = "run: koshi autostart on";
+    let registered_program = match &doctor_context.autostart_program {
+        None => {
+            return DoctorOutcome::build_success_outcome(
+                "koshi is not registered to start with this machine".to_string(),
+            )
+        }
+        Some(Err(query_error)) => {
+            return DoctorOutcome::build_warning_outcome(
+                format!("the registration cannot be read: {query_error}"),
+                "run: koshi autostart status",
+            )
+        }
+        Some(Ok(registered_program)) => registered_program,
+    };
+    let registered_text = sanitize_reported_text(&registered_program.to_string_lossy());
+    let Ok(registered_file) = std::fs::canonicalize(registered_program) else {
+        return DoctorOutcome::build_failure_outcome(
+            format!("the registration names {registered_text}, which is gone"),
+            REGISTER_AGAIN,
+        );
+    };
+    let is_this_koshi = doctor_context
+        .program_path
+        .as_deref()
+        .and_then(|program_path| std::fs::canonicalize(program_path).ok())
+        .is_some_and(|program_file| program_file == registered_file);
+    if !is_this_koshi {
+        return DoctorOutcome::build_failure_outcome(
+            format!("the registration names {registered_text}, which is not this koshi"),
+            REGISTER_AGAIN,
+        );
+    }
+    DoctorOutcome::build_success_outcome(format!("registered for {registered_text}"))
 }
 
 /// The uploads check: how many finished and unfinished uploads this machine

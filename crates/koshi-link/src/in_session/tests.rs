@@ -4,6 +4,8 @@ use super::*;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::Path;
 
 const SESSION_UUID: &str = "0192f0c1-0000-7000-8000-000000000001";
 pub(crate) const CLIENT_UUID: &str = "0192f0c1-0000-7000-8000-000000000002";
@@ -455,5 +457,84 @@ fn a_marker_holding_zero_still_claims_in_session_identity() {
             client_id: None,
             pane_id: PaneId::from_uuid(PANE_UUID.parse().expect("uuid")),
         })
+    );
+}
+
+/// A pane's environment loses what koshi added for that pane, and keeps every
+/// other variable.
+#[test]
+fn remove_pane_variables_drops_what_the_pane_added_and_keeps_the_rest() {
+    let runtime_directory = Path::new("/tmp/koshi-1000");
+    let session_id = SessionId::from_uuid(Uuid::from_u128(1));
+    let viewer_socket_path =
+        compute_viewer_socket_environment_value(runtime_directory, session_id, "SSH_AUTH_SOCK")
+            .expect("the socket path fits");
+    #[cfg(unix)]
+    let viewer_tool_directory =
+        koshi_ipc::endpoint::resolve_viewer_tool_directory_path(runtime_directory, session_id)
+            .display()
+            .to_string();
+    #[cfg(unix)]
+    let pane_path = format!("{viewer_tool_directory}:/usr/bin:/bin");
+    #[cfg(not(unix))]
+    let pane_path = "C:\\Windows".to_string();
+    let variables = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect()
+    };
+    let session_text = session_id.to_string();
+    let mut pane_variables = variables(&[
+        ("KOSHI", "1"),
+        ("KOSHI_SESSION_ID", &session_text),
+        ("KOSHI_PANE_ID", "pane-00000000-0000-0000-0000-000000000002"),
+        (
+            "KOSHI_CLIENT_ID",
+            "client-00000000-0000-0000-0000-000000000003",
+        ),
+        ("KOSHI_SOCKET", "/tmp/koshi-1000/session.sock"),
+        ("KOSHI_REJOIN_TOKEN", "secret"),
+        ("KOSHI_RUNTIME_DIR", "/tmp/koshi-1000"),
+        ("SSH_AUTH_SOCK", &viewer_socket_path),
+        ("PATH", &pane_path),
+        ("EDITOR", "vim"),
+    ]);
+    #[cfg(unix)]
+    pane_variables.push((
+        "BROWSER".into(),
+        format!("{viewer_tool_directory}/xdg-open").into(),
+    ));
+
+    let kept_variables = remove_pane_variables(pane_variables.drain(..), runtime_directory);
+
+    #[cfg(unix)]
+    let kept_path = "/usr/bin:/bin";
+    #[cfg(not(unix))]
+    let kept_path = "C:\\Windows";
+    assert_eq!(
+        kept_variables,
+        variables(&[
+            ("KOSHI_RUNTIME_DIR", "/tmp/koshi-1000"),
+            ("PATH", kept_path),
+            ("EDITOR", "vim"),
+        ])
+    );
+}
+
+#[test]
+fn remove_pane_variables_keeps_an_environment_from_outside_a_pane() {
+    let outside_variables = vec![
+        (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+        (OsString::from("BROWSER"), OsString::from("firefox")),
+        (
+            OsString::from("SSH_AUTH_SOCK"),
+            OsString::from("/tmp/agent"),
+        ),
+    ];
+
+    assert_eq!(
+        remove_pane_variables(outside_variables.clone(), Path::new("/tmp/koshi-1000")),
+        outside_variables
     );
 }

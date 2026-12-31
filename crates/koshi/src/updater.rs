@@ -2798,6 +2798,7 @@ fn build_update_error(error_detail: impl Into<String>) -> CliError {
 }
 
 mod install_source;
+pub(crate) use install_source::find_update_surviving_path;
 
 #[cfg(test)]
 mod tests;

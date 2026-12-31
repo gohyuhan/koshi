@@ -107,7 +107,6 @@
 //! at once.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-#[cfg(unix)]
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -511,8 +510,8 @@ enum SessionEnvironment {
         /// The login shell that gave none.
         login_shell: PathBuf,
     },
-    /// These variables and no others.
-    #[cfg(unix)]
+    /// These variables and no others: the ones a login gives, or the ones of
+    /// the command that asked.
     Variables(Vec<(OsString, OsString)>),
 }
 
@@ -3919,6 +3918,7 @@ fn serve_router_request(
             profile,
             working_directory,
             is_other_user_access_allowed,
+            environment,
         } => {
             router_sessions
                 .queued_session_creations
@@ -3926,7 +3926,9 @@ fn serve_router_request(
                     profile,
                     working_directory,
                     is_other_user_access_allowed,
-                    environment: SessionEnvironment::Router,
+                    environment: environment.map_or(SessionEnvironment::Router, |variables| {
+                        SessionEnvironment::Variables(variables.0)
+                    }),
                     session_requester: SessionRequester::LocalProgram(response_sender),
                 });
             return;
@@ -7982,12 +7984,9 @@ fn build_session_server_command(
 ) -> std::io::Result<std::process::Command> {
     let mut session_server_command =
         std::process::Command::new(koshi_host::program_path::resolve_program_path()?);
-    #[cfg(unix)]
     if let SessionEnvironment::Variables(variables) = environment {
         session_server_command.env_clear().envs(variables);
     }
-    #[cfg(not(unix))]
-    let _ = environment;
     session_server_command
         .arg(SESSION_SERVER_SUBCOMMAND)
         .arg(session_id.to_string())

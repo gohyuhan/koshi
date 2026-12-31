@@ -75,7 +75,7 @@ pub fn run_create_invite(
     config_directory: Option<&Path>,
 ) -> Result<(), CliError> {
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
-    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory)?;
+    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory, "koshi invite")?;
     let token_scope = remote_access::resolve_token_scope(&runtime_directory, session_reference)?
         .unwrap_or(TokenScope::HostWide);
     let remote_ready = remote_access::open_remote_access(&runtime_directory, config_directory)?;
@@ -128,7 +128,7 @@ pub fn run_create_tailscale_invite(
     config_directory: Option<&Path>,
 ) -> Result<(), CliError> {
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
-    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory)?;
+    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory, "koshi invite")?;
     let token_scope = remote_access::resolve_token_scope(&runtime_directory, session_reference)?
         .unwrap_or(TokenScope::HostWide);
     let invited_device = match router_client::submit_router_request(
@@ -175,7 +175,7 @@ pub fn run_create_tailscale_invite(
 /// and [`CliError::Runtime`] with the router's refusal.
 pub fn run_cancel_invites(in_session_context: Option<&InSessionContext>) -> Result<(), CliError> {
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
-    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory)?;
+    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory, "koshi invite")?;
     match router_client::submit_router_request(
         &runtime_directory,
         RouterRequestKind::CancelInvites,
@@ -208,7 +208,7 @@ pub fn run_list_grants(
     in_session_context: Option<&InSessionContext>,
 ) -> Result<(), CliError> {
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
-    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory)?;
+    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory, "koshi invite")?;
     let token_scope = remote_access::resolve_token_scope(&runtime_directory, session_reference)?;
     match router_client::submit_router_request(
         &runtime_directory,
@@ -243,7 +243,7 @@ pub fn run_revoke_grants(
     in_session_context: Option<&InSessionContext>,
 ) -> Result<(), CliError> {
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
-    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory)?;
+    remote_access::refuse_in_watched_pane(in_session_context, &runtime_directory, "koshi invite")?;
     let token_scope = remote_access::resolve_token_scope(&runtime_directory, session_reference)?;
     remote_access::revoke_grants(
         revoked_identity,

@@ -29,6 +29,7 @@
 //! connection token, and reports back when the last connect finds no router
 //! running.
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -41,7 +42,7 @@ use koshi_ipc::error::IpcError;
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, ProcessImageId};
 use koshi_ipc::router::{
     resolve_router_endpoint_path, resolve_router_program_file_path, IncomingRouterResponse,
-    RemotePortClosedReason, RouterRequest, RouterRequestKind, RouterResult,
+    RemotePortClosedReason, RouterRequest, RouterRequestKind, RouterResult, SessionVariables,
     ROUTER_RESTARTING_MESSAGE,
 };
 use koshi_ipc::session_folder::SessionFolderChange;
@@ -51,6 +52,7 @@ use koshi_ipc::transport::{
 };
 
 use crate::error::CliError;
+use crate::in_session::remove_pane_variables;
 use crate::ipc_client::{
     bound_by_answer_deadline, compute_poll_pause_duration, is_answer_deadline_reached,
     REFUSED_SERVER_RESTART_START_WAIT_DURATION, REFUSED_TOKEN_ADVERTISE_WAIT_DURATION,
@@ -89,6 +91,11 @@ pub const WAIT_FOR_LOCK_FLAG: &str = "--wait-for-lock";
 /// from, or ends a router that refuses this build's protocol version and starts
 /// this koshi's.
 const RESTART_SERVERS_STEP: &str = "run: koshi restart-servers";
+
+/// The most bytes that the names and values of a new session's environment
+/// hold. The request that carries them stays under
+/// [`MAX_FRAME_BYTE_COUNT`](koshi_ipc::transport::MAX_FRAME_BYTE_COUNT).
+const MAX_SESSION_ENVIRONMENT_BYTE_COUNT: usize = 3 * 1024 * 1024;
 
 /// How long a freshly started router has to bind its socket and advertise it
 /// before the request gives up.
@@ -1179,11 +1186,39 @@ fn build_detached_command(
     detached_command
 }
 
+/// The variables of a new session: the `variables` of the asking command, as
+/// [`remove_pane_variables`] narrows them.
+///
+/// # Errors
+/// [`CliError::IpcUnavailable`] when the names and values hold more than
+/// [`MAX_SESSION_ENVIRONMENT_BYTE_COUNT`] bytes.
+fn build_session_variables(
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+    runtime_directory: &Path,
+) -> Result<SessionVariables, CliError> {
+    let variables = remove_pane_variables(variables, runtime_directory);
+    let byte_count: usize = variables
+        .iter()
+        .map(|(variable_name, variable_value)| variable_name.len() + variable_value.len())
+        .sum();
+    if byte_count > MAX_SESSION_ENVIRONMENT_BYTE_COUNT {
+        return Err(CliError::IpcUnavailable {
+            detail: format!(
+                "no session was started: the environment of this command holds {byte_count} \
+                 bytes, and a session takes at most {MAX_SESSION_ENVIRONMENT_BYTE_COUNT}. Unset \
+                 the large variables, then run the command again"
+            ),
+        });
+    }
+    Ok(SessionVariables(variables))
+}
+
 /// Ask the router to make a new session and hand back its id. Starts a router
 /// first when none is running.
 ///
-/// The session's first shell opens in the directory this command was run in.
-/// A directory that cannot be read is sent as `None`, and the session server
+/// The session starts with the environment of this command, without what a
+/// koshi pane added to it. The session's first shell opens in the directory
+/// this command was run in. A directory that cannot be read is sent as `None`, and the session server
 /// keeps the directory it inherited.
 ///
 /// `is_other_user_access_allowed` `Some(true)` lets the other users of this machine reach
@@ -1191,8 +1226,9 @@ fn build_detached_command(
 /// the file. On Windows both have no effect.
 ///
 /// # Errors
-/// Returns [`CliError::IpcUnavailable`] when the router refuses the create or
-/// answers with anything other than the new session.
+/// Returns [`CliError::IpcUnavailable`] when the environment holds more than
+/// 3 MiB of names and values, and when the router refuses the create or answers
+/// with anything other than the new session.
 pub fn request_new_session(
     runtime_directory: &Path,
     profile_name: Option<&str>,
@@ -1202,6 +1238,10 @@ pub fn request_new_session(
         profile: profile_name.map(str::to_string),
         working_directory: std::env::current_dir().ok(),
         is_other_user_access_allowed,
+        environment: Some(build_session_variables(
+            std::env::vars_os(),
+            runtime_directory,
+        )?),
     };
     match submit_router_request(runtime_directory, create_session_request_kind)? {
         RouterResult::Created(session_address) => Ok(session_address.session_id),

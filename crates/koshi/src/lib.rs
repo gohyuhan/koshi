@@ -85,6 +85,9 @@ pub mod remote_cmd;
 /// the grants that let them in.
 mod remote_access;
 
+/// The `koshi autostart` command, and the program it registers.
+pub mod autostart;
+
 /// Which running session a command goes to: in-session fast path, explicit
 /// `--session`/`--tab`/`--pane`/`--client` targets, and the count rule.
 pub mod targeting;

@@ -880,6 +880,7 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
             profile: None,
             working_directory: None,
             is_other_user_access_allowed: None,
+            environment: None,
         },
         RouterRequestKind::AttachLookup {
             session_selector: crate::router::SessionSelector::SessionName("quiet-lake".to_string()),

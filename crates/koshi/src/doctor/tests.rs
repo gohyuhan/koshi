@@ -56,6 +56,8 @@ fn build_doctor_context(root_directory: &Path) -> DoctorContext {
         upload_cleanup_days: Some(30),
         attached_clients: None,
         viewer_socket_variables: Vec::new(),
+        autostart_program: None,
+        program_path: None,
     }
 }
 
@@ -1961,6 +1963,73 @@ fn a_sticky_runtime_directory_passes_the_same_check_the_socket_bind_applies() {
     );
 }
 
+// ------------------------------------------------------------------ autostart
+
+#[test]
+fn the_autostart_check_fails_for_a_program_that_is_gone_or_is_not_this_koshi() {
+    let test_directory = TempDir::new().unwrap();
+    let this_program = test_directory.path().join("koshi");
+    let other_program = test_directory.path().join("other-koshi");
+    let gone_program = test_directory.path().join("gone");
+    std::fs::write(&this_program, b"").unwrap();
+    std::fs::write(&other_program, b"").unwrap();
+    let mut doctor_context = build_doctor_context(test_directory.path());
+    doctor_context.program_path = Some(this_program.clone());
+    let mut check_with = |autostart_program| {
+        doctor_context.autostart_program = autostart_program;
+        let outcome = check_autostart(&doctor_context);
+        (outcome.verdict, outcome.reason, outcome.help)
+    };
+    let again = Some("run: koshi autostart on".to_string());
+
+    assert_eq!(
+        check_with(None),
+        (
+            Verdict::Ok,
+            "koshi is not registered to start with this machine".to_string(),
+            None
+        )
+    );
+    assert_eq!(
+        check_with(Some(Ok(this_program.clone()))),
+        (
+            Verdict::Ok,
+            format!("registered for {}", this_program.display()),
+            None
+        )
+    );
+    assert_eq!(
+        check_with(Some(Ok(other_program.clone()))),
+        (
+            Verdict::Fail,
+            format!(
+                "the registration names {}, which is not this koshi",
+                other_program.display()
+            ),
+            again.clone()
+        )
+    );
+    assert_eq!(
+        check_with(Some(Ok(gone_program.clone()))),
+        (
+            Verdict::Fail,
+            format!(
+                "the registration names {}, which is gone",
+                gone_program.display()
+            ),
+            again
+        )
+    );
+    assert_eq!(
+        check_with(Some(Err("no user manager".to_string()))),
+        (
+            Verdict::Warn,
+            "the registration cannot be read: no user manager".to_string(),
+            Some("run: koshi autostart status".to_string())
+        )
+    );
+}
+
 // ---------------------------------------------------------- check rows and exit
 
 #[test]
@@ -1988,6 +2057,7 @@ fn build_doctor_check_rows_runs_every_check_in_print_order() {
             "remote access",
             "remote listener",
             "remote connections",
+            "autostart",
             "uploads",
             #[cfg(target_os = "linux")]
             "session folder",

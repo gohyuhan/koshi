@@ -25,6 +25,10 @@
 /// own environment for it.
 pub mod login_environment;
 
+/// The router that starts with the machine: what `koshi serve-router
+/// --autostart` runs.
+pub mod autostart;
+
 /// The signal mask a serving thread runs under, and listing and reaping the
 /// children of this process, on Unix.
 #[cfg(unix)]

@@ -1333,3 +1333,150 @@ fn a_running_router_and_session_lock_their_runtime_folder_and_set_access_times_a
         Err(TryLockError::WouldBlock)
     ));
 }
+
+/// A session starts with the environment of the command that asks for it, not
+/// with the one of the router. A variable that only the router holds does not
+/// reach a pane.
+#[cfg(unix)]
+#[test]
+fn a_session_has_the_environment_of_the_command_that_started_it() {
+    let test_home_directory = build_short_test_directory();
+    let runtime_directory = resolve_runtime_directory_under_home(test_home_directory.path());
+    let _router = start_router_process(test_home_directory.path(), &runtime_directory);
+    drop(connect_to_router(&runtime_directory));
+
+    let start_output = build_koshi_command_under_home(test_home_directory.path())
+        .env("SESSION_MARK", "from the command")
+        .arg("--headless")
+        .output()
+        .expect("run koshi");
+    let start_text = String::from_utf8(start_output.stdout).expect("UTF-8 stdout");
+    let session_id_text = start_text
+        .strip_prefix("[SESSION ID]: ")
+        .and_then(|line_rest| line_rest.strip_suffix('\n'))
+        .unwrap_or_else(|| panic!("no session id in {start_text:?}"));
+    let _sessions = SessionKiller {
+        home_directory: test_home_directory.path(),
+        session_id_text,
+    };
+
+    // The command that opens the pane holds no `SESSION_MARK`: the pane takes
+    // it from the session.
+    let mark_path = test_home_directory.path().join("mark");
+    let run_output = run_koshi_under_home(
+        test_home_directory.path(),
+        &[
+            "run",
+            "--session",
+            session_id_text,
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf '%s;' \"$SESSION_MARK\" > \"$HOME/mark\"; sleep 30",
+        ],
+    );
+    assert_eq!(run_output.exit_code, Some(0), "{run_output:?}");
+
+    let deadline = Instant::now() + WAIT_DURATION;
+    loop {
+        match std::fs::read_to_string(&mark_path) {
+            Ok(mark_text) if mark_text.ends_with(';') => {
+                assert_eq!(mark_text, "from the command;");
+                break;
+            }
+            _ => {
+                assert!(Instant::now() < deadline, "the pane wrote no mark");
+                std::thread::sleep(POLL_INTERVAL_DURATION);
+            }
+        }
+    }
+}
+
+/// Ends the session a test started with `koshi --headless` when it is dropped.
+#[cfg(unix)]
+struct SessionKiller<'a> {
+    home_directory: &'a Path,
+    session_id_text: &'a str,
+}
+
+#[cfg(unix)]
+impl Drop for SessionKiller<'_> {
+    fn drop(&mut self) {
+        let _ = run_koshi_under_home(self.home_directory, &["kill-session", self.session_id_text]);
+    }
+}
+
+/// The program that `koshi autostart on` registers, started while a router
+/// runs: it waits, and once that router is killed, the same process is the
+/// router. No command runs in between. The test registers nothing with the
+/// system.
+#[cfg(unix)]
+#[test]
+fn the_registered_program_waits_and_becomes_the_router_that_was_killed() {
+    let test_home_directory = build_short_test_directory();
+    let runtime_directory = resolve_runtime_directory_under_home(test_home_directory.path());
+    let mut first_router = start_router_process(test_home_directory.path(), &runtime_directory);
+    drop(connect_to_router(&runtime_directory));
+    let endpoint_path = resolve_router_endpoint_path(&runtime_directory);
+    let first_endpoint = EndpointFile::load_from_path(&endpoint_path).expect("the endpoint reads");
+
+    let mut registered_program = StandInRegisteredProgram(
+        build_koshi_command_under_home(test_home_directory.path())
+            .args(["serve-router", "--runtime-dir"])
+            .arg(&runtime_directory)
+            .args(["--wait-for-lock", "--autostart"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start the registered program"),
+    );
+    // It waits: the router that runs stays the router.
+    std::thread::sleep(HELD_ROUTER_LOCK_DURATION);
+    assert_eq!(
+        EndpointFile::load_from_path(&endpoint_path)
+            .expect("the endpoint reads")
+            .process_id,
+        first_endpoint.process_id
+    );
+
+    terminate_process(first_router.get_process_id());
+    let killed_at = Instant::now();
+    let deadline = killed_at + Duration::from_secs(15);
+    while first_router.find_router_exit_status().is_none() {
+        assert!(Instant::now() < deadline, "the router did not end");
+        std::thread::sleep(POLL_INTERVAL_DURATION);
+    }
+    loop {
+        let router_process_id = EndpointFile::load_from_path(&endpoint_path)
+            .ok()
+            .map(|router_endpoint| router_endpoint.process_id);
+        if router_process_id == Some(registered_program.0.id())
+            && find_router_hello_version(&runtime_directory).is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the registered program is not the router: {router_process_id:?}"
+        );
+        std::thread::sleep(POLL_INTERVAL_DURATION);
+    }
+    assert!(registered_program
+        .0
+        .try_wait()
+        .expect("the program's state reads")
+        .is_none());
+}
+
+/// The registered program a test started as its own child. Dropping it ends
+/// that process.
+#[cfg(unix)]
+struct StandInRegisteredProgram(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for StandInRegisteredProgram {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

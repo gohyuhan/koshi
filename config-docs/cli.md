@@ -418,6 +418,17 @@ and `koshi: invalid arguments: --allow-other-users works on macOS and Linux
 only; on Windows only you reach your sessions`, and starts no session.
 `--allow-other-users` with `--remote` is refused with exit code 2.
 
+### The environment of a new session
+
+`koshi` and `koshi --headless` start the session with the environment of that
+command. What a koshi pane added is left out: the `KOSHI` identity variables,
+the stand-in viewer tools in `PATH` and `BROWSER`, and the viewer socket paths.
+Example: `AWS_PROFILE=dev koshi --headless` gives each pane of the session
+`AWS_PROFILE=dev`, whichever command started the router.
+
+A new session takes at most 3 MiB of names and values. Over that, koshi starts
+no session and says how many bytes the environment holds.
+
 ### Starting a session on another machine
 
 A device whose invite reaches every session starts a session on the server, also
@@ -2652,6 +2663,58 @@ including a machine running nothing at all.
 session id or its exact generated name. A name must match exactly one running
 session.
 
+## Starting koshi with the machine
+
+koshi does not start with the machine until you run `koshi autostart on` on it.
+
+| Command | Result |
+|---|---|
+| `koshi autostart on [--yes]` | Say what is registered and when koshi starts, ask once, then register |
+| `koshi autostart off` | Remove the registration. Running sessions and the router keep running |
+| `koshi autostart status` | Ask the system whether koshi is registered, for which program, and when it starts |
+
+| System | What `on` registers | When koshi starts |
+|---|---|---|
+| Linux with systemd | the user unit `koshi-router.service`, and lingering for your account | with the machine, before anyone logs in |
+| macOS | the LaunchAgent `io.github.gohyuhan.koshi.router` in `~/Library/LaunchAgents` | when you log in |
+| Windows | a task of the Task Scheduler for your account | when you log in |
+| Linux with no systemd | nothing; the message names the command that your init system must run | - |
+
+On macOS and Windows, no other machine can connect after a restart until you log
+in. `on` opens no port: `koshi invite` opens it.
+
+The system starts the router of koshi. If a router runs already, the new program
+waits and takes over when that router ends. If the router fails or is killed,
+it starts again. After 3 ends in 5 minutes, it stays stopped. With no session
+and no remote port, the router ends, and it starts again at the next start of
+the system or at the next koshi command.
+
+On Linux, lingering also starts your other user units with the machine. `off`
+turns lingering off only if `on` turned it on and you are logged in on the
+machine. With lingering off again, logging out ends the sessions of the router
+that systemd started. If you are not logged in, such as in a pane that you reach
+from another machine, `off` leaves lingering on, because turning it off then ends
+the running sessions, and names `loginctl disable-linger`.
+
+On Windows, a standard account can be refused. koshi then asks for an
+administrator once.
+
+The registration names a path that stays the same after an update: the `opt`
+link of Homebrew, the `current` folder of Scoop, and your own path for any other
+install. If you move the program, run `koshi autostart on` again.
+`koshi doctor` fails when the registration names a program that is gone or is
+another koshi.
+
+`on` copies `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `XDG_CONFIG_HOME`,
+`XDG_DATA_HOME`, `XDG_STATE_HOME` and `KOSHI_RUNTIME_DIR` into the unit or the
+LaunchAgent.
+
+`koshi autostart` is refused with `--remote`, as root, and in a pane that someone
+watches from another machine. A path that holds a control character, such as a
+newline, is refused. On Windows a path that holds `%` or `$(` is refused.
+
+Run `koshi autostart off` before you uninstall koshi.
+
 ## Checking the installation
 
 | Command | Result |
@@ -2673,6 +2736,7 @@ session directory   ok       sessions are advertised in /tmp/koshi-1000 (mode 70
 remote access       ok       koshi.kdl names no remote listen address, and this machine holds 0 standing grants                                                  -
 remote listener     ok       no router runs, so nothing is listening                                                                                             -
 remote connections  ok       no router runs, so nothing from another machine is connected                                                                        -
+autostart           ok       koshi is not registered to start with this machine                                                                                  -
 uploads             ok       14 folders, 312 MB; each is deleted 30 days after it arrived; 2 unfinished (12 MB), each deleted 1 day after it started unless an upload is sending to it  -
 terminal focus      ok       no client is attached                                                                                                               -
 ```
@@ -2704,6 +2768,7 @@ The checks run in this order:
 | `remote access` | `koshi.kdl`'s remote listen address, and how many access grants still stand |
 | `remote listener` | The address of the running router's remote port, whether the port is open or why it is closed, the fingerprint of the certificate it presents, and whether `koshi.kdl` names that address now |
 | `remote connections` | How many open connections the running router holds from another machine |
+| `autostart` | The program that the `koshi autostart` registration names: it fails when that program is gone or is another koshi, and warns when the system cannot say |
 | `uploads` | How many finished and unfinished uploads the uploads folder of this machine holds, their sizes, and `koshi.kdl`'s `file-transfer.upload-cleanup-days` |
 | `session folder` | On Linux only: whether `PATH` holds the `fusermount3` program of the `fuse3` package, which `koshi folder` mounts with |
 | `terminal focus` | The terminal focus each attached client last reported, and whether a client sends no focus reports |

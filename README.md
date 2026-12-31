@@ -86,6 +86,7 @@ small KDL files, and shell commands can control a running session.
 - 🌐 **Remote sessions** — attach to a session on another machine over TLS 1.3 with the hybrid post-quantum key exchange `X25519MLKEM768` only, a certificate fingerprint check, and an access token.
 - 🔑 **Access tokens** — grant, revoke, and list the tokens that reach your sessions; each grant covers one session or every session.
 - 🔁 **Reconnect** — a dropped remote link dials again until you quit, at once when your network comes back, and puts your tabs, focus, and scroll position back.
+- 🔌 **Start with the machine** — turn it on with `koshi autostart on`, and other machines can connect after a restart.
 - 👤 **Same-machine sharing** — let the other users of this machine list, attach to, and kill your sessions (macOS and Linux).
 - ♻️ **Update in place** — `koshi update` restarts each running session into the new build, keeping its panes, their programs, and their scrollback.
 - 🩺 **Installation check** — `koshi doctor` rates config, shell, terminal, directories, router, and remote access.
@@ -175,6 +176,8 @@ cargo build --release
 ## Uninstall and clean removal
 
 Exit every Koshi session before removing files.
+
+If you turned on `koshi autostart`, run `koshi autostart off` first.
 
 ### Linux
 
@@ -439,6 +442,16 @@ session id.
 | `koshi keys describe "<KEY_SEQUENCE>"` | Explain one shortcut and its source, or each shortcut it starts |
 | `koshi keys conflicts` | Report clashes, unreachable shortcuts, and warnings |
 | `koshi keys validate <PATH>` | Check a keybinding file without applying it |
+
+### Starting with the machine
+
+| Command | Result |
+|---|---|
+| `koshi autostart on [--yes]` | Start koshi with this machine: before login on Linux with systemd, at login on macOS and Windows |
+| `koshi autostart off` | Remove the registration; running sessions keep running |
+| `koshi autostart status` | Ask the system what is registered |
+
+It is off until you turn it on.
 
 ### Checking the installation
 
