@@ -2247,7 +2247,13 @@ fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerSc
     };
     let ready_bytes: &[u8] = b"pane-listener-ready";
     while Instant::now() < observation_deadline {
-        if let Ok(mut client_stream) = TcpStream::connect(("127.0.0.1", listen_port)) {
+        // Windows asks a port that nothing listens on again every 500 ms for
+        // 2 seconds. An attempt that ends after 100 ms finds a new listener
+        // within 125 ms.
+        if let Ok(mut client_stream) = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, listen_port)),
+            Duration::from_millis(100),
+        ) {
             has_viewer_port_refused_throughout = false;
             if first_connect_elapsed_after_ready.is_none() {
                 first_connect_elapsed_after_ready =

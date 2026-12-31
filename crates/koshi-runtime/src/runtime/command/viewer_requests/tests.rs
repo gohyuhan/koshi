@@ -961,9 +961,7 @@ fn a_url_and_an_osc_8_link_give_the_uri_ahead_of_the_printed_path() {
         (
             format!("file://{source_url_path}.gone").as_str(),
             PaneLink::MissingPath {
-                path_text: PathBuf::from(format!("{}.gone", source_path.display()))
-                    .display()
-                    .to_string(),
+                path_text: format!("{}.gone", source_path.display()).replace('\\', "/"),
             },
         ),
     ]

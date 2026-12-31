@@ -1201,14 +1201,17 @@ fn content_never_held_and_changes_of_folders_fail_at_once_while_desk_is_unreacha
     let desk = OfflineDesk::open_with(&[("unread.md", &UNREAD_BYTES)], Duration::ZERO);
     let unread_entry_id = desk.lookup("unread.md");
     let other_entry_id = desk.lookup("other.md");
-    std::fs::remove_file(desk.subject_folder.join("other.md")).expect("the file goes");
     let waiting_states = [("other.md", OutboxEntryState::GoneFromDesk)];
+    // The file goes from desk while the viewer cannot hear of it.
+    desk.link_relay.take_link_down();
+    std::fs::remove_file(desk.subject_folder.join("other.md")).expect("the file goes");
     desk.folder
         .write_file_range(other_entry_id, 5, b"mine")
         .expect("the file is written");
     desk.folder
         .sync_file(other_entry_id)
         .expect("the file is saved");
+    desk.link_relay.bring_link_up();
     desk.wait_for_states(&waiting_states);
     desk.link_relay.take_link_down();
     let wait_start = Instant::now();
