@@ -72,7 +72,6 @@ use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use koshi_layout::tree::LayoutNode;
 use koshi_terminal::state::CursorShape;
 
-use super::tabline::format_version_badge_text;
 use crate::snapshot::{
     ClientSnapshot, CommittedRegions, CursorSnapshot, CursorStyle, FloatingPaneSlot, GridView,
     ImagePlacementSnapshot, KeymapHints, LinkStatus, PaneSlot, PaneSnapshot, PeerSnapshot,
@@ -215,6 +214,8 @@ pub(crate) fn build_render_snapshot(
             tab_index,
             is_active: *is_active,
             has_waiting_pane: false,
+            pane_name: Some((*tab_name).to_string()),
+            pane_folder: None,
         })
         .collect();
 
@@ -589,7 +590,7 @@ fn one_region_solution_paints_no_statusline() {
     // the tabline leaves the bottom row to the pane area, and the hints the
     // caller passes are drawn nowhere.
     let pane_id = PaneId::new();
-    let column_count = compute_version_badge_column_count() + 30;
+    let column_count = 39;
     let render_snapshot = build_render_snapshot(
         "sess",
         &[("shell", true)],
@@ -758,7 +759,7 @@ fn a_solve_that_leaves_no_pane_rectangle_letterboxes_everything_but_the_chrome()
 
     // The pane box is drawn, and its cells wear the letterbox background.
     assert_eq!(render_buffer[(0, 1)].symbol(), "╭");
-    assert_eq!(render_buffer[(0, 1)].bg, Color::Rgb(0x58, 0x58, 0x58));
+    assert_eq!(render_buffer[(0, 1)].bg, Theme::default().letterbox_color);
     assert_eq!(
         format_rendered_row_text(&render_buffer, 2),
         format!("│{}│", " ".repeat(38)),
@@ -809,7 +810,7 @@ fn format_rendered_row_text(render_buffer: &Buffer, row_index: u16) -> String {
 #[test]
 fn renders_tabline_pane_border_and_reserved_hint_bar() {
     let pane_id = PaneId::new();
-    let column_count = compute_version_badge_column_count() + 31;
+    let column_count = 40;
     let render_snapshot = build_render_snapshot(
         "sess",
         &[("shell", true)],
@@ -823,9 +824,8 @@ fn renders_tabline_pane_border_and_reserved_hint_bar() {
     );
     let render_buffer = render_test_snapshot(&render_snapshot, column_count, 8);
 
-    // Tabline (row 0): the session block ` sess ` and the version badge, one
-    // gap cell, the tab ribbon ` #1  shell `, blanks, then the right-aligned
-    // ` BASE ` mode tag filling the last six cells.
+    // Tabline (row 0): the session block ` sess `, one gap cell, the tab
+    // ` 1 shell `, blanks, then the two buttons.
     assert_eq!(
         format_rendered_row_text(&render_buffer, 0),
         format_session_shell_tabline(column_count)
@@ -873,7 +873,7 @@ fn hint_bar_paints_the_bottom_row_from_the_hints_it_is_given() {
     // Hint row is outside pane area: border bottom remains intact above it.
     assert_eq!(
         format_rendered_row_text(&render_buffer, 7),
-        format!(" Ctrl +  l  Lock{}[?]", " ".repeat(21))
+        format!(" Ctrl +  l Lock{}[?]", " ".repeat(22))
     );
     assert_eq!(render_buffer[(0, 6)].symbol(), "╰");
     assert_eq!(render_buffer[(39, 6)].symbol(), "╯");
@@ -881,7 +881,7 @@ fn hint_bar_paints_the_bottom_row_from_the_hints_it_is_given() {
 
 #[test]
 fn two_rows_is_enough_for_both_chrome_rows() {
-    let column_count = compute_version_badge_column_count() + 30;
+    let column_count = 39;
     let render_snapshot = build_render_snapshot(
         "sess",
         &[("shell", true)],
@@ -909,8 +909,8 @@ fn two_rows_is_enough_for_both_chrome_rows() {
     assert_eq!(
         format_rendered_row_text(&render_buffer, 1),
         format!(
-            " Ctrl +  l  Lock{}[?]",
-            " ".repeat(usize::from(column_count - 19))
+            " Ctrl +  l Lock{}[?]",
+            " ".repeat(usize::from(column_count - 18))
         )
     );
 }
@@ -918,7 +918,7 @@ fn two_rows_is_enough_for_both_chrome_rows() {
 #[test]
 fn tabline_lists_tabs_with_active_marker() {
     let pane_id = PaneId::new();
-    let column_count = compute_version_badge_column_count() + 51;
+    let column_count = 60;
     let render_snapshot = build_render_snapshot(
         "sess",
         &[("code", true), ("logs", false)],
@@ -932,15 +932,13 @@ fn tabline_lists_tabs_with_active_marker() {
     );
     let render_buffer = render_test_snapshot(&render_snapshot, column_count, 8);
 
-    // The session block ` sess `, then the version badge, a gap, each padded
-    // tab with one blank cell between them, blanks, the notification and tray
-    // buttons, and the ` BASE ` mode tag on the last six cells.
-    let version_badge_text = format_version_badge_text();
+    // The session block ` sess `, a gap, each tab with one blank cell between
+    // them, blanks, and the notification and tray buttons.
     assert_eq!(
         format_rendered_row_text(&render_buffer, 0),
         format!(
-            " sess {version_badge_text}  #1  code   #2  logs {} ●  ⧉  BASE ",
-            " ".repeat(11)
+            " sess   1 code   2 logs {} ●  ⧉ ",
+            " ".repeat(usize::from(column_count) - 30)
         )
     );
 
@@ -962,28 +960,25 @@ fn tabline_lists_tabs_with_active_marker() {
         visible_tab_spans[1].start_column + 1,
     );
 
-    // The active tab is inverted: its ramp stop as the TEXT color over the
-    // bar background the row is filled with; an inactive tab's blocks sit on
-    // its dimmed stop. Two tabs → the stops are the ramp's purple and blue
-    // ends.
+    // The active tab is a filled block: the accent fill and its text color
+    // under reverse video. A tab that is not active is quiet text on the bar.
+    let active_tab_cell = &render_buffer[(active_tab_column, 0)];
+    assert_eq!(active_tab_cell.fg, Color::Rgb(0xd0, 0xa5, 0xff));
+    assert_eq!(active_tab_cell.bg, Color::Rgb(0x12, 0x09, 0x1f));
     assert_eq!(
-        render_buffer[(active_tab_column, 0)].fg,
-        Color::Rgb(0xd0, 0xa5, 0xff)
+        active_tab_cell.modifier,
+        Modifier::BOLD | Modifier::REVERSED
     );
-    assert_eq!(
-        render_buffer[(active_tab_column, 0)].bg,
-        Color::Rgb(0x00, 0x00, 0x00)
-    );
-    assert_eq!(
-        render_buffer[(inactive_tab_column, 0)].bg,
-        Color::Rgb(0x44, 0x67, 0x8c)
-    );
+    let inactive_tab_cell = &render_buffer[(inactive_tab_column, 0)];
+    assert_eq!(inactive_tab_cell.fg, Color::Rgb(0x76, 0x76, 0x76));
+    assert_eq!(inactive_tab_cell.bg, Color::Rgb(0x00, 0x00, 0x00));
+    assert_eq!(inactive_tab_cell.modifier, Modifier::empty());
 }
 
 #[test]
 fn tabline_scrolls_overflowing_tabs_behind_a_right_arrow() {
     let pane_id = PaneId::new();
-    let column_count = compute_version_badge_column_count() + 37;
+    let column_count = 30;
     let render_snapshot = build_render_snapshot(
         "sess",
         &[
@@ -1003,46 +998,35 @@ fn tabline_scrolls_overflowing_tabs_behind_a_right_arrow() {
     );
     let render_buffer = render_test_snapshot(&render_snapshot, column_count, 8);
 
-    // The session block and the mode tag always render whole. The active tab
+    // The session block always renders whole. The active tab
     // (alpha, index 0) fits from the left, so the window starts there and the
     // four tabs hidden off the right sit behind a `▶` scroll arrow, before the
     // notification and tray buttons. The blank cell where a `◀` would sit
     // stays blank: nothing is hidden to the left.
-    let version_badge_text = format_version_badge_text();
     assert_eq!(
         format_rendered_row_text(&render_buffer, 0),
-        format!(" sess {version_badge_text}   #1  alpha      ▶ ●  ⧉  BASE ")
+        " sess    1 alpha       ▶ ●  ⧉ "
     );
 }
 
-/// Cells the tabline's version badge [`format_version_badge_text`] takes,
-/// trailing space included: `9` for `[v0.5.0] `.
-///
-/// A test that needs room beside the version badge asks for
-/// `compute_version_badge_column_count() + <room>`: the room beside the badge
-/// stays the same for every version string.
-pub(crate) fn compute_version_badge_column_count() -> u16 {
-    get_text_width(&format_version_badge_text())
-}
-
 /// The whole tabline row a session named `sess` with the single active tab
-/// `shell` paints into a `column_count`-wide row, with ` BASE ` as the mode tag.
+/// `shell` paints into a `column_count`-wide row, with no mode on.
 ///
-/// `column_count` is at least `compute_version_badge_column_count() + 30`.
+/// `column_count` is at least `22`.
 fn format_session_shell_tabline(column_count: u16) -> String {
-    format_session_shell_tabline_with_mode_tag(column_count, " BASE ")
+    format_session_shell_tabline_with_mode_tag(column_count, "")
 }
 
 /// The whole tabline row a session named `sess` with the single active tab
-/// `shell` paints into a `column_count`-wide row: the ` sess ` block, the
-/// version badge, one gap cell, the ` #1  shell ` ribbon, blank cells, the
-/// notification button ` ● ` and the tray button ` ⧉ `, then `mode_tag_text`
-/// right-aligned on the last cells.
+/// `shell` paints into a `column_count`-wide row: the ` sess ` block, one gap
+/// cell, the tab ` 1 shell `, blank cells, the notification button ` ● ` and
+/// the tray button ` ⧉ `, then `mode_tag_text` right-aligned on the last cells.
 ///
 /// `mode_tag_text` is the mode block with its own padding spaces, such as
-/// ` BASE ` or ` LOCK `. `column_count` leaves room for all of it.
+/// ` LOCK `, or empty with no mode on. `column_count` leaves room for all of
+/// it.
 fn format_session_shell_tabline_with_mode_tag(column_count: u16, mode_tag_text: &str) -> String {
-    let leading_text = format!(" sess {}  #1  shell ", format_version_badge_text());
+    let leading_text = " sess   1 shell ";
     let trailing_text = format!(" ●  ⧉ {mode_tag_text}");
     let blank_cell_count =
         usize::from(column_count) - leading_text.chars().count() - trailing_text.chars().count();
@@ -1053,10 +1037,10 @@ fn format_session_shell_tabline_with_mode_tag(column_count: u16, mode_tag_text: 
 }
 
 /// A session `s` with eight tabs `t0` to `t7`, `t5` active, in a viewport
-/// `compute_version_badge_column_count() + 27` cells wide and 8 rows tall.
+/// `21` cells wide and 8 rows tall.
 fn build_eight_tab_render_snapshot() -> RenderSnapshot {
     let pane_id = PaneId::new();
-    let column_count = compute_version_badge_column_count() + 27;
+    let column_count = 21;
     build_render_snapshot(
         "s",
         &[
@@ -1084,22 +1068,11 @@ fn build_eight_tab_render_snapshot() -> RenderSnapshot {
 #[test]
 fn tabline_follows_focus_into_the_overflow() {
     let render_snapshot = build_eight_tab_render_snapshot();
-    let tabline_text = format_rendered_row_text(
-        &render_test_snapshot(
-            &render_snapshot,
-            compute_version_badge_column_count() + 27,
-            8,
-        ),
-        0,
-    );
+    let tabline_text = format_rendered_row_text(&render_test_snapshot(&render_snapshot, 21, 8), 0);
 
     // Only the active tab `t5` fits, as tab six: `t0`..`t4` sit behind the `◀`
     // arrow and `t6`, `t7` behind the `▶` one.
-    let version_badge_text = format_version_badge_text();
-    assert_eq!(
-        tabline_text,
-        format!(" s {version_badge_text} ◀ #6  t5  ▶ ●  ⧉  BASE ")
-    );
+    assert_eq!(tabline_text, " s  ◀ 6 t5    ▶ ●  ⧉ ");
 }
 
 /// A peek offset windows the strip from that index, not the active tab: the
@@ -1113,29 +1086,20 @@ fn tabline_peek_offset_ignores_the_active_tab() {
         ..ViewerChrome::default()
     };
     let tabline_text = format_rendered_row_text(
-        &render_snapshot_with_viewer_chrome(
-            &render_snapshot,
-            peeking_viewer_chrome,
-            compute_version_badge_column_count() + 27,
-            8,
-        ),
+        &render_snapshot_with_viewer_chrome(&render_snapshot, peeking_viewer_chrome, 21, 8),
         0,
     );
 
     // The strip windows from index 0: only `t0` shows and the active `t5`
     // stays hidden behind the `▶` arrow. The `◀` cell stays blank: nothing is
     // hidden to the left of index 0.
-    let version_badge_text = format_version_badge_text();
-    assert_eq!(
-        tabline_text,
-        format!(" s {version_badge_text}   #1  t0  ▶ ●  ⧉  BASE ")
-    );
+    assert_eq!(tabline_text, " s    1 t0    ▶ ●  ⧉ ");
 }
 
 #[test]
 fn mode_tag_reflects_lock_mode() {
     let pane_id = PaneId::new();
-    let column_count = compute_version_badge_column_count() + 30;
+    let column_count = 39;
     let build_snapshot_for_lock_mode = |lock_mode| {
         build_render_snapshot(
             "sess",
@@ -1157,10 +1121,10 @@ fn mode_tag_reflects_lock_mode() {
     );
     assert_eq!(
         format_rendered_row_text(&normal_mode_render_buffer, 0),
-        format_session_shell_tabline_with_mode_tag(column_count, " BASE ")
+        format_session_shell_tabline_with_mode_tag(column_count, "")
     );
 
-    // The lock mode tag replaces the base one in the same six right-aligned cells.
+    // A locked client draws the lock mode tag on the last six cells.
     let locked_mode_render_buffer = render_test_snapshot(
         &build_snapshot_for_lock_mode(LockMode::Locked),
         column_count,
@@ -1175,11 +1139,11 @@ fn mode_tag_reflects_lock_mode() {
 #[test]
 fn a_reconnecting_viewer_puts_the_dial_tag_in_the_tabline() {
     // The mode block is right-aligned and takes the room it needs. The
-    // reconnecting mode tag is 37 cells wide: on a row of the version badge
-    // plus 52 cells, it leaves room for the notification and tray buttons and
+    // reconnecting mode tag is 37 cells wide: on a row of 52
+    // cells, it leaves room for the notification and tray buttons and
     // none for the tab ribbon.
     let pane_id = PaneId::new();
-    let column_count = compute_version_badge_column_count() + 52;
+    let column_count = 52;
     let render_snapshot = build_render_snapshot(
         "sess",
         &[("shell", true)],
@@ -1205,20 +1169,19 @@ fn a_reconnecting_viewer_puts_the_dial_tag_in_the_tabline() {
         8,
     );
 
-    let version_badge_text = format_version_badge_text();
     assert_eq!(
         format_rendered_row_text(&render_buffer, 0),
-        format!(" sess {version_badge_text}  ●  ⧉  RECONNECTING (attempt 3, retry in 8s) ")
+        " sess   ●  ⧉  RECONNECTING (attempt 3, retry in 8s) "
     );
 }
 
 #[test]
 fn a_viewer_whose_dial_runs_puts_the_dialing_tag_in_the_tabline() {
-    // `RECONNECTING (attempt 3, dialing)` is 33 cells wide: on a row of the
-    // version badge plus 48 cells, it leaves room for the notification and
+    // `RECONNECTING (attempt 3, dialing)` is 33 cells wide: on a row of 48
+    // cells, it leaves room for the notification and
     // tray buttons and none for the tab ribbon.
     let pane_id = PaneId::new();
-    let column_count = compute_version_badge_column_count() + 48;
+    let column_count = 48;
     let render_snapshot = build_render_snapshot(
         "sess",
         &[("shell", true)],
@@ -1244,10 +1207,9 @@ fn a_viewer_whose_dial_runs_puts_the_dialing_tag_in_the_tabline() {
         8,
     );
 
-    let version_badge_text = format_version_badge_text();
     assert_eq!(
         format_rendered_row_text(&render_buffer, 0),
-        format!(" sess {version_badge_text}  ●  ⧉  RECONNECTING (attempt 3, dialing) ")
+        " sess   ●  ⧉  RECONNECTING (attempt 3, dialing) "
     );
 }
 
@@ -2004,7 +1966,7 @@ fn hidden_pane_draws_no_border() {
 #[test]
 fn scroll_indicator_shown_only_when_scrolled_back() {
     let pane_id = PaneId::new();
-    let column_count = compute_version_badge_column_count() + 30;
+    let column_count = 39;
     let mut render_snapshot = build_render_snapshot(
         "sess",
         &[("shell", true)],
@@ -2030,7 +1992,7 @@ fn scroll_indicator_shown_only_when_scrolled_back() {
     );
 
     // Scrolled back three lines with 100 retained: the count sits right-aligned
-    // in this pane's own bottom border. The tabline keeps the ` BASE ` mode tag.
+    // in this pane's own bottom border. The tabline draws no mode tag.
     render_snapshot.pane_snapshots[0].terminal_grid_view = Some(GridView::from_grid(
         &Grid::build_blank(6, column_count, TermStyle::default()),
         3,
@@ -2200,7 +2162,7 @@ fn reused_buffer_is_blanked_before_painting() {
         Some(pane_id),
         LockMode::Normal,
         Size {
-            column_count: compute_version_badge_column_count() + 15,
+            column_count: 24,
             row_count: 6,
         },
     );
@@ -3053,9 +3015,9 @@ fn grid_smaller_than_content_rect_fills_the_remainder_with_the_letterbox_color()
     assert_eq!(render_buffer[(2, 2)].symbol(), "i");
     // Beyond the two-cell grid the content rect keeps the letterbox color.
     assert_eq!(render_buffer[(3, 2)].symbol(), " ");
-    assert_eq!(render_buffer[(3, 2)].bg, Color::Rgb(0x58, 0x58, 0x58));
+    assert_eq!(render_buffer[(3, 2)].bg, Theme::default().letterbox_color);
     assert_eq!(render_buffer[(1, 3)].symbol(), " ");
-    assert_eq!(render_buffer[(1, 3)].bg, Color::Rgb(0x58, 0x58, 0x58));
+    assert_eq!(render_buffer[(1, 3)].bg, Theme::default().letterbox_color);
 }
 
 #[test]
@@ -3464,7 +3426,7 @@ fn too_small_overlay_clips_on_narrow_screen() {
 #[test]
 fn small_and_zero_size_areas_are_safe() {
     let pane_id = PaneId::new();
-    let tabline_column_count = compute_version_badge_column_count() + 30;
+    let tabline_column_count = 39;
     let render_snapshot = build_render_snapshot(
         "sess",
         &[("shell", true)],
@@ -3491,9 +3453,14 @@ fn small_and_zero_size_areas_are_safe() {
     // Widths narrower than the tabline content (the mode tag is 6 cells): the
     // right-aligned segment saturates to col 0 and clips instead of
     // underflowing, and it takes the row whole — no room is left for a tab.
-    for (column_count, expected_mode_tag) in [(1, " "), (2, " B"), (3, " BA"), (6, " BASE ")] {
+    let mut locked_render_snapshot = render_snapshot.clone();
+    locked_render_snapshot.client_snapshot.lock_mode = LockMode::Locked;
+    for (column_count, expected_mode_tag) in [(1, " "), (2, " L"), (3, " LO"), (6, " LOCK ")] {
         assert_eq!(
-            format_rendered_row_text(&render_test_snapshot(&render_snapshot, column_count, 4), 0),
+            format_rendered_row_text(
+                &render_test_snapshot(&locked_render_snapshot, column_count, 4),
+                0
+            ),
             expected_mode_tag,
             "column_count {column_count}"
         );
@@ -3569,7 +3536,7 @@ fn larger_viewport_centers_layout_and_letterboxes_margin() {
         );
         assert_eq!(
             render_buffer[(column_index, row_index)].bg,
-            Color::Rgb(0x58, 0x58, 0x58),
+            Theme::default().letterbox_color,
             "margin ({column_index},{row_index})"
         );
     }
@@ -3691,7 +3658,7 @@ fn letterbox_clips_to_a_buffer_smaller_than_the_area() {
 
     // No panic, and a margin cell inside the smaller buffer still got the
     // fill (row 0 is the tabline's: the probe is the margin band below it).
-    assert_eq!(render_buffer[(0, 1)].bg, Color::Rgb(0x58, 0x58, 0x58));
+    assert_eq!(render_buffer[(0, 1)].bg, Theme::default().letterbox_color);
 }
 
 #[test]
@@ -3736,7 +3703,7 @@ fn an_area_smaller_than_the_committed_regions_letterboxes_nothing_below_it() {
 
     // The content rect starts at column 10, row 2: the band left of it carries
     // the fill and the cells inside it do not.
-    assert_eq!(render_buffer[(9, 5)].bg, Color::Rgb(0x58, 0x58, 0x58));
+    assert_eq!(render_buffer[(9, 5)].bg, Theme::default().letterbox_color);
     assert_eq!(render_buffer[(10, 5)].bg, Color::Reset);
 }
 
@@ -3747,7 +3714,7 @@ fn chrome_below_a_shrunk_buffer_is_skipped_not_panicked() {
     // are skipped.
     let active_pane_id = PaneId::new();
     let collapsed_pane_id = PaneId::new();
-    let column_count = compute_version_badge_column_count() + 22;
+    let column_count = 22;
     let mut render_snapshot = build_render_snapshot(
         "sess",
         &[("shell", true)],
@@ -3783,13 +3750,11 @@ fn chrome_below_a_shrunk_buffer_is_skipped_not_panicked() {
     let render_buffer = render_test_snapshot(&render_snapshot, column_count, 5);
 
     // No panic, and the strip laid out at row 8 wrote nothing: row 0 is the
-    // tabline (too narrow for the tab: only the `▶` arrow, the notification
-    // and tray buttons and the mode tag), row 3 the pane box's top border, row
+    // tabline, row 3 the pane box's top border, row
     // 4 the hint row with only the button `[?]`, and the rest blank.
-    let version_badge_text = format_version_badge_text();
     assert_eq!(
         format_rendered_row_text(&render_buffer, 0),
-        format!(" sess {version_badge_text}   ▶ ●  ⧉  BASE ")
+        format_session_shell_tabline(column_count)
     );
     assert_eq!(
         format_rendered_row_text(&render_buffer, 1),
@@ -3827,11 +3792,12 @@ fn equal_viewport_draws_no_letterbox() {
 
     // Effective size equals the viewport: the layout fills the frame and no
     // cell carries the letterbox background.
-    for row_index in 0..8 {
+    // Rows 1 to 6 are the pane area; a bar row wears the surface color.
+    for row_index in 1..7 {
         for column_index in 0..40 {
             assert_ne!(
                 render_buffer[(column_index, row_index)].bg,
-                Color::Rgb(0x58, 0x58, 0x58),
+                Theme::default().letterbox_color,
                 "cell ({column_index},{row_index})"
             );
         }
@@ -3867,11 +3833,12 @@ fn an_effective_size_larger_than_the_pane_area_draws_no_letterbox() {
     // The layout is not shifted, and no cell carries the letterbox fill.
     assert_eq!(render_buffer[(0, 1)].symbol(), "╭");
     assert_eq!(render_buffer[(39, 6)].symbol(), "╯");
-    for row_index in 0..8 {
+    // Rows 1 to 6 are the pane area; a bar row wears the surface color.
+    for row_index in 1..7 {
         for column_index in 0..40 {
             assert_ne!(
                 render_buffer[(column_index, row_index)].bg,
-                Color::Rgb(0x58, 0x58, 0x58),
+                Theme::default().letterbox_color,
                 "cell ({column_index},{row_index})"
             );
         }
@@ -3904,9 +3871,9 @@ fn an_odd_letterbox_margin_is_one_cell_wider_right_and_below() {
 
     // Last margin column on the left, first on the right, and the first margin
     // row below the content.
-    assert_eq!(render_buffer[(8, 5)].bg, Color::Rgb(0x58, 0x58, 0x58));
-    assert_eq!(render_buffer[(50, 5)].bg, Color::Rgb(0x58, 0x58, 0x58));
-    assert_eq!(render_buffer[(30, 10)].bg, Color::Rgb(0x58, 0x58, 0x58));
+    assert_eq!(render_buffer[(8, 5)].bg, Theme::default().letterbox_color);
+    assert_eq!(render_buffer[(50, 5)].bg, Theme::default().letterbox_color);
+    assert_eq!(render_buffer[(30, 10)].bg, Theme::default().letterbox_color);
     // The border column just inside the left margin keeps the default fill.
     assert_eq!(render_buffer[(9, 5)].bg, Color::Reset);
 }
@@ -3916,7 +3883,7 @@ fn an_odd_letterbox_margin_is_one_cell_wider_right_and_below() {
 fn a_custom_theme_recolors_the_chrome() {
     let left_pane_id = PaneId::new();
     let right_pane_id = PaneId::new();
-    let column_count = compute_version_badge_column_count() + 37;
+    let column_count = 46;
     let left_pane_column_count = column_count / 2;
     let render_snapshot = build_render_snapshot(
         "sess",
@@ -3939,7 +3906,7 @@ fn a_custom_theme_recolors_the_chrome() {
             ),
         ],
         Some(left_pane_id),
-        LockMode::Normal,
+        LockMode::Locked,
         Size {
             column_count,
             row_count: 8,
@@ -3947,7 +3914,8 @@ fn a_custom_theme_recolors_the_chrome() {
     );
     let custom_theme = Theme {
         ramp_start: (0xff, 0x00, 0x00),
-        ramp_end: (0x00, 0x00, 0xff),
+        ramp_end: (0x00, 0x88, 0xff),
+        dimmed_ramp_text_color: Color::Rgb(0x00, 0xff, 0x00),
         focused_border_color: Color::Rgb(0xff, 0x88, 0x00),
         unfocused_border_color: Color::Rgb(0x11, 0x22, 0x33),
         ..Theme::default()
@@ -3966,19 +3934,18 @@ fn a_custom_theme_recolors_the_chrome() {
         render_buffer[(column_count / 2, 1)].fg,
         Color::Rgb(0x11, 0x22, 0x33)
     );
-    // The session name takes the custom ramp's start end, the mode tag its
-    // other end.
-    assert_eq!(render_buffer[(1, 0)].fg, Color::Rgb(0xff, 0x00, 0x00));
+    // The session name takes the custom bar text color, the mode tag the
+    // ramp's far end, and the active tab's block its start.
+    assert_eq!(render_buffer[(1, 0)].fg, Color::Rgb(0x00, 0xff, 0x00));
     assert_eq!(
         render_buffer[(column_count - 2, 0)].fg,
-        Color::Rgb(0x00, 0x00, 0xff)
+        Color::Rgb(0x00, 0x88, 0xff)
     );
-    // The first tab's ribbon sits on the custom ramp's start stop.
-    let tab_marker_column = (0..column_count)
-        .find(|&column_index| render_buffer[(column_index, 0)].symbol() == "#")
-        .expect("tab marker drawn");
+    let tab_number_column = (0..column_count)
+        .find(|&column_index| render_buffer[(column_index, 0)].symbol() == "1")
+        .expect("tab number drawn");
     assert_eq!(
-        render_buffer[(tab_marker_column, 0)].fg,
+        render_buffer[(tab_number_column, 0)].fg,
         Color::Rgb(0xff, 0x00, 0x00)
     );
 }
@@ -4725,9 +4692,9 @@ fn a_highlight_span_wider_than_the_grid_draws_only_real_cells() {
 
 #[test]
 fn mode_indicator_joins_active_mode_labels() {
-    // Plain mode with the mouse ungrabbed reads BASE; mouse-select alone reads
+    // Plain mode with the mouse ungrabbed reads nothing; mouse-select alone reads
     // SELECT; locked and grabbing reads both, joined by ` · `.
-    assert_eq!(build_mode_tags(LockMode::Normal, false, None), "BASE");
+    assert_eq!(build_mode_tags(LockMode::Normal, false, None), "");
     assert_eq!(build_mode_tags(LockMode::Normal, true, None), "SELECT");
     assert_eq!(
         build_mode_tags(LockMode::Locked, true, None),
@@ -4737,7 +4704,7 @@ fn mode_indicator_joins_active_mode_labels() {
 
 #[test]
 fn the_mode_indicator_names_every_lock_mode() {
-    assert_eq!(build_mode_tags(LockMode::Normal, false, None), "BASE");
+    assert_eq!(build_mode_tags(LockMode::Normal, false, None), "");
     assert_eq!(build_mode_tags(LockMode::Locked, false, None), "LOCK");
     assert_eq!(
         build_mode_tags(LockMode::PanePlacement, false, None),
@@ -4764,7 +4731,7 @@ fn the_mode_indicator_names_every_lock_mode() {
 }
 
 #[test]
-fn mode_indicator_puts_the_reconnecting_tag_first_and_replaces_base() {
+fn mode_indicator_puts_the_reconnecting_tag_first() {
     let reconnecting = Some(LinkTag::Reconnecting(Reconnecting {
         attempt: 3,
         retry_in_seconds: Some(8),
@@ -4774,7 +4741,7 @@ fn mode_indicator_puts_the_reconnecting_tag_first_and_replaces_base() {
         retry_in_seconds: None,
     }));
 
-    // A reconnecting client in plain mode reads the link mode tag, never BASE,
+    // A reconnecting client in plain mode reads the link mode tag,
     // and the tag carries the dial it waits for and the seconds left before it.
     assert_eq!(
         build_mode_tags(LockMode::Normal, false, reconnecting),
@@ -4797,7 +4764,7 @@ fn mode_indicator_puts_the_reconnecting_tag_first_and_replaces_base() {
         "RECONNECTING (attempt 3, dialing) · LOCK · SELECT"
     );
 
-    // A redial that joined again reads `RECONNECTED` first, never BASE.
+    // A redial that joined again reads `RECONNECTED` first.
     assert_eq!(
         build_mode_tags(
             LockMode::Normal,
@@ -6189,16 +6156,16 @@ fn list_client_colors_gives_the_viewer_then_each_peer_in_list_order() {
         ),
         vec![
             ClientColor {
-                fill_color: (0x00, 0xff, 0x4a),
-                text_color: (0x00, 0x00, 0x00),
+                fill_color: Color::Rgb(0x00, 0xff, 0x4a),
+                text_color: Color::Rgb(0x00, 0x00, 0x00),
             },
             ClientColor {
-                fill_color: (0x95, 0x00, 0xff),
-                text_color: (0xff, 0xff, 0xff),
+                fill_color: Color::Rgb(0x95, 0x00, 0xff),
+                text_color: Color::Rgb(0xff, 0xff, 0xff),
             },
             ClientColor {
-                fill_color: (0xff, 0x00, 0x00),
-                text_color: (0x00, 0x00, 0x00),
+                fill_color: Color::Rgb(0xff, 0x00, 0x00),
+                text_color: Color::Rgb(0x00, 0x00, 0x00),
             },
         ]
     );
@@ -6592,7 +6559,7 @@ fn a_top_border_reads_the_name_bold_on_the_focused_pane_and_the_folder_in_the_qu
     assert_eq!(get_text_style(45), (Color::Reset, Modifier::empty()));
     assert_eq!(
         get_text_style(13),
-        (theme.compute_folder_text_color(), Modifier::empty())
+        (theme.compute_quiet_text_color(), Modifier::empty())
     );
 }
 
@@ -6611,5 +6578,58 @@ fn a_waiting_pane_marks_its_name_with_a_dot() {
     assert_eq!(
         (render_buffer[(45, 1)].fg, render_buffer[(45, 1)].modifier),
         (theme.attention_border_color, Modifier::BOLD)
+    );
+}
+
+/// The two bar rows of a `column_count`-wide, 12-row frame of the session
+/// `quiet-lake`: the active tab `claude` in `~/storefront`, the tab `vim`
+/// in `~/api`, and the waiting tab `pnpm` in `~/web`.
+fn list_drawn_bar_rows(column_count: u16, lock_mode: LockMode) -> [String; 2] {
+    let pane_id = PaneId::new();
+    let mut render_snapshot = build_render_snapshot(
+        "quiet-lake",
+        &[("claude", true), ("vim", false), ("pnpm", false)],
+        &[(pane_id, build_cell_rect(0, 1, column_count, 10), true)],
+        Some(pane_id),
+        lock_mode,
+        Size {
+            column_count,
+            row_count: 12,
+        },
+    );
+    for (tab_metadata, pane_folder) in render_snapshot
+        .session_snapshot
+        .tabs_metadata
+        .iter_mut()
+        .zip(["~/storefront", "~/api", "~/web"])
+    {
+        tab_metadata.pane_folder = Some(pane_folder.to_string());
+    }
+    render_snapshot.session_snapshot.tabs_metadata[2].has_waiting_pane = true;
+    let render_buffer = render_frame_to_buffer(
+        &render_snapshot,
+        &build_whole_viewport_regions(column_count, 12),
+        &Theme::default(),
+        &build_lock_hint_keymap(),
+        ViewerChrome::default(),
+    );
+    [0, 11].map(|row_index| format_rendered_row_text(&render_buffer, row_index))
+}
+
+#[test]
+fn the_bars_of_a_40_column_and_an_80_column_screen_are_drawn_whole() {
+    assert_eq!(
+        list_drawn_bar_rows(40, LockMode::Normal),
+        [
+            " quiet-lake     1 claude        ●▶ ●  ⧉ ",
+            " Ctrl +  l Lock                      [?]",
+        ]
+    );
+    assert_eq!(
+        list_drawn_bar_rows(80, LockMode::Locked),
+        [
+            " quiet-lake   1 claude ~/storefront   2 vim ~/api  ● 3 pnpm ~/web    ●  ⧉  LOCK ",
+            " Ctrl +  l Lock                                                              [?]",
+        ]
     );
 }

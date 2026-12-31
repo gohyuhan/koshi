@@ -404,6 +404,8 @@ pub(crate) fn build_placement_frame(
             tab_index,
             is_active: tab_id == active_tab_id,
             has_waiting_pane: false,
+            pane_name: None,
+            pane_folder: None,
         })
         .collect();
     render_snapshot.client_snapshot.active_tab_id = active_tab_id;
@@ -3131,5 +3133,29 @@ fn a_rejected_lock_command_waits_for_the_frame_that_names_it_settled() {
     assert_eq!(
         (client.get_lock_mode(), client.get_pending_lock_command_id()),
         (LockMode::Normal, None)
+    );
+}
+
+#[test]
+fn a_config_reload_keeps_the_color_depth_of_the_terminal() {
+    let mut client = build_test_client();
+    client.set_color_depth(koshi_renderer::theme::ColorDepth::Palette256);
+
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
+        None,
+        Some(build_focused_border_theme(RgbColor::from_channels(
+            0xff, 0, 0,
+        ))),
+        None,
+    ));
+
+    assert_eq!(
+        client.get_theme().color_depth,
+        koshi_renderer::theme::ColorDepth::Palette256
+    );
+    // `#ff0000` is index 196 of the 256-color palette.
+    assert_eq!(
+        client.get_theme().focused_border_color,
+        ratatui::style::Color::Indexed(196)
     );
 }

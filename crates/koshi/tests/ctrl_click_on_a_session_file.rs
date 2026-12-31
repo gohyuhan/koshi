@@ -125,7 +125,7 @@ fn start_desk_viewer() -> DeskViewer {
         &["join", "--remote", "desk", &session_id.to_string()],
         &[("KOSHI_RUNTIME_DIR", clicked_file_path.as_os_str())],
     );
-    wait_for_text_on_screen(&terminal_client, "BASE");
+    wait_for_text_on_screen(&terminal_client, "[?]");
     DeskViewer {
         terminal_client,
         clicked_file_path,

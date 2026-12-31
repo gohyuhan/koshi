@@ -110,6 +110,8 @@ pub(crate) fn build_painted_frame() -> PaintedFrame {
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: true,
+                pane_name: None,
+                pane_folder: None,
             }],
             floating_pane_slots: vec![FrameFloatingPaneSlot {
                 floating_pane_id: build_floating_pane_id(9),
@@ -575,7 +577,9 @@ fn a_frame_encodes_to_the_shape_a_client_decodes() {
                     "tab_name": "edit",
                     "tab_index": 0,
                     "is_active": true,
-                    "has_waiting_pane": true
+                    "has_waiting_pane": true,
+                    "pane_name": null,
+                    "pane_folder": null
                 }],
                 "floating_pane_slots": [{
                     "floating_pane_id": "00000000-0000-0000-0000-000000000009",

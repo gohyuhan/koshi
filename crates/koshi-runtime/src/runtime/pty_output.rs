@@ -106,10 +106,11 @@ impl Server {
     /// them.
     ///
     /// A chunk that changes a pane's OSC title or its folder also marks the
-    /// view changed of every subscriber whose client is attached to the pane's
-    /// session (`mark_views_listing_floating_pane`), also a client that
-    /// minimized the pane. Example: `cd /tmp` in a floating shell that one
-    /// client minimized gives that client a frame with the new title `/tmp`.
+    /// view changed of every subscriber whose frame names the pane outside the
+    /// pane itself (`Server::mark_views_naming_pane`). Example: `cd /tmp` in a
+    /// floating shell that one client minimized gives that client a frame with
+    /// the new title `/tmp`, and `cd /tmp` in the pane a client has focused in
+    /// a tab it does not view gives it a frame with the new tab.
     pub fn handle_pty_output(
         &mut self,
         pane_id: PaneId,
@@ -291,7 +292,7 @@ impl Server {
         let is_process_folder_changed =
             self.refresh_process_folder(pane_id, reference_read_instant);
         if is_label_reported_changed || is_process_folder_changed {
-            self.mark_views_listing_floating_pane(pane_id);
+            self.mark_views_naming_pane(pane_id);
         }
         self.mark_views_showing_pane(pane_id);
     }

@@ -5532,7 +5532,7 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
         frame_layout,
         &client_chip_groups,
         HitRegion::Tabline,
-        Point { column: 57, row: 0 },
+        Point { column: 63, row: 0 },
     )
     .expect("the viewer chip draws its tooltip");
     assert_eq!(
@@ -5540,7 +5540,7 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
         koshi_renderer::TooltipHover::ClientChip(ClientChipHover::TabStrip {
             target: ClientChipHoverTarget::ViewerClient,
             row_index: 0,
-            start_column: 57,
+            start_column: 63,
         })
     );
     let mut changed_frame_inputs = frame_inputs.clone();

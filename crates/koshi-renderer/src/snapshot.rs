@@ -1397,8 +1397,14 @@ pub struct TabMetadata {
     /// Whether this is the client's active tab (drawn with the active marker).
     pub is_active: bool,
     /// Whether a pane of the tab's layout tree waits for a person: the tab
-    /// draws `●` before its name. A floating pane belongs to no tab.
+    /// draws `●`. A floating pane belongs to no tab.
     pub has_waiting_pane: bool,
+    /// The name of the pane of this tab that the viewing client has focused, or
+    /// lands on when it has focused none there, as [`PaneSnapshot::pane_name`]
+    /// holds it. `None` for a tab with no such pane.
+    pub pane_name: Option<String>,
+    /// The folder of that pane, as [`PaneSnapshot::pane_folder`] holds it.
+    pub pane_folder: Option<String>,
 }
 
 /// The active tab, with its layout already solved into placed pane slots.

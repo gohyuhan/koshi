@@ -63,7 +63,8 @@ fn build_tooltip_frame_with_client_color_indexes(
             true,
         )],
         Some(pane_id),
-        LockMode::Normal,
+        // Locked: the row ends in the six cells of ` LOCK `.
+        LockMode::Locked,
         viewport_size,
     );
     render_snapshot.client_snapshot.color_index = viewer_color_index;

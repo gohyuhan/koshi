@@ -2524,7 +2524,7 @@ pub(super) fn compute_stack_header_indicator_start_column(
 }
 
 /// The mode indicator shown in the tabline: every active mode label joined with
-/// ` · `, or `BASE` when the client is in plain mode with the mouse ungrabbed
+/// ` · `, and empty while the client is in plain mode with the mouse ungrabbed
 /// and `link_tag` is `None`.
 ///
 /// The labels compose from independent axes, always in this order:
@@ -2537,8 +2537,7 @@ pub(super) fn compute_stack_header_indicator_start_column(
 /// contributes at most one tag (nothing when `Normal`), and mouse-selection mode adds
 /// `SELECT`. So that same client, locked and grabbing the mouse, reads
 /// `RECONNECTING (attempt 4, retry in 8s) · LOCK · SELECT`, and a plain one
-/// grabbing it reads `SELECT`. A client with `link_tag` set never reads
-/// `BASE`.
+/// grabbing it reads `SELECT`.
 fn build_mode_tags(
     lock_mode: LockMode,
     is_mouse_selection_enabled: bool,
@@ -2568,15 +2567,10 @@ fn build_mode_tags(
     if is_mouse_selection_enabled {
         mode_tag_labels.push("SELECT");
     }
-    if mode_tag_labels.is_empty() {
-        "BASE".to_string()
-    } else {
-        mode_tag_labels.join(" · ")
-    }
+    mode_tag_labels.join(" · ")
 }
 
-/// The tag for a non-plain lock mode, or `None` for `Normal` — which shows as
-/// `BASE` only when no other mode is active.
+/// The tag for a non-plain lock mode, or `None` for `Normal`.
 fn lock_mode_tag(lock_mode: LockMode) -> Option<&'static str> {
     match lock_mode {
         LockMode::Normal => None,
@@ -2932,7 +2926,7 @@ use tabline::{draw_tabline, TablineLayout};
 pub(crate) use style::{compute_attention_border_style, compute_bar_style, compute_mode_style};
 pub(crate) use tabline::{
     compute_right_block_start_column, find_floating_pane_tray_button_column, solve_tabline_layout,
-    FLOATING_PANE_TRAY_BUTTON_COLUMN_COUNT,
+    ScrollArrow, FLOATING_PANE_TRAY_BUTTON_COLUMN_COUNT,
 };
 
 #[cfg(test)]

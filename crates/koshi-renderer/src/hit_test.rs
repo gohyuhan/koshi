@@ -63,7 +63,7 @@ use crate::notification::{
 use crate::prompt_card::{find_prompt_card_layout, PromptCardButton};
 use crate::render::{
     compute_content_rect, compute_pane_area, find_region_area, is_placement_handle_shown,
-    solve_tabline_layout, FLOATING_PANE_TRAY_BUTTON_COLUMN_COUNT,
+    solve_tabline_layout, ScrollArrow, FLOATING_PANE_TRAY_BUTTON_COLUMN_COUNT,
 };
 use crate::snapshot::{DrawnFloatingPaneSlot, FrameLayout, LayoutAreaSnapshot};
 use crate::statusline_hints::find_keybinding_hint_popup_button_column;
@@ -741,10 +741,15 @@ fn classify_tabline_region(
     {
         return HitRegion::NotificationButton;
     }
-    if tabline_geometry.left_scroll_arrow_column == Some(screen_column) {
+    let holds_column = |scroll_arrow: &Option<ScrollArrow>| {
+        scroll_arrow
+            .as_ref()
+            .is_some_and(|scroll_arrow| scroll_arrow.columns.contains(&screen_column))
+    };
+    if holds_column(&tabline_geometry.left_scroll_arrow) {
         return HitRegion::TablineScrollLeft;
     }
-    if tabline_geometry.right_scroll_arrow_column == Some(screen_column) {
+    if holds_column(&tabline_geometry.right_scroll_arrow) {
         return HitRegion::TablineScrollRight;
     }
     for visible_tab_span in tabline_geometry.visible_tab_spans {

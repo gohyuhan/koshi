@@ -46,6 +46,7 @@ use crate::{
     session::cascade::{hand_off_suppressed_floating_focus, hand_off_suppressed_focus},
     session::focus::{build_floating_pane_minimized_changed_events, build_pane_focused_event},
     session::lifecycle::{SessionLifecycle, SessionLifecycleEvent},
+    session::tab_ops::list_landing_pane_ids,
 };
 
 /// The [`Session::last_pane_area`] of a session that no client left and whose
@@ -735,7 +736,9 @@ pub struct SessionViewChanges {
     /// order. A tab closed after its change stays listed.
     pub layout_changed_tab_ids: BTreeSet<TabId>,
     /// The clients whose own view changed, that attached, or that detached,
-    /// in id order (`ClientRegistry::take_changed_client_ids`).
+    /// in id order (`ClientRegistry::take_changed_client_ids`). A client that
+    /// lands on another pane in a tab it does not view is one of them
+    /// ([`Session::update_tab_layout`]).
     pub changed_client_ids: BTreeSet<ClientId>,
     /// The clients whose entry in every other client's peer list changed, in
     /// id order: the entry appeared or went away
@@ -1443,6 +1446,10 @@ impl Session {
     /// records an attention change ([`SessionViewChanges::is_attention_changed`]):
     /// a waiting pane that moves from tab 1 to tab 2 records one at each tab.
     ///
+    /// The view of a client that views another tab changes only when the pane
+    /// the client lands on in `tab_id` changes: a resize there leaves the
+    /// view as it is, and closing the pane it lands on changes it.
+    ///
     /// Returns the events of steps 1 and 2. A tab id the session does not hold
     /// changes nothing and returns none.
     #[must_use]
@@ -1451,13 +1458,24 @@ impl Session {
         let Some(tab) = self.tabs.get_mut(&tab_id) else {
             return Vec::new();
         };
-        let is_layout_tree_changed = tab.layout_tree != layout_tree;
         let has_waiting_pane_before = has_waiting_pane(&self.panes, &tab.layout_tree);
         self.view_changes.is_attention_changed |=
             has_waiting_pane_before != has_waiting_pane(&self.panes, &layout_tree);
-        tab.layout_tree = layout_tree;
-        if is_layout_tree_changed {
+        let previous_layout_tree = std::mem::replace(&mut tab.layout_tree, layout_tree);
+        if previous_layout_tree != tab.layout_tree {
             self.view_changes.layout_changed_tab_ids.insert(tab_id);
+            for client in self.clients.list_attached_clients_mut() {
+                if client.get_active_tab_id() == tab_id {
+                    continue;
+                }
+                let focus_history = client.list_focus_history(tab_id);
+                let previous_landing_pane_id =
+                    list_landing_pane_ids(&previous_layout_tree, focus_history).next();
+                let landing_pane_id = list_landing_pane_ids(&tab.layout_tree, focus_history).next();
+                if landing_pane_id != previous_landing_pane_id {
+                    client.mark_view_changed();
+                }
+            }
         }
         self.clients.clear_own_active_tab_solves(tab_id);
         let mut emitted_events =

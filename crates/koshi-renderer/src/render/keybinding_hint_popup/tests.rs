@@ -193,7 +193,10 @@ fn an_open_popup_draws_its_chrome_its_title_and_its_rows_from_the_first_row() {
             .collect::<Vec<String>>(),
         vec![
             format!("╭{}╮", "─".repeat(30)),
-            format!("│ Keybindings{}✕  │", " ".repeat(15)),
+            format!(
+                "│ {:<26}✕  │",
+                concat!("Keybindings · v", env!("CARGO_PKG_VERSION"))
+            ),
             format!("├{}┤", "─".repeat(30)),
             format_body_text_row("Normal  ● current"),
             format_body_text_row(&"─".repeat(28)),
@@ -251,7 +254,10 @@ fn a_popup_takes_the_rows_of_its_content_and_draws_no_row_count_when_they_fit() 
             .collect::<Vec<String>>(),
         vec![
             format!("╭{}╮", "─".repeat(30)),
-            format!("│ Keybindings{}✕  │", " ".repeat(15)),
+            format!(
+                "│ {:<26}✕  │",
+                concat!("Keybindings · v", env!("CARGO_PKG_VERSION"))
+            ),
             format!("├{}┤", "─".repeat(30)),
             format_body_text_row("Locked  ● current"),
             format_body_text_row(&"─".repeat(28)),
@@ -313,8 +319,8 @@ fn a_label_wider_than_its_cells_ends_in_an_ellipsis() {
 fn each_row_part_takes_its_theme_color() {
     let popup_content = build_twelve_row_content();
     let theme = Theme::default();
-    let ramp_start_color = theme.get_ramp_color(0, 2);
-    let ramp_end_color = theme.get_ramp_color(1, 2);
+    let ramp_start_color = theme.get_ramp_start_color();
+    let ramp_end_color = theme.get_ramp_end_color();
     let default_style = (Color::Reset, Color::Reset, Modifier::empty());
 
     let render_buffer = render_popup_frame(

@@ -353,7 +353,7 @@ The default `pane-placement` bindings are:
   and the target stays selected. A drag that began on a grab handle outside
   pane placement mode ends there, and nothing moves. A valid release of that
   drag ends pane placement mode: the tabline shows the mode the client was in
-  before the drag, such as `BASE` or `LOCK`, whether the session accepts or
+  before the drag, such as `LOCK` or no mode tag, whether the session accepts or
   rejects the placement, and whatever
   `stay-in-pane-placement-mode-after-placement` says.
 - Enter submits the selected placement. Pane placement mode stays active after
@@ -889,6 +889,9 @@ Normal › Ctrl+p PANE
 n        New Pane
 x        Close Pane
 ```
+
+The title of the popup shows the version of your koshi, such as
+`Keybindings · v0.8.0`.
 
 The colors come from the theme ([theme.md](theme.md)). The popup fills no
 cell with a background color:

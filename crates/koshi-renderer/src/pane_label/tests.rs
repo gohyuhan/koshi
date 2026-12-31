@@ -83,3 +83,15 @@ fn into_text_joins_the_name_and_the_folder_with_two_blanks() {
     assert_eq!(build_label("", "~/api").into_text(), "~/api");
     assert_eq!(build_label("", "").into_text(), "");
 }
+
+#[test]
+fn fit_pane_label_counts_text_that_takes_no_cell_as_absent() {
+    assert_eq!(
+        fit_pane_label(Some("\u{200b}\u{200b}"), Some("~/api"), 20),
+        build_label("", "~/api")
+    );
+    assert_eq!(
+        fit_pane_label(Some("zsh"), Some("\u{200b}"), 20),
+        build_label("zsh", "")
+    );
+}

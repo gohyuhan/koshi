@@ -203,10 +203,7 @@ fn get_cell_colors(render_buffer: &Buffer, position: Position) -> (Color, Color)
 /// default theme.
 fn get_client_colors(color_index: u32) -> (Color, Color) {
     let client_color = Theme::default().compute_client_color(color_index);
-    (
-        Color::from(client_color.text_color),
-        Color::from(client_color.fill_color),
-    )
+    (client_color.text_color, client_color.fill_color)
 }
 
 /// Add a one-pane floating pane at `outer_rect` whose pane `float_pane_id`

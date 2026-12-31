@@ -1183,6 +1183,15 @@ exits 1. The error names the session and the indexes it takes. Example: session
 both print `no target matched`, then ``session `work` has 3 tabs; --index takes
 0 to 2``.
 
+A tab on the tab bar shows its number, then the title and the folder of the pane
+that your terminal has in that tab, such as ` 2 vim ~/api `. That is the pane
+you last focused there, else the first pane of the tab. When the tabs do not
+fit, koshi leaves out the folders, then cuts the titles down to 8 cells, then
+scrolls the bar. A `●` marks a tab with a pane that waits for you, also beside
+the `◀` or `▶` of a side that hides such a tab. The generated name of a tab, such
+as `swift-otter`, shows when the pointer is on the tab and in
+`koshi list-tabs`. Commands take the generated name.
+
 `--client` on `new-tab` names the terminal that switches onto the new tab.
 Without it, the [acting client](#the-client-a-command-acts-for) switches.
 

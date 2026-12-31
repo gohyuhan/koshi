@@ -389,6 +389,8 @@ fn build_two_pane_render_snapshot(mut pane_snapshots: Vec<PaneSnapshot>) -> Rend
                     tab_index: 0,
                     is_active: true,
                     has_waiting_pane: false,
+                    pane_name: None,
+                    pane_folder: None,
                 },
                 TabMetadata {
                     tab_id: secondary_tab_id,
@@ -396,6 +398,8 @@ fn build_two_pane_render_snapshot(mut pane_snapshots: Vec<PaneSnapshot>) -> Rend
                     tab_index: 1,
                     is_active: false,
                     has_waiting_pane: false,
+                    pane_name: None,
+                    pane_folder: None,
                 },
             ],
             floating_pane_slots: Vec::new(),
@@ -2450,4 +2454,21 @@ fn a_pane_keeps_its_hyperlink_pane_number_across_frames_and_takes_a_new_one_when
         first_read_snapshot_again.pane_snapshots[1].hyperlink_pane_number,
         NonZeroU32::new(6)
     );
+}
+
+#[test]
+fn a_tab_entry_is_filtered_before_it_is_drawn() {
+    let tab_metadata = build_tab_metadata(&FrameTabMetadata {
+        tab_id: TabId::new(),
+        tab_name: "quiet\u{1b}-lake".to_string(),
+        tab_index: 0,
+        is_active: true,
+        has_waiting_pane: false,
+        pane_name: Some("vim\u{1b}[2J\u{202e}".to_string()),
+        pane_folder: Some("~/api\u{7}".to_string()),
+    });
+
+    assert_eq!(tab_metadata.tab_name, "quiet-lake");
+    assert_eq!(tab_metadata.pane_name.as_deref(), Some("vim[2J"));
+    assert_eq!(tab_metadata.pane_folder.as_deref(), Some("~/api"));
 }

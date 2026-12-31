@@ -116,6 +116,8 @@ fn build_render_snapshot_fixture(terminal_grid: Grid) -> RenderSnapshot {
             tab_index: 0,
             is_active: true,
             has_waiting_pane: false,
+            pane_name: None,
+            pane_folder: None,
         }],
         floating_pane_slots: Vec::new(),
         floating_panes: Vec::new(),

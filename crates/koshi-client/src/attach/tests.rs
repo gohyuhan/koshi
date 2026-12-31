@@ -8230,6 +8230,8 @@ fn build_native_image_snapshot() -> RenderSnapshot {
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: false,
+                pane_name: None,
+                pane_folder: None,
             }],
             floating_pane_slots: Vec::new(),
             floating_panes: Vec::new(),
@@ -9780,6 +9782,8 @@ fn placement_presentation_describes_both_swap_destinations() {
         tab_index: 0,
         is_active: true,
         has_waiting_pane: false,
+        pane_name: None,
+        pane_folder: None,
     }];
     let build_pane_snapshot = |pane_id, pane_title| PaneSnapshot {
         pane_id,
@@ -9882,6 +9886,8 @@ fn placement_presentation_describes_a_stack_target_and_names_the_tab_a_floating_
         tab_index: 0,
         is_active: true,
         has_waiting_pane: false,
+        pane_name: None,
+        pane_folder: None,
     }];
     client.set_frame_view(
         active_tab_id,
@@ -9933,7 +9939,7 @@ fn placement_presentation_describes_a_stack_target_and_names_the_tab_a_floating_
         .expect("the pane placement has a visible preview");
     assert_eq!(
         placement_presentation.source_message.detail_text.as_deref(),
-        Some("In main")
+        Some("In tab 1")
     );
     assert_eq!(
         placement_presentation.target_message,
@@ -9960,6 +9966,8 @@ fn placement_presentation_names_group_tab_and_cross_tab_results() {
             tab_index: 1,
             is_active: false,
             has_waiting_pane: false,
+            pane_name: None,
+            pane_folder: None,
         });
     client.set_frame_view(
         source_tab_id,
@@ -10090,7 +10098,7 @@ fn placement_presentation_names_group_tab_and_cross_tab_results() {
     );
     assert_eq!(
         cross_tab_presentation.source_message.detail_text.as_deref(),
-        Some("Other pane takes the old place in work")
+        Some("Other pane takes the old place in this tab")
     );
 }
 
@@ -10109,6 +10117,8 @@ fn placement_presentation_names_the_sessions_refusal_of_the_selected_target() {
             tab_index: 0,
             is_active: true,
             has_waiting_pane: false,
+            pane_name: None,
+            pane_folder: None,
         },
         TabMetadata {
             tab_id: destination_tab_id,
@@ -10116,6 +10126,8 @@ fn placement_presentation_names_the_sessions_refusal_of_the_selected_target() {
             tab_index: 1,
             is_active: false,
             has_waiting_pane: false,
+            pane_name: None,
+            pane_folder: None,
         },
     ];
     client.set_frame_view(
@@ -10181,17 +10193,17 @@ fn placement_presentation_names_the_sessions_refusal_of_the_selected_target() {
         build_refused_presentation(PlacementPreviewError::NoRoom {
             tab_id: destination_tab_id
         }),
-        build_expected_presentation("No room for this pane in logs", "No room")
+        build_expected_presentation("No room for this pane in tab 2", "No room")
     );
     assert_eq!(
         build_refused_presentation(PlacementPreviewError::NoRoom {
             tab_id: source_tab_id
         }),
-        build_expected_presentation("No room for the panes left in main", "No room")
+        build_expected_presentation("No room for the panes left in tab 1", "No room")
     );
     assert_eq!(
         build_refused_presentation(PlacementPreviewError::NoDestinationTabSize),
-        build_expected_presentation("No room to show logs", "No room")
+        build_expected_presentation("No room to show tab 2", "No room")
     );
     assert_eq!(
         build_refused_presentation(PlacementPreviewError::UnpreviewedTarget),
@@ -10285,7 +10297,7 @@ fn the_frame_that_locks_the_client_draws_the_locked_hint_bar() {
         locked_hint_row,
         format!(
             "{:<77}[?]",
-            " Ctrl +  l  Unlock  g  Mouse Select  q  Quit …"
+            " Ctrl +  l Unlock  g Mouse Select  q Quit  Alt +  v Upload Clipboard Image"
         )
     );
     assert_ne!(normal_hint_row, locked_hint_row);
@@ -15948,6 +15960,8 @@ fn a_floating_source_target_with_no_room_paints_the_tab_as_it_is_and_names_the_r
         tab_index: 0,
         is_active: true,
         has_waiting_pane: false,
+        pane_name: None,
+        pane_folder: None,
     }];
     let mut placement_snapshot = placement_preview
         .find_placement_snapshot()
@@ -15983,7 +15997,7 @@ fn a_floating_source_target_with_no_room_paints_the_tab_as_it_is_and_names_the_r
             detail_text: Some("Choose another place · Esc to cancel".to_string()),
         },
         target_message: Some(PanePlacementMessage {
-            full_text: "No room for this pane in main".to_string(),
+            full_text: "No room for this pane in tab 1".to_string(),
             compact_text: "No room",
             detail_text: Some("Choose another place · Esc to cancel".to_string()),
         }),
@@ -19553,7 +19567,7 @@ fn a_minimized_pane_slides_into_the_cell_under_the_closed_trays_button() {
     );
 
     // 80 ms into 160 ms the ease-out has covered 0.875 of the way to the
-    // pane-area cell (72, 0) under the button glyph at screen (72, 0).
+    // pane-area cell (78, 0) under the button glyph at screen (78, 0).
     let halfway_time = started_at + Duration::from_millis(80);
     assert_eq!(
         screen.compute_next_placement_animation_wakeup_at(
@@ -19570,7 +19584,7 @@ fn a_minimized_pane_slides_into_the_cell_under_the_closed_trays_button() {
         screen.shown_animated_floating_pane_slots,
         vec![build_sliding_floating_pane_slot(
             floating_slot_pane_id,
-            65,
+            70,
             1,
             7,
             2
@@ -19645,7 +19659,7 @@ fn a_restored_pane_slides_out_of_the_cell_under_the_closed_trays_button() {
         screen.shown_animated_floating_pane_slots,
         vec![build_sliding_floating_pane_slot(
             floating_slot_pane_id,
-            72,
+            78,
             0,
             1,
             1
@@ -19663,7 +19677,7 @@ fn a_restored_pane_slides_out_of_the_cell_under_the_closed_trays_button() {
         screen.shown_animated_floating_pane_slots,
         vec![build_sliding_floating_pane_slot(
             floating_slot_pane_id,
-            23,
+            24,
             4,
             42,
             11
@@ -19694,7 +19708,7 @@ fn a_restored_floating_pane_slides_when_another_of_its_panes_takes_the_input() {
 
     assert_eq!(
         screen.shown_animated_floating_pane_slots,
-        vec![build_sliding_floating_pane_slot(htop_pane_id, 72, 0, 1, 1)]
+        vec![build_sliding_floating_pane_slot(htop_pane_id, 78, 0, 1, 1)]
     );
 }
 
@@ -19717,7 +19731,7 @@ fn a_restore_during_a_minimize_slides_back_from_where_the_minimize_reached() {
         screen.shown_animated_floating_pane_slots,
         vec![build_sliding_floating_pane_slot(
             floating_slot_pane_id,
-            65,
+            70,
             1,
             7,
             2

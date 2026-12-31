@@ -1,6 +1,5 @@
 //! Tests for the chrome style helpers: each one turns a theme into an exact
-//! ratatui `Style`, the tab styles invert between the active and inactive tab,
-//! and a run position past the last stop clamps to it.
+//! ratatui `Style`.
 
 use super::*;
 
@@ -10,106 +9,40 @@ fn build_default_theme() -> Theme {
 }
 
 #[test]
-fn active_tab_index_is_its_ramp_stop_as_bold_text() {
-    // Active: the ramp stop is the TEXT color, no block background.
-    let active_tab_index_style = compute_tab_index_style(&build_default_theme(), true, 0, 1);
-    let expected_tab_index_style = Style::default()
+fn the_active_tab_is_the_accent_block_in_reverse_video() {
+    let active_tab_style = compute_active_tab_style(&build_default_theme());
+    let expected_active_tab_style = Style::default()
         .fg(Color::Rgb(0xd0, 0xa5, 0xff))
+        .bg(Color::Rgb(0x12, 0x09, 0x1f))
+        .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+    assert_eq!(active_tab_style, expected_active_tab_style);
+}
+
+#[test]
+fn a_tab_that_is_not_active_is_quiet_text() {
+    let tab_style = compute_tab_style(&build_default_theme());
+    assert_eq!(tab_style, Style::default().fg(Color::Rgb(0x76, 0x76, 0x76)));
+}
+
+#[test]
+fn the_waiting_tab_mark_is_the_attention_color_in_bold() {
+    let waiting_tab_mark_style = compute_waiting_tab_mark_style(&build_default_theme());
+    let expected_waiting_tab_mark_style = Style::default()
+        .fg(Color::Rgb(0xff, 0xaf, 0x00))
         .add_modifier(Modifier::BOLD);
-    assert_eq!(active_tab_index_style, expected_tab_index_style);
+    assert_eq!(waiting_tab_mark_style, expected_waiting_tab_mark_style);
 }
 
 #[test]
-fn inactive_tab_index_is_quiet_text_on_the_dimmed_stop() {
-    // Inactive: quiet text over the dimmed ramp stop as the block background.
-    let inactive_tab_index_style = compute_tab_index_style(&build_default_theme(), false, 0, 1);
-    let expected_tab_index_style = Style::default()
-        .fg(Color::Rgb(0xf0, 0xec, 0xfa))
-        .bg(Color::Rgb(0x72, 0x5a, 0x8c));
-    assert_eq!(inactive_tab_index_style, expected_tab_index_style);
-}
-
-#[test]
-fn active_tab_name_is_its_ramp_stop_without_bold() {
-    // The name block takes the same inversion as the `#N` block but is not bold.
-    let active_tab_name_style = compute_tab_name_style(&build_default_theme(), true, 0, 1);
-    let expected_tab_name_style = Style::default().fg(Color::Rgb(0xd0, 0xa5, 0xff));
-    assert_eq!(active_tab_name_style, expected_tab_name_style);
-}
-
-#[test]
-fn inactive_tab_name_matches_the_inactive_index_block() {
-    let inactive_tab_name_style = compute_tab_name_style(&build_default_theme(), false, 0, 1);
-    let expected_tab_name_style = Style::default()
-        .fg(Color::Rgb(0xf0, 0xec, 0xfa))
-        .bg(Color::Rgb(0x72, 0x5a, 0x8c));
-    assert_eq!(inactive_tab_name_style, expected_tab_name_style);
-}
-
-#[test]
-fn a_middle_tab_stop_reads_the_blended_ramp_color() {
-    // The style helper passes index/count straight to `Theme::ramp`, so tab 1
-    // of 3 gets the blended middle stop, not an endpoint.
-    let middle_tab_index_style = compute_tab_index_style(&build_default_theme(), true, 1, 3);
-    let expected_tab_index_style = Style::default()
-        .fg(Color::Rgb(0xa7, 0xb0, 0xff))
-        .add_modifier(Modifier::BOLD);
-    assert_eq!(middle_tab_index_style, expected_tab_index_style);
-}
-
-#[test]
-fn the_last_tab_stop_is_the_ramp_far_end() {
-    // Tab 2 of 3 is the run's last element, so it takes `ramp_end` whole.
-    let last_tab_index_style = compute_tab_index_style(&build_default_theme(), true, 2, 3);
-    let expected_tab_index_style = Style::default()
-        .fg(Color::Rgb(0x7d, 0xbc, 0xff))
-        .add_modifier(Modifier::BOLD);
-    assert_eq!(last_tab_index_style, expected_tab_index_style);
-}
-
-#[test]
-fn a_tab_stop_past_the_end_of_the_run_clamps_to_the_last() {
-    // Index 5 in a run of 3 reads the same stop as index 2.
-    let clamped_tab_index_style = compute_tab_index_style(&build_default_theme(), true, 5, 3);
-    let expected_tab_index_style = Style::default()
-        .fg(Color::Rgb(0x7d, 0xbc, 0xff))
-        .add_modifier(Modifier::BOLD);
-    assert_eq!(clamped_tab_index_style, expected_tab_index_style);
-}
-
-#[test]
-fn an_empty_run_reads_the_ramp_start_end() {
-    // A count of 0 has no last stop; the run sits at `ramp_start`.
-    let empty_run_tab_index_style = compute_tab_index_style(&build_default_theme(), true, 0, 0);
-    let expected_tab_index_style = Style::default()
-        .fg(Color::Rgb(0xd0, 0xa5, 0xff))
-        .add_modifier(Modifier::BOLD);
-    assert_eq!(empty_run_tab_index_style, expected_tab_index_style);
-}
-
-#[test]
-fn an_inactive_last_tab_sits_on_the_dimmed_far_end() {
-    // The dimmed stop is the far end pulled 45% toward black.
-    let inactive_last_tab_name_style = compute_tab_name_style(&build_default_theme(), false, 2, 3);
-    let expected_tab_name_style = Style::default()
-        .fg(Color::Rgb(0xf0, 0xec, 0xfa))
-        .bg(Color::Rgb(0x44, 0x67, 0x8c));
-    assert_eq!(inactive_last_tab_name_style, expected_tab_name_style);
-}
-
-#[test]
-fn a_custom_ramp_recolors_the_active_tab() {
-    // The stops come from the theme's own endpoints, not from fixed colors.
+fn a_custom_ramp_start_fills_the_active_tab() {
     let custom_theme = Theme {
-        ramp_start: (0x10, 0x20, 0x30),
-        ramp_end: (0x40, 0x50, 0x60),
+        ramp_start: (0xff, 0x00, 0x00),
         ..Theme::default()
     };
-    let custom_tab_index_style = compute_tab_index_style(&custom_theme, true, 1, 2);
-    let expected_tab_index_style = Style::default()
-        .fg(Color::Rgb(0x40, 0x50, 0x60))
-        .add_modifier(Modifier::BOLD);
-    assert_eq!(custom_tab_index_style, expected_tab_index_style);
+    assert_eq!(
+        compute_active_tab_style(&custom_theme).fg,
+        Some(Color::Rgb(0xff, 0x00, 0x00))
+    );
 }
 
 #[test]
@@ -124,19 +57,12 @@ fn a_custom_bar_background_recolors_the_bar_fill() {
 }
 
 #[test]
-fn session_block_is_the_ramp_start_end_as_bold_text() {
+fn session_block_is_the_bar_text_color_in_bold() {
     let session_name_style = compute_session_style(&build_default_theme());
     let expected_session_name_style = Style::default()
-        .fg(Color::Rgb(0xd0, 0xa5, 0xff))
+        .fg(Color::Rgb(0xf0, 0xec, 0xfa))
         .add_modifier(Modifier::BOLD);
     assert_eq!(session_name_style, expected_session_name_style);
-}
-
-#[test]
-fn version_badge_is_the_ramp_start_end_without_bold() {
-    let version_badge_style = compute_version_badge_style(&build_default_theme());
-    let expected_version_badge_style = Style::default().fg(Color::Rgb(0xd0, 0xa5, 0xff));
-    assert_eq!(version_badge_style, expected_version_badge_style);
 }
 
 #[test]
@@ -152,7 +78,7 @@ fn mode_tag_is_the_ramp_far_end_as_bold_text() {
 fn scroll_arrow_is_quiet_text_in_bold() {
     let scroll_arrow_style = compute_scroll_arrow_style(&build_default_theme());
     let expected_scroll_arrow_style = Style::default()
-        .fg(Color::Rgb(0xf0, 0xec, 0xfa))
+        .fg(Color::Rgb(0x76, 0x76, 0x76))
         .add_modifier(Modifier::BOLD);
     assert_eq!(scroll_arrow_style, expected_scroll_arrow_style);
 }
@@ -183,7 +109,7 @@ fn too_small_overlay_is_bold_with_no_colors() {
 #[test]
 fn letterbox_sets_only_the_backdrop() {
     let letterbox_style = compute_letterbox_style(&build_default_theme());
-    let expected_letterbox_style = Style::default().bg(Color::Rgb(0x58, 0x58, 0x58));
+    let expected_letterbox_style = Style::default().bg(Color::Rgb(0x00, 0x00, 0x00));
     assert_eq!(letterbox_style, expected_letterbox_style);
 }
 

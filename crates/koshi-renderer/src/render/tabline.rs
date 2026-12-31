@@ -1,15 +1,15 @@
-//! The tab bar: the session block on the left, the mode tag on the right, the
-//! floating pane tray button left of the mode tag, the notification button
-//! left of the tray button, the client chips left of the buttons while another
-//! client is attached ([`super::client_chip`]), and between them the tabs that
-//! fit the row with their scroll arrows.
+//! The tab bar: the session block on the left, the mode tag on the right while
+//! a mode is on, the floating pane tray button left of the mode tag, the
+//! notification button left of the tray button, the client chips left of the
+//! buttons while another client is attached ([`super::client_chip`]), and
+//! between them the tabs that fit the row with their scroll arrows.
 
 use std::ops::Range;
 
 use ratatui::widgets::{Clear, Widget};
 
 use super::*;
-use crate::pane_label::shorten_to_cell_count;
+use crate::pane_label::{fit_pane_label, shorten_to_cell_count};
 
 use crate::notification::{find_notification_button_columns, format_notification_button_text};
 use crate::region::TablineInputs;
@@ -24,30 +24,33 @@ mod tests;
 /// Draw the tabline from [`TablineInputs`] in `theme`'s colors.
 /// `tabline_area` is the row to paint into `screen_buffer`.
 ///
-/// The whole row is filled with the theme's bar background (black by default).
-/// The session name with the `[v…]` version badge sits on the left, after the
-/// name of its server when it runs on another machine, and the mode
-/// tag on the right, painted as colored text over that fill. The tray button
-/// ` ⧉ ` sits left of the mode tag in the mode tag's style, in reverse video
-/// while the lock mode is `FloatingPaneTray`. The notification button ` ● ` or
-/// ` ●3 ` sits left of the tray button in the mode tag's style, in reverse
-/// video while the lock mode is `NotificationCenter`. A center that slides out
-/// draws the button with no reverse video. A button that the row has no room
-/// for is not drawn, and the notification button is not drawn with no tray
-/// button. While another client is attached, the client chips sit left of the
-/// buttons: each chip is ` 3 ` in its client's colors from `client_colors`,
-/// the colors of the viewing client and then of each peer in list order
-/// ([`list_client_colors`]). The viewing client's
-/// own chip comes first with its number bold and underlined, then `+N` in the
-/// scroll arrows' style when N clients have no chip.
-/// Only the tab list between them carries block backgrounds — each tab is a
-/// two-block ribbon on its own stop of the theme's chrome ramp (light-purple →
-/// light-blue by default). A tab that does not fit is dropped whole, and a `◀`
-/// or `▶` marks the side it went off.
+/// The whole row is filled with the theme's surface color
+/// ([`Theme::get_surface_color`]). The session block on the left holds the
+/// session name ([`format_session_block_text`]). While a mode or a link state is
+/// on, the mode tag on the right holds it ([`build_mode_tags`]), and no mode
+/// tag is drawn otherwise. The tray button ` ⧉ ` sits left of the mode tag, in
+/// reverse video while the lock mode is `FloatingPaneTray`. The notification
+/// button ` ● ` or ` ●3 ` sits left of the tray button, in reverse video while
+/// the lock mode is `NotificationCenter`. A center that slides out draws the
+/// button with no reverse video. A button that the row has no room for is not
+/// drawn, and the notification button is not drawn with no tray button. While
+/// another client is attached, the client chips sit left of the buttons: each
+/// chip is ` 3 ` in its client's colors from `client_colors`, the colors of the
+/// viewing client and then of each peer in list order
+/// ([`list_client_colors`]). The viewing client's own chip comes first with its
+/// number bold and underlined, then `+N` in the scroll arrows' style when N
+/// clients have no chip.
 ///
-/// The block widths and per-tab cell spans come from [`solve_tabline_layout`], the
-/// same solve [`crate::resolve_hit_region()`] reads. A row outside `screen_buffer` paints
-/// nothing, and a zero-width or zero-height `tabline_area` paints nothing.
+/// The active tab is a block filled with the accent color, its text bold
+/// ([`compute_active_tab_style`]). Every other tab is quiet text on the surface.
+/// A tab that holds a waiting pane starts with `●`. A `◀` or `▶` marks each
+/// side that hides tabs, and a `●` stands next to it while a hidden tab of that
+/// side holds a waiting pane.
+///
+/// The block widths, the text of each tab and its cells come from
+/// [`solve_tabline_layout`], the same solve [`crate::resolve_hit_region()`]
+/// reads. A row outside `screen_buffer` paints nothing, and a zero-width or
+/// zero-height `tabline_area` paints nothing.
 pub(super) fn draw_tabline(
     tabline_inputs: TablineInputs<'_>,
     tabline_layout: &TablineLayout,
@@ -59,10 +62,9 @@ pub(super) fn draw_tabline(
     if tabline_area.width == 0 || tabline_area.height == 0 {
         return;
     }
-    // Reset every cell of the row, then fill it with the theme's bar
-    // background. The session name, badge, mode tag, and arrows set only a
-    // foreground, so the fill stays their background; an inactive tab's two
-    // blocks set their own background over it.
+    // Reset every cell of the row, then fill it with the surface color. Every
+    // block but the active tab and the client chips sets a foreground only,
+    // and the fill stays its background.
     Clear.render(tabline_area, screen_buffer);
     screen_buffer.set_style(tabline_area, compute_bar_style(theme));
 
@@ -116,16 +118,16 @@ pub(super) fn draw_tabline(
         );
     }
 
-    // Left block: the session name and version badge, measured with the same
-    // `session_block_room` the solve used.
-    let session_line = build_session_line(
-        tabline_inputs.server_label,
-        tabline_inputs.session_name,
-        theme,
-        tabline_layout
-            .tab_strip_end_column
-            .saturating_sub(tabline_area.x),
-    );
+    let session_line = Line::from(Span::styled(
+        format_session_block_text(
+            tabline_inputs.server_label,
+            tabline_inputs.session_name,
+            tabline_layout
+                .tab_strip_end_column
+                .saturating_sub(tabline_area.x),
+        ),
+        compute_session_style(theme),
+    ));
     set_line_clipped(
         screen_buffer,
         tabline_area.x,
@@ -134,46 +136,55 @@ pub(super) fn draw_tabline(
         tabline_layout.session_block_width,
     );
 
-    // Tab ribbons in the windowed middle, each on its own ramp stop.
     for visible_tab_span in &tabline_layout.visible_tab_spans {
-        let tab_line = build_tab_line(
-            tabline_inputs.tabs_metadata,
-            theme,
-            visible_tab_span.tab_metadata_index,
-        );
         set_line_clipped(
             screen_buffer,
             visible_tab_span.start_column,
             tabline_area.y,
-            &tab_line,
+            &build_tab_line(
+                &visible_tab_span.tab_text,
+                tabline_inputs.tabs_metadata[visible_tab_span.tab_metadata_index].is_active,
+                theme,
+            ),
             visible_tab_span.column_count,
         );
     }
-    // A `◀`/`▶` on each side that still hides tabs.
-    if let Some(left_scroll_arrow_column) = tabline_layout.left_scroll_arrow_column {
-        let left_arrow_line = Line::from(Span::styled("◀", compute_scroll_arrow_style(theme)));
+    // Each arrow sits on the outer cell of its side, and the waiting mark on
+    // the cell between the arrow and the tabs.
+    let arrow_style = compute_scroll_arrow_style(theme);
+    let waiting_mark_style = compute_waiting_tab_mark_style(theme);
+    if let Some(left_scroll_arrow) = &tabline_layout.left_scroll_arrow {
+        let mut arrow_spans = vec![Span::styled("◀", arrow_style)];
+        if left_scroll_arrow.has_hidden_waiting_tab {
+            arrow_spans.push(Span::styled(WAITING_TAB_MARK_TEXT, waiting_mark_style));
+        }
         set_line_clipped(
             screen_buffer,
-            left_scroll_arrow_column,
+            left_scroll_arrow.columns.start,
             tabline_area.y,
-            &left_arrow_line,
-            TABLINE_ARROW_WIDTH,
+            &Line::from(arrow_spans),
+            left_scroll_arrow.columns.end - left_scroll_arrow.columns.start,
         );
     }
-    if let Some(right_scroll_arrow_column) = tabline_layout.right_scroll_arrow_column {
-        let right_arrow_line = Line::from(Span::styled("▶", compute_scroll_arrow_style(theme)));
+    if let Some(right_scroll_arrow) = &tabline_layout.right_scroll_arrow {
+        let mut arrow_spans = vec![Span::styled("▶", arrow_style)];
+        let mut start_column = right_scroll_arrow.columns.end - 1;
+        if right_scroll_arrow.has_hidden_waiting_tab {
+            arrow_spans.insert(0, Span::styled(WAITING_TAB_MARK_TEXT, waiting_mark_style));
+            start_column = right_scroll_arrow.columns.start;
+        }
         set_line_clipped(
             screen_buffer,
-            right_scroll_arrow_column,
+            start_column,
             tabline_area.y,
-            &right_arrow_line,
-            TABLINE_ARROW_WIDTH,
+            &Line::from(arrow_spans),
+            right_scroll_arrow.columns.end - start_column,
         );
     }
 }
 
-/// The one-cell width a tabline scroll arrow reserves and occupies.
-pub(crate) const TABLINE_ARROW_WIDTH: u16 = 1;
+/// The fewest cells the title of a tab is cut to before a tab leaves the row.
+const MINIMUM_TAB_TITLE_CELL_COUNT: u16 = 8;
 
 /// The tabline's floating pane tray button: the glyph `⧉` with a space each
 /// side. `⧉` (`U+29C9`) is one cell wide, also where East Asian ambiguous
@@ -193,7 +204,8 @@ pub(crate) const FLOATING_PANE_TRAY_BUTTON_COLUMN_COUNT: u16 = 3;
 pub(crate) struct TablineLayout {
     /// Cells the left session block occupies, measured from `tabline_area.x`.
     pub session_block_width: u16,
-    /// The column where the right block, the mode tag, starts.
+    /// The column where the right block, the mode tag, starts: the row's end
+    /// while no mode is on.
     pub right_block_start_column: u16,
     /// The column where the tray button ` ⧉ ` starts, three cells left of the
     /// mode tag. `None` when the row leaves fewer than three cells left of the
@@ -219,20 +231,32 @@ pub(crate) struct TablineLayout {
     pub first_visible_tab_index: usize,
     /// The visible tab spans in left-to-right order.
     pub visible_tab_spans: Vec<VisibleTabSpan>,
-    /// The column of the left scroll arrow, or `None` when no tab is hidden off
-    /// the left.
-    pub left_scroll_arrow_column: Option<u16>,
-    /// The column of the right scroll arrow, or `None` when no tab is hidden
-    /// off the right.
-    pub right_scroll_arrow_column: Option<u16>,
+    /// The arrow of the left side, or `None` when no tab is hidden off the
+    /// left.
+    pub left_scroll_arrow: Option<ScrollArrow>,
+    /// The arrow of the right side, or `None` when no tab is hidden off the
+    /// right.
+    pub right_scroll_arrow: Option<ScrollArrow>,
 }
 
-/// The columns occupied by one visible tab ribbon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One visible tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VisibleTabSpan {
     pub tab_metadata_index: usize,
     pub start_column: u16,
     pub column_count: u16,
+    /// What the tab writes ([`format_tab_text`]).
+    pub tab_text: String,
+}
+
+/// The cells of one side of a scrolled tab strip that hides tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScrollArrow {
+    /// One cell, or two while a tab of the session holds a waiting pane. A
+    /// click on any of them scrolls that way.
+    pub columns: Range<u16>,
+    /// Whether a tab hidden off this side holds a waiting pane.
+    pub has_hidden_waiting_tab: bool,
 }
 
 /// Solve the tabline's block widths, its windowed run of tabs, and its scroll
@@ -244,17 +268,24 @@ pub(crate) struct VisibleTabSpan {
 /// when the row has them. The client chips take the cells left of the
 /// leftmost button ([`solve_client_chips`]), and one blank cell separates
 /// them from the gap. The gap ends there, or at the leftmost button with no
-/// chip drawn. If every tab fits in the gap, all are shown from index 0
-/// with no arrows. Otherwise the strip scrolls, a one-cell arrow is reserved on
-/// each side and drawn on whichever side still hides tabs, and the window
-/// starts at:
+/// chip drawn. One blank cell separates two tabs.
 ///
-/// - the client's
-///   [`tabline_offset`](crate::snapshot::ViewerChrome::tabline_offset) when it
-///   is peeking, clamped to the last tab;
-/// - otherwise the smallest index that keeps the active tab on screen, which is
-///   the active tab's own index when that tab is wider than the window — a
-///   window holding no tab at all.
+/// The tabs take the gap in three steps:
+///
+/// 1. Every tab writes its whole text, when all fit.
+/// 2. Else every tab keeps one and the same number of title cells, the largest
+///    of [`MINIMUM_TAB_TITLE_CELL_COUNT`] or more at which all fit. A tab
+///    drops its folder before its title is cut ([`format_tab_text`]).
+/// 3. Else the strip scrolls with every title at
+///    [`MINIMUM_TAB_TITLE_CELL_COUNT`] cells. Each side reserves one cell for
+///    its arrow, or two while a tab holds a waiting pane. The window starts at:
+///    - the client's
+///      [`tabline_offset`](crate::snapshot::ViewerChrome::tabline_offset) when it
+///      is peeking, clamped to the last tab;
+///    - otherwise the smallest index that keeps the active tab in the window.
+///
+///    The first tab of the window is always drawn. When it is wider than the
+///    window, its title is cut further, down to the number alone.
 ///
 /// The first tab marked active is the one followed, and index 0 when none is
 /// marked. A row leaving no gap between the two blocks yields no tabs and no
@@ -286,110 +317,142 @@ pub(crate) fn solve_tabline_layout(
         None => leftmost_button_column,
     };
     let session_block_room = tab_strip_end_column.saturating_sub(tabline_area.x);
-    let session_block = build_session_block(
+    let session_block_width = get_text_width(&format_session_block_text(
         tabline_inputs.server_label,
         tabline_inputs.session_name,
         session_block_room,
-    );
-    let session_block_width = session_block.cell_count.min(session_block_room);
+    ))
+    .min(session_block_room);
     let tab_strip_start_column = tabline_area
         .x
         .saturating_add(session_block_width)
         .saturating_add(1);
 
-    let tab_count = tabline_inputs.tabs_metadata.len();
-    let create_empty_layout = || TablineLayout {
-        session_block_width,
-        right_block_start_column,
-        floating_pane_tray_button_column,
-        notification_button_columns: notification_button_columns.clone(),
-        client_chip_group: client_chip_group.clone(),
-        tab_strip_end_column,
-        first_visible_tab_index: 0,
-        visible_tab_spans: Vec::new(),
-        left_scroll_arrow_column: None,
-        right_scroll_arrow_column: None,
-    };
-    if tab_count == 0 || tab_strip_start_column >= tab_strip_end_column {
-        return create_empty_layout();
-    }
-
-    let tab_column_counts: Vec<u16> = (0..tab_count)
-        .map(|tab_metadata_index| {
-            let (tab_index_text, tab_name_text) =
-                get_tab_text_blocks(tabline_inputs.tabs_metadata, tab_metadata_index);
-            get_text_width(&tab_index_text).saturating_add(get_text_width(&tab_name_text))
-        })
-        .collect();
-
-    // Everything fits from the first tab: show them all, no scrolling.
-    let unscrolled_visible_tab_spans = pack_visible_tabs(
-        &tab_column_counts,
-        0,
-        tab_strip_start_column,
-        tab_strip_end_column,
-    );
-    if unscrolled_visible_tab_spans.len() == tab_count {
-        return TablineLayout {
-            session_block_width,
-            right_block_start_column,
-            floating_pane_tray_button_column,
-            notification_button_columns,
-            client_chip_group,
-            tab_strip_end_column,
-            first_visible_tab_index: 0,
-            visible_tab_spans: unscrolled_visible_tab_spans,
-            left_scroll_arrow_column: None,
-            right_scroll_arrow_column: None,
-        };
-    }
-
-    // Scrolled: reserve one arrow cell on each side. A reserved cell that
-    // draws no arrow (nothing hidden that side) stays a one-cell gap.
-    let visible_tabs_start_column = tab_strip_start_column.saturating_add(TABLINE_ARROW_WIDTH);
-    let visible_tabs_end_column = tab_strip_end_column.saturating_sub(TABLINE_ARROW_WIDTH);
-    if visible_tabs_start_column >= visible_tabs_end_column {
-        return create_empty_layout();
-    }
-
-    let active_tab_index = tabline_inputs
-        .tabs_metadata
-        .iter()
-        .position(|tab_metadata| tab_metadata.is_active)
-        .unwrap_or(0);
-    let first_visible_tab_index = match tabline_inputs.tabline_offset {
-        Some(peeked_tab_index) => peeked_tab_index.min(tab_count - 1),
-        None => compute_first_visible_tab_index(
-            &tab_column_counts,
-            active_tab_index,
-            visible_tabs_start_column,
-            visible_tabs_end_column,
-        ),
-    };
-
-    let visible_tab_spans = pack_visible_tabs(
-        &tab_column_counts,
-        first_visible_tab_index,
-        visible_tabs_start_column,
-        visible_tabs_end_column,
-    );
-    let after_window_tab_index = first_visible_tab_index + visible_tab_spans.len();
-    let left_scroll_arrow_column = (first_visible_tab_index > 0).then_some(tab_strip_start_column);
-    let right_scroll_arrow_column =
-        (after_window_tab_index < tab_count).then_some(tab_strip_end_column - TABLINE_ARROW_WIDTH);
-
-    TablineLayout {
+    let mut tabline_layout = TablineLayout {
         session_block_width,
         right_block_start_column,
         floating_pane_tray_button_column,
         notification_button_columns,
         client_chip_group,
         tab_strip_end_column,
-        first_visible_tab_index,
-        visible_tab_spans,
-        left_scroll_arrow_column,
-        right_scroll_arrow_column,
+        first_visible_tab_index: 0,
+        visible_tab_spans: Vec::new(),
+        left_scroll_arrow: None,
+        right_scroll_arrow: None,
+    };
+    let tabs_metadata = tabline_inputs.tabs_metadata;
+    if tabs_metadata.is_empty() || tab_strip_start_column >= tab_strip_end_column {
+        return tabline_layout;
     }
+
+    if let Some(tab_texts) =
+        fit_every_tab(tabs_metadata, tab_strip_end_column - tab_strip_start_column)
+    {
+        tabline_layout.visible_tab_spans = pack_visible_tabs(
+            tab_texts.into_iter().enumerate(),
+            tab_strip_start_column,
+            tab_strip_end_column,
+        );
+        return tabline_layout;
+    }
+
+    // Scrolled: a reserved side that hides no tab stays blank.
+    let has_waiting_tab = tabs_metadata
+        .iter()
+        .any(|tab_metadata| tab_metadata.has_waiting_pane);
+    let arrow_column_count = if has_waiting_tab { 2 } else { 1 };
+    let visible_tabs_start_column = tab_strip_start_column.saturating_add(arrow_column_count);
+    let visible_tabs_end_column = tab_strip_end_column.saturating_sub(arrow_column_count);
+    if visible_tabs_start_column >= visible_tabs_end_column {
+        return tabline_layout;
+    }
+    let window_column_count = visible_tabs_end_column - visible_tabs_start_column;
+
+    let tab_texts: Vec<String> = tabs_metadata
+        .iter()
+        .map(|tab_metadata| format_tab_text(tab_metadata, MINIMUM_TAB_TITLE_CELL_COUNT))
+        .collect();
+    let active_tab_index = tabs_metadata
+        .iter()
+        .position(|tab_metadata| tab_metadata.is_active)
+        .unwrap_or(0);
+    let first_visible_tab_index = match tabline_inputs.tabline_offset {
+        Some(peeked_tab_index) => peeked_tab_index.min(tabs_metadata.len() - 1),
+        None => compute_first_visible_tab_index(&tab_texts, active_tab_index, window_column_count),
+    };
+
+    // The first tab of the window is cut until it fits the window.
+    let mut first_tab_text = tab_texts[first_visible_tab_index].clone();
+    let mut title_cell_count = MINIMUM_TAB_TITLE_CELL_COUNT;
+    while title_cell_count > 0 && get_text_width(&first_tab_text) > window_column_count {
+        title_cell_count -= 1;
+        first_tab_text = format_tab_text(&tabs_metadata[first_visible_tab_index], title_cell_count);
+    }
+    let visible_tab_spans = pack_visible_tabs(
+        std::iter::once((first_visible_tab_index, first_tab_text)).chain(
+            tab_texts
+                .into_iter()
+                .enumerate()
+                .skip(first_visible_tab_index + 1),
+        ),
+        visible_tabs_start_column,
+        visible_tabs_end_column,
+    );
+
+    let after_window_tab_index = first_visible_tab_index + visible_tab_spans.len();
+    let holds_waiting_tab = |hidden_tabs: &[TabMetadata]| {
+        hidden_tabs
+            .iter()
+            .any(|tab_metadata| tab_metadata.has_waiting_pane)
+    };
+    tabline_layout.left_scroll_arrow = (first_visible_tab_index > 0).then(|| ScrollArrow {
+        columns: tab_strip_start_column..visible_tabs_start_column,
+        has_hidden_waiting_tab: holds_waiting_tab(&tabs_metadata[..first_visible_tab_index]),
+    });
+    tabline_layout.right_scroll_arrow =
+        (after_window_tab_index < tabs_metadata.len()).then(|| ScrollArrow {
+            columns: visible_tabs_end_column..tab_strip_end_column,
+            has_hidden_waiting_tab: holds_waiting_tab(&tabs_metadata[after_window_tab_index..]),
+        });
+    tabline_layout.first_visible_tab_index = first_visible_tab_index;
+    tabline_layout.visible_tab_spans = visible_tab_spans;
+    tabline_layout
+}
+
+/// The text of every tab when all of them fit `strip_column_count` cells with
+/// one blank cell between two: whole, else with the largest title cell count
+/// that fits, [`MINIMUM_TAB_TITLE_CELL_COUNT`] at least. `None` when they do
+/// not fit at that count.
+fn fit_every_tab(tabs_metadata: &[TabMetadata], strip_column_count: u16) -> Option<Vec<String>> {
+    let fit_at = |title_cell_count: u16| {
+        let tab_texts: Vec<String> = tabs_metadata
+            .iter()
+            .map(|tab_metadata| format_tab_text(tab_metadata, title_cell_count))
+            .collect();
+        let used_column_count: usize = tab_texts
+            .iter()
+            .map(|tab_text| usize::from(get_text_width(tab_text)) + 1)
+            .sum();
+        (used_column_count <= usize::from(strip_column_count) + 1).then_some(tab_texts)
+    };
+    if let Some(tab_texts) = fit_at(u16::MAX) {
+        return Some(tab_texts);
+    }
+    let mut fitted_tab_texts = fit_at(MINIMUM_TAB_TITLE_CELL_COUNT)?;
+    // A tab that fits the strip holds no more title cells than the strip.
+    let mut fitting_count = MINIMUM_TAB_TITLE_CELL_COUNT;
+    let mut too_large_count = strip_column_count.saturating_add(1);
+    while fitting_count + 1 < too_large_count {
+        let middle_count = fitting_count + (too_large_count - fitting_count) / 2;
+        match fit_at(middle_count) {
+            Some(tab_texts) => {
+                fitted_tab_texts = tab_texts;
+                fitting_count = middle_count;
+            }
+            None => too_large_count = middle_count,
+        }
+    }
+    Some(fitted_tab_texts)
 }
 
 /// The client chips and the `+N` mark of the tab strip, right-aligned so that
@@ -429,22 +492,23 @@ fn solve_client_chips(
     )
 }
 
-/// Place tabs from index `first_visible_tab_index` into the half-open column
-/// range `[visible_tabs_start_column, visible_tabs_end_column)` with a one-cell
-/// gap between them, stopping at the first tab that would not fit.
+/// Place the tabs of `indexed_tab_texts`, each a metadata index and its text,
+/// into the half-open column range
+/// `[visible_tabs_start_column, visible_tabs_end_column)` with a one-cell gap
+/// between them, stopping at the first tab that would not fit.
 fn pack_visible_tabs(
-    tab_column_counts: &[u16],
-    first_visible_tab_index: usize,
+    indexed_tab_texts: impl Iterator<Item = (usize, String)>,
     visible_tabs_start_column: u16,
     visible_tabs_end_column: u16,
 ) -> Vec<VisibleTabSpan> {
     let mut visible_tab_spans = Vec::new();
     let mut start_column = visible_tabs_start_column;
-    for (tab_metadata_index, &column_count) in tab_column_counts
-        .iter()
-        .enumerate()
-        .skip(first_visible_tab_index)
-    {
+    for (tab_metadata_index, tab_text) in indexed_tab_texts {
+        let mut column_count = get_text_width(&tab_text);
+        if visible_tab_spans.is_empty() {
+            // The first tab is drawn also in a window narrower than its number.
+            column_count = column_count.min(visible_tabs_end_column - visible_tabs_start_column);
+        }
         if u32::from(start_column) + u32::from(column_count) > u32::from(visible_tabs_end_column) {
             break;
         }
@@ -452,37 +516,28 @@ fn pack_visible_tabs(
             tab_metadata_index,
             start_column,
             column_count,
+            tab_text,
         });
         start_column = start_column.saturating_add(column_count).saturating_add(1);
     }
     visible_tab_spans
 }
 
-/// The smallest first-visible index that keeps `active_tab_index` on screen
-/// when packing into `[visible_tabs_start_column, visible_tabs_end_column)`.
-/// `0` is returned when the active tab fits from the left, and
+/// The smallest first-visible index that keeps the tab `active_tab_index` of
+/// `tab_texts` in a window of `window_column_count` cells, and
 /// `active_tab_index` when that tab is wider than the window.
 fn compute_first_visible_tab_index(
-    tab_column_counts: &[u16],
+    tab_texts: &[String],
     active_tab_index: usize,
-    visible_tabs_start_column: u16,
-    visible_tabs_end_column: u16,
+    window_column_count: u16,
 ) -> usize {
-    let is_active_tab_visible = |first_visible_tab_index: usize| {
-        pack_visible_tabs(
-            tab_column_counts,
-            first_visible_tab_index,
-            visible_tabs_start_column,
-            visible_tabs_end_column,
-        )
-        .iter()
-        .any(|visible_tab_span| visible_tab_span.tab_metadata_index == active_tab_index)
-    };
-    if is_active_tab_visible(0) {
-        return 0;
-    }
+    let mut used_column_count = u32::from(get_text_width(&tab_texts[active_tab_index]));
     let mut first_visible_tab_index = active_tab_index;
-    while first_visible_tab_index > 0 && is_active_tab_visible(first_visible_tab_index - 1) {
+    while first_visible_tab_index > 0 {
+        used_column_count += u32::from(get_text_width(&tab_texts[first_visible_tab_index - 1])) + 1;
+        if used_column_count > u32::from(window_column_count) {
+            break;
+        }
         first_visible_tab_index -= 1;
     }
     first_visible_tab_index
@@ -490,7 +545,8 @@ fn compute_first_visible_tab_index(
 
 /// The column where the right block starts on the row `tabline_area`: the
 /// row's end minus the width of [`format_right_block_text`], and the row's
-/// first column at least. An `80`-column row ending in ` BASE ` gives `74`.
+/// first column at least. An `80`-column row ending in ` LOCK ` gives `74`, and
+/// with no mode on, `80`.
 pub(crate) fn compute_right_block_start_column(
     tabline_inputs: TablineInputs<'_>,
     tabline_area: RatatuiRect,
@@ -515,19 +571,21 @@ pub(crate) fn find_floating_pane_tray_button_column(
     is_button_drawn.then(|| right_block_start_column - FLOATING_PANE_TRAY_BUTTON_COLUMN_COUNT)
 }
 
-/// The tabline's right-anchored block text: the tag [`build_mode_tags`] composes,
-/// with a space each side. A plain client gives ` BASE `; one that is locked,
-/// selecting, and dialing the session again gives
-/// ` RECONNECTING (attempt 4, retry in 8s) · LOCK · SELECT `.
+/// The tabline's right-anchored block text: the tag [`build_mode_tags`]
+/// composes, with a space each side. A locked client that is selecting and
+/// dialing the session again gives
+/// ` RECONNECTING (attempt 4, retry in 8s) · LOCK · SELECT `. Empty while no
+/// mode and no link state is on.
 fn format_right_block_text(tabline_inputs: TablineInputs<'_>) -> String {
-    format!(
-        " {} ",
-        build_mode_tags(
-            tabline_inputs.lock_mode,
-            tabline_inputs.is_mouse_selection_enabled,
-            tabline_inputs.link_tag,
-        )
-    )
+    let mode_tags = build_mode_tags(
+        tabline_inputs.lock_mode,
+        tabline_inputs.is_mouse_selection_enabled,
+        tabline_inputs.link_tag,
+    );
+    if mode_tags.is_empty() {
+        return mode_tags;
+    }
+    format!(" {mode_tags} ")
 }
 
 /// The right-anchored block, colored for drawing.
@@ -538,59 +596,25 @@ fn build_right_block(tabline_inputs: TablineInputs<'_>, theme: &Theme) -> Line<'
     ))
 }
 
-/// koshi's own version, shown as the `[v…]` badge beside the session name.
-/// This crate's `CARGO_PKG_VERSION`, which the workspace sets for every koshi
-/// crate.
-const KOSHI_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// The `[v…] ` badge text the tabline paints, trailing space included.
-pub(crate) fn format_version_badge_text() -> String {
-    format!("[v{KOSHI_VERSION}] ")
-}
-
 /// The most cells a server's name takes on the tabline. A longer one ends in
 /// `…`.
 const MAX_SERVER_LABEL_CELL_COUNT: u16 = 24;
 
 /// The tabline's left-anchored block text: where the session runs
-/// ([`format_session_place`]) with a space each side, then the `[v…] ` badge from
-/// [`format_version_badge_text`]. Session `my-session` gives ` my-session `
-/// followed by that badge, and ` desk / my-session ` followed by it on the server
-/// `desk`.
+/// ([`format_session_place`]) with a space each side. Session `my-session` gives
+/// ` my-session `, and ` desk / my-session ` on the server `desk`.
 ///
 /// `session_block_room` is the cells the block has before the tab strip's end
-/// column: the notification button, else the tray button, else the
-/// right-anchored mode tag. When both parts do
-/// not fit in `session_block_room`, the badge is dropped whole: a 16-cell row
-/// ending in the 6-cell ` BASE ` tag shows ` s ` alone, never a badge cut off
-/// part-way. The returned width is not clipped to `session_block_room`; a name
-/// wider than `session_block_room` carries its own full width out.
-fn build_session_block(
+/// column. A text wider than it carries its own full width out.
+fn format_session_block_text(
     server_label: Option<&str>,
     session_name: &str,
     session_block_room: u16,
-) -> SessionBlock {
-    let session_place_text = format!(
+) -> String {
+    format!(
         " {} ",
         format_session_place(server_label, session_name, session_block_room)
-    );
-    let version_badge_text = format_version_badge_text();
-    let session_place_width = get_text_width(&session_place_text);
-    let version_badge_width = get_text_width(&version_badge_text);
-    let combined_width = session_place_width.saturating_add(version_badge_width);
-    if combined_width <= session_block_room {
-        SessionBlock {
-            cell_count: combined_width,
-            session_place_text,
-            version_badge_text: Some(version_badge_text),
-        }
-    } else {
-        SessionBlock {
-            cell_count: session_place_width,
-            session_place_text,
-            version_badge_text: None,
-        }
-    }
+    )
 }
 
 /// Where the session runs: `session_name` on the viewer's machine, and
@@ -618,104 +642,69 @@ fn format_session_place(
     }
 }
 
-/// The left block's text and the cells it occupies, measured once by
-/// [`build_session_block`].
-struct SessionBlock {
-    /// Where the session runs, with a space each side. Always drawn.
-    session_place_text: String,
-    /// The version badge, present only when it fit whole beside the name.
-    version_badge_text: Option<String>,
-    /// Cells `session_place_text` and `version_badge_text` occupy together, or
-    /// `session_place_text` alone when there is no badge.
-    cell_count: u16,
-}
-
-/// The left-anchored block, colored for drawing. `session_block_room` is the
-/// cells before the tab strip's end column, as in
-/// [`build_session_block`], and decides which parts are there.
-fn build_session_line(
-    server_label: Option<&str>,
-    session_name: &str,
-    theme: &Theme,
-    session_block_room: u16,
-) -> Line<'static> {
-    let session_block = build_session_block(server_label, session_name, session_block_room);
-    let session_place_span = Span::styled(
-        session_block.session_place_text,
-        compute_session_style(theme),
-    );
-    match session_block.version_badge_text {
-        Some(version_badge_text) => Line::from(vec![
-            session_place_span,
-            Span::styled(version_badge_text, compute_version_badge_style(theme)),
-        ]),
-        None => Line::from(session_place_span),
-    }
-}
-
-/// The mark that takes the leading space of the name block of a tab that
-/// holds a pane waiting for a person: `● build` in place of ` build `.
+/// The mark of a tab that holds a pane waiting for a person.
 const WAITING_TAB_MARK_TEXT: &str = "●";
 
-/// One tab's two text blocks at metadata index `tab_metadata_index`: ` #N `,
-/// where `N` is the tab's own `tab_index` field plus one, and its name with a
-/// space each side. A tab that holds a waiting pane
-/// ([`TabMetadata::has_waiting_pane`]) writes [`WAITING_TAB_MARK_TEXT`] and a
-/// space before its name and no space after it, so the block keeps its width.
-/// A tab with `tab_index: 0` and `tab_name: "shell"` gives
-/// `(" #1 ", " shell ")`, and `(" #1 ", "● shell")` while it holds a waiting
-/// pane.
+/// What the tab of `tab_metadata` writes with at most `title_cell_count` cells
+/// of title and folder: its number (`tab_index` plus one), then the name and the
+/// folder of its pane ([`TabMetadata::pane_name`]), with one blank cell on each
+/// side.
 ///
-/// # Panics
+/// The folder is left out when the name already holds it, and when the name, a
+/// blank cell and the folder are wider than `title_cell_count`. A name wider
+/// than `title_cell_count` is cut and ends in `…`. A pane with no name is
+/// titled by its folder. `0` cells, and a pane with neither, give the number
+/// alone. A tab that holds a waiting pane starts with `●` and a blank cell and
+/// has no blank cell at its end.
 ///
-/// Panics when `tab_metadata_index` is not an index of `tabs_metadata`.
-fn get_tab_text_blocks(
-    tabs_metadata: &[TabMetadata],
-    tab_metadata_index: usize,
-) -> (String, String) {
-    let tab_metadata = &tabs_metadata[tab_metadata_index];
-    let tab_name_text = if tab_metadata.has_waiting_pane {
-        format!("{WAITING_TAB_MARK_TEXT} {}", tab_metadata.tab_name)
+/// Example: tab 0 running `claude` in `~/storefront` gives
+/// `" 1 claude ~/storefront "` with 19 cells, `" 1 claude "` with 18, and
+/// `" 1 cla… "` with 4.
+fn format_tab_text(tab_metadata: &TabMetadata, title_cell_count: u16) -> String {
+    let pane_label = fit_pane_label(
+        tab_metadata.pane_name.as_deref(),
+        tab_metadata.pane_folder.as_deref(),
+        u16::MAX,
+    );
+    let (title, pane_folder) = if pane_label.name_text.is_empty() {
+        (pane_label.folder_text, String::new())
     } else {
-        format!(" {} ", tab_metadata.tab_name)
+        (pane_label.name_text, pane_label.folder_text)
     };
-    (format!(" #{} ", tab_metadata.tab_index + 1), tab_name_text)
+    let mut tab_text = (tab_metadata.tab_index + 1).to_string();
+    if title_cell_count > 0 && !title.is_empty() {
+        let whole_title = if pane_folder.is_empty() {
+            title.clone()
+        } else {
+            format!("{title} {pane_folder}")
+        };
+        tab_text.push(' ');
+        if get_text_width(&whole_title) <= title_cell_count {
+            tab_text.push_str(&whole_title);
+        } else {
+            tab_text.push_str(&shorten_to_cell_count(&title, title_cell_count));
+        }
+    }
+    if tab_metadata.has_waiting_pane {
+        format!("{WAITING_TAB_MARK_TEXT} {tab_text}")
+    } else {
+        format!(" {tab_text} ")
+    }
 }
 
-/// One tab's two-block ribbon (`#N` block + name block) at metadata index
-/// `tab_metadata_index`, colored on its own stop of the theme's chrome ramp.
-/// The [`WAITING_TAB_MARK_TEXT`] of a tab that holds a waiting pane takes the
-/// attention style ([`compute_attention_border_style`]: the theme's attention
-/// color, in bold) over the name block's background.
-///
-/// # Panics
-///
-/// Panics when `tab_metadata_index` is not an index of `tabs_metadata`.
-fn build_tab_line(
-    tabs_metadata: &[TabMetadata],
-    theme: &Theme,
-    tab_metadata_index: usize,
-) -> Line<'static> {
-    let tab_count = tabs_metadata.len();
-    let is_active = tabs_metadata[tab_metadata_index].is_active;
-    let (tab_index_text, tab_name_text) = get_tab_text_blocks(tabs_metadata, tab_metadata_index);
-    let tab_name_style = compute_tab_name_style(theme, is_active, tab_metadata_index, tab_count);
-    let mut tab_spans = vec![Span::styled(
-        tab_index_text,
-        compute_tab_index_style(theme, is_active, tab_metadata_index, tab_count),
-    )];
-    match tab_name_text.strip_prefix(WAITING_TAB_MARK_TEXT) {
-        Some(tab_name_after_mark_text) => {
-            tab_spans.push(Span::styled(
-                WAITING_TAB_MARK_TEXT,
-                tab_name_style.patch(compute_attention_border_style(theme)),
-            ));
-            tab_spans.push(Span::styled(
-                tab_name_after_mark_text.to_owned(),
-                tab_name_style,
-            ));
-        }
-        None => tab_spans.push(Span::styled(tab_name_text, tab_name_style)),
+/// The text of one tab, colored for drawing. The `●` of a tab that is not active
+/// takes the waiting mark's style; the `●` of the active tab takes the active
+/// tab's style.
+fn build_tab_line<'text>(tab_text: &'text str, is_active: bool, theme: &Theme) -> Line<'text> {
+    if is_active {
+        return Line::from(Span::styled(tab_text, compute_active_tab_style(theme)));
     }
-    Line::from(tab_spans)
+    let tab_style = compute_tab_style(theme);
+    match tab_text.strip_prefix(WAITING_TAB_MARK_TEXT) {
+        Some(tab_text_after_mark) => Line::from(vec![
+            Span::styled(WAITING_TAB_MARK_TEXT, compute_waiting_tab_mark_style(theme)),
+            Span::styled(tab_text_after_mark, tab_style),
+        ]),
+        None => Line::from(Span::styled(tab_text, tab_style)),
+    }
 }

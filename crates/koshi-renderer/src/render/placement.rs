@@ -9,7 +9,7 @@ use koshi_core::geometry::Point;
 use koshi_core::ids::PaneId;
 
 use crate::snapshot::{PanePlacementMessage, PanePlacementPresentation, RenderSnapshot};
-use crate::theme::Theme;
+use crate::theme::{get_color_channels, Theme};
 
 use super::{get_text_width, place_cell_rect, set_line_clipped};
 
@@ -27,12 +27,12 @@ pub(super) fn draw_pane_placement_presentation(
     screen_buffer: &mut Buffer,
 ) {
     let moving_pane_background_color = compute_placement_background_color(
-        theme.bar_background_color,
+        theme,
         theme.focused_border_color,
         MOVING_PANE_TINT_PERCENTAGE,
     );
     let destination_pane_background_color = compute_placement_background_color(
-        theme.bar_background_color,
+        theme,
         theme.hover_border_color,
         DESTINATION_PANE_TINT_PERCENTAGE,
     );
@@ -137,13 +137,13 @@ pub(super) fn draw_pane_placement_presentation(
 }
 
 fn compute_placement_background_color(
-    background_rgb: (u8, u8, u8),
+    theme: &Theme,
     tint_color: Color,
     tint_percentage: u16,
 ) -> Color {
-    let (background_red, background_green, background_blue) = background_rgb;
-    let Color::Rgb(tint_red, tint_green, tint_blue) = tint_color else {
-        return Color::from(background_rgb);
+    let (background_red, background_green, background_blue) = theme.bar_background_color;
+    let Some((tint_red, tint_green, tint_blue)) = get_color_channels(tint_color) else {
+        return theme.get_surface_color();
     };
     let tint_percentage = tint_percentage.min(100);
     let blend_channel = |background_channel: u8, tint_channel: u8| -> u8 {
@@ -151,11 +151,11 @@ fn compute_placement_background_color(
             + u16::from(tint_channel) * tint_percentage)
             / 100) as u8
     };
-    Color::Rgb(
+    theme.convert_fill_color((
         blend_channel(background_red, tint_red),
         blend_channel(background_green, tint_green),
         blend_channel(background_blue, tint_blue),
-    )
+    ))
 }
 
 fn soften_pane_area(
@@ -363,7 +363,7 @@ fn draw_placement_message(
         let detail_line = Line::from(Span::styled(
             detail_text,
             Style::default()
-                .fg(theme.dimmed_ramp_text_color)
+                .fg(theme.compute_text_color())
                 .bg(background_color),
         ));
         set_line_clipped(

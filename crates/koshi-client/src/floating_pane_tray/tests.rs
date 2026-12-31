@@ -598,7 +598,7 @@ fn a_left_click_on_the_button_opens_the_tray_and_drops_an_open_sequence() {
 
     assert_eq!(
         client.handle_mouse(
-            build_left_mouse_press(Point { column: 72, row: 0 }),
+            build_left_mouse_press(Point { column: 78, row: 0 }),
             &mouse_frame,
             Instant::now()
         ),
@@ -612,7 +612,7 @@ fn a_left_click_on_the_button_opens_the_tray_and_drops_an_open_sequence() {
 
     assert_eq!(
         client.handle_floating_pane_tray_mouse(
-            build_left_mouse_press(Point { column: 71, row: 0 }),
+            build_left_mouse_press(Point { column: 77, row: 0 }),
             &mouse_frame
         ),
         Some(Vec::new())
@@ -959,8 +959,8 @@ fn a_tray_closed_before_its_frame_repaints_leaves_its_cells_to_the_panes_under_t
     let mut client = build_client_with_open_tray(&mouse_frame);
     mouse_frame.viewer_chrome.floating_pane_tray = client.floating_pane_tray;
     client.close_floating_pane_tray();
-    // Tile 0 takes (7, 4) 10x3 in the painted frame, over the tiled pane.
-    let tile_cell = Point { column: 8, row: 5 };
+    // Tile 0 takes (13, 4) 10x3 in the painted frame, over the tiled pane.
+    let tile_cell = Point { column: 14, row: 5 };
     assert_eq!(
         resolve_hit_region(mouse_frame.build_frame_layout(), tile_cell),
         HitRegion::FloatingPaneTrayTile { tile_index: 0 }
@@ -1012,7 +1012,7 @@ fn a_tray_closed_before_its_frame_repaints_leaves_its_cells_to_the_panes_under_t
             pane_id: tiled_pane_id,
             mouse_kind: MouseKind::Press(MouseButton::Left),
             modifier_flags: BindingModifierFlags::NONE,
-            pane_local_cell: Point { column: 7, row: 3 },
+            pane_local_cell: Point { column: 13, row: 3 },
         }]
     );
 }
@@ -1263,7 +1263,7 @@ fn the_anchor_is_the_cell_under_the_closed_trays_glyph_or_the_open_trays_tile() 
     let render_snapshot = build_render_snapshot_from_mouse_frame(&mouse_frame);
     let mut client = build_client_viewing(&mouse_frame);
     let glyph_cell_rect = Rect::from_origin_and_size(
-        Point { column: 72, row: 0 },
+        Point { column: 78, row: 0 },
         Size {
             column_count: 1,
             row_count: 1,

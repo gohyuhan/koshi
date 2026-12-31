@@ -222,6 +222,8 @@ pub(crate) fn build_render_snapshot(
                     tab_index: 0,
                     is_active: true,
                     has_waiting_pane: false,
+                    pane_name: None,
+                    pane_folder: None,
                 },
                 TabMetadata {
                     tab_id: other_tab_id,
@@ -229,6 +231,8 @@ pub(crate) fn build_render_snapshot(
                     tab_index: 1,
                     is_active: false,
                     has_waiting_pane: false,
+                    pane_name: None,
+                    pane_folder: None,
                 },
             ],
             floating_pane_slots: Vec::new(),
@@ -882,6 +886,8 @@ fn the_session_tab_slot_and_client_fields_copy_straight_across() {
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: false,
+                pane_name: None,
+                pane_folder: None,
             },
             FrameTabMetadata {
                 tab_id: render_snapshot.session_snapshot.tabs_metadata[1].tab_id,
@@ -889,6 +895,8 @@ fn the_session_tab_slot_and_client_fields_copy_straight_across() {
                 tab_index: 1,
                 is_active: false,
                 has_waiting_pane: true,
+                pane_name: None,
+                pane_folder: None,
             },
         ]
     );

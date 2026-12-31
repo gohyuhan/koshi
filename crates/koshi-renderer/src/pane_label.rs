@@ -38,8 +38,9 @@ impl FittedPaneLabel {
 /// The folder is left out when the name already holds its text between blank
 /// cells, `:`, or the ends of the name, and when both do not fit. A name that
 /// does not fit alone keeps the characters that fit in one cell less, then
-/// `…`, and a folder with no name is cut the same way. `0` cells give two
-/// empty parts.
+/// `…`, and a folder with no name is cut the same way. A name or a folder that
+/// takes no cell, such as a lone zero-width space, counts as absent. `0` cells
+/// give two empty parts.
 ///
 /// Example: `zsh` and `~/code/api` give `zsh` and `~/code/api` in 15 cells,
 /// `zsh` alone in 14 cells, and `z…` in 2 cells.
@@ -53,10 +54,10 @@ pub fn fit_pane_label(
     if maximum_cell_count == 0 {
         return label;
     }
-    let pane_name = pane_name.filter(|pane_name| !pane_name.is_empty());
-    let pane_folder = pane_folder.filter(|pane_folder| {
-        !pane_folder.is_empty()
-            && !pane_name.is_some_and(|pane_name| is_folder_in_name(pane_name, pane_folder))
+    let takes_cells = |text: &&str| get_text_width(text) > 0;
+    let pane_name = pane_name.filter(takes_cells);
+    let pane_folder = pane_folder.filter(takes_cells).filter(|pane_folder| {
+        !pane_name.is_some_and(|pane_name| is_folder_in_name(pane_name, pane_folder))
     });
     match (pane_name, pane_folder) {
         (Some(pane_name), pane_folder) => {

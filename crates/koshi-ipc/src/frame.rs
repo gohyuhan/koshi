@@ -251,6 +251,12 @@ pub struct FrameTabMetadata {
     /// Whether a pane of the tab's layout tree waits for a person. A floating
     /// pane belongs to no tab. A frame without it fails to decode.
     pub has_waiting_pane: bool,
+    /// The name of the pane of this tab that the viewing client has focused, or
+    /// lands on when it has focused none there, as [`FramePane::pane_name`]
+    /// holds it. `None` for a tab with no such pane.
+    pub pane_name: Option<String>,
+    /// The folder of that pane, as [`FramePane::pane_folder`] holds it.
+    pub pane_folder: Option<String>,
 }
 
 /// One pane's placement in the solved layout: where its box sits, its content

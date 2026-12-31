@@ -1336,3 +1336,37 @@ fn running_layers_keep_a_refused_file_and_drop_an_absent_one() {
     assert_eq!(dropped_config_layers, ConfigLayers::default());
     assert_eq!(dropped_config_layers.find_keybindings_config_layer(), None);
 }
+
+#[test]
+fn a_theme_with_a_bar_bg_and_no_letterbox_fills_the_letterbox_with_the_bar_bg() {
+    let resolve_letterbox = |colors: PartialColorPalette| {
+        ConfigLayers::from_config_file_layers(
+            None,
+            Some(PartialThemeConfig {
+                theme_name: None,
+                colors: Some(colors),
+            }),
+            None,
+        )
+        .resolve_effective_client_config()
+        .theme
+        .colors
+        .letterbox
+    };
+
+    assert_eq!(
+        resolve_letterbox(PartialColorPalette {
+            bar_bg: Some(RgbColor::from_channels(0xfa, 0xfa, 0xfa)),
+            ..PartialColorPalette::default()
+        }),
+        RgbColor::from_channels(0xfa, 0xfa, 0xfa)
+    );
+    assert_eq!(
+        resolve_letterbox(PartialColorPalette {
+            bar_bg: Some(RgbColor::from_channels(0xfa, 0xfa, 0xfa)),
+            letterbox: Some(RgbColor::from_channels(1, 2, 3)),
+            ..PartialColorPalette::default()
+        }),
+        RgbColor::from_channels(1, 2, 3)
+    );
+}

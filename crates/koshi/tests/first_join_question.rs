@@ -42,7 +42,7 @@ fn is_center_without_question(screen_text: &str) -> bool {
 /// question.
 fn open_center_without_question(terminal_client: &mut TerminalKoshiCommand) {
     wait_for_screen(terminal_client, "showed the session", |screen_text| {
-        screen_text.contains("BASE")
+        screen_text.contains("[?]")
     });
     terminal_client.type_text(OPEN_CENTER_KEY);
     wait_for_screen(

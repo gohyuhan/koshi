@@ -386,7 +386,7 @@ fn a_terminal_whose_session_ends_while_the_link_is_down_says_so_and_exits_well()
     let session_id = desk.get_session_id(0);
     let mut terminal_join = desk.join(&session_id.to_string());
     wait_for_screen(&terminal_join, "showed the session", |screen_text| {
-        screen_text.contains("BASE")
+        screen_text.contains("[?]")
     });
 
     desk.link_relay.take_link_down();

@@ -201,10 +201,7 @@ fn list_core_changed_screen_rows(
 /// default theme.
 fn get_client_colors(color_index: u32) -> (Color, Color) {
     let client_color = Theme::default().compute_client_color(color_index);
-    (
-        Color::from(client_color.text_color),
-        Color::from(client_color.fill_color),
-    )
+    (client_color.text_color, client_color.fill_color)
 }
 
 /// The text and fill colors of each cell of `render_buffer` on the row

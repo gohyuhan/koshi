@@ -1570,25 +1570,17 @@ impl Default for ThemeConfig {
 /// The set of colors the renderer draws chrome with. Each field names one
 /// role; the renderer maps its chrome styles onto these when themed.
 ///
-/// Chrome elements that come in runs — the tab ribbon, the hint bar's
-/// modifier groups — are colored as a gradient between [`ramp_start`] and
-/// [`ramp_end`], each element taking one interpolated stop by its position.
-/// For example, `ramp_start "#ff0000"` with `ramp_end "#0000ff"` turns a
-/// five-tab ribbon into five stops fading red → blue.
-///
-/// [`ramp_start`]: ColorPalette::ramp_start
-/// [`ramp_end`]: ColorPalette::ramp_end
+/// For example, `ramp_start "#ff0000"` turns the active tab red.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorPalette {
-    /// First endpoint of the chrome gradient, taken whole by the first
-    /// element of a run.
+    /// The first chrome color: the fill of the active tab and of a key cap,
+    /// and the mode headings of the keybinding hint popup.
     pub ramp_start: RgbColor,
-    /// Second endpoint of the chrome gradient, taken whole by the last
-    /// element of a run.
+    /// The second chrome color: the keys, the buttons and the mode tag.
     pub ramp_end: RgbColor,
-    /// Text drawn over a ramp-colored block.
+    /// Text drawn over a block filled with a ramp color.
     pub on_ramp: RgbColor,
-    /// Text drawn over a dimmed ramp block.
+    /// Plain text on the two bars.
     pub on_ramp_dim: RgbColor,
     /// The in-progress accent: marks the chords already pressed in a pending
     /// key sequence.
@@ -1601,8 +1593,8 @@ pub struct ColorPalette {
     pub border_unfocused: RgbColor,
     /// Border of the pane the pointer is over: the pane the wheel scrolls.
     pub border_hover: RgbColor,
-    /// The marker of a pane that waits for a person: its border, the dot
-    /// before its tab's name, the statusline count and its floating pane's
+    /// The marker of a pane that waits for a person: its border, the dot of
+    /// its tab, the statusline count and its floating pane's
     /// tray tile.
     pub border_attention: RgbColor,
     /// Text of a collapsed stack member's header strip.
@@ -1617,8 +1609,8 @@ pub struct ColorPalette {
 }
 
 impl Default for ColorPalette {
-    /// The stock koshi chrome — a light-purple → light-blue ramp with a pink
-    /// accent over black bars — applied when no theme is configured.
+    /// The stock koshi chrome: light purple and light blue over black, with a
+    /// pink mark for pressed keys. It applies when no theme is configured.
     fn default() -> Self {
         Self {
             ramp_start: RgbColor::from_channels(0xd0, 0xa5, 0xff),
@@ -1633,7 +1625,7 @@ impl Default for ColorPalette {
             border_attention: RgbColor::from_channels(0xff, 0xaf, 0x00),
             stack_header_fg: RgbColor::from_channels(0xf4, 0xf1, 0xfa),
             stack_header_bg: RgbColor::from_channels(0x30, 0x0f, 0x4a),
-            letterbox: RgbColor::from_channels(0x58, 0x58, 0x58),
+            letterbox: RgbColor::from_channels(0x00, 0x00, 0x00),
             bar_bg: RgbColor::from_channels(0x00, 0x00, 0x00),
         }
     }

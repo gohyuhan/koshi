@@ -192,6 +192,7 @@ use ratatui::crossterm::terminal::size;
 use ratatui::crossterm::tty::IsTty;
 use ratatui::layout::Rect as RatatuiRect;
 
+use crate::console_colors;
 use crate::console_glyphs;
 use crate::floating_pane_tray::FloatingPaneTrayAnchor;
 use crate::input::{InputReadStamp, KeyOutcome, RequestedClientActionFit};
@@ -652,10 +653,10 @@ fn build_pane_placement_presentation(
         return None;
     }
     let source_pane_id = client.get_placement_source_pane_id()?;
-    let destination_tab_name =
-        resolve_tab_name(render_snapshot, client.get_placement_destination_tab_id()?);
+    let destination_tab_label =
+        resolve_tab_label(render_snapshot, client.get_placement_destination_tab_id()?);
     let moving_pane_selection_text = if client.is_placement_preview_loading() {
-        format!("Moving pane: loading {destination_tab_name}")
+        format!("Moving pane: loading {destination_tab_label}")
     } else {
         "Moving pane: choose a destination".to_string()
     };
@@ -779,13 +780,13 @@ fn build_pane_placement_presentation(
                 match placement_snapshot.find_source_tab_snapshot() {
                     Some(source_tab_snapshot) => format!(
                         "Other pane takes the old place in {}",
-                        source_tab_snapshot.tab_snapshot.tab_name
+                        resolve_tab_label(render_snapshot, source_tab_snapshot.tab_snapshot.tab_id)
                     ),
-                    None => format!("In {destination_tab_name}"),
+                    None => format!("In {destination_tab_label}"),
                 }
             }
             TiledPlacementTarget::Split { .. } | TiledPlacementTarget::Stack { .. } => {
-                format!("In {destination_tab_name}")
+                format!("In {destination_tab_label}")
             }
         }
     } else {
@@ -811,26 +812,29 @@ fn build_pane_placement_presentation(
     })
 }
 
-/// The name of tab `tab_id` in `render_snapshot`'s tab list, or `this tab` for
-/// a tab the list does not hold.
-fn resolve_tab_name(render_snapshot: &RenderSnapshot, tab_id: TabId) -> &str {
+/// `tab N`, where `N` is the number the tabline shows for tab `tab_id` of
+/// `render_snapshot`, or `this tab` for a tab the list does not hold.
+fn resolve_tab_label(render_snapshot: &RenderSnapshot, tab_id: TabId) -> String {
     render_snapshot
         .session_snapshot
         .tabs_metadata
         .iter()
         .find(|tab_metadata| tab_metadata.tab_id == tab_id)
-        .map_or("this tab", |tab_metadata| tab_metadata.tab_name.as_str())
+        .map_or_else(
+            || "this tab".to_string(),
+            |tab_metadata| format!("tab {}", tab_metadata.tab_index + 1),
+        )
 }
 
 /// The destination message for the session's refusal `placement_refusal` of a
-/// placement into `destination_tab_id`, naming tabs as [`resolve_tab_name`]
+/// placement into `destination_tab_id`, naming tabs as [`resolve_tab_label`]
 /// reads them from `render_snapshot`:
 ///
-/// - [`PlacementPreviewError::NoRoom`] of the destination tab `work` reads
-///   `No room for this pane in work`, and of the source tab `work` reads
-///   `No room for the panes left in work`.
+/// - [`PlacementPreviewError::NoRoom`] of the destination tab `tab 2` reads
+///   `No room for this pane in tab 2`, and of the source tab `tab 1` reads
+///   `No room for the panes left in tab 1`.
 /// - [`PlacementPreviewError::NoDestinationTabSize`] for the destination tab
-///   `work` reads `No room to show work`.
+///   `tab 2` reads `No room to show tab 2`.
 /// - Every other refusal reads `This place is not available`.
 ///
 /// Each carries [`PLACEMENT_REFUSAL_DETAIL_TEXT`] as its second line.
@@ -843,21 +847,21 @@ fn build_placement_refusal_message(
         PlacementPreviewError::NoRoom { tab_id } if *tab_id == destination_tab_id => (
             format!(
                 "No room for this pane in {}",
-                resolve_tab_name(render_snapshot, *tab_id)
+                resolve_tab_label(render_snapshot, *tab_id)
             ),
             "No room",
         ),
         PlacementPreviewError::NoRoom { tab_id } => (
             format!(
                 "No room for the panes left in {}",
-                resolve_tab_name(render_snapshot, *tab_id)
+                resolve_tab_label(render_snapshot, *tab_id)
             ),
             "No room",
         ),
         PlacementPreviewError::NoDestinationTabSize => (
             format!(
                 "No room to show {}",
-                resolve_tab_name(render_snapshot, destination_tab_id)
+                resolve_tab_label(render_snapshot, destination_tab_id)
             ),
             "No room",
         ),
@@ -4808,6 +4812,7 @@ fn attach_once(
     client.set_session_local(matches!(home, Home::Local { .. }));
     client.set_output_terminal(terminal_owner.is_output_terminal());
     client.set_border_glyph_set(console_glyphs::detect_border_glyph_set());
+    client.set_color_depth(console_colors::detect_color_depth());
     apply_session_notification_queue(
         &mut client,
         session_id,

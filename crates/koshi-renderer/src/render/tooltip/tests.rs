@@ -126,6 +126,18 @@ fn build_keyed_text_row(button_name: &'static str, key_text: &str) -> Line<'stat
     ])
 }
 
+/// The tooltip of a button: its text row from `keymap_hints`, solved over
+/// `viewport_area`.
+fn solve_button_tooltip(
+    keymap_hints: &KeymapHints,
+    viewport_area: RatatuiRect,
+    chrome_button_hover: ChromeButtonHover,
+) -> Option<Tooltip> {
+    let text_row = build_chrome_button_text_row(keymap_hints, chrome_button_hover.chrome_button)
+        .expect("a button with a toggle action");
+    solve_chrome_button_tooltip(text_row, viewport_area, chrome_button_hover)
+}
+
 #[test]
 fn each_chrome_button_gives_its_hover_at_the_first_column_it_is_drawn_at() {
     for (pointer_columns, row_index, chrome_button, start_column) in [
@@ -169,7 +181,7 @@ fn a_button_whose_toggle_has_a_key_names_the_key_after_its_name() {
             &build_popup_toggle_keymap_hints(),
             ChromeButton::KeybindingHintPopup
         ),
-        build_keyed_text_row("Keybindings", "Alt+/")
+        Some(build_keyed_text_row("Keybindings", "Alt+/"))
     );
     assert_eq!(
         build_chrome_button_text_row(
@@ -179,7 +191,7 @@ fn a_button_whose_toggle_has_a_key_names_the_key_after_its_name() {
             )]),
             ChromeButton::NotificationCenter
         ),
-        build_keyed_text_row("Notifications", "Alt+n")
+        Some(build_keyed_text_row("Notifications", "Alt+n"))
     );
 }
 
@@ -190,7 +202,7 @@ fn a_button_whose_toggle_has_no_key_shows_its_name_alone() {
             &build_popup_toggle_keymap_hints(),
             ChromeButton::FloatingPaneTray
         ),
-        Line::from(vec![Span::raw("Floating panes")])
+        Some(Line::from(vec![Span::raw("Floating panes")]))
     );
 }
 
@@ -219,7 +231,7 @@ fn the_shortest_key_of_the_toggle_wins_and_the_first_one_among_equals() {
 
     assert_eq!(
         build_chrome_button_text_row(&keymap_hints, ChromeButton::FloatingPaneTray),
-        build_keyed_text_row("Floating panes", "Alt+t")
+        Some(build_keyed_text_row("Floating panes", "Alt+t"))
     );
 }
 
@@ -238,7 +250,7 @@ fn a_multi_chord_toggle_key_reads_each_chord_apart() {
 
     assert_eq!(
         build_chrome_button_text_row(&keymap_hints, ChromeButton::FloatingPaneTray),
-        build_keyed_text_row("Floating panes", "Ctrl+p w")
+        Some(build_keyed_text_row("Floating panes", "Ctrl+p w"))
     );
 }
 
@@ -247,7 +259,7 @@ fn the_statusline_buttons_box_opens_over_its_row_and_moves_left_at_the_right_edg
     // `Keybindings  Alt+/` takes 18 cells, and the box 22: it ends on the
     // viewport's last column and its last row sits right over row 11.
     assert_eq!(
-        solve_chrome_button_tooltip(
+        solve_button_tooltip(
             &build_popup_toggle_keymap_hints(),
             FORTY_BY_TWELVE_AREA,
             build_chrome_button_hover(ChromeButton::KeybindingHintPopup, 11, 37),
@@ -270,7 +282,7 @@ fn a_tabline_buttons_box_opens_under_its_row() {
     // `Floating panes` takes 14 cells, and the box 18: it ends on the
     // viewport's last column.
     assert_eq!(
-        solve_chrome_button_tooltip(
+        solve_button_tooltip(
             &KeymapHints::default(),
             FORTY_BY_TWELVE_AREA,
             build_chrome_button_hover(ChromeButton::FloatingPaneTray, 0, 31),
@@ -291,7 +303,7 @@ fn a_tabline_buttons_box_opens_under_its_row() {
 #[test]
 fn a_viewport_with_no_room_over_or_under_the_button_gives_no_box() {
     assert_eq!(
-        solve_chrome_button_tooltip(
+        solve_button_tooltip(
             &KeymapHints::default(),
             RatatuiRect {
                 x: 0,
@@ -382,7 +394,7 @@ fn a_pane_buttons_box_names_its_action_and_its_key() {
             pane_id: PaneId::new(),
             pane_button,
         };
-        let tooltip = solve_chrome_button_tooltip(
+        let tooltip = solve_button_tooltip(
             &keymap_hints,
             FORTY_BY_TWELVE_AREA,
             build_chrome_button_hover(chrome_button, 1, 5),
@@ -394,4 +406,65 @@ fn a_pane_buttons_box_names_its_action_and_its_key() {
             "{button_name}"
         );
     }
+}
+
+#[test]
+fn a_tabs_box_holds_the_generated_name_of_the_tab() {
+    let render_snapshot = build_tray_test_render_snapshot(FORTY_BY_TWELVE_SIZE, &[]);
+    let committed_regions = CommittedRegions::build_core(FORTY_BY_TWELVE_SIZE, 0);
+    let tab_metadata = &render_snapshot.session_snapshot.tabs_metadata[0];
+    let tab_column = (0..FORTY_BY_TWELVE_SIZE.column_count)
+        .find(|&column| {
+            resolve_hit_region(
+                render_snapshot
+                    .build_painted_frame_layout(ViewerChrome::default(), &committed_regions),
+                Point { column, row: 0 },
+            ) == HitRegion::Tab {
+                tab_id: tab_metadata.tab_id,
+            }
+        })
+        .expect("the tab is drawn");
+
+    let client_chip_groups = solve_painted_client_chip_groups(
+        &render_snapshot,
+        &committed_regions,
+        &ViewerChrome::default(),
+        build_viewport_area(&render_snapshot),
+        &Theme::default(),
+    );
+    let tab_hover = find_tooltip_hover(
+        render_snapshot.build_painted_frame_layout(ViewerChrome::default(), &committed_regions),
+        &client_chip_groups,
+        HitRegion::Tab {
+            tab_id: tab_metadata.tab_id,
+        },
+        Point {
+            column: tab_column + 1,
+            row: 0,
+        },
+    )
+    .expect("a drawn tab has a box");
+    assert_eq!(
+        tab_hover,
+        TooltipHover::ChromeButton(build_chrome_button_hover(
+            ChromeButton::Tab {
+                tab_id: tab_metadata.tab_id
+            },
+            0,
+            tab_column,
+        ))
+    );
+    let tooltip = solve_tooltip(
+        &render_snapshot,
+        FORTY_BY_TWELVE_AREA,
+        &Theme::default(),
+        &KeymapHints::default(),
+        &client_chip_groups,
+        tab_hover,
+    )
+    .expect("the box fits under row 0");
+    assert_eq!(
+        tooltip.text_rows,
+        vec![Line::from(tab_metadata.tab_name.clone())]
+    );
 }

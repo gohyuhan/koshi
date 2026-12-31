@@ -939,8 +939,8 @@ fn build_pane_slot(frame_slot: &FrameSlot) -> PaneSlot {
     }
 }
 
-/// One tab-bar entry, as the renderer reads it. The name is filtered by
-/// [`sanitize_reported_text`].
+/// One tab-bar entry, as the renderer reads it. The tab name, the pane name and
+/// the pane folder are filtered by [`sanitize_reported_text`].
 fn build_tab_metadata(frame_tab_metadata: &FrameTabMetadata) -> TabMetadata {
     TabMetadata {
         tab_id: frame_tab_metadata.tab_id,
@@ -948,6 +948,14 @@ fn build_tab_metadata(frame_tab_metadata: &FrameTabMetadata) -> TabMetadata {
         tab_index: frame_tab_metadata.tab_index,
         is_active: frame_tab_metadata.is_active,
         has_waiting_pane: frame_tab_metadata.has_waiting_pane,
+        pane_name: frame_tab_metadata
+            .pane_name
+            .as_deref()
+            .map(sanitize_reported_text),
+        pane_folder: frame_tab_metadata
+            .pane_folder
+            .as_deref()
+            .map(sanitize_reported_text),
     }
 }
 

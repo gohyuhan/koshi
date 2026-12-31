@@ -165,6 +165,8 @@ pub(crate) fn build_mouse_frame(
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: false,
+                pane_name: None,
+                pane_folder: None,
             }],
             floating_pane_slots: Vec::new(),
             floating_panes: Vec::new(),
@@ -677,8 +679,8 @@ fn a_tick_over_the_tabline_steps_the_viewers_own_strip() {
 }
 
 /// A one-pane frame whose tab strip holds the frame's own tab and seven more
-/// named `long tab name number 1` to `long tab name number 7`. The 22-cell
-/// names overflow the 80-column strip, so it scrolls.
+/// whose panes are named `long tab name number 1` to `long tab name number 7`.
+/// The names overflow the 80-column strip also at 8 cells each, so it scrolls.
 fn build_overflowing_tab_strip_mouse_frame() -> MouseFrame {
     let mut mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(PaneId::new()));
     for tab_index in 1..8 {
@@ -691,6 +693,8 @@ fn build_overflowing_tab_strip_mouse_frame() -> MouseFrame {
                 tab_index,
                 is_active: false,
                 has_waiting_pane: false,
+                pane_name: Some(format!("long tab name number {tab_index}")),
+                pane_folder: None,
             });
     }
     mouse_frame
@@ -6591,7 +6595,7 @@ fn a_chip_that_leaves_under_the_pointer_closes_the_tooltip() {
         .collect();
     let client_chip_groups = solve_mouse_frame_client_chip_groups(&mouse_frame);
     mouse_frame.client_chip_groups = client_chip_groups.clone();
-    let chip_pointer_position = Point { column: 53, row: 0 };
+    let chip_pointer_position = Point { column: 59, row: 0 };
     let mut client = build_test_client();
     handle_mouse_and_update_pointer_hover(
         &mut client,
@@ -6605,7 +6609,7 @@ fn a_chip_that_leaves_under_the_pointer_closes_the_tooltip() {
             ClientChipHover::TabStrip {
                 target: ClientChipHoverTarget::ViewerClient,
                 row_index: 0,
-                start_column: 53,
+                start_column: 59,
             }
         ))
     );

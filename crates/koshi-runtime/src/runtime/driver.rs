@@ -999,7 +999,7 @@ impl Server {
             .take_due_pane_ids(current_time)
         {
             if self.refresh_process_folder(pane_id, current_time) {
-                self.mark_views_listing_floating_pane(pane_id);
+                self.mark_views_naming_pane(pane_id);
                 self.mark_views_showing_pane(pane_id);
             }
         }

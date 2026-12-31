@@ -21,6 +21,7 @@ pub mod app;
 /// ending, and a broken link to a session on this machine end the client.
 pub mod attach;
 
+mod console_colors;
 mod console_glyphs;
 mod floating_pane_tray;
 
@@ -82,7 +83,7 @@ use koshi_renderer::snapshot::{
     ClientSnapshot, FloatingPaneTray, LinkStatus, LinkedTag, PlacementHandleHover,
     PlacementPreview, PlacementSnapshot, RenderSnapshot, SessionSnapshot,
 };
-use koshi_renderer::theme::Theme;
+use koshi_renderer::theme::{ColorDepth, Theme};
 use koshi_renderer::{ChromeButton, TooltipHover};
 
 use crate::input::InputReadClock;
@@ -856,10 +857,12 @@ impl Client {
         let has_keybindings_layer_gone = config_layers.find_keybindings_config_layer().is_none()
             && self.config_layers.find_keybindings_config_layer().is_some();
         self.client_config = config_layers.resolve_effective_client_config();
+        let color_depth = self.theme.color_depth;
         self.theme = Theme {
             border_glyph_set: self.theme.border_glyph_set,
             ..theme::resolve_theme(&self.client_config.theme)
         };
+        self.theme.reduce_colors(color_depth);
         self.config_layers = config_layers;
         if let Some(keymap_layers) = applied_keymap_layers {
             self.keymap_catalog = KeymapHintCatalog::from_keymap_layers_config_and_registry(
@@ -2041,6 +2044,13 @@ impl Client {
     /// keeps them.
     pub fn set_border_glyph_set(&mut self, border_glyph_set: BorderGlyphSet) {
         self.theme.border_glyph_set = border_glyph_set;
+    }
+
+    /// Draw this client's frames in the colors a terminal of `color_depth`
+    /// shows ([`Theme::reduce_colors`]). A config reload keeps them. Call it
+    /// once, before the first frame.
+    pub fn set_color_depth(&mut self, color_depth: ColorDepth) {
+        self.theme.reduce_colors(color_depth);
     }
 
     /// Whether this viewer grabs the mouse for text selection, as the session

@@ -65,6 +65,8 @@ pub(crate) fn build_tray_test_render_snapshot(
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: false,
+                pane_name: None,
+                pane_folder: None,
             }],
             floating_pane_slots: Vec::new(),
             floating_panes: floating_pane_titles
@@ -93,7 +95,8 @@ pub(crate) fn build_tray_test_render_snapshot(
             active_tab_id: tab_id,
             focused_pane_id: Some(tiled_pane_id),
             active_tab_focused_pane_id: Some(tiled_pane_id),
-            lock_mode: LockMode::Normal,
+            // Locked: the row ends in the six cells of ` LOCK `.
+            lock_mode: LockMode::Locked,
             last_settled_lock_command_id: None,
             last_applied_floating_pane_move_command_id: None,
             is_mouse_selection_enabled: false,
@@ -181,7 +184,7 @@ fn find_core_button_rect(render_snapshot: &RenderSnapshot) -> Option<Rect> {
 }
 
 /// The `80x24` viewport the tray tests paint: the tabline on row `0`, the
-/// pane area at `(0, 1)` `80x22`, the mode tag ` BASE ` at column `74`, and
+/// pane area at `(0, 1)` `80x22`, the mode tag ` LOCK ` at column `74`, and
 /// the tray of a session with a floating pane at `(5, 1)` `69x10`.
 pub(crate) const EIGHTY_BY_TWENTY_FOUR_SIZE: Size = Size {
     column_count: 80,
@@ -235,7 +238,7 @@ fn a_frame_with_every_pane_suppressed_draws_no_button_and_no_tray() {
 
 #[test]
 fn a_row_with_fewer_than_three_cells_left_of_the_mode_tag_draws_no_button() {
-    // ` BASE ` takes columns 2 to 7 of an 8-column row, leaving 2 cells.
+    // ` LOCK ` takes columns 2 to 7 of an 8-column row, leaving 2 cells.
     let render_snapshot = build_tray_test_render_snapshot(
         Size {
             column_count: 8,
@@ -359,7 +362,7 @@ fn a_forty_column_tray_holds_two_slots_per_row_and_still_twelve_slots() {
 
     let tray_layout = compute_core_tray_layout(&render_snapshot).expect("the tray fits");
 
-    // ` BASE ` starts at column 34, so the button takes 31 to 33 and the tray
+    // ` LOCK ` starts at column 34, so the button takes 31 to 33 and the tray
     // ends at column 34: 3 slots per row would take 36 columns, 2 slots per
     // row take 25, and 6 rows take 22 rows, the pane area's height.
     assert_eq!(tray_layout.tray_rect, build_cell_rect(9, 1, 25, 22));
@@ -383,7 +386,7 @@ fn a_forty_column_tray_holds_two_slots_per_row_and_still_twelve_slots() {
 
 #[test]
 fn a_one_slot_tray_fits_a_pane_area_of_exactly_its_height_and_drops_the_label() {
-    // ` BASE ` starts at column 14 of a 20-column row, so the button takes 11
+    // ` LOCK ` starts at column 14 of a 20-column row, so the button takes 11
     // to 13 and 14 columns hold one slot per row: 12 rows of slots under the
     // titlebar are 40 rows tall, the pane area's height.
     let render_snapshot = build_tray_test_render_snapshot(
@@ -442,7 +445,7 @@ fn a_pane_area_shorter_than_the_tray_has_no_room_for_it() {
 
 #[test]
 fn a_pane_area_narrower_than_a_one_slot_tray_left_of_the_border_has_no_room_for_it() {
-    // ` BASE ` starts at column 13 of a 19-column row, so the tray would end
+    // ` LOCK ` starts at column 13 of a 19-column row, so the tray would end
     // at column 13: 13 columns, one short of a one-slot tray.
     let render_snapshot = build_tray_test_render_snapshot(
         Size {

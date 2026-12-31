@@ -26,6 +26,7 @@ use crate::render::{
 use crate::snapshot::{
     ImagePlacementSnapshot, PanePlacementPresentation, PaneSnapshot, RenderSnapshot,
 };
+use crate::theme::get_color_channels;
 
 /// The text a client paints when it cannot display terminal image pixels.
 pub const TERMINAL_IMAGE_UNAVAILABLE: &str = "terminal image unavailable";
@@ -317,8 +318,16 @@ fn write_peer_cursor_marker_cell_states(
             peer_cursor_marker.position.x,
             peer_cursor_marker.position.y,
         )?;
-        let (text_red, text_green, text_blue) = peer_cursor_marker.client_color.text_color;
-        let (fill_red, fill_green, fill_blue) = peer_cursor_marker.client_color.fill_color;
+        let Some((text_red, text_green, text_blue)) =
+            get_color_channels(peer_cursor_marker.client_color.text_color)
+        else {
+            continue;
+        };
+        let Some((fill_red, fill_green, fill_blue)) =
+            get_color_channels(peer_cursor_marker.client_color.fill_color)
+        else {
+            continue;
+        };
         let cell_style = &mut cell_states[cell_index].style;
         cell_style.set_foreground_color(CellColor::Rgb(text_red, text_green, text_blue));
         cell_style.set_background_color(CellColor::Rgb(fill_red, fill_green, fill_blue));

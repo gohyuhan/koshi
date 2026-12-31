@@ -5,8 +5,7 @@ use ratatui::style::Style;
 
 use crate::keybinding_hint_popup::{
     KeybindingHintPopupContent, KeybindingHintPopupLayout, KeybindingHintPopupRow,
-    CURRENT_MODE_MARK_GAP_COLUMN_COUNT, KEYBINDING_HINT_POPUP_TITLE_TEXT,
-    KEY_LABEL_GAP_COLUMN_COUNT,
+    CURRENT_MODE_MARK_GAP_COLUMN_COUNT, KEY_LABEL_GAP_COLUMN_COUNT,
 };
 use crate::notification::build_row_rect;
 use crate::snapshot::KeybindingHintPopup;
@@ -20,11 +19,16 @@ use super::style::{
 };
 use super::{get_text_width, place_screen_rect, write_text_clipped, write_text_fitted, DrawnRows};
 
+/// The popup's title: `Keybindings · v` followed by koshi's version.
+pub(super) const KEYBINDING_HINT_POPUP_VERSION_TITLE_TEXT: &str =
+    concat!("Keybindings · v", env!("CARGO_PKG_VERSION"));
+
 /// Draw the popup at `popup_layout` over every cell drawn before it, in this
 /// order:
 ///
 /// 1. Draws the floating chrome ([`draw_floating_frame`]) in the focused border
-///    style, and writes `Keybindings` in the title cells.
+///    style, and writes [`KEYBINDING_HINT_POPUP_VERSION_TITLE_TEXT`] in the title
+///    cells.
 /// 2. Writes the content rows from `keybinding_hint_popup.first_shown_row_index`,
 ///    one per body row. The text of a row starts one blank column into the body
 ///    and ends one blank column before its end:
@@ -75,7 +79,7 @@ pub(super) fn draw_keybinding_hint_popup(
             write_text_fitted(
                 screen_buffer,
                 title_rect,
-                KEYBINDING_HINT_POPUP_TITLE_TEXT,
+                KEYBINDING_HINT_POPUP_VERSION_TITLE_TEXT,
                 frame_style,
             );
         }

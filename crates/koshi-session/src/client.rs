@@ -1727,6 +1727,11 @@ impl Client {
         self.focused_floating_pane_id = focused_floating_pane_id;
     }
 
+    /// Record that state this client's own frame shows changed.
+    pub(crate) fn mark_view_changed(&mut self) {
+        self.is_view_changed = true;
+    }
+
     /// Whether state that this client's own frame shows changed since the
     /// last call. Clears the change.
     fn take_view_change(&mut self) -> bool {

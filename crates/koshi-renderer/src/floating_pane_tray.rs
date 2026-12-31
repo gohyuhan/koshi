@@ -93,7 +93,7 @@ pub struct FloatingPaneTrayLayout {
 /// tabline region, or every pane suppressed), or the row leaves fewer than
 /// three cells left of the mode tag.
 ///
-/// An `80`-column viewport whose mode tag ` BASE ` starts at column `74` gives
+/// An `80`-column viewport whose mode tag ` LOCK ` starts at column `74` gives
 /// `(71, 0)` `3x1`.
 #[must_use]
 pub fn find_floating_pane_tray_button_rect(frame_layout: FrameLayout<'_>) -> Option<Rect> {

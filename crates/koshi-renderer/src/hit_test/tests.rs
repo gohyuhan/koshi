@@ -34,7 +34,6 @@ use koshi_layout::solver::{solve_layout_with_sizing, PaneSizing, StackHeader};
 use koshi_layout::tree::{LayoutNode, SplitNode};
 use koshi_test_support::fixtures::build_cell_rect;
 
-use crate::render::tests::compute_version_badge_column_count;
 use crate::snapshot::KeybindingHintPopup;
 use crate::snapshot::{
     ClientSnapshot, CommittedRegions, DrawnNotifications, FloatingPaneMoveDraft, FloatingPaneSlot,
@@ -83,6 +82,8 @@ fn build_render_snapshot(
             tab_index,
             is_active: tab_index == 0,
             has_waiting_pane: false,
+            pane_name: None,
+            pane_folder: None,
         })
         .collect();
 
@@ -118,7 +119,8 @@ fn build_render_snapshot(
             active_tab_id,
             focused_pane_id: None,
             active_tab_focused_pane_id: None,
-            lock_mode: LockMode::Normal,
+            // Locked: the row ends in the six cells of ` LOCK `.
+            lock_mode: LockMode::Locked,
             last_settled_lock_command_id: None,
             last_applied_floating_pane_move_command_id: None,
             is_mouse_selection_enabled: false,
@@ -815,11 +817,9 @@ fn tabs_hit_by_column() {
 
     let first_tab_id = TabId::new();
     let second_tab_id = TabId::new();
-    // The session block and its version badge hold the left, then each 7-cell
-    // tab ribbon with a one-cell gap between them. The row is the badge's
-    // width plus 31 columns, and the tab columns come from the same solve the
-    // paint uses.
-    let tabline_column_count = compute_version_badge_column_count() + 31;
+    // The session block holds the left, then each tab with a one-cell gap
+    // between them. The tab columns come from the same solve the paint uses.
+    let tabline_column_count = 40;
     let render_snapshot = build_render_snapshot(
         Size {
             column_count: tabline_column_count,
@@ -892,8 +892,8 @@ fn scroll_arrows_hit_test_to_their_arrows() {
     let tab_ids: Vec<TabId> = (0..8).map(|_| TabId::new()).collect();
     let tab_ids_and_names: Vec<(TabId, &str)> =
         tab_ids.iter().map(|tab_id| (*tab_id, "tab")).collect();
-    // The row is the version badge's width plus 21 columns for the tab strip.
-    let tabline_column_count = compute_version_badge_column_count() + 21;
+    // Eight tabs do not fit 21 columns, so the strip scrolls.
+    let tabline_column_count = 21;
     let render_snapshot = build_render_snapshot(
         Size {
             column_count: tabline_column_count,
@@ -926,11 +926,17 @@ fn scroll_arrows_hit_test_to_their_arrows() {
         tabline_area,
     );
     let left_scroll_arrow_column = tabline_layout
-        .left_scroll_arrow_column
-        .expect("tabs hidden off the left");
+        .left_scroll_arrow
+        .as_ref()
+        .expect("tabs hidden off the left")
+        .columns
+        .start;
     let right_scroll_arrow_column = tabline_layout
-        .right_scroll_arrow_column
-        .expect("tabs hidden off the right");
+        .right_scroll_arrow
+        .as_ref()
+        .expect("tabs hidden off the right")
+        .columns
+        .start;
 
     assert_eq!(
         resolve_hit_region(
@@ -1475,7 +1481,7 @@ fn tabline_first_visible_reports_the_first_tab_drawn() {
         tab_ids.iter().map(|tab_id| (*tab_id, "tab")).collect();
     // The same row width the scroll-arrow test uses: eight tabs do not fit, so
     // the strip scrolls.
-    let tabline_column_count = compute_version_badge_column_count() + 21;
+    let tabline_column_count = 21;
     let render_snapshot = build_render_snapshot(
         Size {
             column_count: tabline_column_count,

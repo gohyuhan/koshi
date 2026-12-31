@@ -283,7 +283,7 @@ fn default_palette_has_expected_roles() {
     );
     assert_eq!(
         default_palette.letterbox,
-        RgbColor::from_channels(0x58, 0x58, 0x58)
+        RgbColor::from_channels(0x00, 0x00, 0x00)
     );
     assert_eq!(
         default_palette.bar_bg,

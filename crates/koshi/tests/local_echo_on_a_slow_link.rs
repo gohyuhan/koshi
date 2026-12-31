@@ -53,8 +53,8 @@ const HIDDEN_FILE_NAME: &str = "hidden";
 /// `line-read`, or a line it does not show.
 const LINE_READ_FILE_NAME: &str = "line-read";
 
-/// The mode tag on the client's screen while its keys are not locked.
-const UNLOCKED_MODE_TAG: &str = "BASE";
+/// The mode tag on the client's screen while its keys are locked.
+const LOCKED_MODE_TAG: &str = "LOCK";
 
 /// The tag on the client's screen while it has no link.
 const RECONNECTING_TAG: &str = "RECONNECTING";
@@ -272,7 +272,7 @@ impl SlowLink {
                 }),
             );
             self.wait_until("showed the lock change", |slow_link| {
-                slow_link.is_text_on_screen(UNLOCKED_MODE_TAG) != is_locked
+                slow_link.is_text_on_screen(LOCKED_MODE_TAG) == is_locked
             });
         }
     }

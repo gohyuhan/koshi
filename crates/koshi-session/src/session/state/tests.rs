@@ -5265,6 +5265,73 @@ fn update_tab_layout_records_the_tab_only_when_its_tree_or_solve_changes() {
 }
 
 #[test]
+fn update_tab_layout_records_a_client_on_another_tab_only_when_its_landing_pane_changes() {
+    let mut session = build_empty_session();
+    let (first_pane_id, second_pane_id) = (PaneId::new(), PaneId::new());
+    let (split_tab_id, viewed_tab_id) = (TabId::new(), TabId::new());
+    let build_split = |pane_ids: &[PaneId], resize_offset_parts_per_million| {
+        let mut split_node = SplitNode::with_equal_weights(
+            SplitDirection::Horizontal,
+            pane_ids.iter().copied().map(LayoutNode::Pane).collect(),
+        );
+        split_node.weights[0].resize_offset_parts_per_million = resize_offset_parts_per_million;
+        LayoutNode::Split(split_node)
+    };
+    let _ = session.add_tab(build_tab(
+        split_tab_id,
+        "code",
+        0,
+        build_split(&[first_pane_id, second_pane_id], 0),
+    ));
+    let _ = session.add_tab(build_tab(
+        viewed_tab_id,
+        "web",
+        1,
+        LayoutNode::Pane(PaneId::new()),
+    ));
+    let fresh_client_id = attach_viewer(&mut session, viewed_tab_id, 80, 24);
+    let remembering_client_id = attach_viewer(&mut session, viewed_tab_id, 80, 24);
+    session
+        .clients
+        .get_client_mut_by_id(remembering_client_id)
+        .expect("client is attached")
+        .update_focused_pane(split_tab_id, second_pane_id);
+    let _ = session.take_view_changes();
+
+    // The fresh client lands on the first leaf, and the other one on the second
+    // pane, which it focused last.
+    let steps = [
+        (
+            "resize",
+            build_split(&[first_pane_id, second_pane_id], 100_000),
+            BTreeSet::new(),
+        ),
+        (
+            "swapped panes",
+            build_split(&[second_pane_id, first_pane_id], 100_000),
+            BTreeSet::from([fresh_client_id]),
+        ),
+        (
+            "second pane gone",
+            LayoutNode::Pane(first_pane_id),
+            BTreeSet::from([fresh_client_id, remembering_client_id]),
+        ),
+    ];
+    for (step_name, layout_tree, changed_client_ids) in steps {
+        let _ = session.update_tab_layout(split_tab_id, layout_tree);
+        assert_eq!(
+            session.take_view_changes(),
+            SessionViewChanges {
+                layout_changed_tab_ids: BTreeSet::from([split_tab_id]),
+                changed_client_ids,
+                ..SessionViewChanges::default()
+            },
+            "{step_name}"
+        );
+    }
+}
+
+#[test]
 fn refresh_tab_layout_records_only_the_changed_client_when_its_size_changes() {
     let mut session = build_empty_session();
     let tab_id = get_created_tab_id(&commit_test_tab(&mut session, "code".to_owned()));

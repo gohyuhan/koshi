@@ -6,7 +6,7 @@
 
 use koshi_config::types::{RgbColor, ThemeConfig};
 use koshi_renderer::border_glyphs::BorderGlyphSet;
-use koshi_renderer::theme::Theme;
+use koshi_renderer::theme::{ColorDepth, Theme};
 use ratatui::style::Color;
 
 #[cfg(test)]
@@ -14,9 +14,9 @@ mod tests;
 
 /// Resolve a config theme into the renderer [`Theme`] a viewer paints with:
 /// each palette role's `#RRGGBB` value becomes the matching truecolor field,
-/// and the boxes have rounded corners.
+/// the boxes have rounded corners and the color depth is 24-bit.
 /// For example, a theme with `ramp_start "#ff0000"` yields a `Theme` whose
-/// first tab ribbon paints red. Resolving the default config theme yields
+/// active tab paints red. Resolving the default config theme yields
 /// exactly [`Theme::default`].
 #[must_use]
 pub fn resolve_theme(theme_config: &ThemeConfig) -> Theme {
@@ -37,6 +37,7 @@ pub fn resolve_theme(theme_config: &ThemeConfig) -> Theme {
         letterbox_color: convert_rgb_color(theme_colors.letterbox),
         bar_background_color: extract_rgb_channels(theme_colors.bar_bg),
         border_glyph_set: BorderGlyphSet::default(),
+        color_depth: ColorDepth::default(),
     }
 }
 

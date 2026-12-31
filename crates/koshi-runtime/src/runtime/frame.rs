@@ -300,6 +300,8 @@ fn build_wire_tab_metadata(tab_metadata: &TabMetadata) -> FrameTabMetadata {
         tab_index: tab_metadata.tab_index,
         is_active: tab_metadata.is_active,
         has_waiting_pane: tab_metadata.has_waiting_pane,
+        pane_name: tab_metadata.pane_name.clone(),
+        pane_folder: tab_metadata.pane_folder.clone(),
     }
 }
 

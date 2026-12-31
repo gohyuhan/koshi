@@ -191,6 +191,8 @@ fn build_render_snapshot(
             tab_index,
             is_active: tab_index == 0,
             has_waiting_pane: false,
+            pane_name: Some((*tab_name).to_string()),
+            pane_folder: None,
         })
         .collect();
     RenderSnapshot {
@@ -225,7 +227,8 @@ fn build_render_snapshot(
             active_tab_id: tab_id,
             focused_pane_id,
             active_tab_focused_pane_id: focused_pane_id,
-            lock_mode: LockMode::Normal,
+            // Locked: the row ends in the six cells of ` LOCK `.
+            lock_mode: LockMode::Locked,
             last_settled_lock_command_id: None,
             last_applied_floating_pane_move_command_id: None,
             is_mouse_selection_enabled: false,
@@ -1351,11 +1354,7 @@ fn a_tab_ribbon_spells_the_tab_it_hits() {
         );
         assert_eq!(
             get_row_text(&screen_buffer, 0, first_column_index, last_column_index + 1),
-            format!(
-                " #{}  {} ",
-                tab_metadata.tab_index + 1,
-                tab_metadata.tab_name
-            ),
+            format!(" {} {} ", tab_metadata.tab_index + 1, tab_metadata.tab_name),
             "tab {} hits columns that spell something else",
             tab_metadata.tab_name
         );
@@ -1391,7 +1390,7 @@ fn every_client_chip_cell_hits_the_tabline_and_a_click_on_tab_3_hits_tab_3() {
     let frame_layout = mouse_frame.build_frame_layout();
     let theme = Theme::default();
     let chip_fill_colors: Vec<Color> = (0..3)
-        .map(|color_index| Color::from(theme.compute_client_color(color_index).fill_color))
+        .map(|color_index| theme.compute_client_color(color_index).fill_color)
         .collect();
 
     let chip_column_indexes: Vec<u16> = (0..TEST_VIEWPORT_SIZE.column_count)
@@ -1466,7 +1465,7 @@ fn every_client_chip_cell_hits_the_tabline_and_a_click_on_tab_3_hits_tab_3() {
             first_column_index,
             last_column_index + 1
         ),
-        " #3  c "
+        " 3 c "
     );
 }
 
@@ -1562,7 +1561,7 @@ fn a_zero_height_chrome_region_paints_nothing() {
 
     let top_row_text = get_row_text(&screen_buffer, 0, 0, TEST_VIEWPORT_SIZE.column_count);
     assert!(
-        !top_row_text.contains("work") && !top_row_text.contains("BASE"),
+        !top_row_text.contains("work") && !top_row_text.contains("⧉"),
         "a zero-height tabline region painted the tab bar: {top_row_text:?}"
     );
     assert_eq!(

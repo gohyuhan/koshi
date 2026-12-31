@@ -41,6 +41,7 @@ use koshi_observability::repeated_warning::WarningRateLimiter;
 use koshi_pty::backend::state::{CarriedPtyPane, PtyBackend, UNOBSERVED_EXIT};
 use koshi_session::client::Client;
 use koshi_session::session::state::{Session, SessionViewChanges};
+use koshi_session::session::tab_ops::find_landing_pane;
 use koshi_terminal::engine::TerminalEngine;
 
 use crate::runtime::pane_label::ProcessFolder;
@@ -1192,9 +1193,8 @@ impl Server {
     /// Whether `view_changes_by_session_id` lists a state that a frame of
     /// `client_id` shows: the tab bar, the floating panes, the pane sizing or
     /// the panes that wait for a person of the client's session, the client's
-    /// own view, the peer entry of another
-    /// client of the session, or the layout of its active tab. `false` for a
-    /// client attached to no session.
+    /// own view, the peer entry of another client of the session, or the layout
+    /// of its active tab. `false` for a client attached to no session.
     fn is_client_frame_changed(
         &self,
         client_id: ClientId,
@@ -1248,24 +1248,36 @@ impl Server {
         }
     }
 
-    /// Mark the view changed of every subscriber whose client is attached to
-    /// the session that holds the floating pane `pane_id`, whether the client
-    /// shows the pane or minimized it. A pane that floats in no session marks
-    /// nothing.
-    pub(crate) fn mark_views_listing_floating_pane(&mut self, pane_id: PaneId) {
+    /// Mark the view changed of every subscriber whose client's frame names
+    /// `pane_id` outside the pane itself. A floating pane: every client attached
+    /// to its session, whether the client shows the pane or minimized it. A
+    /// tiled pane: every client attached to its session whose tab entry of the
+    /// pane's tab reads this pane ([`find_landing_pane`]). A pane in no session
+    /// marks nothing.
+    pub(crate) fn mark_views_naming_pane(&mut self, pane_id: PaneId) {
         let Some(session) = self
             .session_by_id
             .values()
-            .find(|session| session.floating_set.has_pane(pane_id))
+            .find(|session| session.panes.get_pane_record_by_id(pane_id).is_some())
         else {
             return;
         };
+        let is_floating = session.floating_set.has_pane(pane_id);
+        let tab_id = session
+            .find_tab_by_pane_id(pane_id)
+            .map(|tab| tab.get_tab_id());
         for frame_subscription in &mut self.subscriptions {
-            if session
+            let Some(client) = session
                 .clients
                 .get_client_by_id(frame_subscription.client_id)
-                .is_some()
-            {
+            else {
+                continue;
+            };
+            let is_pane_named = is_floating
+                || tab_id.is_some_and(|tab_id| {
+                    find_landing_pane(session, client, tab_id) == Some(pane_id)
+                });
+            if is_pane_named {
                 frame_subscription.frame_pace.mark_view_changed();
             }
         }

@@ -117,6 +117,8 @@ pub struct Surface {
 ///   `pane_title`.
 /// - The `TogglePaneFullscreen` command names a pane, or none for the focused
 ///   one. 6 names none and has no arguments.
+/// - Each tab entry of a frame carries `pane_name` and `pane_folder`, those of
+///   the pane the client has focused in that tab. 6 has no such fields.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A

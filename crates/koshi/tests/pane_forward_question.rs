@@ -55,7 +55,7 @@ fn join_desk_that_may_act(
     );
     let mut terminal_client = saved_desk.join_with_environment(environment_variables);
     wait_for_screen(&terminal_client, "showed the session", |screen_text| {
-        screen_text.contains("BASE")
+        screen_text.contains("[?]")
     });
     type_until_shown(&mut terminal_client, "echo PANE-READY\r", "PANE-READY");
     (saved_desk, terminal_client)

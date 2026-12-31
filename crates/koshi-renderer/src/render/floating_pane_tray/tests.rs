@@ -354,7 +354,7 @@ fn the_tabline_button_reverses_while_the_tray_is_open() {
 
     assert_eq!(
         format_rendered_cells(&closed_render_buffer, 0, 71..80),
-        " ⧉  BASE "
+        " ⧉  LOCK "
     );
     assert_eq!(
         format_rendered_cells(&open_render_buffer, 0, 71..80),
@@ -379,7 +379,7 @@ fn a_session_with_no_floating_pane_draws_both_buttons_and_a_tray_of_only_the_new
 
     assert_eq!(
         format_rendered_cells(&closed_render_buffer, 0, 68..80),
-        " ●  ⧉  BASE "
+        " ●  ⧉  LOCK "
     );
     let tray_rows: Vec<String> = (2..7)
         .map(|row_index| format_rendered_cells(&open_render_buffer, row_index, 5..74))

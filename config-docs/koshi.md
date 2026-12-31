@@ -1613,17 +1613,17 @@ after the session accepts a placement. Each terminal reads this for itself.
   swaps the pane with its right neighbor, and the tab bar still shows
   `PLACE PANE`.
 - `#false`: pane placement mode ends once the new layout arrives. The same keys
-  swap the panes, and the tab bar returns to `BASE`.
+  swap the panes, and the tab bar shows no mode tag.
 
 A placement the session rejects, such as one built on a layout that changed
 before it arrived, leaves that mode on.
 
 The setting does not apply to a drag started on a pane's grab handle outside
 pane placement mode. That drag ends with its drop, and the tab bar shows the
-mode you were in before the drag, such as `BASE` or `LOCK`, whether the session
-accepts or rejects the placement. For example, in normal mode, a drag of the
-left pane's grab handle onto the right pane swaps the two panes, and the keys
-you type next go to the focused pane.
+mode you were in before the drag, such as `LOCK` or no mode tag, whether the
+session accepts or rejects the placement. For example, in normal mode, a drag of
+the left pane's grab handle onto the right pane swaps the two panes, and the
+keys you type next go to the focused pane.
 
 The setting also covers floating pane move mode (`MOVE FLOAT`). `#true` keeps
 the mode on after the session runs a floating pane move sent with Enter or a

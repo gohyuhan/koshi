@@ -38,6 +38,7 @@ use koshi_renderer::snapshot::{
 };
 use koshi_session::client::Client;
 use koshi_session::session::state::Session;
+use koshi_session::session::tab_ops::find_landing_pane;
 use koshi_terminal::scrollback::Scrollback;
 use koshi_terminal::selection::order_selection_positions;
 use koshi_terminal::state::Screen;
@@ -65,8 +66,10 @@ impl Server {
     /// session, in the order they were created: `Shown` while the
     /// client shows it, and `Minimized` with the title of its input pane, its
     /// pane count and whether one of its panes waits for a person while the
-    /// client minimized it. Each tab entry says whether a pane of its tree
-    /// waits for a person, each pane snapshot whether its pane waits, and
+    /// client minimized it. Each tab entry carries the name and the folder of
+    /// the pane the client has focused in that tab, or lands on there
+    /// ([`find_landing_pane`]), and says whether a pane of its tree waits for a
+    /// person, each pane snapshot whether its pane waits, and
     /// `waiting_pane_count` counts every pane of the session that waits
     /// ([`PaneRecord::attention`](koshi_pane::pane::state::PaneRecord::attention)
     /// is `Some`). While the client's terminal focus is
@@ -123,12 +126,22 @@ impl Server {
         let mut tabs_metadata: Vec<TabMetadata> = session
             .tabs
             .values()
-            .map(|tab| TabMetadata {
-                tab_id: tab.get_tab_id(),
-                tab_name: tab.get_tab_name().to_owned(),
-                tab_index: tab.get_tab_index(),
-                is_active: tab.get_tab_id() == active_tab_id,
-                has_waiting_pane: holds_waiting_pane(tab.get_layout_tree()),
+            .map(|tab| {
+                let PaneLabel {
+                    pane_name,
+                    pane_folder,
+                } = find_landing_pane(session, client, tab.get_tab_id())
+                    .map(|pane_id| self.resolve_pane_label(pane_id))
+                    .unwrap_or_default();
+                TabMetadata {
+                    tab_id: tab.get_tab_id(),
+                    tab_name: tab.get_tab_name().to_owned(),
+                    tab_index: tab.get_tab_index(),
+                    is_active: tab.get_tab_id() == active_tab_id,
+                    has_waiting_pane: holds_waiting_pane(tab.get_layout_tree()),
+                    pane_name,
+                    pane_folder,
+                }
             })
             .collect();
         tabs_metadata.sort_by_key(|tab_metadata| tab_metadata.tab_index);

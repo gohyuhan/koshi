@@ -12,10 +12,12 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::runtime::pty_inbox::InboxSink;
+use koshi_core::geometry::SplitDirection;
 use koshi_core::geometry::{FloatingPaneDimension, FloatingPaneSize, PixelCellSize, Size};
 use koshi_core::ids::{ClientId, SessionId, TabId};
 use koshi_core::process::{PtySize, ShellKind, SpawnSpec};
-use koshi_layout::tree::LayoutNode;
+use koshi_layout::tree::{LayoutNode, SplitNode};
+use koshi_pane::pane::state::PaneRecord;
 use koshi_pty::backend::state::PtyBackend;
 use koshi_pty::error::PtyError;
 use koshi_renderer::snapshot::Delivery;
@@ -1006,5 +1008,129 @@ fn entering_the_alternate_screen_keeps_the_primary_scrollback() {
             .expect("cell")
             .get_character(),
         ' '
+    );
+}
+
+#[test]
+fn a_title_change_marks_each_client_whose_tab_bar_names_the_pane() {
+    let (mut runtime, _fake_pty_backend) = build_test_server();
+    let (db_tab_id, web_tab_id) = (TabId::new(), TabId::new());
+    let first_pane_id = insert_test_terminal_engine(&mut runtime);
+    let second_pane_id = insert_test_terminal_engine(&mut runtime);
+    let web_pane_id = insert_test_terminal_engine(&mut runtime);
+    let mut session = Session::from_identity_and_client_registry(
+        SessionId::new(),
+        "s".to_owned(),
+        SystemTime::UNIX_EPOCH,
+        ClientRegistry::new(),
+    );
+    for pane_id in [first_pane_id, second_pane_id, web_pane_id] {
+        session
+            .panes
+            .register_pane_record(PaneRecord::from_terminal_pane(pane_id))
+            .expect("unique pane id");
+    }
+    let db_layout = LayoutNode::Split(SplitNode::with_equal_weights(
+        SplitDirection::Horizontal,
+        vec![
+            LayoutNode::Pane(first_pane_id),
+            LayoutNode::Pane(second_pane_id),
+        ],
+    ));
+    session
+        .tabs
+        .insert(db_tab_id, build_tab(db_tab_id, "db", 0, db_layout));
+    session.tabs.insert(
+        web_tab_id,
+        build_tab(web_tab_id, "web", 1, LayoutNode::Pane(web_pane_id)),
+    );
+    // `db` last focused the second pane of tab `db`. `web` never viewed that
+    // tab, so its tab bar names the first pane.
+    let mut db_client =
+        build_measured_client(session.session_id, db_tab_id, SystemTime::UNIX_EPOCH, 8, 16);
+    db_client.update_focused_pane(db_tab_id, second_pane_id);
+    let mut web_client = build_measured_client(
+        session.session_id,
+        web_tab_id,
+        SystemTime::UNIX_EPOCH,
+        8,
+        16,
+    );
+    web_client.update_focused_pane(web_tab_id, web_pane_id);
+    let (db_client_id, web_client_id) = (db_client.get_client_id(), web_client.get_client_id());
+    attach_client_record(&mut session, db_client);
+    attach_client_record(&mut session, web_client);
+    runtime.session_by_id.insert(session.session_id, session);
+    let _db_deliveries = runtime.subscribe(db_client_id, 60, None);
+    runtime.handle_attach_answer_received(db_client_id);
+    let _web_deliveries = runtime.subscribe(web_client_id, 60, None);
+    runtime.handle_attach_answer_received(web_client_id);
+    let first_frame_time = Instant::now();
+    runtime.push_due_frames(first_frame_time);
+
+    // `web` shows neither pane of tab `db`. Only the pane its tab bar names
+    // marks its view.
+    let mut step_time = first_frame_time;
+    for (pane_id, title_bytes, is_web_view_changed) in [
+        (second_pane_id, &b"\x1b]2;vim\x07"[..], false),
+        (first_pane_id, &b"\x1b]2;make\x07"[..], true),
+        (first_pane_id, &b"output"[..], false),
+    ] {
+        step_time += DEFAULT_FRAME_INTERVAL_DURATION;
+        runtime.handle_pty_output(pane_id, title_bytes, SystemTime::UNIX_EPOCH, Instant::now());
+        assert_eq!(
+            mark_changed_views_then_compute_frame_wait(&mut runtime, web_client_id, step_time),
+            is_web_view_changed.then_some(Duration::ZERO),
+            "{title_bytes:?}"
+        );
+        runtime.push_frames(step_time);
+    }
+
+    // In tab `db`, a resize keeps the pane `web` lands on, and swapping the
+    // panes changes it.
+    let session_id = *runtime.session_by_id.keys().next().expect("one session");
+    let build_db_layout = |pane_ids: [PaneId; 2]| {
+        let mut split_node = SplitNode::with_equal_weights(
+            SplitDirection::Horizontal,
+            pane_ids.map(LayoutNode::Pane).to_vec(),
+        );
+        split_node.weights[0].resize_offset_parts_per_million = 100_000;
+        LayoutNode::Split(split_node)
+    };
+    for (db_layout, is_web_view_changed) in [
+        (build_db_layout([first_pane_id, second_pane_id]), false),
+        (build_db_layout([second_pane_id, first_pane_id]), true),
+        (build_db_layout([first_pane_id, second_pane_id]), true),
+    ] {
+        step_time += DEFAULT_FRAME_INTERVAL_DURATION;
+        let _ = runtime
+            .session_by_id
+            .get_mut(&session_id)
+            .expect("one session")
+            .update_tab_layout(db_tab_id, db_layout);
+        assert_eq!(
+            mark_changed_views_then_compute_frame_wait(&mut runtime, web_client_id, step_time),
+            is_web_view_changed.then_some(Duration::ZERO)
+        );
+        runtime.push_frames(step_time);
+    }
+
+    let list_tab_pane_names = |client_id: ClientId| {
+        runtime
+            .build_snapshot(client_id)
+            .expect("the client views a tab")
+            .session_snapshot
+            .tabs_metadata
+            .iter()
+            .map(|tab_metadata| tab_metadata.pane_name.clone())
+            .collect::<Vec<Option<String>>>()
+    };
+    assert_eq!(
+        list_tab_pane_names(web_client_id),
+        vec![Some("make".to_owned()), None]
+    );
+    assert_eq!(
+        list_tab_pane_names(db_client_id),
+        vec![Some("vim".to_owned()), None]
     );
 }
