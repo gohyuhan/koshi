@@ -1128,8 +1128,11 @@ fn switching_session_detaches_the_client_here_and_lets_it_join_the_other_session
                 session_id,
                 Command::SwitchSession(SwitchSessionArgs {
                     client_id: Some(small_client_id),
-                    session_id: destination_session_id,
-                    owner_user_id: None,
+                    target: koshi_core::command::SwitchTarget::Session {
+                        session_id: destination_session_id,
+                        owner_user_id: None,
+                        session_name: None,
+                    },
                 }),
                 3,
             );
@@ -1146,8 +1149,12 @@ fn switching_session_detaches_the_client_here_and_lets_it_join_the_other_session
             assert_eq!(
                 switch_session_frames.last(),
                 Some(&SessionFrame::Event(SessionEvent::SwitchTo {
-                    session_id: destination_session_id,
-                    owner_user_id: None,
+                    target: koshi_core::command::SwitchTarget::Session {
+                        session_id: destination_session_id,
+                        owner_user_id: None,
+                        session_name: None,
+                    },
+                    pane_id: None,
                 })),
             );
 
@@ -1292,8 +1299,11 @@ fn move_the_only_client_away(runtime_directory: PathBuf, session_id: SessionId) 
         session_id,
         Command::SwitchSession(SwitchSessionArgs {
             client_id: Some(client_id),
-            session_id: destination_session_id,
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: destination_session_id,
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
         3,
     );
@@ -1309,8 +1319,12 @@ fn move_the_only_client_away(runtime_directory: PathBuf, session_id: SessionId) 
     assert_eq!(
         session_frames.last(),
         Some(&SessionFrame::Event(SessionEvent::SwitchTo {
-            session_id: destination_session_id,
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: destination_session_id,
+                owner_user_id: None,
+                session_name: None,
+            },
+            pane_id: None,
         })),
     );
 
@@ -3769,8 +3783,11 @@ fn every_command_from_a_remote_person_gets_the_answer_a_local_client_gets() {
         |targets| {
             Command::SwitchSession(SwitchSessionArgs {
                 client_id: None,
-                session_id: targets.destination_session_id,
-                owner_user_id: None,
+                target: koshi_core::command::SwitchTarget::Session {
+                    session_id: targets.destination_session_id,
+                    owner_user_id: None,
+                    session_name: None,
+                },
             })
         },
     ];

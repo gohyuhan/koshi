@@ -782,8 +782,12 @@ fn sample_events() -> Vec<SessionEvent> {
             copied_bytes: Vec::new(),
         },
         SessionEvent::SwitchTo {
-            session_id: SessionId::new(),
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: SessionId::new(),
+                owner_user_id: None,
+                session_name: None,
+            },
+            pane_id: None,
         },
         SessionEvent::CommandRejected {
             command_id: koshi_core::ids::CommandId::new(),

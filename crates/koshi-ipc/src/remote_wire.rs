@@ -928,10 +928,11 @@ pub fn open_remote_connection_with_request(
         mut tls_writer,
         reached_address,
         certificate_fingerprint: _,
-    } = tls::connect_first_tls_stream(
+    } = tls::connect_first_checked_tls_stream(
         server_addresses,
-        expected_certificate_fingerprint,
+        Some(expected_certificate_fingerprint),
         connection_timeout,
+        transfer_stop,
     )?;
     if let Some(transfer_stop) = transfer_stop {
         let attempt_socket =
@@ -1031,6 +1032,7 @@ pub fn request_invite_collect(
         server_addresses,
         expected_certificate_fingerprint,
         connection_timeout,
+        None,
     )?;
     let local_address = read_local_address(&tls_reader, &reached_address)?;
     if !local_ip_addresses.contains(&local_address.ip().to_canonical()) {

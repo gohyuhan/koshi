@@ -837,11 +837,24 @@ koshi pane, it moves this terminal to the named session instead. The terminal
 joins that session first, and shows it at its first frame. Until then the screen
 shows the session you are in, and your keys go to it. A move that takes more
 than half a second says so in a notification. A move to another session while
-one runs takes its place. If the session cannot be joined, or does not show a
-frame within 30 seconds, you stay where you are and a warning says why, such as
-`could not move to session session-3f2a…: it did not answer within 30
-seconds`. An upload, a download or a question that the left session still had is
-named in a warning on the new screen. With no
+one runs takes its place. To stay, run `koshi join` with the session that is on
+the screen: the move is cancelled. `koshi detach` ends the move too. If the
+session cannot be joined, or does not show a frame within 30 seconds, you stay
+where you are and a warning says why, such as `Could not move to session work:
+it did not answer within 30 seconds. You are still in this session. Run `koshi
+list-sessions` on its machine to see what runs.` An upload, a download or a
+question that the left session still had is named in a warning on the new screen.
+
+`koshi join --remote desk [SESSION]` run inside a koshi pane moves this terminal
+to a session of the saved server `desk`. The terminal first asks you, with
+`Allow` and `Deny`, and connects to nothing before `Allow`. The question
+names the pane, its session and the server. Answer it in the notification center
+with `y` or `n`, or click the answer. One such question waits at a time, and
+after `Deny` this terminal asks no further one until it detaches or moves. The
+server is looked up in the saved servers of the terminal, and the command in the
+pane answers the same for every name. If the terminal has no server of that name,
+a warning on its screen says so. With no `SESSION`, the terminal moves to the
+only session of the server. With no
 argument it lists the sessions running for this user and the sessions on every
 saved server that answered, numbers them, and reads your answer. A session that
 another user of this machine started shows as `<user id>/<session id>`, and a

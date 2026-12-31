@@ -704,20 +704,30 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
 
     // Join is not an action verb: it dispatches here, outside the routing
     // layer. Typed inside a pane it moves that pane's client to
-    // the named session; typed outside one it joins that session in this
-    // terminal.
+    // the named session, on this machine or on a saved server; typed outside
+    // one it joins that session in this terminal.
     if let Some(CliCommand::Join {
         session_argument, ..
     }) = &cli.command
     {
-        // With `--remote` the session is resolved and joined on the named
-        // machine; a pane identity on this one is not read.
+        // With `--remote` the session is one of the named server. Typed outside
+        // a pane, it is resolved and joined from this terminal.
         if let Some(server_reference) = &cli.remote_server_reference {
-            return join::run_join_with_remote(
-                server_reference,
-                session_argument.as_deref(),
-                loaded_app_config,
-            );
+            return match in_session_context.as_ref() {
+                Some(in_session_context) => render_command_result(
+                    attach::switch_in_session_to_saved_server(
+                        in_session_context,
+                        server_reference,
+                        session_argument.as_deref(),
+                    )?,
+                    None,
+                ),
+                None => join::run_join_with_remote(
+                    server_reference,
+                    session_argument.as_deref(),
+                    loaded_app_config,
+                ),
+            };
         }
         return match in_session_context.as_ref() {
             Some(in_session_context) => render_command_result(

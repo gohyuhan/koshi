@@ -86,10 +86,11 @@ use std::sync::{Arc, Mutex};
 
 use koshi_core::action::ActionReference;
 use koshi_core::attention::HeldPane;
+use koshi_core::command::SwitchTarget;
 use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::event::{Event, HeldCommandRejection, RejectReason, SubscriberLagged};
 use koshi_core::forward::PaneListeningPort;
-use koshi_core::ids::{CommandId, PaneId, SessionId, SubscriberId};
+use koshi_core::ids::{CommandId, PaneId, SubscriberId};
 use koshi_core::mouse::MouseAnswer;
 use koshi_core::notification::{
     NotificationEntry, NotificationQueue, MAX_QUEUED_NOTIFICATION_COUNT,
@@ -1320,34 +1321,25 @@ impl EventBus {
         }
     }
 
-    /// Put the session live subscriber `subscriber_id`'s client moves to on that
-    /// subscriber's queue: `session_id`, and `owner_user_id`, the user id whose
-    /// folder of the shared directory advertises it, or `None` for a lookup by
-    /// id alone. The thread that writes the client's connection
-    /// writes the host writes that waited before the switch was queued
-    /// ahead of it.
+    /// Put the move of live subscriber `subscriber_id`'s client to `target` on
+    /// that subscriber's queue, with `pane_id`, the pane whose program asked
+    /// for it. The thread that writes the client's connection writes the host
+    /// writes that waited before the move was queued ahead of it.
     ///
-    /// Returns `true` once the switch is queued, `false` otherwise
-    /// ([`Self::try_send_delivery`]). A dropped switch leaves the client in this
+    /// Returns `true` once the move is queued, `false` otherwise
+    /// ([`Self::try_send_delivery`]). A dropped move leaves the client in this
     /// session.
     pub(crate) fn try_send_switch(
         &mut self,
         subscriber_id: SubscriberId,
-        session_id: SessionId,
-        owner_user_id: Option<u32>,
+        target: SwitchTarget,
+        pane_id: Option<PaneId>,
     ) -> bool {
-        match self.try_send_delivery(
-            subscriber_id,
-            Delivery::SwitchTo {
-                session_id,
-                owner_user_id,
-            },
-        ) {
+        match self.try_send_delivery(subscriber_id, Delivery::SwitchTo { target, pane_id }) {
             QueueDeliveryStatus::Sent => true,
             QueueDeliveryStatus::Dropped => {
                 tracing::warn!(
                     subscriber_id = %subscriber_id,
-                    session_id = %session_id,
                     "session switch dropped; subscriber desynced, awaiting snapshot"
                 );
                 false
@@ -1595,12 +1587,9 @@ pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
             mouse_answers: mouse_answers.clone(),
         }),
         Delivery::HostWrite => None,
-        Delivery::SwitchTo {
-            session_id,
-            owner_user_id,
-        } => Some(SessionEvent::SwitchTo {
-            session_id: *session_id,
-            owner_user_id: *owner_user_id,
+        Delivery::SwitchTo { target, pane_id } => Some(SessionEvent::SwitchTo {
+            target: target.clone(),
+            pane_id: *pane_id,
         }),
         Delivery::CommandRejected {
             command_id,

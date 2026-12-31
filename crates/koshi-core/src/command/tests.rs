@@ -504,8 +504,11 @@ fn command_variant_names_are_canonical() {
         (
             Command::SwitchSession(SwitchSessionArgs {
                 client_id: None,
-                session_id: SessionId::new(),
-                owner_user_id: None,
+                target: SwitchTarget::Session {
+                    session_id: SessionId::new(),
+                    owner_user_id: None,
+                    session_name: None,
+                },
             }),
             "SwitchSession",
         ),
@@ -1251,10 +1254,10 @@ fn a_command_written_in_the_protocol_four_shape_is_refused() {
         "missing field `placement`"
     );
     assert_eq!(
-        serde_json::from_value::<SwitchSessionArgs>(json!({
-            "client_id": null,
-            "session_id": "00000000-0000-0000-0000-000000000001"
-        }))
+        serde_json::from_value::<SwitchTarget>(json!({ "Session": {
+            "session_id": "00000000-0000-0000-0000-000000000001",
+            "session_name": null
+        } }))
         .expect_err("a switch without its user id is refused")
         .to_string(),
         "missing field `owner_user_id`"

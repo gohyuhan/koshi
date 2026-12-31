@@ -673,6 +673,9 @@ pub struct Client {
     /// The answer to the question whether the server of this attachment may
     /// act on this machine, given since the attach loop last took it.
     answered_can_server_act_on_viewer: Option<bool>,
+    /// The answer to the question whether this terminal moves to a saved
+    /// server, until the attach loop takes it: `true` for `Allow`.
+    answered_move_request: Option<bool>,
     /// The keyboard focus the outer terminal last reported: `Some(true)` after
     /// `CSI I`, `Some(false)` after `CSI O`, and `None` before its first
     /// report.
@@ -756,6 +759,7 @@ impl Client {
             queued_waiting_edit_answers: Vec::new(),
             queued_waiting_summary_answer: None,
             answered_can_server_act_on_viewer: None,
+            answered_move_request: None,
             reported_is_terminal_focused: None,
             is_output_terminal: false,
             _terminal_cleanup_guard: terminal_cleanup_guard,
@@ -933,9 +937,10 @@ impl Client {
         self.client_id
     }
 
-    /// Whether a notification entry asks this viewer a question.
+    /// Whether a notification entry asks this viewer a question of its
+    /// session or its server.
     pub(crate) fn has_waiting_question(&self) -> bool {
-        self.notification_history.has_question_entry()
+        self.notification_history.has_session_question_entry()
     }
 
     /// Record `client_id`, the identifier the session minted for this viewer's

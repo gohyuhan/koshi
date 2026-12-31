@@ -741,6 +741,53 @@ impl Client {
         self.answered_can_server_act_on_viewer.take()
     }
 
+    /// Post `question_text`, arriving at `created_at`, as the question whether
+    /// this terminal moves to a saved server, with `Allow` and `Deny`.
+    ///
+    /// Returns `false`, and posts nothing, while
+    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
+    /// entries ask a question.
+    #[must_use]
+    pub(crate) fn post_move_request_notification(
+        &mut self,
+        question_text: &str,
+        created_at: SystemTime,
+    ) -> bool {
+        let should_show_toasts = self.client_config.notifications.should_show_toasts;
+        self.notification_history.post_move_request_entry(
+            question_text,
+            created_at,
+            should_show_toasts,
+        )
+    }
+
+    /// Whether an entry asks whether this terminal moves.
+    pub(crate) fn has_move_request_question(&self) -> bool {
+        self.notification_history.has_move_request_entry()
+    }
+
+    /// Take the answer to the question whether this terminal moves:
+    /// `Some(true)` for `Allow`, `Some(false)` for `Deny`, and `None` when no
+    /// answer was given since the last take.
+    pub(crate) fn take_move_request_answer(&mut self) -> Option<bool> {
+        self.answered_move_request.take()
+    }
+
+    /// Record `is_allowed` as the answer to the question whether this terminal
+    /// moves, and remove the entry `notification_id` that asks it. Does
+    /// nothing for an entry about anything else.
+    fn answer_move_request_entry(&mut self, notification_id: NotificationId, is_allowed: bool) {
+        if self
+            .notification_history
+            .find_entry_question_kind(notification_id)
+            != Some(QuestionKind::MoveTerminal)
+        {
+            return;
+        }
+        self.answered_move_request = Some(is_allowed);
+        self.remove_answered_question(notification_id);
+    }
+
     /// Post `text`, arriving at `created_at`, as `waiting_edit_question` about
     /// the waiting edit `entry_number` of the session folder. It takes the
     /// place of an earlier question about that edit. The entry queues a toast
@@ -789,7 +836,8 @@ impl Client {
     /// read, a viewer socket or a forward. `DenyClipboardRead` queues a
     /// clipboard read answer. `AlwaysAllowForwardTarget` and
     /// `DenyForwardStart` queue a forward answer. `AllowRemoteActions` and `DenyRemoteActions`
-    /// answer whether the server may act on this machine. `WaitingEdit` queues
+    /// answer whether the server may act on this machine. `AllowOnce` and
+    /// `DenyMove` answer whether this terminal moves. `WaitingEdit` queues
     /// an answer to a waiting edit. An answer that the entry's question does not
     /// offer does nothing.
     fn answer_question_entry(
@@ -810,8 +858,9 @@ impl Client {
             QuestionAnswer::AlwaysOpen => ViewerOpenAnswer::AlwaysOpen,
             QuestionAnswer::DenyOpen => ViewerOpenAnswer::Deny,
             QuestionAnswer::AllowOnce => {
-                // Each of the three does nothing for an entry about anything
+                // Each of the four does nothing for an entry about anything
                 // else.
+                self.answer_move_request_entry(notification_id, true);
                 self.answer_clipboard_read_entry(notification_id, ClipboardReadAnswer::AllowOnce);
                 self.answer_viewer_socket_entry(notification_id, ViewerSocketAnswer::AllowOnce);
                 self.answer_forward_start_entry(notification_id, ForwardStartAnswer::AllowOnce);
@@ -852,6 +901,10 @@ impl Client {
             }
             QuestionAnswer::DenyRemoteActions => {
                 self.answer_remote_action_entry(notification_id, false);
+                return;
+            }
+            QuestionAnswer::DenyMove => {
+                self.answer_move_request_entry(notification_id, false);
                 return;
             }
             QuestionAnswer::WaitingEdit(waiting_edit_choice) => {

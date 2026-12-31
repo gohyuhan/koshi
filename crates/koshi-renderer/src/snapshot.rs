@@ -414,12 +414,11 @@ pub enum Delivery {
     HostWrite,
     /// The session the subscriber's client leaves this one for.
     SwitchTo {
-        /// The session the client attaches to next.
-        session_id: SessionId,
-        /// The user id whose folder of the shared directory advertises
-        /// `session_id`, or `None` for a session the client looks up by its id
-        /// alone.
-        owner_user_id: Option<u32>,
+        /// Where the client goes.
+        target: koshi_core::command::SwitchTarget,
+        /// The pane whose program asked for the move, or `None` for a move
+        /// that no pane asked for.
+        pane_id: Option<PaneId>,
     },
     /// The session rejected a command from the subscriber's key binding, a
     /// pane placement its client confirmed, or a floating pane move from its

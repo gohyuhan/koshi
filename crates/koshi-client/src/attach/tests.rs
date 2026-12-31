@@ -1290,7 +1290,7 @@ fn build_attached_result(
 /// resume token [`MINTED_RESUME_TOKEN`], and `Err` is the sentence it refuses
 /// with. A caller holding that answer finds its Attach already in the returned
 /// slot.
-fn spawn_restarted_session(
+pub(super) fn spawn_restarted_session(
     runtime_directory: &Path,
     session_id: SessionId,
     protocol_version_refusal_message: Option<&'static str>,
@@ -3343,6 +3343,7 @@ fn a_dial_refused_for_the_old_token_joins_once_the_session_advertises_its_own() 
         false,
         None,
         false,
+        None,
     )
     .expect("the second dial presents the session's own token");
 
@@ -3401,6 +3402,7 @@ fn a_first_join_whose_connection_ends_after_its_commit_reports_the_lost_connecti
         false,
         None,
         false,
+        None,
     )
     .map(|joined_session| joined_session.attach_answer.client_id)
     .expect_err("the session closes the connection with no answer");
@@ -4189,6 +4191,7 @@ fn a_first_dial_with_a_claim_names_the_client_and_presents_its_token() {
         false,
         None,
         false,
+        None,
     )
     .expect("the session accepts the attach");
 
@@ -16929,8 +16932,12 @@ fn an_attach_request_carries_the_link_timeout_it_is_given() {
 /// The frame that moves a viewer to a session that does not run.
 fn build_switch_to_no_session() -> Incoming {
     build_session_event_incoming(SessionEvent::SwitchTo {
-        session_id: SessionId::new(),
-        owner_user_id: None,
+        target: koshi_core::command::SwitchTarget::Session {
+            session_id: SessionId::new(),
+            owner_user_id: None,
+            session_name: None,
+        },
+        pane_id: None,
     })
 }
 

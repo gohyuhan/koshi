@@ -576,6 +576,16 @@ impl NotificationHistory {
         self.list_merged_entries().any(is_question_entry)
     }
 
+    /// Whether an entry asks a question that the session or its server waits
+    /// on: every question but whether this terminal moves.
+    #[must_use]
+    pub(crate) fn has_session_question_entry(&self) -> bool {
+        self.list_merged_entries().any(|merged_entry| {
+            is_question_entry(merged_entry)
+                && merged_entry.subject != Some(NotificationSubject::MoveRequest)
+        })
+    }
+
     /// Remove the entry `notification_id` and its toast previews. The dropped
     /// count stays, and the marks on the queues stay: a queue or post that
     /// carries the entry again adds it only as a newer arrival, such as a
@@ -1392,6 +1402,36 @@ impl NotificationHistory {
     }
 
     /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
+    /// the viewer's own queue as the question whether this terminal moves to a
+    /// saved server. It takes the place of an earlier one.
+    ///
+    /// Returns whether the entry was posted, as
+    /// [`post_question_entry`](Self::post_question_entry) states.
+    #[must_use]
+    pub(crate) fn post_move_request_entry(
+        &mut self,
+        text: &str,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) -> bool {
+        self.remove_question_entry(|merged_entry| {
+            merged_entry.subject == Some(NotificationSubject::MoveRequest)
+        });
+        self.post_question_entry(
+            text,
+            NotificationSubject::MoveRequest,
+            created_at,
+            should_show_toasts,
+        )
+    }
+
+    /// Whether an entry asks whether this terminal moves.
+    pub(crate) fn has_move_request_entry(&self) -> bool {
+        self.list_merged_entries()
+            .any(|merged_entry| merged_entry.subject == Some(NotificationSubject::MoveRequest))
+    }
+
+    /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
     /// the viewer's own queue as `waiting_edit_question` about the waiting edit
     /// `entry_number`. With `should_show_toasts`, the arrival queues a toast
     /// preview while the center is closed.
@@ -2050,6 +2090,7 @@ fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<Tr
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::MoveRequest
         | NotificationSubject::WaitingEdit { .. }
         | NotificationSubject::WaitingEditSummary => None,
     }
@@ -2070,6 +2111,7 @@ fn find_subject_open_request_id(notification_entry: &NotificationEntry) -> Optio
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::MoveRequest
         | NotificationSubject::WaitingEdit { .. }
         | NotificationSubject::WaitingEditSummary => None,
     }
@@ -2090,6 +2132,7 @@ fn find_subject_viewer_socket_request_id(notification_entry: &NotificationEntry)
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::MoveRequest
         | NotificationSubject::WaitingEdit { .. }
         | NotificationSubject::WaitingEditSummary => None,
     }
@@ -2109,6 +2152,7 @@ fn find_subject_clipboard_read_request_id(notification_entry: &NotificationEntry
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::MoveRequest
         | NotificationSubject::WaitingEdit { .. }
         | NotificationSubject::WaitingEditSummary => None,
     }
@@ -2129,6 +2173,7 @@ fn find_subject_forward_start_request_id(notification_entry: &NotificationEntry)
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::MoveRequest
         | NotificationSubject::WaitingEdit { .. }
         | NotificationSubject::WaitingEditSummary => None,
     }
@@ -2147,6 +2192,7 @@ fn find_subject_waiting_edit_number(notification_entry: &NotificationEntry) -> O
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
+        | NotificationSubject::MoveRequest
         | NotificationSubject::WaitingEditSummary => None,
     }
 }

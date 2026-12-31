@@ -1022,7 +1022,15 @@ fn host_writes_that_wait_reach_the_client_ahead_of_the_deliveries_queued_after_t
     event_bus.release_attach_answer_hold(subscriber_id);
     assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("c", b"one")));
     assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("p", b"two")));
-    assert!(event_bus.try_send_switch(subscriber_id, next_session_id, None));
+    assert!(event_bus.try_send_switch(
+        subscriber_id,
+        koshi_core::command::SwitchTarget::Session {
+            session_id: next_session_id,
+            owner_user_id: None,
+            session_name: None
+        },
+        None,
+    ));
     event_bus.unsubscribe(subscriber_id);
     let ending_notice = Arc::clone(event_bus.get_ending_notice());
 
@@ -1038,8 +1046,12 @@ fn host_writes_that_wait_reach_the_client_ahead_of_the_deliveries_queued_after_t
             build_test_copy_event("c", b"one"),
             build_test_copy_event("p", b"two"),
             SessionEvent::SwitchTo {
-                session_id: next_session_id,
-                owner_user_id: None,
+                target: koshi_core::command::SwitchTarget::Session {
+                    session_id: next_session_id,
+                    owner_user_id: None,
+                    session_name: None,
+                },
+                pane_id: None,
             },
             SessionEvent::Detached,
         ]

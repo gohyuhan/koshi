@@ -4250,11 +4250,23 @@ fn a_session_switch_reaches_every_subscriber_that_views_the_client() {
     server.handle_attach_answer_received(onlooker_client_id);
     let target_session_id = SessionId::new();
 
-    assert!(server.send_switch(client_id, target_session_id, Some(1001)));
+    assert!(server.send_switch(
+        client_id,
+        &koshi_core::command::SwitchTarget::Session {
+            session_id: target_session_id,
+            owner_user_id: Some(1001),
+            session_name: None
+        },
+        None,
+    ));
 
     let expected_delivery = Delivery::SwitchTo {
-        session_id: target_session_id,
-        owner_user_id: Some(1001),
+        target: koshi_core::command::SwitchTarget::Session {
+            session_id: target_session_id,
+            owner_user_id: Some(1001),
+            session_name: None,
+        },
+        pane_id: None,
     };
     assert_eq!(
         first_receiver.try_iter().collect::<Vec<_>>(),
@@ -4276,7 +4288,15 @@ fn a_session_switch_for_a_client_no_subscriber_views_is_held_by_nobody() {
     let (delivery_receiver, _) = server.subscribe(client_id, 60, None);
     server.handle_attach_answer_received(client_id);
 
-    assert!(!server.send_switch(ClientId::new(), SessionId::new(), None));
+    assert!(!server.send_switch(
+        ClientId::new(),
+        &koshi_core::command::SwitchTarget::Session {
+            session_id: SessionId::new(),
+            owner_user_id: None,
+            session_name: None
+        },
+        None,
+    ));
 
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),
@@ -4293,7 +4313,15 @@ fn a_session_switch_offered_to_a_paused_subscriber_is_held_by_nobody() {
     pause_subscribers(&mut server);
     let _backlog: Vec<Delivery> = delivery_receiver.try_iter().collect();
 
-    assert!(!server.send_switch(client_id, SessionId::new(), None));
+    assert!(!server.send_switch(
+        client_id,
+        &koshi_core::command::SwitchTarget::Session {
+            session_id: SessionId::new(),
+            owner_user_id: None,
+            session_name: None
+        },
+        None,
+    ));
 
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),

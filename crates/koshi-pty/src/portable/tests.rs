@@ -1310,7 +1310,9 @@ fn a_descendant_that_never_stops_printing_still_ends_the_reader() {
     let waker = Waker::new().expect("waker");
     let (delivery, _exit_handover_state) = build_sink_delivery(CountingSink::new());
 
-    let grace_duration = Duration::from_millis(200);
+    // A quiet round ends the reader. The round is longer than the limit, and a
+    // printer that the machine does not schedule for a while ends no round.
+    let grace_duration = Duration::from_secs(5);
     let limit_duration = Duration::from_secs(1);
 
     let child_exit = build_ended_child_exit();

@@ -7,6 +7,12 @@
 //!    channel. Every key read before that point reaches the shown session, and
 //!    every key read after it reaches the target.
 //! 4. The attachment of the shown session ends with a [`MovedSession`].
+//!
+//! A join that another one replaces, and a join that runs past
+//! [`MOVE_TIME_LIMIT_DURATION`], has its socket shut down, so its thread ends.
+//!
+//! A move to a saved server starts only after the person answers
+//! [`SessionMover::ask_to_move`].
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -19,14 +25,18 @@ use std::time::{Duration, SystemTime};
 
 use koshi_config::layer::ViewerConfigReading;
 use koshi_core::geometry::PixelCellSize;
-use koshi_core::ids::SessionId;
+use koshi_core::ids::{PaneId, SessionId};
 use koshi_core::notification::NotificationSeverity;
+use koshi_core::text::sanitize_reported_text;
+use koshi_ipc::transfer::TransferStop;
+use koshi_link::error::CliError;
+use koshi_link::remote_client;
 
 use super::link_check::LinkCheck;
 use super::{
     build_incoming_channel, dial_session, read_viewer_config_files, spawn_frame_reader,
     start_link_check, AttachSettings, AttachmentEnding, Home, Incoming, JoinedSession,
-    JoinedSessionGuard, SessionSelector, INITIAL_CONNECTION_INDEX,
+    JoinedSessionGuard, SavedServerHandle, SessionSelector, INITIAL_CONNECTION_INDEX,
 };
 use crate::input::InputReadStamp;
 use crate::terminal::TerminalInput;
@@ -156,8 +166,10 @@ pub(super) enum SessionMoveReport {
 pub(super) struct MoveRequest {
     /// Where the target runs.
     pub(super) home: Home,
-    /// The target.
-    pub(super) session_id: SessionId,
+    /// The target, or `None` for the only session of a saved server.
+    pub(super) session_selector: Option<SessionSelector>,
+    /// What the messages call the target, such as `session work on desk`.
+    pub(super) target_label: String,
     /// What this terminal asks of the session at its attach.
     pub(super) attach_settings: AttachSettings,
     /// The size of one cell of this terminal.
@@ -166,11 +178,53 @@ pub(super) struct MoveRequest {
     pub(super) config_directory: Option<PathBuf>,
 }
 
-/// Join the target of `move_request` and read its first frame.
+/// The only session that the saved server of `saved_server_handle` runs for
+/// this machine's secret. `dial_stop` ends the dial.
+///
+/// # Errors
+/// The text that says why there is not exactly one.
+fn find_only_session(
+    saved_server_handle: &SavedServerHandle,
+    dial_stop: &TransferStop,
+) -> Result<SessionSelector, String> {
+    let saved_server = saved_server_handle
+        .refresh_saved_server()
+        .map_err(|lookup_error| CliError::from(lookup_error).to_string())?;
+    let (mut server_connection, _) = remote_client::connect_saved_server(
+        &saved_server,
+        Some(remote_client::REPLY_TIMEOUT_DURATION),
+        Some(dial_stop),
+        None,
+    )
+    .map_err(|dial_error| CliError::from(dial_error).to_string())?;
+    let remote_session_listing = remote_client::list_remote_sessions(&mut server_connection)
+        .map_err(|dial_error| CliError::from(dial_error).to_string())?;
+    match remote_session_listing.session_rows.as_slice() {
+        [] => Err("that server runs no session for you".to_string()),
+        [session_row] => Ok(SessionSelector::SessionId(session_row.session_id)),
+        session_rows => {
+            let session_names: Vec<String> = session_rows
+                .iter()
+                .map(|session_row| sanitize_reported_text(&session_row.session_name))
+                .collect();
+            Err(format!(
+                "that server runs {} sessions, so name one: {}",
+                session_rows.len(),
+                session_names.join(", ")
+            ))
+        }
+    }
+}
+
+/// Join the target of `move_request` and read its first frame. `dial_stop`
+/// ends each wait on its connection.
 ///
 /// # Errors
 /// The text that says why.
-fn join_target(move_request: MoveRequest) -> Result<Box<MovedSession>, String> {
+fn join_target(
+    move_request: MoveRequest,
+    dial_stop: &TransferStop,
+) -> Result<Box<MovedSession>, String> {
     let config_directory = move_request.config_directory.as_deref();
     let viewer_config_reading = read_viewer_config_files(
         config_directory,
@@ -181,9 +235,19 @@ fn join_target(move_request: MoveRequest) -> Result<Box<MovedSession>, String> {
     let client_config = koshi_link::config::resolve_client_config(app_config_layer.cloned());
     let shared_sessions_base_directory =
         koshi_link::config::resolve_shared_sessions_base_directory_for_layer(app_config_layer);
+    let session_selector = match (move_request.session_selector, &move_request.home) {
+        (Some(session_selector), _) => session_selector,
+        (
+            None,
+            Home::Remote {
+                saved_server_handle,
+            },
+        ) => find_only_session(saved_server_handle, dial_stop)?,
+        (None, Home::Local { .. }) => return Err("it names no session".to_string()),
+    };
     let joined_session = dial_session(
         &move_request.home,
-        &SessionSelector::SessionId(move_request.session_id),
+        &session_selector,
         None,
         AttachSettings {
             max_frames_per_second: client_config.max_frames_per_second,
@@ -196,13 +260,17 @@ fn join_target(move_request: MoveRequest) -> Result<Box<MovedSession>, String> {
         client_config.notifications.should_show_system_notifications,
         None,
         false,
+        Some(dial_stop),
     )
     .map_err(|dial_error| dial_error.to_string())?;
+    let session_id = joined_session.attach_answer.session_id;
     let mut arrived_session = ArrivedSession::from_joined_session(joined_session);
     arrived_session.read_first_frame()?;
+    // The attachment owns the connection from here.
+    dial_stop.clear_attempt_connection();
     Ok(Box::new(MovedSession {
         home: move_request.home,
-        session_id: move_request.session_id,
+        session_id,
         arrived_session,
         viewer_config_reading,
         notices: Vec::new(),
@@ -211,19 +279,22 @@ fn join_target(move_request: MoveRequest) -> Result<Box<MovedSession>, String> {
 }
 
 /// Run `join` on its own thread, and report its end on `incoming_sender`,
-/// after `time_limit` at the latest. A join that ends after that is dropped, so
-/// its connection says `Leaving`.
+/// after `time_limit` at the latest. At `time_limit`, `dial_stop` ends the
+/// join's connection. A join that ends after its report is dropped, so its
+/// connection says `Leaving`.
 fn spawn_move(
-    join: impl FnOnce() -> Result<Box<MovedSession>, String> + Send + 'static,
+    join: impl FnOnce(&TransferStop) -> Result<Box<MovedSession>, String> + Send + 'static,
     time_limit: Duration,
     incoming_sender: mpsc::SyncSender<Incoming>,
     is_cancelled: Arc<AtomicBool>,
+    dial_stop: Arc<TransferStop>,
 ) {
     let (result_sender, result_receiver) = mpsc::sync_channel(1);
+    let join_dial_stop = Arc::clone(&dial_stop);
     let join_spawn = thread::Builder::new()
         .name("koshi-attach-move-join".to_string())
         .spawn(move || {
-            let _ = result_sender.send(join());
+            let _ = result_sender.send(join(&join_dial_stop));
         });
     let watch_spawn = thread::Builder::new()
         .name("koshi-attach-move".to_string())
@@ -238,10 +309,13 @@ fn spawn_move(
             }
             let move_result = match receive_result {
                 Ok(move_result) => move_result,
-                Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
-                    "it did not answer within {} seconds",
-                    time_limit.as_secs()
-                )),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    dial_stop.stop();
+                    Err(format!(
+                        "it did not answer within {} seconds",
+                        time_limit.as_secs()
+                    ))
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     Err("the join stopped on an internal error".to_string())
                 }
@@ -322,10 +396,12 @@ impl InputRelay {
 enum PendingMove {
     /// The target is being joined.
     Joining {
-        /// The target.
-        session_id: SessionId,
+        /// What the messages call the target.
+        target_label: String,
         /// Set once another move takes this one's place.
         is_cancelled: Arc<AtomicBool>,
+        /// The connection of the join.
+        dial_stop: Arc<TransferStop>,
         /// How the shown session ended while the join ran.
         held_ending: Option<AttachmentEnding>,
     },
@@ -338,12 +414,28 @@ enum PendingMove {
     },
 }
 
+/// A move to a saved server that waits for the person's answer.
+pub(super) struct AskedMove {
+    /// The saved server.
+    pub(super) home: Home,
+    /// The session, or `None` for the only session of the server.
+    pub(super) session_selector: Option<SessionSelector>,
+    /// What the messages call the target.
+    pub(super) target_label: String,
+}
+
 /// The move of one attachment, at most one at a time.
 pub(super) struct SessionMover {
     /// The relay the keys of this terminal go through.
     input_relay: InputRelay,
     /// The move under way.
     pending_move: Option<PendingMove>,
+    /// The move that the question on the screen asks about.
+    asked_move: Option<AskedMove>,
+    /// Whether the person denied a move. No further question is asked.
+    is_asking_refused: bool,
+    /// Whether this attachment already said that a server is not saved.
+    has_reported_unknown_server: bool,
 }
 
 impl SessionMover {
@@ -352,6 +444,9 @@ impl SessionMover {
         SessionMover {
             input_relay,
             pending_move: None,
+            asked_move: None,
+            is_asking_refused: false,
+            has_reported_unknown_server: false,
         }
     }
 
@@ -366,27 +461,147 @@ impl SessionMover {
         if let Some(PendingMove::Arrived { .. }) = self.pending_move {
             return;
         }
-        self.cancel_move();
-        let session_id = move_request.session_id;
+        let held_ending = self.cancel_move().and_then(|(_, held_ending)| held_ending);
+        let target_label = move_request.target_label.clone();
         let is_cancelled = Arc::new(AtomicBool::new(false));
+        let dial_stop = Arc::new(TransferStop::default());
         spawn_move(
-            move || join_target(move_request),
+            move |dial_stop| join_target(move_request, dial_stop),
             MOVE_TIME_LIMIT_DURATION,
             incoming_sender,
             Arc::clone(&is_cancelled),
+            Arc::clone(&dial_stop),
         );
         self.pending_move = Some(PendingMove::Joining {
-            session_id,
+            target_label,
             is_cancelled,
-            held_ending: None,
+            dial_stop,
+            held_ending,
         });
     }
 
-    /// Drop the move under way. Its connection says `Leaving`.
-    fn cancel_move(&mut self) {
-        if let Some(PendingMove::Joining { is_cancelled, .. }) = self.pending_move.take() {
-            is_cancelled.store(true, Ordering::SeqCst);
+    /// Drop the join under way and end its connection. Returns its target label
+    /// and the ending it held. A move that arrived stands.
+    fn cancel_move(&mut self) -> Option<(String, Option<AttachmentEnding>)> {
+        match self.pending_move.take() {
+            Some(PendingMove::Joining {
+                target_label,
+                is_cancelled,
+                dial_stop,
+                held_ending,
+            }) => {
+                is_cancelled.store(true, Ordering::SeqCst);
+                dial_stop.stop();
+                Some((target_label, held_ending))
+            }
+            pending_move => {
+                self.pending_move = pending_move;
+                None
+            }
         }
+    }
+
+    /// Cancel the move under way, and say so on `client`: the person asked for
+    /// the session on the screen.
+    pub(super) fn stay(&mut self, client: &mut Client) {
+        if let Some((target_label, _)) = self.cancel_move() {
+            post_move_message(
+                client,
+                NotificationSeverity::Info,
+                &format!(
+                    "The move to {target_label} was cancelled. You are still in this session."
+                ),
+            );
+        }
+    }
+
+    /// Ask the person whether this terminal moves to `session_argument` on the
+    /// saved server `server_reference`, as the program of `pane_id` in the
+    /// session `session_name` asked. Nothing is dialed. One question waits at
+    /// a time, and after a `Deny` none is asked. A server that this user did
+    /// not save is named once.
+    pub(super) fn ask_to_move(
+        &mut self,
+        client: &mut Client,
+        server_reference: &str,
+        session_argument: Option<&str>,
+        pane_id: Option<PaneId>,
+        session_name: &str,
+    ) {
+        if self.is_asking_refused
+            || (self.asked_move.is_some() && client.has_move_request_question())
+        {
+            return;
+        }
+        let shown_server = sanitize_reported_text(server_reference);
+        let shown_asker = match pane_id {
+            Some(pane_id) => format!(
+                "{} of session {}",
+                pane_id.format_short_label(),
+                sanitize_reported_text(session_name)
+            ),
+            None => format!("Session {}", sanitize_reported_text(session_name)),
+        };
+        let target_label = match session_argument {
+            Some(session_argument) => format!(
+                "session {} on {shown_server}",
+                sanitize_reported_text(session_argument)
+            ),
+            None => format!("a session on {shown_server}"),
+        };
+        let saved_server_handle = remote_client::resolve_server(server_reference)
+            .ok()
+            .and_then(|saved_server| {
+                SavedServerHandle::from_user_store(
+                    saved_server.server_addresses,
+                    saved_server.certificate_fingerprint,
+                )
+                .ok()
+            });
+        let Some(saved_server_handle) = saved_server_handle else {
+            if !self.has_reported_unknown_server {
+                self.has_reported_unknown_server = true;
+                post_move_message(
+                    client,
+                    NotificationSeverity::Warning,
+                    &format!(
+                        "You have no saved server {shown_server}, so this terminal did not move. \
+                         Run `koshi remote list`. {shown_asker} asked for {target_label}."
+                    ),
+                );
+            }
+            return;
+        };
+        let question_text = format!("{shown_asker} asks to move this terminal to {target_label}");
+        if !client.post_move_request_notification(&question_text, SystemTime::now()) {
+            post_move_message(
+                client,
+                NotificationSeverity::Warning,
+                &format!(
+                    "{question_text}. Too many questions wait, so it was not asked. Answer them, \
+                     then run the command again."
+                ),
+            );
+            return;
+        }
+        self.asked_move = Some(AskedMove {
+            home: Home::Remote {
+                saved_server_handle,
+            },
+            session_selector: session_argument.map(super::build_session_selector),
+            target_label,
+        });
+    }
+
+    /// Take the person's answer to the question. Returns the move to start
+    /// after an `Allow`.
+    pub(super) fn answer_move_question(&mut self, is_allowed: bool) -> Option<AskedMove> {
+        let asked_move = self.asked_move.take();
+        if !is_allowed {
+            self.is_asking_refused = true;
+            return None;
+        }
+        asked_move
     }
 
     /// Keep `attachment_ending` of the shown session while a move runs, and
@@ -423,14 +638,16 @@ impl SessionMover {
     ) -> Option<AttachmentEnding> {
         match session_move_report {
             SessionMoveReport::Slow { is_cancelled } => {
-                if let (false, Some(PendingMove::Joining { session_id, .. })) =
+                if let (false, Some(PendingMove::Joining { target_label, .. })) =
                     (is_cancelled.load(Ordering::SeqCst), &self.pending_move)
                 {
-                    client.post_core_notification(
+                    post_move_message(
+                        client,
                         NotificationSeverity::Info,
-                        &format!("moving to session {session_id}; it has not answered yet"),
-                        NonZeroU32::MIN,
-                        SystemTime::now(),
+                        &format!(
+                            "Moving to {target_label}; it has not answered yet. To stay, run \
+                             `koshi join` with the name of the session on the screen."
+                        ),
                     );
                 }
                 None
@@ -443,7 +660,7 @@ impl SessionMover {
                     return None;
                 }
                 let Some(PendingMove::Joining {
-                    session_id,
+                    target_label,
                     held_ending,
                     ..
                 }) = self.pending_move.take()
@@ -464,11 +681,15 @@ impl SessionMover {
                         None
                     }
                     Err(failure_text) => {
-                        client.post_core_notification(
+                        post_move_message(
+                            client,
                             NotificationSeverity::Warning,
-                            &format!("could not move to session {session_id}: {failure_text}"),
-                            NonZeroU32::MIN,
-                            SystemTime::now(),
+                            &format!(
+                                "Could not move to {target_label}: {}. You are still in this \
+                                 session. Run `koshi list-sessions` on its machine to see what \
+                                 runs.",
+                                failure_text.trim_end_matches('.')
+                            ),
                         );
                         held_ending
                     }
@@ -485,6 +706,11 @@ impl SessionMover {
             },
         }
     }
+}
+
+/// Post `message_text` on `client` at `severity`.
+fn post_move_message(client: &mut Client, severity: NotificationSeverity, message_text: &str) {
+    client.post_core_notification(severity, message_text, NonZeroU32::MIN, SystemTime::now());
 }
 
 impl Drop for SessionMover {

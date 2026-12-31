@@ -127,6 +127,9 @@ pub enum NotificationSubject {
     /// the viewer's machine, not answered yet. Only a viewer's own queue holds
     /// it.
     RemoteActionRequest,
+    /// The question whether this viewer's terminal moves to a saved server,
+    /// not answered yet. Only a viewer's own queue holds it.
+    MoveRequest,
     /// An edit that waits in the session folder of this viewer's server, and
     /// that this viewer has not answered. Only a viewer's own queue holds it.
     WaitingEdit {
@@ -242,6 +245,7 @@ impl NotificationEntry {
                 | NotificationSubject::ClipboardReadRequest { .. }
                 | NotificationSubject::ForwardStartRequest { .. }
                 | NotificationSubject::RemoteActionRequest
+                | NotificationSubject::MoveRequest
                 | NotificationSubject::WaitingEdit { .. }
                 | NotificationSubject::WaitingEditSummary,
             )

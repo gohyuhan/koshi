@@ -3,13 +3,25 @@
 use std::time::Instant;
 
 use koshi_core::ids::ClientId;
+use koshi_ipc::endpoint::compute_socket_address;
 use koshi_ipc::event::SessionEvent;
 use koshi_ipc::protocol::{IpcRequest, IpcRequestKind};
+use koshi_ipc::transport::Listener;
 use koshi_test_support::fixtures::build_test_runtime_directory;
+use koshi_test_support::fixtures::write_session_endpoint_file;
 
-use super::super::tests::{build_joined_session, TEXT_ONLY_ATTACH_SETTINGS};
+use super::super::tests::{
+    build_input_incoming, build_joined_session, build_local_home, build_test_screen,
+    build_test_uplink, spawn_restarted_session, TEXT_ONLY_ATTACH_SETTINGS,
+};
 use super::*;
+use crate::attach::clipboard_read_request::tests::refuse_every_host_read;
+use crate::attach::{run_attachment_with_host_tools, terminal};
 use crate::input::InputReadStamp;
+use crate::tests::build_test_client;
+use crate::viewer_opener::ViewerOpenAttempt;
+use koshi_ipc::error::IpcError;
+use koshi_ipc::protocol::{ConnectionToken, ViewerOpenOutcome};
 use koshi_runtime::runtime::event::RuntimeEvent;
 
 /// How long a test waits for a thread of a move.
@@ -65,10 +77,51 @@ fn build_request_for_no_session(runtime_directory: &std::path::Path) -> MoveRequ
             runtime_directory: runtime_directory.to_path_buf(),
             owner_user_id: None,
         },
-        session_id: SessionId::new(),
+        session_selector: Some(SessionSelector::SessionId(SessionId::new())),
+        target_label: "session work".to_string(),
         attach_settings: TEXT_ONLY_ATTACH_SETTINGS,
         cell_size: None,
         config_directory: None,
+    }
+}
+
+/// The texts of the notification entries of `client`.
+fn list_notification_texts(client: &Client) -> Vec<String> {
+    client
+        .notification_history
+        .list_merged_entries()
+        .map(|notification_entry| notification_entry.text.clone())
+        .collect()
+}
+
+/// A stand-in session that takes a connection and answers nothing. It sends on
+/// the returned channel once the connection ends.
+fn start_silent_session(
+    runtime_directory: &std::path::Path,
+    session_id: SessionId,
+) -> mpsc::Receiver<()> {
+    let listener = Listener::bind(&compute_socket_address(runtime_directory, session_id))
+        .expect("bind the stand-in session");
+    write_session_endpoint_file(runtime_directory, session_id, "token", std::process::id());
+    let (connection_end_sender, connection_end_receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let Ok(mut connection) = listener.accept() else {
+            return;
+        };
+        while connection.recv::<IpcRequest>().is_ok() {}
+        let _ = connection_end_sender.send(());
+    });
+    connection_end_receiver
+}
+
+/// A move request for the session `session_id` of this machine.
+fn build_request_for_session(
+    runtime_directory: &std::path::Path,
+    session_id: SessionId,
+) -> MoveRequest {
+    MoveRequest {
+        session_selector: Some(SessionSelector::SessionId(session_id)),
+        ..build_request_for_no_session(runtime_directory)
     }
 }
 
@@ -102,14 +155,16 @@ fn a_target_that_answers_nothing_is_reported_as_slow_and_then_as_failed() {
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     let (_held_sender, held_receiver) = mpsc::channel::<()>();
 
+    let dial_stop = Arc::new(TransferStop::default());
     spawn_move(
-        move || {
+        move |_| {
             let _ = held_receiver.recv();
             Err("released".to_string())
         },
         Duration::from_secs(1),
         incoming_sender,
         Arc::new(AtomicBool::new(false)),
+        Arc::clone(&dial_stop),
     );
 
     assert!(matches!(
@@ -123,6 +178,7 @@ fn a_target_that_answers_nothing_is_reported_as_slow_and_then_as_failed() {
         move_result.expect_err("the target answered nothing"),
         "it did not answer within 1 seconds"
     );
+    assert!(dial_stop.get_stop_flag().load(Ordering::SeqCst));
 }
 
 #[test]
@@ -252,8 +308,9 @@ fn an_arrived_target_takes_the_input_and_then_ends_the_left_attachment() {
     let session_id = SessionId::new();
     let is_cancelled = Arc::new(AtomicBool::new(false));
     session_mover.pending_move = Some(PendingMove::Joining {
-        session_id,
+        target_label: "session work".to_string(),
         is_cancelled: Arc::clone(&is_cancelled),
+        dial_stop: Arc::new(TransferStop::default()),
         held_ending: None,
     });
     let moved_session = Box::new(MovedSession {
@@ -294,4 +351,192 @@ fn an_arrived_target_takes_the_input_and_then_ends_the_left_attachment() {
         panic!("the handed over input did not end the attachment");
     };
     assert_eq!(moved_session.session_id, session_id);
+}
+
+#[test]
+fn a_cancelled_move_closes_the_connection_to_a_target_that_answers_nothing() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    let connection_end_receiver = start_silent_session(runtime_directory.path(), session_id);
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    let mut session_mover =
+        SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
+    let mut client = build_client();
+    session_mover.start_move(
+        build_request_for_session(runtime_directory.path(), session_id),
+        incoming_sender,
+    );
+    // The join waits for the answer to its Hello by now or before it.
+    assert!(matches!(
+        receive_report(&incoming_receiver),
+        SessionMoveReport::Slow { .. }
+    ));
+
+    session_mover.stay(&mut client);
+
+    connection_end_receiver
+        .recv_timeout(TEST_WAIT_DURATION)
+        .expect("the connection ended");
+    assert_eq!(
+        list_notification_texts(&client),
+        ["The move to session work was cancelled. You are still in this session."]
+    );
+}
+
+#[test]
+fn a_move_that_runs_out_of_time_closes_the_connection_to_the_target() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    let connection_end_receiver = start_silent_session(runtime_directory.path(), session_id);
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    let move_request = build_request_for_session(runtime_directory.path(), session_id);
+
+    spawn_move(
+        move |dial_stop| join_target(move_request, dial_stop),
+        Duration::from_secs(1),
+        incoming_sender,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(TransferStop::default()),
+    );
+
+    connection_end_receiver
+        .recv_timeout(TEST_WAIT_DURATION)
+        .expect("the connection ended");
+    drop(incoming_receiver);
+}
+
+#[test]
+fn a_target_that_refuses_the_join_is_named_and_the_session_stays() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    spawn_restarted_session(
+        runtime_directory.path(),
+        session_id,
+        None,
+        Err("this session takes no client"),
+    );
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    let mut session_mover =
+        SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
+    let mut client = build_client();
+
+    session_mover.start_move(
+        build_request_for_session(runtime_directory.path(), session_id),
+        incoming_sender,
+    );
+    let attachment_ending =
+        session_mover.handle_report(&mut client, receive_report(&incoming_receiver));
+
+    assert_eq!(attachment_ending, None);
+    assert!(session_mover.pending_move.is_none());
+    let notification_texts = list_notification_texts(&client);
+    assert_eq!(notification_texts.len(), 1);
+    assert!(
+        notification_texts[0].starts_with("Could not move to session work: ")
+            && notification_texts[0].contains("this session takes no client")
+            && notification_texts[0].ends_with(
+                ". You are still in this session. Run `koshi list-sessions` on its machine \
+                 to see what runs."
+            ),
+        "{notification_texts:?}"
+    );
+}
+
+/// Run an attachment to a session of this machine over `incoming_events` while
+/// a move to a target that answers nothing runs. The terminal ends after the
+/// last of them. Returns the ending, whether the move still ran then, and the
+/// requests the shown session got.
+fn run_attachment_while_a_move_runs(
+    incoming_events: Vec<Incoming>,
+) -> (AttachmentEnding, bool, Vec<IpcRequestKind>) {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    let _connection_end_receiver = start_silent_session(runtime_directory.path(), session_id);
+    let mut client = build_test_client();
+    let client_id = client.get_client_id();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    uplink.session_mover.start_move(
+        build_request_for_session(runtime_directory.path(), session_id),
+        build_incoming_channel().0,
+    );
+    for incoming_event in incoming_events {
+        incoming_sender
+            .send(incoming_event)
+            .expect("the channel holds the event");
+    }
+    incoming_sender
+        .send(build_input_incoming(RuntimeEvent::Quit, Instant::now()))
+        .expect("the channel holds the event");
+    let attachment_ending = run_attachment_with_host_tools(
+        &build_local_home(),
+        SessionId::new(),
+        client_id,
+        ConnectionToken::generate(),
+        None,
+        &mut client,
+        &mut build_test_screen(),
+        &mut uplink,
+        TEXT_ONLY_ATTACH_SETTINGS,
+        &mut terminal::CellSizeQuery::from_current_measurement(None, false, false),
+        &mut Vec::new(),
+        incoming_sender,
+        incoming_receiver,
+        None,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
+        None,
+        refuse_every_host_read,
+    );
+    let is_move_running = uplink.session_mover.pending_move.is_some();
+    let request_kinds = request_receiver
+        .try_iter()
+        .map(|request| request.request_kind)
+        .collect();
+    (attachment_ending, is_move_running, request_kinds)
+}
+
+#[test]
+fn a_session_of_this_machine_that_drops_its_link_during_a_move_does_not_end_the_attachment() {
+    let (attachment_ending, is_move_running, _) =
+        run_attachment_while_a_move_runs(vec![Incoming::Frame {
+            connection_index: INITIAL_CONNECTION_INDEX,
+            session_event_result: Err(IpcError::Disconnected),
+        }]);
+
+    assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
+    assert!(is_move_running);
+}
+
+#[test]
+fn a_focus_change_during_a_move_goes_to_the_session_on_the_screen() {
+    let (attachment_ending, is_move_running, request_kinds) =
+        run_attachment_while_a_move_runs(vec![build_input_incoming(
+            RuntimeEvent::OuterTerminalFocusChanged {
+                client_id: ClientId::new(),
+                is_terminal_focused: false,
+            },
+            Instant::now(),
+        )]);
+
+    assert_eq!(attachment_ending, AttachmentEnding::TerminalGone);
+    assert!(is_move_running);
+    assert!(
+        request_kinds.contains(&IpcRequestKind::TerminalFocus {
+            is_terminal_focused: false
+        }),
+        "{request_kinds:?}"
+    );
+}
+
+#[test]
+fn after_a_deny_a_request_to_move_posts_nothing() {
+    let mut session_mover =
+        SessionMover::from_input_relay(InputRelay::start(build_incoming_channel().0));
+    let mut client = build_client();
+
+    assert!(session_mover.answer_move_question(false).is_none());
+    session_mover.ask_to_move(&mut client, "desk", None, None, "work");
+
+    assert_eq!(list_notification_texts(&client), Vec::<String>::new());
 }

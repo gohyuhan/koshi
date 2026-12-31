@@ -72,7 +72,7 @@ use koshi_core::action::ActionReference;
 use koshi_core::attention::{AttentionReason, HeldPane};
 use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::event::{HeldCommandRejection, RejectReason};
-use koshi_core::ids::{ClientId, CommandId, PaneId, SessionId, TabId};
+use koshi_core::ids::{ClientId, CommandId, PaneId, TabId};
 use koshi_core::notification::{NotificationEntry, NotificationQueue};
 use serde::{Deserialize, Serialize};
 
@@ -270,16 +270,18 @@ pub enum SessionEvent {
     },
     /// The client drops this session and attaches to the named one.
     SwitchTo {
-        /// The session to attach to. With no `owner_user_id`, the client reads
-        /// that session's socket and connection token from the endpoint file
-        /// keyed by this id, and looks in the shared directory when this user's
-        /// runtime directory holds none.
-        session_id: SessionId,
-        /// The user id whose folder of the shared directory advertises
-        /// `session_id`. The client reads the socket in that one folder. A
-        /// message without `owner_user_id` is refused.
+        /// Where the client goes. A
+        /// [`SwitchTarget::Session`](koshi_core::command::SwitchTarget::Session)
+        /// with no `owner_user_id` names a session whose socket and connection
+        /// token the client reads from the endpoint file keyed by its id,
+        /// looking in the shared directory when this user's runtime directory
+        /// holds none. With an `owner_user_id`, the client reads the socket in
+        /// that one folder.
+        target: koshi_core::command::SwitchTarget,
+        /// The pane whose program asked for the move, or `None` for a move
+        /// that no pane asked for.
         #[serde(deserialize_with = "Option::deserialize")]
-        owner_user_id: Option<u32>,
+        pane_id: Option<PaneId>,
     },
     /// The session rejected a command this client's key binding sent, a pane
     /// placement this client confirmed

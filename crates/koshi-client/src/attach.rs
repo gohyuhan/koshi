@@ -207,8 +207,8 @@ use koshi_core::attention::HeldPane;
 use koshi_core::client::ClientOrigin;
 use koshi_core::command::{
     Command, CommandEnvelope, CommandResult, CommandSource, FocusPaneArgs, FocusTarget,
-    LockModeArgs, PanePlacementAnchor, SwitchSessionArgs, TiledPlacementTarget, ToggleLockModeArgs,
-    VisualCommand,
+    LockModeArgs, PanePlacementAnchor, SwitchSessionArgs, SwitchTarget, TiledPlacementTarget,
+    ToggleLockModeArgs, VisualCommand,
 };
 use koshi_core::constant::{compute_frame_interval, compute_heartbeat_interval};
 use koshi_core::event::RejectReason;
@@ -221,6 +221,7 @@ use koshi_core::mouse::{MouseAnswer, MouseInput, MouseKind};
 use koshi_core::notification::{NotificationQueue, NotificationSeverity};
 use koshi_core::registry::ActionRegistry;
 use koshi_core::resolve::{resolve_action_with_scroll_line_count, DispatchPlan, ResolveError};
+use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::error::IpcError;
 use koshi_ipc::event::{IncomingEvent, SessionEvent, ViewerRequest};
@@ -238,6 +239,7 @@ use koshi_ipc::router::{
     resolve_router_endpoint_path, RouterRequestKind, RouterResult, SessionAddress, SessionSelector,
 };
 use koshi_ipc::transfer::OsFamily;
+use koshi_ipc::transfer::TransferStop;
 use koshi_ipc::transport::{Connection, FrameReader, FrameWriter, MAX_FRAME_BYTE_COUNT};
 use koshi_ipc::wire::{MaybeKnown, WireName};
 use koshi_observability::cleanup::{install_panic_hook, TerminalCleanupGuard};
@@ -4538,12 +4540,48 @@ pub fn switch_in_session(
         shared_sessions_base_directory.as_deref(),
         selector,
     )?;
+    // A session of another user has no address in this runtime directory.
+    let session_name = match owner_user_id {
+        None => lookup_session_address(&runtime_directory, &session_id.to_string())
+            .ok()
+            .map(|session_address| session_address.session_name),
+        Some(_) => None,
+    };
     ipc_client::submit_in_session_command(
         session_context,
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id,
-            owner_user_id,
+            target: SwitchTarget::Session {
+                session_id,
+                owner_user_id,
+                session_name,
+            },
+        }),
+    )
+}
+
+/// Ask the session of `session_context` to move the terminal of the client that
+/// typed the command to `session_argument` on the saved server
+/// `server_reference`, or to that server's only session. The viewer of that
+/// client asks its person before it dials, and looks `server_reference` up in
+/// its own saved servers. The answer is the same for every
+/// `server_reference`.
+///
+/// # Errors
+/// What [`switch_in_session`] returns for a command the session cannot take.
+pub fn switch_in_session_to_saved_server(
+    session_context: &InSessionContext,
+    server_reference: &str,
+    session_argument: Option<&str>,
+) -> Result<CommandResult, CliError> {
+    ipc_client::submit_in_session_command(
+        session_context,
+        Command::SwitchSession(SwitchSessionArgs {
+            client_id: None,
+            target: SwitchTarget::SavedServer {
+                server_reference: server_reference.to_string(),
+                session_argument: session_argument.map(str::to_string),
+            },
         }),
     )
 }
@@ -4753,6 +4791,7 @@ fn attach_terminal(
         client_config.notifications.should_show_system_notifications,
         opened_connection,
         true,
+        None,
     )?;
     let mut client_id = joined_session.attach_answer.client_id;
     initialize_session_log(
@@ -5688,29 +5727,63 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         continue;
                     }
                     match session_event_result {
-                        Ok(SessionEvent::SwitchTo {
-                            session_id: target_session_id,
-                            owner_user_id,
-                        }) => {
-                            let mut target_home = home.clone();
-                            if let Home::Local {
-                                owner_user_id: home_owner_user_id,
-                                ..
-                            } = &mut target_home
-                            {
-                                *home_owner_user_id = owner_user_id;
+                        Ok(SessionEvent::SwitchTo { target, pane_id }) => match target {
+                            SwitchTarget::Session {
+                                session_id: target_session_id,
+                                owner_user_id,
+                                session_name,
+                            } => {
+                                let mut target_home = home.clone();
+                                if let Home::Local {
+                                    owner_user_id: home_owner_user_id,
+                                    ..
+                                } = &mut target_home
+                                {
+                                    *home_owner_user_id = owner_user_id;
+                                }
+                                let is_shown_session = target_session_id == session_id
+                                    && !matches!(
+                                        (home, &target_home),
+                                        (
+                                            Home::Local { owner_user_id: shown_owner_user_id, .. },
+                                            Home::Local { owner_user_id: target_owner_user_id, .. },
+                                        ) if shown_owner_user_id != target_owner_user_id
+                                    );
+                                if is_shown_session {
+                                    uplink.session_mover.stay(client);
+                                    continue;
+                                }
+                                let target_label = match session_name {
+                                    Some(session_name) => {
+                                        format!("session {}", sanitize_reported_text(&session_name))
+                                    }
+                                    None => target_session_id.to_string(),
+                                };
+                                uplink.session_mover.start_move(
+                                    session_move::MoveRequest {
+                                        home: target_home,
+                                        session_selector: Some(SessionSelector::SessionId(
+                                            target_session_id,
+                                        )),
+                                        target_label,
+                                        attach_settings,
+                                        cell_size: cell_size_query.get_current_cell_size(),
+                                        config_directory: config_directory.map(Path::to_path_buf),
+                                    },
+                                    incoming_sender.clone(),
+                                );
                             }
-                            uplink.session_mover.start_move(
-                                session_move::MoveRequest {
-                                    home: target_home,
-                                    session_id: target_session_id,
-                                    attach_settings,
-                                    cell_size: cell_size_query.get_current_cell_size(),
-                                    config_directory: config_directory.map(Path::to_path_buf),
-                                },
-                                incoming_sender.clone(),
-                            );
-                        }
+                            SwitchTarget::SavedServer {
+                                server_reference,
+                                session_argument,
+                            } => uplink.session_mover.ask_to_move(
+                                client,
+                                &server_reference,
+                                session_argument.as_deref(),
+                                pane_id,
+                                &uplink.session_name,
+                            ),
+                        },
                         Ok(SessionEvent::ImageCacheReset) => {
                             image_cache.clear_image_cache();
                             screen.reset_connection();
@@ -6248,6 +6321,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                 is_superseded,
                                 None,
                                 None,
+                                None,
                             ),
                             client_id,
                             redial_resume_token.as_ref(),
@@ -6480,6 +6554,22 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         viewer_open_requests.apply_viewer_open_answers(uplink, client);
         viewer_socket_requests.apply_viewer_socket_answers(uplink, client);
         forward_start_requests.apply_forward_start_answers(uplink, client, home);
+        if let Some(asked_move) = client
+            .take_move_request_answer()
+            .and_then(|is_allowed| uplink.session_mover.answer_move_question(is_allowed))
+        {
+            uplink.session_mover.start_move(
+                session_move::MoveRequest {
+                    home: asked_move.home,
+                    session_selector: asked_move.session_selector,
+                    target_label: asked_move.target_label,
+                    attach_settings,
+                    cell_size: cell_size_query.get_current_cell_size(),
+                    config_directory: config_directory.map(Path::to_path_buf),
+                },
+                incoming_sender.clone(),
+            );
+        }
         if let Some(started_save_thread) = remote_action_question::start_remote_action_save(
             client,
             home,
@@ -6527,17 +6617,17 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         let left_session_name = &uplink.session_name;
         if uplink.paste_upload.is_uploading() {
             moved_session.notices.push(format!(
-                "the upload to session {left_session_name} stopped when this terminal left it"
+                "The upload to session {left_session_name} stopped when this terminal left it. Drop the file again in that session."
             ));
         }
         if uplink.pane_download.is_receiving() {
             moved_session.notices.push(format!(
-                "a download from session {left_session_name} stopped when this terminal left it"
+                "A download from session {left_session_name} stopped when this terminal left it. Start it again there."
             ));
         }
         if client.has_waiting_question() {
             moved_session.notices.push(format!(
-                "a question of session {left_session_name} was left without an answer"
+                "Session {left_session_name} asked a question that has no answer yet. Join it again to answer."
             ));
         }
     }
@@ -6710,7 +6800,15 @@ fn dial_session(
     should_show_system_notifications: bool,
     mut opened_connection: Option<(RemoteLink, SavedServer)>,
     should_show_progress: bool,
+    dial_stop: Option<&TransferStop>,
 ) -> Result<JoinedSession, CliError> {
+    let is_dial_stopped =
+        || dial_stop.is_some_and(|dial_stop| dial_stop.get_stop_flag().load(Ordering::SeqCst));
+    // A stopped dial is not dialed again.
+    let build_stopped_error = || CliError::Runtime {
+        detail: String::from("the dial was stopped"),
+    };
+    let never_superseded = AtomicBool::new(false);
     let resume_client_id = rejoin_claim.map(|rejoin_claim| rejoin_claim.client_id);
     let resume_token = rejoin_claim.map(|rejoin_claim| &rejoin_claim.resume_token);
     let dial_result = match home {
@@ -6734,8 +6832,20 @@ fn dial_session(
                 *owner_user_id,
                 None,
                 |endpoint| {
-                    let (mut reader, mut writer) =
-                        ipc_client::connect_to_session(endpoint, session_id, None)?.split();
+                    if is_dial_stopped() {
+                        return Err(build_stopped_error());
+                    }
+                    let connection = ipc_client::connect_to_session(endpoint, session_id, None)?;
+                    if let Some(dial_stop) = dial_stop {
+                        let connection_closer =
+                            connection
+                                .create_connection_closer()
+                                .map_err(|closer_error| CliError::Runtime {
+                                    detail: closer_error.to_string(),
+                                })?;
+                        dial_stop.register_attempt_connection_closer(connection_closer);
+                    }
+                    let (mut reader, mut writer) = connection.split();
                     let attach_answer = join_session(
                         &mut reader,
                         &mut writer,
@@ -6754,7 +6864,14 @@ fn dial_session(
                             should_show_system_notifications,
                         },
                         None,
-                    )?;
+                    )
+                    .map_err(|join_error| {
+                        if is_dial_stopped() {
+                            build_stopped_error()
+                        } else {
+                            CliError::from(join_error)
+                        }
+                    })?;
                     Ok(JoinedSession {
                         reader,
                         writer,
@@ -6779,6 +6896,9 @@ fn dial_session(
         } => {
             let mut dial_progress_line = should_show_progress.then(ProgressLine::from_stderr);
             let mut dial_over = |connection: Option<(RemoteLink, SavedServer)>| {
+                if is_dial_stopped() {
+                    return Err(DialError::Refused(build_stopped_error()));
+                }
                 dial_remote(
                     saved_server_handle,
                     session_selector,
@@ -6792,10 +6912,18 @@ fn dial_session(
                     remote_servers,
                     should_show_system_notifications,
                     remote_link_timeout_ms,
-                    &AtomicBool::new(false),
+                    dial_stop.map_or(&never_superseded, TransferStop::get_stop_flag),
+                    dial_stop,
                     dial_progress_line.as_mut(),
                     connection,
                 )
+                .map_err(|dial_error| {
+                    if is_dial_stopped() {
+                        DialError::Refused(build_stopped_error())
+                    } else {
+                        dial_error
+                    }
+                })
             };
             // A join over the opened connection that fails before its `Commit`
             // left dials a new connection.
@@ -7063,7 +7191,9 @@ fn post_forward_notice(client: &mut Client, forward_notice: &automatic_forward::
 /// session joins this client.
 ///
 /// `is_superseded` says that a newer dial took the place of this one, which
-/// ends the join before its `Commit`.
+/// ends the join before its `Commit`. `dial_stop`, when given, keeps a handle
+/// on the socket of a connection this dial opens
+/// ([`remote_client::connect_saved_server`]).
 ///
 /// # Errors
 /// [`DialError::Refused`] carrying the [`CliError`] of the
@@ -7093,6 +7223,7 @@ fn dial_remote(
     should_show_system_notifications: bool,
     remote_link_timeout_ms: u32,
     is_superseded: &AtomicBool,
+    dial_stop: Option<&TransferStop>,
     mut dial_progress_line: Option<&mut ProgressLine>,
     opened_connection: Option<(RemoteLink, SavedServer)>,
 ) -> Result<JoinedSession, DialError> {
@@ -7110,7 +7241,7 @@ fn dial_remote(
             remote_client::connect_saved_server(
                 &stored_saved_server,
                 Some(remote_client::JOIN_TIMEOUT_DURATION),
-                None,
+                dial_stop,
                 dial_progress_line.as_deref_mut(),
             )?
         }
@@ -7507,6 +7638,7 @@ fn reconnect_after_restart(
                     should_show_system_notifications,
                     remote_link_timeout_ms,
                     is_superseded,
+                    None,
                     None,
                     None,
                 )
@@ -8139,7 +8271,7 @@ fn run_without_link<B: Backend, W: Write>(
                     if let AttachmentEnding::SwitchSession(moved_session) = &mut move_ending {
                         if uplink.offline_hold.is_some() {
                             moved_session.notices.push(format!(
-                                "keys typed while the link to session {} was down did not reach it",
+                                "Keys typed while the link to session {} was down did not reach it. Join it again to type them.",
                                 uplink.session_name
                             ));
                         }

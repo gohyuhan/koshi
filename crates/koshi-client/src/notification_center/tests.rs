@@ -3271,3 +3271,51 @@ fn a_card_taller_than_the_body_is_answered_only_after_every_row_was_shown() {
         QueuedTestAnswers::default()
     );
 }
+
+#[test]
+fn a_move_question_is_answered_by_y_and_n_and_never_by_open() {
+    for (client_action_kind, expected_answer) in [
+        (ClientActionKind::AcceptSelectedQuestion, Some(true)),
+        (ClientActionKind::DenySelectedQuestion, Some(false)),
+        (ClientActionKind::OpenSelectedNotification, None),
+    ] {
+        let (mut client, mouse_frame) = build_center_client();
+        assert!(client.post_move_request_notification(
+            "pane 1 of session work asks to move this terminal",
+            SystemTime::now(),
+        ));
+        open_center(&mut client, &mouse_frame);
+        let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+
+        client.apply_client_action(client_action_kind, Some(&painted_mouse_frame));
+
+        assert_eq!(
+            client.take_move_request_answer(),
+            expected_answer,
+            "{client_action_kind:?}"
+        );
+        assert_eq!(
+            client.has_move_request_question(),
+            expected_answer.is_none()
+        );
+    }
+}
+
+#[test]
+fn a_move_question_takes_the_place_of_the_one_before_and_no_session_waits_on_it() {
+    let (mut client, _mouse_frame) = build_center_client();
+
+    assert!(client.post_move_request_notification("first", SystemTime::now()));
+    assert!(client.post_move_request_notification("second", SystemTime::now()));
+
+    let question_texts: Vec<&str> = client
+        .get_notification_history()
+        .list_merged_entries()
+        .filter(|notification_entry| {
+            notification_entry.subject == Some(NotificationSubject::MoveRequest)
+        })
+        .map(|notification_entry| notification_entry.text.as_str())
+        .collect();
+    assert_eq!(question_texts, ["second"]);
+    assert!(!client.has_waiting_question());
+}

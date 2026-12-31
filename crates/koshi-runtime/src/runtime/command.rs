@@ -39,8 +39,9 @@ use koshi_core::{
         DockFloatingPaneArgs, FocusPaneArgs, FocusTabArgs, FocusTarget, LockModeArgs,
         MoveFloatingPaneArgs, MovePaneArgs, MoveTabArgs, NewPaneArgs, NewPanePlacement, NewTabArgs,
         PanePlacementAnchor, PanePlacementTarget, PlacePaneArgs, QuitArgs, ResizePaneArgs,
-        ScrollPaneArgs, Selection, SelectionKind, SetSelectionArgs, SwitchSessionArgs, TabTarget,
-        TiledPlacementTarget, ToggleLockModeArgs, VisualCommand, WriteToPaneArgs,
+        ScrollPaneArgs, Selection, SelectionKind, SetSelectionArgs, SwitchSessionArgs,
+        SwitchTarget, TabTarget, TiledPlacementTarget, ToggleLockModeArgs, VisualCommand,
+        WriteToPaneArgs,
     },
     command_target::TabReference,
     constant::GRACEFUL_TIMEOUT_DURATION,
@@ -999,23 +1000,25 @@ impl Server {
         Ok(self.commit_events(command_id, emitted_events))
     }
 
-    /// Handle [`Command::SwitchSession`]: move one client out of this session
-    /// and into the session `command_args` names.
+    /// Handle [`Command::SwitchSession`]: tell one client to leave this
+    /// session for the target `command_args` names.
     ///
     /// The client is resolved by [`Server::resolve_target_client`], the same
     /// call validation made: a named client must be attached here, and no name
     /// means the issuing client. A client whose record came across a restart
     /// and has not attached again is refused with [`RejectReason::InvalidState`]
-    /// `client <id> is reconnecting`. The caller resolved the target session, so this
-    /// reads no other session and reaches no other process; it puts the move on
-    /// the client's own subscriber queues and that client re-attaches from
-    /// there.
+    /// `client <id> is reconnecting`. This reads no other session and reaches
+    /// no other process; it puts the move on the client's own subscriber
+    /// queues, with the pane of an in-session command, and that client attaches
+    /// from there.
     ///
-    /// A move that names this session's own `session_id` and no
-    /// `owner_user_id` is refused. A move that names an `owner_user_id` is
-    /// sent whatever its `session_id`: the client reads the socket in that
-    /// user's folder of the shared directory. A client whose queue is full is
-    /// refused too: the move is dropped there and never replayed.
+    /// A move to this session's own `session_id` with no `owner_user_id` is
+    /// sent, then refused with `this client is already in that session`: the
+    /// client cancels a move under way. A move that names an `owner_user_id`
+    /// is sent whatever its `session_id`. A move to a saved server is sent as
+    /// it is: the answer is the same whatever the client's machine holds. A
+    /// client whose queue is full is refused: the move is dropped there and
+    /// never replayed.
     ///
     /// The client leaving is an ordinary detach, so `auto-close-session` ends
     /// this session when the client that moved was the last one attached.
@@ -1026,19 +1029,27 @@ impl Server {
         command_args: &SwitchSessionArgs,
     ) -> Result<CommandResult, Rejection> {
         let session = Self::require_session(self.resolve_acting_session(command_source)?)?;
-        if command_args.session_id == session.session_id && command_args.owner_user_id.is_none() {
+        let is_own_session = matches!(
+            command_args.target,
+            SwitchTarget::Session { session_id, owner_user_id: None, .. }
+                if session_id == session.session_id
+        );
+        let client_id =
+            self.resolve_target_client(command_args.client_id, command_source, session)?;
+        let pane_id = match command_source {
+            CommandSource::InSessionCli { pane_id, .. } => Some(*pane_id),
+            CommandSource::KeyBinding { .. }
+            | CommandSource::Mouse { .. }
+            | CommandSource::ExternalCli { .. } => None,
+        };
+        let is_move_sent = self.send_switch(client_id, &command_args.target, pane_id);
+        if is_own_session {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
                 "this client is already in that session",
             ));
         }
-        let client_id =
-            self.resolve_target_client(command_args.client_id, command_source, session)?;
-        if !self.send_switch(
-            client_id,
-            command_args.session_id,
-            command_args.owner_user_id,
-        ) {
+        if !is_move_sent {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
                 "The client is too far behind to be moved right now. Try again.",
@@ -1047,8 +1058,7 @@ impl Server {
         tracing::info!(
             command_id = %command_id,
             client_id = %client_id,
-            session_id = %command_args.session_id,
-            "a client was moved to another session"
+            "a client was told to move"
         );
         Ok(CommandResult::Ok {
             command_id,

@@ -748,16 +748,38 @@ pub struct SwitchSessionArgs {
     /// Client to move; `None` moves the issuing client. A session with several
     /// attached clients and no named target is rejected.
     pub client_id: Option<ClientId>,
-    /// Session the client moves to. The caller resolves it; this session never
-    /// looks a name up.
-    pub session_id: SessionId,
-    /// The user id whose folder of the shared directory advertises
-    /// `session_id`, as `koshi join 1001/session-<uuid>` names it. The client
-    /// that moves reads that one folder. `None` looks the id up in the runtime
-    /// directory, then in every folder of the shared directory. A message
-    /// without `owner_user_id` is refused.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub owner_user_id: Option<u32>,
+    /// Where the client moves to.
+    pub target: SwitchTarget,
+}
+
+/// Where a client that moves goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchTarget {
+    /// A session of the machine that runs this session. The caller resolves it;
+    /// this session never looks a name up.
+    Session {
+        /// The session.
+        session_id: SessionId,
+        /// The user id whose folder of the shared directory advertises
+        /// `session_id`, as `koshi join 1001/session-<uuid>` names it. The
+        /// client that moves reads that one folder. `None` looks the id up in
+        /// the runtime directory, then in every folder of the shared directory.
+        /// A message without `owner_user_id` is refused.
+        #[serde(deserialize_with = "Option::deserialize")]
+        owner_user_id: Option<u32>,
+        /// The name of the session, or `None` when the caller read none.
+        session_name: Option<String>,
+    },
+    /// A session on a server that the machine of the moving terminal saved.
+    /// This session reads neither text: the terminal asks its person, then
+    /// looks them up.
+    SavedServer {
+        /// The server's name or address, as typed.
+        server_reference: String,
+        /// The session's name or id, as typed, or `None` for the only session
+        /// of the server.
+        session_argument: Option<String>,
+    },
 }
 
 /// Selection and copy commands — the commands of visual mode.

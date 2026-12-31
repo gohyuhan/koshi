@@ -2009,21 +2009,37 @@ fn a_switch_reaches_the_subscriber_as_the_session_and_user_it_names() {
     let mut bus = EventBus::new();
     let (subscriber_id, subscriber_receiver, _) = subscribe_live(&mut bus);
 
-    assert!(bus.try_send_switch(subscriber_id, session_id, Some(1001)));
+    assert!(bus.try_send_switch(
+        subscriber_id,
+        koshi_core::command::SwitchTarget::Session {
+            session_id,
+            owner_user_id: Some(1001),
+            session_name: None
+        },
+        None,
+    ));
 
     let queued_deliveries: Vec<Delivery> = subscriber_receiver.try_iter().collect();
     assert_eq!(
         queued_deliveries,
         vec![Delivery::SwitchTo {
-            session_id,
-            owner_user_id: Some(1001),
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id,
+                owner_user_id: Some(1001),
+                session_name: None,
+            },
+            pane_id: None,
         }]
     );
     assert_eq!(
         build_wire_event(&queued_deliveries[0]),
         Some(SessionEvent::SwitchTo {
-            session_id,
-            owner_user_id: Some(1001),
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id,
+                owner_user_id: Some(1001),
+                session_name: None,
+            },
+            pane_id: None,
         })
     );
     assert_eq!(bus.list_desynced_subscriber_ids(), Vec::new());
@@ -2378,7 +2394,15 @@ fn a_full_queue_desyncs_the_subscriber_and_drops_the_switch() {
     let (subscriber_id, subscriber_receiver, _) = subscribe_live(&mut bus);
     fill_to_capacity(&mut bus, tab_id);
 
-    assert!(!bus.try_send_switch(subscriber_id, SessionId::new(), None));
+    assert!(!bus.try_send_switch(
+        subscriber_id,
+        koshi_core::command::SwitchTarget::Session {
+            session_id: SessionId::new(),
+            owner_user_id: None,
+            session_name: None
+        },
+        None,
+    ));
 
     assert_eq!(bus.list_desynced_subscriber_ids(), vec![subscriber_id]);
     assert_eq!(bus.count_subscribers(), 1);
@@ -2395,7 +2419,15 @@ fn a_switch_for_an_unknown_subscriber_is_refused() {
     let mut bus = EventBus::new();
     let (_subscriber_id, subscriber_receiver, _) = subscribe_live(&mut bus);
 
-    assert!(!bus.try_send_switch(SubscriberId::new(), SessionId::new(), None));
+    assert!(!bus.try_send_switch(
+        SubscriberId::new(),
+        koshi_core::command::SwitchTarget::Session {
+            session_id: SessionId::new(),
+            owner_user_id: None,
+            session_name: None
+        },
+        None,
+    ));
 
     assert_eq!(
         subscriber_receiver.try_iter().collect::<Vec<_>>(),
@@ -2419,7 +2451,15 @@ fn a_switch_for_a_desynced_subscriber_is_refused_and_queues_nothing() {
         SUBSCRIBER_QUEUE_CAPACITY
     );
 
-    assert!(!bus.try_send_switch(subscriber_id, SessionId::new(), None));
+    assert!(!bus.try_send_switch(
+        subscriber_id,
+        koshi_core::command::SwitchTarget::Session {
+            session_id: SessionId::new(),
+            owner_user_id: None,
+            session_name: None
+        },
+        None,
+    ));
 
     assert_eq!(
         subscriber_receiver.try_iter().collect::<Vec<_>>(),
@@ -2435,7 +2475,15 @@ fn a_subscriber_whose_receiver_is_gone_is_removed_by_the_switch() {
     let (subscriber_id, subscriber_receiver, _) = subscribe_live(&mut bus);
     drop(subscriber_receiver);
 
-    assert!(!bus.try_send_switch(subscriber_id, SessionId::new(), None));
+    assert!(!bus.try_send_switch(
+        subscriber_id,
+        koshi_core::command::SwitchTarget::Session {
+            session_id: SessionId::new(),
+            owner_user_id: None,
+            session_name: None
+        },
+        None,
+    ));
 
     assert!(!bus.has_subscriber(subscriber_id));
     assert_eq!(bus.count_subscribers(), 0);

@@ -695,8 +695,11 @@ fn build_every_command(tab_id: TabId, pane_id: PaneId) -> Vec<Command> {
         Command::DetachAll,
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id: SessionId::new(),
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: SessionId::new(),
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
     ]
 }
@@ -4109,8 +4112,11 @@ fn a_command_that_removes_or_moves_a_reconnecting_client_is_refused_and_every_re
         |reconnecting_client_id| {
             Command::SwitchSession(SwitchSessionArgs {
                 client_id: Some(reconnecting_client_id),
-                session_id: SessionId::new(),
-                owner_user_id: None,
+                target: koshi_core::command::SwitchTarget::Session {
+                    session_id: SessionId::new(),
+                    owner_user_id: None,
+                    session_name: None,
+                },
             })
         },
         |_| Command::DetachAll,
@@ -22671,8 +22677,11 @@ fn a_switch_puts_the_session_to_join_on_the_clients_queue() {
         build_in_session_source(session_id, Some(client_id), pane_id),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id: target_session_id,
-            owner_user_id: Some(1001),
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: target_session_id,
+                owner_user_id: Some(1001),
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22689,8 +22698,13 @@ fn a_switch_puts_the_session_to_join_on_the_clients_queue() {
         .try_iter()
         .filter_map(|delivery| match delivery {
             Delivery::SwitchTo {
-                session_id,
-                owner_user_id,
+                target:
+                    koshi_core::command::SwitchTarget::Session {
+                        session_id,
+                        owner_user_id,
+                        ..
+                    },
+                ..
             } => Some((session_id, owner_user_id)),
             _ => None,
         })
@@ -22702,7 +22716,7 @@ fn a_switch_puts_the_session_to_join_on_the_clients_queue() {
 }
 
 #[test]
-fn a_switch_into_the_session_the_client_is_already_in_is_refused() {
+fn a_switch_into_the_session_the_client_is_already_in_is_refused_and_still_sent() {
     let (mut runtime, _fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
     let client_id = create_session_with_attached_client(
         &mut runtime,
@@ -22722,8 +22736,11 @@ fn a_switch_into_the_session_the_client_is_already_in_is_refused() {
         build_in_session_source(session_id, Some(client_id), pane_id),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id,
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id,
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22736,10 +22753,17 @@ fn a_switch_into_the_session_the_client_is_already_in_is_refused() {
             help: Some("this client is already in that session".to_string()),
         }
     );
+    // The viewer takes it as "stay", and cancels a move it runs.
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<Delivery>>(),
-        Vec::new(),
-        "a refused switch queues nothing"
+        vec![Delivery::SwitchTo {
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id,
+                owner_user_id: None,
+                session_name: None,
+            },
+            pane_id: Some(pane_id),
+        }]
     );
 }
 
@@ -22764,8 +22788,11 @@ fn a_switch_to_another_users_session_with_this_sessions_id_is_queued() {
         build_in_session_source(session_id, Some(client_id), pane_id),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id,
-            owner_user_id: Some(1001),
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id,
+                owner_user_id: Some(1001),
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22781,8 +22808,13 @@ fn a_switch_to_another_users_session_with_this_sessions_id_is_queued() {
         .try_iter()
         .filter_map(|delivery| match delivery {
             Delivery::SwitchTo {
-                session_id,
-                owner_user_id,
+                target:
+                    koshi_core::command::SwitchTarget::Session {
+                        session_id,
+                        owner_user_id,
+                        ..
+                    },
+                ..
             } => Some((session_id, owner_user_id)),
             _ => None,
         })
@@ -22811,8 +22843,11 @@ fn a_switch_naming_a_client_that_is_not_attached_is_refused() {
         build_in_session_source(session_id, Some(client_id), pane_id),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: Some(stranger_client_id),
-            session_id: SessionId::new(),
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: SessionId::new(),
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22853,8 +22888,11 @@ fn a_client_that_switched_away_ends_the_session_under_auto_close() {
         build_in_session_source(session_id, Some(client_id), pane_id),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id: SessionId::new(),
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: SessionId::new(),
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22911,8 +22949,11 @@ fn a_switch_moves_the_client_it_names_with_several_attached() {
         CommandSource::from_external_cli(Some(session_id), None),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: Some(initial_client_id),
-            session_id: target_session_id,
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: target_session_id,
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22929,8 +22970,13 @@ fn a_switch_moves_the_client_it_names_with_several_attached() {
             .try_iter()
             .filter_map(|delivery| match delivery {
                 Delivery::SwitchTo {
-                    session_id,
-                    owner_user_id,
+                    target:
+                        koshi_core::command::SwitchTarget::Session {
+                            session_id,
+                            owner_user_id,
+                            ..
+                        },
+                    ..
                 } => Some((session_id, owner_user_id)),
                 _ => None,
             })
@@ -22967,8 +23013,11 @@ fn a_switch_is_refused_when_the_clients_queue_is_full() {
         build_in_session_source(session_id, Some(client_id), pane_id),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id: SessionId::new(),
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: SessionId::new(),
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -34406,5 +34455,53 @@ fn a_client_that_pans_gets_the_whole_pane_and_reaches_every_cell_of_it() {
     assert_eq!(
         fake.list_pane_write_bytes(pane_id).expect("writes"),
         vec![b"\x1b[<0;171;46M".to_vec(), b"\x1b[<0;178;48M".to_vec()]
+    );
+}
+
+#[test]
+fn a_switch_to_a_saved_server_goes_to_the_client_that_typed_it_alone() {
+    let (mut runtime, _fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
+    let client_id = create_session_with_attached_client(
+        &mut runtime,
+        SessionId::new(),
+        Size {
+            column_count: 80,
+            row_count: 24,
+        },
+        SystemTime::now(),
+    )
+    .expect("bootstrap the genesis client");
+    let (session_id, _tab_id, pane_id) = get_only_session_slot(&runtime);
+    let (delivery_receiver, _) = runtime.subscribe(client_id, 60, None);
+    runtime.handle_attach_answer_received(client_id);
+    // The queue holds what the subscribe put there.
+    delivery_receiver.try_iter().for_each(drop);
+    let target = koshi_core::command::SwitchTarget::SavedServer {
+        server_reference: "a server nobody saved".to_string(),
+        session_argument: None,
+    };
+
+    let command_envelope = build_command_envelope(
+        build_in_session_source(session_id, Some(client_id), pane_id),
+        Command::SwitchSession(SwitchSessionArgs {
+            client_id: None,
+            target: target.clone(),
+        }),
+    );
+    let command_id = command_envelope.command_id;
+
+    assert_eq!(
+        runtime.dispatch(command_envelope),
+        CommandResult::Ok {
+            command_id,
+            emitted_events: Vec::new(),
+        }
+    );
+    assert_eq!(
+        delivery_receiver.try_iter().collect::<Vec<Delivery>>(),
+        vec![Delivery::SwitchTo {
+            target,
+            pane_id: Some(pane_id),
+        }]
     );
 }

@@ -180,6 +180,8 @@ pub enum QuestionAnswer {
     /// ` Deny`: keep the server of the attachment from acting on this
     /// machine.
     DenyRemoteActions,
+    /// `Deny`: this terminal stays in its session.
+    DenyMove,
     /// An answer to a waiting edit of the session folder.
     WaitingEdit(WaitingEditChoice),
     /// ` Send all`: send every saved file that waits for an answer.
@@ -203,6 +205,7 @@ impl QuestionAnswer {
                 | QuestionAnswer::DenyClipboardRead
                 | QuestionAnswer::DenyForwardStart
                 | QuestionAnswer::DenyRemoteActions
+                | QuestionAnswer::DenyMove
         )
     }
 }
@@ -272,7 +275,7 @@ impl QuestionAnswer {
             QuestionAnswer::AlwaysAllowForwardTarget => " Always",
             QuestionAnswer::DenyForwardStart => " Deny",
             QuestionAnswer::AllowRemoteActions => " Allow",
-            QuestionAnswer::DenyRemoteActions => " Deny",
+            QuestionAnswer::DenyRemoteActions | QuestionAnswer::DenyMove => " Deny",
             QuestionAnswer::WaitingEdit(waiting_edit_choice) => {
                 waiting_edit_choice.get_compact_control_text()
             }
@@ -306,6 +309,8 @@ pub enum QuestionKind {
     ForwardStartOrRememberTarget,
     /// Whether the server of the attachment may act on this machine.
     RemoteActions,
+    /// Whether this terminal moves to a saved server.
+    MoveTerminal,
     /// What becomes of an edit that waits in the session folder.
     WaitingEdit(WaitingEditQuestion),
     /// Whether to send every saved file that waits, or to look at each one.
@@ -416,6 +421,7 @@ impl QuestionKind {
                 QuestionAnswer::AllowRemoteActions,
                 QuestionAnswer::DenyRemoteActions,
             ],
+            QuestionKind::MoveTerminal => &[QuestionAnswer::AllowOnce, QuestionAnswer::DenyMove],
             QuestionKind::WaitingEdit(waiting_edit_question) => {
                 list_waiting_edit_answers(waiting_edit_question)
             }
@@ -1310,6 +1316,7 @@ impl NotificationCenterEntry {
             | NotificationSubject::ClipboardReadRequest { .. }
             | NotificationSubject::ForwardStartRequest { .. }
             | NotificationSubject::RemoteActionRequest
+            | NotificationSubject::MoveRequest
             | NotificationSubject::WaitingEdit { .. }
             | NotificationSubject::WaitingEditSummary => {
                 find_question_kind(notification_subject).map(CardControl::QuestionAnswers)
@@ -2237,6 +2244,7 @@ pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<
             ..
         } => Some(QuestionKind::ForwardStart),
         NotificationSubject::RemoteActionRequest => Some(QuestionKind::RemoteActions),
+        NotificationSubject::MoveRequest => Some(QuestionKind::MoveTerminal),
         NotificationSubject::WaitingEdit {
             waiting_edit_question,
             ..

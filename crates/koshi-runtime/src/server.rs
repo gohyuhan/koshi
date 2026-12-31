@@ -25,7 +25,7 @@ use std::{
 use koshi_config::layer::PartialKoshiConfig;
 use koshi_config::types::{ClientConfig, ServerConfig};
 use koshi_core::action::ActionReference;
-use koshi_core::command::{CommandEnvelope, CommandResult};
+use koshi_core::command::{CommandEnvelope, CommandResult, SwitchTarget};
 use koshi_core::constant::compute_frame_interval;
 use koshi_core::event::{Event, QuitCause, RejectReason};
 use koshi_core::geometry::Size;
@@ -1347,11 +1347,10 @@ impl Server {
             .retain(|frame_subscription| bus.has_subscriber(frame_subscription.subscriber_id));
     }
 
-    /// Put the session `client_id` moves to on the queue of every subscriber
+    /// Put the move of `client_id` to `target` on the queue of every subscriber
     /// that views that client, after the bytes waiting for the client's own
-    /// terminal. `owner_user_id` is the user id whose folder of the shared
-    /// directory advertises `session_id`, or `None` for a lookup by id alone.
-    /// The move is queued as
+    /// terminal. `pane_id` is the pane whose program asked for it. The move is
+    /// queued as
     /// [`EventBus::try_send_switch`](crate::runtime::bus::EventBus::try_send_switch)
     /// states.
     ///
@@ -1361,16 +1360,16 @@ impl Server {
     pub(crate) fn send_switch(
         &mut self,
         client_id: ClientId,
-        session_id: SessionId,
-        owner_user_id: Option<u32>,
+        target: &SwitchTarget,
+        pane_id: Option<PaneId>,
     ) -> bool {
         let mut has_sent_switch = false;
         for frame_subscription in &self.subscriptions {
             if frame_subscription.client_id == client_id {
                 has_sent_switch |= self.event_bus.try_send_switch(
                     frame_subscription.subscriber_id,
-                    session_id,
-                    owner_user_id,
+                    target.clone(),
+                    pane_id,
                 );
             }
         }
