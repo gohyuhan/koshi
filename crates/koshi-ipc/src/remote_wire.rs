@@ -159,6 +159,14 @@ pub const REMOTE_HELLO_MAX_BYTE_COUNT: u32 = 32 * 1024;
 /// How long the server counts one address's connection attempts over: 60 s.
 pub const RATE_WINDOW_DURATION: Duration = Duration::from_secs(60);
 
+/// How many connections from one address may be refused for speaking no
+/// common remote protocol version, inside [`RATE_WINDOW_DURATION`], before the
+/// server closes the rest of that address before their TLS handshake: 60. An
+/// address with more than 60 such refusals is closed, whatever it presents.
+///
+/// Such a refusal does not count against [`MAX_UNADMITTED_ATTEMPT_COUNT`].
+pub const MAX_VERSION_REFUSAL_COUNT: u32 = 60;
+
 /// How many connections from one address may be inside the admission window,
 /// or have left it without being admitted, inside [`RATE_WINDOW_DURATION`]
 /// before the server closes the rest before their TLS handshake: 10.
@@ -168,7 +176,9 @@ pub const RATE_WINDOW_DURATION: Duration = Duration::from_secs(60);
 /// nothing: one still open, or one the caller closed. That holds when the
 /// server then refuses the connection with [`CONNECTION_LIMIT_MESSAGE`], with
 /// [`ROUTER_RESTARTING_MESSAGE`], or with [`CONNECTION_NOT_SERVED_MESSAGE`]
-/// because it could not make what serves the connection. Every other connection
+/// because it could not make what serves the connection. A connection refused
+/// for its remote protocol version leaves the count too, and is counted against
+/// [`MAX_VERSION_REFUSAL_COUNT`]. Every other connection
 /// that sent something stays counted until the window passes, one whose secret
 /// the server could not check included.
 pub const MAX_UNADMITTED_ATTEMPT_COUNT: u32 = 10;

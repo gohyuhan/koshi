@@ -1069,6 +1069,57 @@ fn a_restarted_remote_session_that_refuses_for_another_reason_is_dialed_again() 
 }
 
 #[test]
+fn a_restarted_remote_session_of_an_older_server_is_dialed_at_a_doubling_pause() {
+    let mut dial_count = 0_u32;
+    let build_older_release_refusal = || CliError::OutdatedServer {
+        detail: "the koshi on host:7654 runs an older release".to_string(),
+    };
+    let redial_result = redial_restarted_remote_session_with(
+        || {
+            dial_count += 1;
+            Err(DialError::Refused(build_older_release_refusal()))
+        },
+        Instant::now() + Duration::from_secs(1),
+        ClientId::new(),
+        None,
+    );
+
+    assert_eq!(
+        redial_result.map(|joined_session| joined_session.attach_answer.client_id),
+        Err(AttachmentEnding::RefusedAfterRestart(Box::new(
+            build_older_release_refusal()
+        )))
+    );
+    // Dials at 250 ms, 750 ms and 1750 ms.
+    assert_eq!(dial_count, 3);
+}
+
+#[test]
+fn a_restarted_remote_session_that_does_not_admit_the_secret_is_dialed_once() {
+    let mut dial_count = 0_u32;
+    let build_access_refusal = || CliError::AccessRefused {
+        detail: "the server host:7654 did not admit the connection".to_string(),
+    };
+    let redial_result = redial_restarted_remote_session_with(
+        || {
+            dial_count += 1;
+            Err(DialError::Refused(build_access_refusal()))
+        },
+        Instant::now() + RESTART_WINDOW_DURATION,
+        ClientId::new(),
+        None,
+    );
+
+    assert_eq!(
+        redial_result.map(|joined_session| joined_session.attach_answer.client_id),
+        Err(AttachmentEnding::RefusedAfterRestart(Box::new(
+            build_access_refusal()
+        )))
+    );
+    assert_eq!(dial_count, 1);
+}
+
+#[test]
 fn a_restarted_remote_session_still_refusing_past_the_deadline_ends_with_that_refusal() {
     let mut dial_count = 0_u32;
     let redial_result = redial_restarted_remote_session_with(

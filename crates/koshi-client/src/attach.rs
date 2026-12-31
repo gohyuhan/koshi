@@ -7287,13 +7287,18 @@ fn reconnect_after_restart(
 /// is replacing its own process image, and hand back the session it joined.
 ///
 /// The pause of [`REMOTE_RESTART_POLL_INTERVAL_DURATION`] comes before each
-/// dial. A dial that fails is dialed again until `restart_deadline` passes. A
-/// [`DialError::Refused`] that names the build of this koshi
-/// ([`is_build_refusal`]) ends the dialing at once.
+/// dial. A dial that fails is dialed again until `restart_deadline` passes.
+/// After a [`CliError::OutdatedServer`] refusal the pause doubles with each
+/// such refusal in a row, to at most [`MAX_UNATTENDED_REDIAL_WAIT_DURATION`]:
+/// 250 ms, 500 ms, 1 s, 2 s, 4 s, then 8 s. A [`DialError::Refused`] that names
+/// the build of this koshi ([`is_build_refusal`]), or that did not admit the
+/// secret ([`CliError::AccessRefused`]), ends the dialing at once.
 ///
 /// # Errors
 /// [`AttachmentEnding::RemoteRefusedThisBuild`] carrying that refusal and the
-/// claim on `client_id` and `resume_token`, at once. After the first failed dial
+/// claim on `client_id` and `resume_token`, at once.
+/// [`AttachmentEnding::RefusedAfterRestart`] carrying
+/// [`CliError::AccessRefused`], at once. After the first failed dial
 /// that ends past `restart_deadline`: [`AttachmentEnding::RefusedAfterRestart`] carrying that
 /// dial's refusal when it is a [`DialError::Refused`], and
 /// [`AttachmentEnding::Restarting`] when it is a [`DialError::Unreachable`] or a
@@ -7304,8 +7309,9 @@ fn redial_restarted_remote_session_with(
     client_id: ClientId,
     resume_token: Option<&ConnectionToken>,
 ) -> Result<JoinedSession, AttachmentEnding> {
+    let mut retry_wait = REMOTE_RESTART_POLL_INTERVAL_DURATION;
     loop {
-        thread::sleep(REMOTE_RESTART_POLL_INTERVAL_DURATION);
+        thread::sleep(retry_wait);
         let redial_error = match dial_connection() {
             Ok(joined_session) => return Ok(joined_session),
             Err(DialError::Refused(build_refusal)) if is_build_refusal(&build_refusal) => {
@@ -7315,9 +7321,21 @@ fn redial_restarted_remote_session_with(
                     rejoin_claim: build_rejoin_claim(client_id, resume_token),
                 });
             }
+            Err(DialError::Refused(access_refusal @ CliError::AccessRefused { .. })) => {
+                tracing::warn!(%access_refusal, "the restarted session refused this client");
+                return Err(AttachmentEnding::RefusedAfterRestart(Box::new(
+                    access_refusal,
+                )));
+            }
             Err(redial_error) => redial_error,
         };
         if Instant::now() < restart_deadline {
+            retry_wait = match &redial_error {
+                DialError::Refused(CliError::OutdatedServer { .. }) => {
+                    (retry_wait * 2).min(MAX_UNATTENDED_REDIAL_WAIT_DURATION)
+                }
+                _ => REMOTE_RESTART_POLL_INTERVAL_DURATION,
+            };
             continue;
         }
         return Err(match redial_error {

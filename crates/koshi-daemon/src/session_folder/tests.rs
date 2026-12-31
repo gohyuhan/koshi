@@ -1691,6 +1691,33 @@ fn a_server_of_an_older_release_is_named_and_dialled_again() {
 }
 
 #[test]
+fn the_outbox_sender_waits_after_a_refusal_for_the_release() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_first_refusal(
+        "version-1",
+        HashMap::new(),
+        Some(RemoteServerFrame::Refused {
+            message: REMOTE_REFUSED.to_string(),
+            remote_protocol_version: None,
+            server_remote_protocol_versions: None,
+        }),
+    );
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_fake_desk_saved_server(&fake_desk),
+    )
+    .expect("the folder opens");
+    let first_dial = folder.shared.wait_for_connection(Instant::now(), true);
+    assert!(first_dial.is_err());
+
+    // This desk admits the next dial, and the sender does not make one.
+    std::thread::sleep(REDIAL_WAIT_DURATION + Duration::from_secs(1));
+
+    assert!(folder.shared.is_server_unreachable.load(Ordering::SeqCst));
+    folder.close();
+}
+
+#[test]
 fn exclusive_state_lease_ends_at_close_or_drop() {
     let directory = tempfile::tempdir().unwrap();
     let server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));

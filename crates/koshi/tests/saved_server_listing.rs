@@ -109,7 +109,8 @@ fn list_sessions_names_each_saved_server_it_cannot_list_on_standard_error() {
              koshi: lab: IPC unavailable: the connection to {closing_server_address} closed \
              during the TLS handshake. a koshi server closes a connection this way when it \
              restarts or stops, when 64 others wait to present a secret, and when the address it \
-             comes from opened 10 that were not admitted in 60 seconds. dial again in 60 seconds. \
+             comes from opened, in 60 seconds, 10 that were not admitted or more than 60 from another \
+             koshi release. dial again in 60 seconds. \
              if it keeps happening, run `koshi doctor` on that machine to check that koshi serves \
              that port; its sessions are not listed\n\
              koshi: mill: IPC unavailable: the certificate {reinstalled_server_address} presented \

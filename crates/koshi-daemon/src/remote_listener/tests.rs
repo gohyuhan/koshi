@@ -97,6 +97,44 @@ fn crossing_the_limit_is_logged_once_and_then_dropped_in_silence() {
     }
 }
 
+/// Serve one connection of `peer_ip_address` and count it as a version
+/// refusal.
+fn refuse_one_version(
+    peer_address_rate_table: &mut PeerAddressRateTable,
+    peer_ip_address: IpAddr,
+    window_started_at: Instant,
+) {
+    assert_eq!(
+        peer_address_rate_table.decide_attempt(peer_ip_address, window_started_at),
+        PeerAddressAttemptDecision::Serve {
+            window_started_at,
+            verified_connection_count: 0,
+        }
+    );
+    peer_address_rate_table.mark_attempt_failed(peer_ip_address, window_started_at, 0);
+    peer_address_rate_table.mark_version_refused(peer_ip_address, window_started_at);
+}
+
+#[test]
+fn an_address_with_more_than_sixty_version_refusals_is_dropped() {
+    let mut peer_address_rate_table = PeerAddressRateTable::new();
+    let window_started_at = Instant::now();
+    let peer_ip_address = build_test_caller_ip_address(1);
+
+    for _ in 1..=MAX_VERSION_REFUSAL_COUNT + 1 {
+        refuse_one_version(
+            &mut peer_address_rate_table,
+            peer_ip_address,
+            window_started_at,
+        );
+    }
+
+    assert_eq!(
+        peer_address_rate_table.decide_attempt(peer_ip_address, window_started_at),
+        PeerAddressAttemptDecision::DropAndSay
+    );
+}
+
 #[test]
 fn a_window_that_has_passed_lets_the_same_address_back_in() {
     let mut peer_address_rate_table = PeerAddressRateTable::new();
@@ -3219,6 +3257,74 @@ mod admission_answers {
             ),
         };
         assert_eq!(server_address, test_remote_listener.remote_listen_address);
+    }
+
+    /// A Hello of a koshi that speaks only remote protocol version 1.
+    fn build_old_release_hello() -> RemoteClientFrame {
+        build_remote_hello(1, 1, "testSecret")
+    }
+
+    /// Dial with a version range this build does not speak, and check that the
+    /// answer is the refusal that names both ranges.
+    fn request_version_refusal(test_remote_listener: &TestRemoteListener) {
+        assert_eq!(
+            request_test_remote_listener(test_remote_listener, &build_old_release_hello()),
+            RemoteServerFrame::Refused {
+                message: format_version_refusal(1, 1),
+                remote_protocol_version: None,
+                server_remote_protocol_versions: Some((
+                    MIN_REMOTE_PROTOCOL_VERSION,
+                    REMOTE_PROTOCOL_VERSION,
+                )),
+            }
+        );
+    }
+
+    #[test]
+    fn a_good_secret_is_welcomed_after_sixty_version_refusals_and_the_next_one_drops_the_address() {
+        let test_remote_listener = start_test_remote_accept_loop(true);
+        let good_hello = build_remote_hello(
+            MIN_REMOTE_PROTOCOL_VERSION,
+            REMOTE_PROTOCOL_VERSION,
+            "testSecret",
+        );
+        for _ in 1..=MAX_VERSION_REFUSAL_COUNT {
+            request_version_refusal(&test_remote_listener);
+        }
+        assert_eq!(
+            request_test_remote_listener(&test_remote_listener, &good_hello),
+            RemoteServerFrame::Welcome {
+                remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
+            }
+        );
+
+        request_version_refusal(&test_remote_listener);
+
+        assert_dial_is_dropped(&test_remote_listener, &good_hello);
+    }
+
+    #[test]
+    fn version_refusals_between_wrong_secrets_give_no_more_guesses() {
+        let test_remote_listener = start_test_remote_accept_loop(false);
+        let wrong_secret_hello = build_remote_hello(
+            MIN_REMOTE_PROTOCOL_VERSION,
+            REMOTE_PROTOCOL_VERSION,
+            "wrongSecret",
+        );
+        for _ in 1..=MAX_UNADMITTED_ATTEMPT_COUNT {
+            request_version_refusal(&test_remote_listener);
+            assert_eq!(
+                request_test_remote_listener(&test_remote_listener, &wrong_secret_hello),
+                RemoteServerFrame::Refused {
+                    message: REMOTE_REFUSED.to_string(),
+                    remote_protocol_version: Some(REMOTE_PROTOCOL_VERSION),
+                    server_remote_protocol_versions: None,
+                }
+            );
+        }
+
+        assert_dial_is_dropped(&test_remote_listener, &wrong_secret_hello);
     }
 
     #[test]

@@ -1878,7 +1878,10 @@ koshi: IPC unavailable: the certificate laptop.local:7654 presented is not the e
 A serving machine closes a connection before its TLS handshake finishes when
 its koshi restarts or stops, when 64 other connections wait to present a
 secret, and when the address the connection comes from opened 10 connections
-in 60 seconds that were not admitted. When a secret is accepted, its
+in 60 seconds that were not admitted. A connection of a koshi release that
+speaks no common remote protocol version counts apart: the machine closes the
+address after more than 60 of them in 60 seconds. For such a connection, koshi
+reads no secret. When a secret is accepted, its
 connection leaves that count, and so does every connection from that address
 that sent nothing, such as the ones a server with several addresses does not
 use. The connection leaves the count too when the machine accepts the secret
@@ -1889,7 +1892,7 @@ these cases apart, nor tell them from another program on that port that closes t
 connection. The refusal names all of them:
 
 ```text
-koshi: IPC unavailable: the connection to laptop.local:7654 closed during the TLS handshake. a koshi server closes a connection this way when it restarts or stops, when 64 others wait to present a secret, and when the address it comes from opened 10 that were not admitted in 60 seconds. dial again in 60 seconds. if it keeps happening, run `koshi doctor` on that machine to check that koshi serves that port
+koshi: IPC unavailable: the connection to laptop.local:7654 closed during the TLS handshake. a koshi server closes a connection this way when it restarts or stops, when 64 others wait to present a secret, and when the address it comes from opened, in 60 seconds, 10 that were not admitted or more than 60 from another koshi release. dial again in 60 seconds. if it keeps happening, run `koshi doctor` on that machine to check that koshi serves that port
 ```
 
 The store lives on the connecting machine and is readable only by its owner.
@@ -2504,6 +2507,8 @@ itself.
 - The folder unmounts after `session-folder-idle-minutes`
   ([koshi.md](koshi.md#remote-server)) with no terminal of your machine attached
   to the server.
+- While the server runs a koshi release that cannot connect with yours, the
+  folder dials it again every 60 seconds.
 
 The folder shows the permissions that your account on the server has. A file that
 the account can read and not write shows no write permission, and an app that

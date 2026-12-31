@@ -290,6 +290,10 @@ const UNREACHABLE_READ_WAIT_DURATION: Duration = Duration::from_secs(10);
 /// answer.
 const REDIAL_WAIT_DURATION: Duration = Duration::from_secs(2);
 
+/// How long the outbox sender waits after a dial that desk refused with the
+/// answer that the releases of the two machines cannot connect.
+const RELEASE_REFUSED_REDIAL_WAIT_DURATION: Duration = Duration::from_secs(60);
+
 /// The most bytes of one save that the cache keeps.
 const MAX_CACHED_SAVE_BYTE_COUNT: u64 = 64 * 1024 * 1024;
 
@@ -731,6 +735,9 @@ struct SharedSessionFolder {
     is_server_unreachable: AtomicBool,
     /// Whether a connection ended and no dial followed it yet.
     is_redial_due: AtomicBool,
+    /// When the outbox sender dials again after a dial that desk refused for
+    /// its release, or `None` when the last dial got another answer.
+    release_refused_redial_at: Mutex<Option<Instant>>,
     /// The path of each folder that a [`SessionFolderSignal::NamesHidden`]
     /// named.
     hidden_name_folders: Mutex<BTreeSet<Vec<String>>>,
@@ -1936,6 +1943,14 @@ impl SharedSessionFolder {
                 &connection_token,
                 deadline,
             );
+            let is_release_refused = matches!(
+                dial_outcome,
+                Err(FileServiceDialError::NotAdmitted(
+                    CliError::OutdatedServer { .. } | CliError::OutdatedKoshi { .. }
+                ))
+            );
+            *lock(&self.release_refused_redial_at) =
+                is_release_refused.then(|| Instant::now() + RELEASE_REFUSED_REDIAL_WAIT_DURATION);
             let admitted_connection = match dial_outcome {
                 Ok(connection) => {
                     self.saved_server_handle
@@ -2470,6 +2485,7 @@ impl SessionFolder {
             change_queue,
             is_server_unreachable: AtomicBool::new(false),
             is_redial_due: AtomicBool::new(false),
+            release_refused_redial_at: Mutex::new(None),
             hidden_name_folders: Mutex::new(BTreeSet::new()),
             signal_listener: OnceLock::new(),
         });
@@ -6876,7 +6892,9 @@ fn write_log_error_to_session(error: WriteLogError) -> SessionFolderError {
 /// when desk did not answer the last dial, then sends every entry that waits to
 /// be sent, in entry-number order. A connection that ends stops the sends of the
 /// pass, and counts as a failed send of every entry that waits. The next pass
-/// starts [`REDIAL_WAIT_DURATION`] after a dial that desk did not answer.
+/// starts [`REDIAL_WAIT_DURATION`] after a dial that desk did not answer, and
+/// dials [`RELEASE_REFUSED_REDIAL_WAIT_DURATION`] after a dial that desk
+/// refused for its release.
 fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
     let mut watched_generation = *lock(&shared.sender_wake);
     loop {
@@ -6885,8 +6903,10 @@ fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
             break;
         }
         let next_quiet_finish_time = shared.finish_quiet_files(Instant::now());
+        let release_refused_redial_at = *lock(&shared.release_refused_redial_at);
         let is_dial_due = shared.is_redial_due.swap(false, Ordering::SeqCst)
-            || shared.is_server_unreachable.load(Ordering::SeqCst);
+            || (shared.is_server_unreachable.load(Ordering::SeqCst)
+                && release_refused_redial_at.is_none_or(|redial_at| redial_at <= Instant::now()));
         if is_dial_due {
             if let Err(dial_error) = shared.wait_for_connection(Instant::now(), true) {
                 tracing::info!("the file service was not dialed again: {dial_error}");
@@ -6946,7 +6966,12 @@ fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
                 && !shared.is_sender_closed.load(Ordering::SeqCst)
         };
         let next_work_time = if shared.is_server_unreachable.load(Ordering::SeqCst) {
-            Some(Instant::now() + REDIAL_WAIT_DURATION)
+            let release_refused_redial_at = *lock(&shared.release_refused_redial_at);
+            Some(
+                release_refused_redial_at
+                    .filter(|redial_at| *redial_at > Instant::now())
+                    .unwrap_or_else(|| Instant::now() + REDIAL_WAIT_DURATION),
+            )
         } else {
             has_waiting_entry.then(|| Instant::now() + Duration::from_millis(500))
         };

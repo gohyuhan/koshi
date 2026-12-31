@@ -3,7 +3,10 @@
 use koshi_core::text::{remove_refused_characters, sanitize_reported_text};
 use thiserror::Error;
 
-use crate::remote_wire::{MAX_ADMISSION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT, RATE_WINDOW_DURATION};
+use crate::remote_wire::{
+    MAX_ADMISSION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT, MAX_VERSION_REFUSAL_COUNT,
+    RATE_WINDOW_DURATION,
+};
 use crate::tls::format_certificate_fingerprint;
 
 /// A failure on the control channel.
@@ -208,18 +211,19 @@ pub enum IpcError {
     ///
     /// The message names the three cases in which a koshi server closes a
     /// connection that way, with [`MAX_ADMISSION_COUNT`] (64),
-    /// [`MAX_UNADMITTED_ATTEMPT_COUNT`] (10) and [`RATE_WINDOW_DURATION`] in
-    /// seconds (60), then the next steps: dial again once that time has passed,
+    /// [`MAX_UNADMITTED_ATTEMPT_COUNT`] (10), [`MAX_VERSION_REFUSAL_COUNT`] (60)
+    /// and [`RATE_WINDOW_DURATION`] in seconds (60), then the next steps: dial again once that time has passed,
     /// and run `koshi doctor` on that machine if it keeps happening.
     #[error(
         "the connection to {server_address} closed during the TLS handshake. a koshi server \
          closes a connection this way when it restarts or stops, when {} others wait to \
-         present a secret, and when the address it comes from opened {} that were not \
-         admitted in {} seconds. dial again in {} seconds. if it keeps happening, run `koshi \
+         present a secret, and when the address it comes from opened, in {} seconds, {} that \
+         were not admitted or more than {} from another koshi release. dial again in {} seconds. if it keeps happening, run `koshi \
          doctor` on that machine to check that koshi serves that port",
         MAX_ADMISSION_COUNT,
-        MAX_UNADMITTED_ATTEMPT_COUNT,
         RATE_WINDOW_DURATION.as_secs(),
+        MAX_UNADMITTED_ATTEMPT_COUNT,
+        MAX_VERSION_REFUSAL_COUNT,
         RATE_WINDOW_DURATION.as_secs()
     )]
     TlsHandshakeClosed { server_address: String },
