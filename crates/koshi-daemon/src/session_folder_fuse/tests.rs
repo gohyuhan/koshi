@@ -6,6 +6,7 @@ use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_servers::{SavedServer, ServerAddresses};
 
 use crate::session_folder::ROOT_ENTRY_ID;
+use koshi_ipc::file_service::NotWritableReason;
 
 fn create_test_unlinked_file(directory: &Path, file_name: &str) -> UnlinkedFile {
     let backing_path = directory.join(file_name);
@@ -485,15 +486,137 @@ fn a_refused_save_gives_the_error_of_its_reason() {
         (SaveRefusalReason::ReadOnlyFileSystem, libc::EROFS),
         (SaveRefusalReason::NoSpace, libc::ENOSPC),
         (SaveRefusalReason::HeldOpenByAnotherProgram, libc::EBUSY),
-        (SaveRefusalReason::RestorePending, libc::EIO),
-        (SaveRefusalReason::TooLargeForOneRequest, libc::EIO),
+        (SaveRefusalReason::RestorePending, libc::EBUSY),
+        (SaveRefusalReason::TooLargeForOneRequest, libc::EFBIG),
         (SaveRefusalReason::OtherRefusal, libc::EIO),
     ] {
         let save_error = SessionFolderError::SaveRefused { refusal_reason };
         assert_eq!(
-            i32::from(session_folder_error_to_errno(save_error)),
+            i32::from(session_folder_error_to_errno("write", save_error)),
             errno,
             "{refusal_reason:?}"
         );
     }
+}
+
+fn list_every_folder_error() -> Vec<SessionFolderError> {
+    vec![
+        SessionFolderError::NoCertificateFingerprint,
+        SessionFolderError::UnknownStateFormat {
+            found_text: "2\n".to_string(),
+        },
+        SessionFolderError::StateFolder(std::io::Error::other("disk")),
+        SessionFolderError::StaleEntryId,
+        SessionFolderError::Unreachable,
+        SessionFolderError::GrantRefused {
+            message: "no grant".to_string(),
+        },
+        SessionFolderError::MalformedAnswer {
+            error_detail: "bytes".to_string(),
+        },
+        SessionFolderError::NoSpaceOnViewerDisk,
+        SessionFolderError::OutboxEntryNotFound,
+        SessionFolderError::OutboxEntrySending,
+        SessionFolderError::AnswerNotOffered,
+        SessionFolderError::EditChanged,
+        SessionFolderError::EditInUse,
+        SessionFolderError::EditIncomplete,
+        SessionFolderError::LocalFileNotFound,
+    ]
+}
+
+#[test]
+fn each_folder_error_gives_one_error_number() {
+    let error_numbers: Vec<i32> = list_every_folder_error()
+        .into_iter()
+        .map(|folder_error| i32::from(session_folder_error_to_errno("read", folder_error)))
+        .collect();
+
+    assert_eq!(
+        error_numbers,
+        [
+            libc::EIO,
+            libc::EIO,
+            libc::EIO,
+            libc::ESTALE,
+            libc::EHOSTDOWN,
+            libc::EACCES,
+            libc::EIO,
+            libc::ENOSPC,
+            libc::ESTALE,
+            libc::EBUSY,
+            libc::EBUSY,
+            libc::EBUSY,
+            libc::EBUSY,
+            libc::EBUSY,
+            libc::ENOENT,
+        ]
+    );
+}
+
+#[test]
+fn each_refusal_of_desk_gives_one_error_number() {
+    let error_numbers: Vec<i32> = [
+        FileServiceRefusal::InvalidName,
+        FileServiceRefusal::NotFound,
+        FileServiceRefusal::NotFolder,
+        FileServiceRefusal::TooManyEntries,
+        FileServiceRefusal::NotRegularFile,
+        FileServiceRefusal::NotLink,
+        FileServiceRefusal::Changed,
+        FileServiceRefusal::Exists,
+        FileServiceRefusal::NotEmpty,
+        FileServiceRefusal::CrossDevice,
+        FileServiceRefusal::RenameUnsupportedByFileSystem,
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::NoWriteAccess,
+        },
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::ReadOnlyFileSystem,
+        },
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::NoSpace,
+        },
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::HeldOpenByAnotherProgram,
+        },
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::RestorePending,
+        },
+        FileServiceRefusal::InvalidWrittenRanges,
+        FileServiceRefusal::LinkTargetNotContained,
+        FileServiceRefusal::PermissionDenied,
+        FileServiceRefusal::IoError {
+            error_detail: "disk".to_string(),
+        },
+    ]
+    .iter()
+    .map(|refusal| i32::from(refusal_to_errno(refusal)))
+    .collect();
+
+    assert_eq!(
+        error_numbers,
+        [
+            libc::EINVAL,
+            libc::ENOENT,
+            libc::ENOTDIR,
+            libc::EFBIG,
+            libc::EISDIR,
+            libc::EINVAL,
+            libc::ESTALE,
+            libc::EEXIST,
+            libc::ENOTEMPTY,
+            libc::EXDEV,
+            libc::ENOSYS,
+            libc::EACCES,
+            libc::EROFS,
+            libc::ENOSPC,
+            libc::EBUSY,
+            libc::EBUSY,
+            libc::EINVAL,
+            libc::EINVAL,
+            libc::EACCES,
+            libc::EIO,
+        ]
+    );
 }

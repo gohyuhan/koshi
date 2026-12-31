@@ -27,6 +27,9 @@ fn create_watch_test_server(watch_limit: usize) -> Arc<FileServiceCallServer> {
     Arc::get_mut(&mut server)
         .expect("the fresh server is unique")
         .subtree_listing_window_duration = Duration::from_secs(3600);
+    Arc::get_mut(&mut server)
+        .expect("the fresh server is unique")
+        .subtree_walk_duration = Duration::from_secs(3600);
     server
 }
 

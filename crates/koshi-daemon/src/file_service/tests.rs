@@ -26,6 +26,9 @@ fn create_test_call_server() -> Arc<FileServiceCallServer> {
     Arc::get_mut(&mut server)
         .expect("the fresh server is unique")
         .subtree_listing_window_duration = Duration::from_secs(3600);
+    Arc::get_mut(&mut server)
+        .expect("the fresh server is unique")
+        .subtree_walk_duration = Duration::from_secs(3600);
     server
 }
 
@@ -1658,6 +1661,22 @@ fn list_folder_that_asks_for_subfolders_carries_them_without_a_parent_listing() 
     let mut expected_entry_counts = vec![100; 41];
     expected_entry_counts[0] = 40;
     assert_eq!(entry_counts, expected_entry_counts);
+}
+
+#[test]
+fn list_folder_adds_no_subfolder_after_the_walk_time_ended() {
+    let (_test_directory, _work_path, project_path) = make_subtree_fixture();
+    let mut server = create_test_call_server();
+    Arc::get_mut(&mut server)
+        .expect("the fresh server is unique")
+        .subtree_walk_duration = Duration::ZERO;
+    let listed_folders = exchange_listing_call(&server, &path_names_of(&project_path, &[]), true)
+        .expect("the listing answers");
+    let entry_counts: Vec<usize> = listed_folders
+        .iter()
+        .map(|listed_folder| listed_folder.entries.len())
+        .collect();
+    assert_eq!(entry_counts, [40]);
 }
 
 #[test]

@@ -33,6 +33,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::file_service::{
     CreatedLinkTarget, EntryTimes, FileEntryKind, FileServiceAttributes, FileServiceEntry,
     FileServiceRefusal, FileServiceWatchRecord, FolderWatchState, SmallFilesOfFolder,
@@ -308,9 +309,9 @@ const MAX_READ_AHEAD_CALL_COUNT: usize = 8;
 /// The most read-ahead calls that wait for a thread.
 const MAX_WAITING_READ_AHEAD_CALL_COUNT: usize = 64;
 
-/// How long the read of a small file waits for a read-ahead call that fetches
-/// the file. After that, the read asks desk for the file itself.
-const MAX_SMALL_FILE_WAIT_DURATION: Duration = Duration::from_secs(1);
+/// How long the read of a small file waits while its read-ahead call brings
+/// other files first. After that, the read asks desk for the file itself.
+const MAX_QUEUED_SMALL_FILE_WAIT_DURATION: Duration = Duration::from_secs(5);
 
 /// The most folders of one mount that [`SessionFolderSignal::NamesHidden`]
 /// names.
@@ -407,6 +408,29 @@ pub enum SessionFolderError {
     },
     /// The local store holds no file with that path.
     LocalFileNotFound,
+}
+
+/// Write one input/output error of the mounted folder to the log: the call
+/// `call_name` and the cause, with no file name and no path.
+pub(crate) fn log_input_output_error(call_name: &str, folder_error: &SessionFolderError) {
+    let cause = match folder_error {
+        SessionFolderError::StateFolder(io_error) => format!(
+            "the state folder failed: {}, OS error {:?}",
+            io_error.kind(),
+            io_error.raw_os_error()
+        ),
+        SessionFolderError::MalformedAnswer { .. } => {
+            "desk answered with a record that koshi does not read".to_string()
+        }
+        SessionFolderError::Refused(FileServiceRefusal::IoError { error_detail }) => {
+            format!("desk failed: {}", sanitize_reported_text(error_detail))
+        }
+        other_error => other_error.to_string(),
+    };
+    tracing::error!(
+        call_name,
+        "the session folder gave an input/output error: {cause}"
+    );
 }
 
 impl fmt::Display for SessionFolderError {
@@ -535,13 +559,14 @@ struct RangeFetchKey {
     block_index: u64,
 }
 
-/// What a claimed block arrives with.
+/// Where a claimed block stands in the answer of its call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RangeFetchKind {
-    /// A call for blocks in a row of one file.
-    FileBlocks,
-    /// A read-ahead call for many small files.
-    SmallFiles,
+    /// The answer brings the block now: a call for blocks of one file, or the
+    /// next file of a small files call.
+    Arriving,
+    /// A small files call brings other files before this one.
+    BehindOtherFiles,
 }
 
 /// One call to desk for things that no app asked for yet. Each block of the call
@@ -1568,7 +1593,7 @@ impl SharedSessionFolder {
                 file_version: file_version.to_string(),
                 block_index,
             };
-            if !self.claim_block_ahead(&fetch_key, RangeFetchKind::FileBlocks) {
+            if !self.claim_block_ahead(&fetch_key, RangeFetchKind::Arriving) {
                 continue;
             }
             let block_byte_count = RANGE_CACHE_BLOCK_BYTE_COUNT
@@ -1613,7 +1638,7 @@ impl SharedSessionFolder {
             .filter(|small_file| {
                 self.claim_block_ahead(
                     &build_small_file_key(small_file),
-                    RangeFetchKind::SmallFiles,
+                    RangeFetchKind::BehindOtherFiles,
                 )
             })
             .collect();
@@ -1759,6 +1784,7 @@ impl SharedSessionFolder {
         };
         let start_stamp = lock(&self.kept_entries).read_stamp();
         let mut remaining_files = small_files.iter();
+        self.mark_small_file_arriving(small_files.first());
         let call_result = connection.read_small_files(
             &group_small_files_by_folder(small_files),
             |path_names, file_answer| {
@@ -1781,10 +1807,23 @@ impl SharedSessionFolder {
                     );
                 }
                 self.finish_range_fetch_blocks(&[build_small_file_key(small_file)]);
+                self.mark_small_file_arriving(remaining_files.as_slice().first());
             },
         );
         if let Err(call_error) = call_result {
             let _ = self.handle_call_error(call_error, connection_generation);
+        }
+    }
+
+    /// Mark the claimed block of `small_file` as the one that the answer of its
+    /// call brings now. A block with no claim stays free.
+    fn mark_small_file_arriving(&self, small_file: Option<&SmallFile>) {
+        let Some(small_file) = small_file else {
+            return;
+        };
+        let mut claims = lock(&self.in_flight_range_fetches);
+        if let Some(fetch_kind) = claims.get_mut(&build_small_file_key(small_file)) {
+            *fetch_kind = RangeFetchKind::Arriving;
         }
     }
 
@@ -4986,7 +5025,7 @@ impl SharedSessionFolder {
                 {
                     break;
                 }
-                claims.insert(fetch_key.clone(), RangeFetchKind::FileBlocks);
+                claims.insert(fetch_key.clone(), RangeFetchKind::Arriving);
                 fetch_keys.push(fetch_key);
             }
             drop(claims);
@@ -5022,10 +5061,10 @@ impl SharedSessionFolder {
     /// Wait until the call that fetches the block `fetch_key` ends, until the
     /// wait window that began at `call_start` ends at most. A read-ahead call
     /// that still waits for a thread runs on this thread instead, or gives the
-    /// block up when it is a small file. The wait for a small file ends
-    /// [`MAX_SMALL_FILE_WAIT_DURATION`] after `call_start`, and the block is then
-    /// free. Returns at once for a block that no call fetches, and in a closed
-    /// folder.
+    /// block up when it is a small file. The wait for a small file behind other
+    /// files ends [`MAX_QUEUED_SMALL_FILE_WAIT_DURATION`] after `call_start`, and
+    /// the block is then free. Returns at once for a block that no call fetches,
+    /// and in a closed folder.
     fn wait_for_claimed_block(self: &Arc<Self>, fetch_key: &RangeFetchKey, call_start: Instant) {
         let is_claimed = lock(&self.in_flight_range_fetches).contains_key(fetch_key);
         if !is_claimed || self.take_from_waiting_read_ahead_call(fetch_key, call_start) {
@@ -5039,14 +5078,14 @@ impl SharedSessionFolder {
             return;
         }
         let mut wait_duration = self.remaining_wait(call_start);
-        if fetch_kind == RangeFetchKind::SmallFiles {
-            let small_file_wait_duration =
-                MAX_SMALL_FILE_WAIT_DURATION.saturating_sub(call_start.elapsed());
-            if small_file_wait_duration.is_zero() {
+        if fetch_kind == RangeFetchKind::BehindOtherFiles {
+            let queued_wait_duration =
+                MAX_QUEUED_SMALL_FILE_WAIT_DURATION.saturating_sub(call_start.elapsed());
+            if queued_wait_duration.is_zero() {
                 claims.remove(fetch_key);
                 return;
             }
-            wait_duration = wait_duration.min(small_file_wait_duration);
+            wait_duration = wait_duration.min(queued_wait_duration);
         }
         drop(
             self.in_flight_range_fetches_changed

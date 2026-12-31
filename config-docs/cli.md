@@ -2570,8 +2570,9 @@ of a folder, koshi fetches the other small files of that folder together, up to
 and covers the next folders too. It ends when the app reads something else. When
 an app looks into a third folder of one parent folder, each at most 2 seconds
 after the one before it, koshi lists that parent with its subfolders, up to
-10 000 entries. Example: `grep -r TODO` over 1 800 files in 100 folders asks the
-server about 10 times for file contents.
+10 000 entries. The server adds subfolders for 1 second at most, and each other
+folder is listed when an app first uses it. Example: `grep -r TODO` over 1 800
+files in 100 folders asks the server about 10 times for file contents.
 
 The first `git status` in the folder reads every file of the repository: `git`
 compares the time and the number of each file with the ones that it noted, and

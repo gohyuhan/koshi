@@ -200,6 +200,8 @@ struct FakeDeskChanges {
     /// The answer ends after this many files of a small files call. `None`
     /// while each call gets its whole answer.
     answered_small_file_count: Mutex<Option<usize>>,
+    /// How long desk takes before the first answer of a small files call.
+    small_file_answer_delay: Mutex<Duration>,
 }
 
 impl FakeDeskChanges {
@@ -637,6 +639,8 @@ fn serve_fake_desk_connection(
                             lock(&call_file_changes.small_file_calls).push(file_paths.clone());
                             let answered_file_count =
                                 *lock(&call_file_changes.answered_small_file_count);
+                            let answer_delay = *lock(&call_file_changes.small_file_answer_delay);
+                            std::thread::sleep(answer_delay);
                             for file_path in file_paths
                                 .iter()
                                 .take(answered_file_count.unwrap_or(usize::MAX))
@@ -3450,7 +3454,7 @@ fn queue_read_ahead_call(folder: &SessionFolder, path_names: &[String], block_in
     let mut read_ahead_calls = lock(&folder.shared.read_ahead_calls);
     read_ahead_calls.running_thread_count = MAX_READ_AHEAD_CALL_COUNT;
     lock(&folder.shared.in_flight_range_fetches)
-        .insert(fetch_key.clone(), RangeFetchKind::FileBlocks);
+        .insert(fetch_key.clone(), RangeFetchKind::Arriving);
     read_ahead_calls
         .waiting_calls
         .push_back(ReadAheadCall::FileBlocks {
@@ -3576,7 +3580,7 @@ fn a_held_block_of_the_read_window_stays_in_the_cache_longer_than_other_blocks()
             file_version: "version-1".to_string(),
             block_index: 0,
         },
-        RangeFetchKind::FileBlocks,
+        RangeFetchKind::Arriving,
     );
 
     assert!(!is_claimed);
@@ -3786,6 +3790,22 @@ fn the_second_file_brings_the_rest_of_the_folder_with_one_call() {
 }
 
 #[test]
+fn a_read_waits_for_a_call_that_is_slow_to_answer_and_reads_no_file_twice() {
+    let fixture = SmallFileFixture::new(
+        &make_names(&["src"]),
+        &make_names(&["a", "b", "c", "d"]),
+        None,
+    );
+    *lock(&fixture.fake_desk.file_changes.small_file_answer_delay) = Duration::from_millis(1200);
+    for file_name in ["a", "b", "c", "d"] {
+        assert_eq!(fixture.read_file(0, file_name), b"bbbb");
+    }
+    assert_eq!(fixture.get_range_read_count(), 2);
+    assert_eq!(fixture.list_small_file_calls(), [["c", "d"]]);
+    fixture.folder.close();
+}
+
+#[test]
 fn a_cut_small_files_call_keeps_the_files_that_arrived_whole() {
     let fixture = SmallFileFixture::new(
         &make_names(&["src"]),
@@ -3927,7 +3947,7 @@ fn a_read_takes_its_small_file_out_of_a_call_that_waits_for_a_thread() {
     for fetch_key in &fetch_keys {
         assert!(folder
             .shared
-            .claim_block_ahead(fetch_key, RangeFetchKind::SmallFiles));
+            .claim_block_ahead(fetch_key, RangeFetchKind::BehindOtherFiles));
     }
     {
         let mut read_ahead_calls = lock(&folder.shared.read_ahead_calls);
@@ -3950,7 +3970,7 @@ fn a_read_takes_its_small_file_out_of_a_call_that_waits_for_a_thread() {
     );
     assert_eq!(
         *lock(&folder.shared.in_flight_range_fetches),
-        HashMap::from([(fetch_keys[1].clone(), RangeFetchKind::SmallFiles)])
+        HashMap::from([(fetch_keys[1].clone(), RangeFetchKind::BehindOtherFiles)])
     );
 
     folder
@@ -3964,18 +3984,66 @@ fn a_read_takes_its_small_file_out_of_a_call_that_waits_for_a_thread() {
 }
 
 #[test]
-fn a_read_asks_for_its_small_file_itself_after_one_second() {
-    let fixture = SmallFileFixture::new(&make_names(&["src"]), &make_names(&["a"]), None);
-    let fetch_key = build_small_file_key(&make_small_file(&["src", "a"], 4));
-    assert!(fixture
+fn a_read_gives_up_a_small_file_behind_other_files_after_five_seconds() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    let arriving_key = build_small_file_key(&make_small_file(&["src", "a"], 4));
+    let queued_key = build_small_file_key(&make_small_file(&["src", "b"], 4));
+    assert!(folder
+        .shared
+        .claim_block_ahead(&arriving_key, RangeFetchKind::Arriving));
+    assert!(folder
+        .shared
+        .claim_block_ahead(&queued_key, RangeFetchKind::BehindOtherFiles));
+    let read_started_before = |age: Duration| {
+        Instant::now()
+            .checked_sub(age)
+            .expect("this clock reaches back 10 seconds")
+    };
+
+    folder
+        .shared
+        .wait_for_claimed_block(&queued_key, read_started_before(Duration::from_secs(5)));
+    folder
+        .shared
+        .wait_for_claimed_block(&arriving_key, read_started_before(Duration::from_secs(10)));
+
+    assert_eq!(
+        *lock(&folder.shared.in_flight_range_fetches),
+        HashMap::from([(arriving_key, RangeFetchKind::Arriving)])
+    );
+    folder.close();
+}
+
+#[test]
+fn a_small_files_call_marks_the_file_that_its_answer_brings_next() {
+    let fixture = SmallFileFixture::new(&make_names(&["src"]), &make_names(&["a", "b", "c"]), None);
+    *lock(&fixture.fake_desk.file_changes.answered_small_file_count) = Some(1);
+    let small_files = ["a", "b", "c"].map(|name| make_small_file(&["src", name], 4));
+    let fetch_keys = small_files.each_ref().map(build_small_file_key);
+    for fetch_key in &fetch_keys {
+        assert!(fixture
+            .folder
+            .shared
+            .claim_block_ahead(fetch_key, RangeFetchKind::BehindOtherFiles));
+    }
+
+    fixture
         .folder
         .shared
-        .claim_block_ahead(&fetch_key, RangeFetchKind::SmallFiles));
+        .fetch_small_files(&small_files, Instant::now());
 
-    let read_start = Instant::now();
-    assert_eq!(fixture.read_file(0, "a"), b"bbbb");
-    assert!(read_start.elapsed() >= Duration::from_secs(1));
-    assert_eq!(fixture.get_range_read_count(), 1);
+    assert_eq!(
+        *lock(&fixture.folder.shared.in_flight_range_fetches),
+        HashMap::from([
+            (fetch_keys[1].clone(), RangeFetchKind::Arriving),
+            (fetch_keys[2].clone(), RangeFetchKind::BehindOtherFiles),
+        ])
+    );
     fixture.folder.close();
 }
 

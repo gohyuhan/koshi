@@ -56,6 +56,8 @@ pub(crate) struct FileServiceCallServer {
     last_listed_folder_times: Mutex<HashMap<Vec<String>, Instant>>,
     /// How long a listed folder counts for the subtree rule.
     subtree_listing_window_duration: Duration,
+    /// How long a listing call adds subfolders to its answer.
+    subtree_walk_duration: Duration,
     /// The router-wide watch registry.
     pub(crate) watch_registry: Arc<watch::FileServiceWatchRegistry>,
     /// The watch connection of this call server, when its watch stream stands.
@@ -105,6 +107,11 @@ impl FileServiceCallServer {
     }
 }
 
+/// How long a listing call adds subfolders to its answer: 1 second from the
+/// start of the walk. The caller of a listing waits for the whole answer. A
+/// folder that the answer does not hold is listed at its own first use.
+const MAX_SUBTREE_WALK_DURATION: Duration = Duration::from_secs(1);
+
 /// One call server for one file service connection.
 pub(crate) fn create_call_server(
     watch_registry: &Arc<watch::FileServiceWatchRegistry>,
@@ -114,6 +121,7 @@ pub(crate) fn create_call_server(
         last_listed_folder_times: Mutex::new(HashMap::new()),
         subtree_listing_window_duration:
             koshi_ipc::file_service::LAST_LISTED_PARENT_WINDOW_DURATION,
+        subtree_walk_duration: MAX_SUBTREE_WALK_DURATION,
         watch_registry: Arc::clone(watch_registry),
         connection_watch_slot: Mutex::new(None),
         write_context: Arc::clone(write_context),
@@ -2860,7 +2868,11 @@ fn serve_list_folder_call(
     }
     server.record_listings(std::slice::from_ref(&folder_path_names));
     let mut folders_seen = HashSet::new();
-    while remaining_entry_count > 0 && !folders_to_list.is_empty() {
+    let walk_start = Instant::now();
+    while remaining_entry_count > 0
+        && !folders_to_list.is_empty()
+        && walk_start.elapsed() < server.subtree_walk_duration
+    {
         let mut opened_folders: Vec<(Vec<String>, File)> = Vec::new();
         while opened_folders.len() < watch::MAX_WATCH_INSTALL_BATCH_FOLDER_COUNT {
             let Some(subfolder_names) = folders_to_list.pop_front() else {

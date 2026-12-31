@@ -69,7 +69,8 @@ pub const MAX_RUNNING_CALL_COUNT: u32 = 16;
 /// hold at most: 10 000. Entries of the requested folder count against
 /// this number, but the requested folder always stands whole. A
 /// subfolder joins an answer only when its whole listing fits in what
-/// is left of this count.
+/// is left of this count. The serving side also stops adding subfolders
+/// after a fixed time.
 pub const MAX_SUBFOLDER_ENTRY_COUNT: usize = 10_000;
 
 /// A `FolderEntries` record holds at most 1024 entry names across both
