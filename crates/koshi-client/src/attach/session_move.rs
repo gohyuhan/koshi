@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use koshi_config::layer::ViewerConfigReading;
 use koshi_core::geometry::PixelCellSize;
@@ -47,6 +47,13 @@ mod tests;
 
 /// How long the target has to show its first frame.
 const MOVE_TIME_LIMIT_DURATION: Duration = Duration::from_secs(30);
+
+/// How often a join that waits for the first frame looks at its stop.
+const STOP_CHECK_INTERVAL_DURATION: Duration = Duration::from_millis(100);
+
+/// How long a session that is never shown gets to close the connection after
+/// `Leaving`.
+const LEAVE_WAIT_DURATION: Duration = Duration::from_secs(1);
 
 /// How long a move runs before the screen says that it is under way.
 const SLOW_MOVE_NOTICE_DELAY_DURATION: Duration = Duration::from_millis(500);
@@ -93,11 +100,26 @@ impl ArrivedSession {
     /// frame.
     ///
     /// # Errors
-    /// The connection closed, or the session ended it, before a frame.
-    fn read_first_frame(&mut self) -> Result<(), String> {
+    /// The connection closed, or the session ended it, before a frame, or
+    /// `dial_stop` stopped.
+    fn read_first_frame(&mut self, dial_stop: &TransferStop) -> Result<(), String> {
         loop {
-            let Ok(incoming_event) = self.incoming_receiver.recv() else {
-                return Err("it closed the connection".to_string());
+            let incoming_event = match self
+                .incoming_receiver
+                .recv_timeout(STOP_CHECK_INTERVAL_DURATION)
+            {
+                Ok(incoming_event) => incoming_event,
+                Err(mpsc::RecvTimeoutError::Timeout)
+                    if !dial_stop.get_stop_flag().load(Ordering::SeqCst) =>
+                {
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err("it showed no frame".to_string());
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("it closed the connection".to_string());
+                }
             };
             match &incoming_event {
                 Incoming::Frame {
@@ -113,6 +135,26 @@ impl ArrivedSession {
                 _ => self.first_events.push_back(incoming_event),
             }
         }
+    }
+
+    /// Leave a session that is never shown: send `Leaving`, give the session
+    /// [`LEAVE_WAIT_DURATION`] to close the connection, then end it from this
+    /// side.
+    fn leave(self, dial_stop: &TransferStop) {
+        let ArrivedSession {
+            joined_session,
+            incoming_sender,
+            incoming_receiver,
+            ..
+        } = self;
+        drop(joined_session);
+        drop(incoming_sender);
+        let leave_deadline = Instant::now() + LEAVE_WAIT_DURATION;
+        while incoming_receiver
+            .recv_timeout(leave_deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+        {}
+        dial_stop.end_attempt_connection();
     }
 }
 
@@ -156,7 +198,7 @@ pub(super) enum SessionMoveReport {
         /// Whether another move took this one's place.
         is_cancelled: Arc<AtomicBool>,
         /// The arrived session, or why there is none.
-        move_result: Result<Box<MovedSession>, String>,
+        move_result: Result<Box<MovedSession>, MoveFailure>,
     },
     /// The keys read from here on go to the target.
     InputMoved,
@@ -178,40 +220,107 @@ pub(super) struct MoveRequest {
     pub(super) config_directory: Option<PathBuf>,
 }
 
+/// Why a move failed, and what the person does next.
+pub(super) struct MoveFailure {
+    /// Why, with no period at its end.
+    pub(super) reason: String,
+    /// The next step, as whole sentences.
+    pub(super) next_step: String,
+}
+
+/// The command that lists the sessions where `home` is, in backquotes.
+fn build_list_command(home: &Home) -> String {
+    let Home::Remote {
+        saved_server_handle,
+    } = home
+    else {
+        return "`koshi list-sessions`".to_string();
+    };
+    match saved_server_handle.refresh_saved_server() {
+        Ok(saved_server) => format!(
+            "`koshi list-sessions --remote {}`",
+            remote_client::format_saved_server_label(&saved_server)
+        ),
+        Err(_) => "`koshi remote list`".to_string(),
+    }
+}
+
+/// The next step after a dial or a join of a target of `home` that no answer
+/// came from: the machine, when it is another one.
+fn build_no_answer_step(home: &Home) -> String {
+    match home {
+        Home::Local { .. } => format!(
+            "Run {} to see the sessions that run.",
+            build_list_command(home)
+        ),
+        Home::Remote { .. } => {
+            "Check that its machine is on and reachable, then run the command again.".to_string()
+        }
+    }
+}
+
+/// What a move to a target of `home` that ended with `dial_error` says.
+fn build_move_failure(dial_error: &CliError, home: &Home) -> MoveFailure {
+    let next_step = match dial_error {
+        CliError::SessionNotFound { .. } => format!(
+            "Run {} to see the sessions that run.",
+            build_list_command(home)
+        ),
+        CliError::AccessRefused { .. } | CliError::ConnectionTokenRefused { .. } => {
+            "Ask the owner of that server for a new invite, then run `koshi join --invite`."
+                .to_string()
+        }
+        _ => build_no_answer_step(home),
+    };
+    MoveFailure {
+        reason: dial_error.to_string(),
+        next_step,
+    }
+}
+
 /// The only session that the saved server of `saved_server_handle` runs for
 /// this machine's secret. `dial_stop` ends the dial.
 ///
 /// # Errors
-/// The text that says why there is not exactly one.
+/// Why there is not exactly one.
 fn find_only_session(
+    home: &Home,
     saved_server_handle: &SavedServerHandle,
     dial_stop: &TransferStop,
-) -> Result<SessionSelector, String> {
+) -> Result<SessionSelector, MoveFailure> {
+    let build_failure = |dial_error: CliError| build_move_failure(&dial_error, home);
     let saved_server = saved_server_handle
         .refresh_saved_server()
-        .map_err(|lookup_error| CliError::from(lookup_error).to_string())?;
+        .map_err(|lookup_error| build_failure(lookup_error.into()))?;
+    let server_label = remote_client::format_saved_server_label(&saved_server);
     let (mut server_connection, _) = remote_client::connect_saved_server(
         &saved_server,
         Some(remote_client::REPLY_TIMEOUT_DURATION),
         Some(dial_stop),
         None,
     )
-    .map_err(|dial_error| CliError::from(dial_error).to_string())?;
+    .map_err(|dial_error| build_failure(dial_error.into()))?;
     let remote_session_listing = remote_client::list_remote_sessions(&mut server_connection)
-        .map_err(|dial_error| CliError::from(dial_error).to_string())?;
+        .map_err(|dial_error| build_failure(dial_error.into()))?;
     match remote_session_listing.session_rows.as_slice() {
-        [] => Err("that server runs no session for you".to_string()),
+        [] => Err(MoveFailure {
+            reason: "that server runs no session for you".to_string(),
+            next_step: format!("Run `koshi --remote {server_label}` to start one."),
+        }),
         [session_row] => Ok(SessionSelector::SessionId(session_row.session_id)),
         session_rows => {
             let session_names: Vec<String> = session_rows
                 .iter()
                 .map(|session_row| sanitize_reported_text(&session_row.session_name))
                 .collect();
-            Err(format!(
-                "that server runs {} sessions, so name one: {}",
-                session_rows.len(),
-                session_names.join(", ")
-            ))
+            Err(MoveFailure {
+                reason: format!(
+                    "that server runs {} sessions: {}",
+                    session_rows.len(),
+                    session_names.join(", ")
+                ),
+                next_step: format!("Name one: run `koshi join --remote {server_label} <name>`."),
+            })
         }
     }
 }
@@ -220,11 +329,11 @@ fn find_only_session(
 /// ends each wait on its connection.
 ///
 /// # Errors
-/// The text that says why.
+/// Why, and what the person does next.
 fn join_target(
     move_request: MoveRequest,
     dial_stop: &TransferStop,
-) -> Result<Box<MovedSession>, String> {
+) -> Result<Box<MovedSession>, MoveFailure> {
     let config_directory = move_request.config_directory.as_deref();
     let viewer_config_reading = read_viewer_config_files(
         config_directory,
@@ -242,8 +351,13 @@ fn join_target(
             Home::Remote {
                 saved_server_handle,
             },
-        ) => find_only_session(saved_server_handle, dial_stop)?,
-        (None, Home::Local { .. }) => return Err("it names no session".to_string()),
+        ) => find_only_session(&move_request.home, saved_server_handle, dial_stop)?,
+        (None, Home::Local { .. }) => {
+            return Err(MoveFailure {
+                reason: "it names no session".to_string(),
+                next_step: build_no_answer_step(&move_request.home),
+            })
+        }
     };
     let joined_session = dial_session(
         &move_request.home,
@@ -262,10 +376,16 @@ fn join_target(
         false,
         Some(dial_stop),
     )
-    .map_err(|dial_error| dial_error.to_string())?;
+    .map_err(|dial_error| build_move_failure(&dial_error, &move_request.home))?;
     let session_id = joined_session.attach_answer.session_id;
     let mut arrived_session = ArrivedSession::from_joined_session(joined_session);
-    arrived_session.read_first_frame()?;
+    if let Err(failure_text) = arrived_session.read_first_frame(dial_stop) {
+        arrived_session.leave(dial_stop);
+        return Err(MoveFailure {
+            reason: failure_text,
+            next_step: build_no_answer_step(&move_request.home),
+        });
+    }
     // The attachment owns the connection from here.
     dial_stop.clear_attempt_connection();
     Ok(Box::new(MovedSession {
@@ -283,8 +403,9 @@ fn join_target(
 /// join's connection. A join that ends after its report is dropped, so its
 /// connection says `Leaving`.
 fn spawn_move(
-    join: impl FnOnce(&TransferStop) -> Result<Box<MovedSession>, String> + Send + 'static,
+    join: impl FnOnce(&TransferStop) -> Result<Box<MovedSession>, MoveFailure> + Send + 'static,
     time_limit: Duration,
+    no_answer_step: String,
     incoming_sender: mpsc::SyncSender<Incoming>,
     is_cancelled: Arc<AtomicBool>,
     dial_stop: Arc<TransferStop>,
@@ -311,14 +432,18 @@ fn spawn_move(
                 Ok(move_result) => move_result,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     dial_stop.stop();
-                    Err(format!(
-                        "it did not answer within {} seconds",
-                        time_limit.as_secs()
-                    ))
+                    Err(MoveFailure {
+                        reason: format!(
+                            "it did not answer within {} seconds",
+                            time_limit.as_secs()
+                        ),
+                        next_step: no_answer_step,
+                    })
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    Err("the join stopped on an internal error".to_string())
-                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(MoveFailure {
+                    reason: "the join stopped on an internal error".to_string(),
+                    next_step: no_answer_step,
+                }),
             };
             let _ = incoming_sender.send(Incoming::SessionMove(SessionMoveReport::Ended {
                 is_cancelled,
@@ -465,9 +590,11 @@ impl SessionMover {
         let target_label = move_request.target_label.clone();
         let is_cancelled = Arc::new(AtomicBool::new(false));
         let dial_stop = Arc::new(TransferStop::default());
+        let no_answer_step = build_no_answer_step(&move_request.home);
         spawn_move(
             move |dial_stop| join_target(move_request, dial_stop),
             MOVE_TIME_LIMIT_DURATION,
+            no_answer_step,
             incoming_sender,
             Arc::clone(&is_cancelled),
             Arc::clone(&dial_stop),
@@ -594,11 +721,22 @@ impl SessionMover {
     }
 
     /// Take the person's answer to the question. Returns the move to start
-    /// after an `Allow`.
-    pub(super) fn answer_move_question(&mut self, is_allowed: bool) -> Option<AskedMove> {
+    /// after an `Allow`. After a `Deny`, says on `client` that the terminal
+    /// stays and that no further question comes.
+    pub(super) fn answer_move_question(
+        &mut self,
+        client: &mut Client,
+        is_allowed: bool,
+    ) -> Option<AskedMove> {
         let asked_move = self.asked_move.take();
         if !is_allowed {
             self.is_asking_refused = true;
+            post_move_message(
+                client,
+                NotificationSeverity::Info,
+                "This terminal stays. No pane can ask it to move to a server until it detaches \
+                 or moves. To go there yourself, detach and run `koshi join --remote <server>`.",
+            );
             return None;
         }
         asked_move
@@ -680,15 +818,15 @@ impl SessionMover {
                         self.send_waiting_marker();
                         None
                     }
-                    Err(failure_text) => {
+                    Err(move_failure) => {
                         post_move_message(
                             client,
                             NotificationSeverity::Warning,
                             &format!(
                                 "Could not move to {target_label}: {}. You are still in this \
-                                 session. Run `koshi list-sessions` on its machine to see what \
-                                 runs.",
-                                failure_text.trim_end_matches('.')
+                                 session. {}",
+                                move_failure.reason.trim_end_matches('.'),
+                                move_failure.next_step
                             ),
                         );
                         held_ending

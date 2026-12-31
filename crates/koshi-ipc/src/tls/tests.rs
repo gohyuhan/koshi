@@ -3752,3 +3752,46 @@ fn a_waiting_call_keeps_a_link_that_answers_and_ends_a_silent_one() {
         server_thread.join().expect("the server thread ends");
     }
 }
+
+#[test]
+fn a_stop_ends_every_handshake_of_a_server_with_several_addresses() {
+    // Bound and never accepted: each TCP connect ends, and each handshake
+    // waits.
+    let silent_listeners: Vec<TcpListener> = (0..2)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind loopback"))
+        .collect();
+    let server_addresses: Vec<String> = silent_listeners
+        .iter()
+        .map(|listener| {
+            listener
+                .local_addr()
+                .expect("read the bound address")
+                .to_string()
+        })
+        .collect();
+    let dial_stop = Arc::new(TransferStop::default());
+    let stopping_dial_stop = Arc::clone(&dial_stop);
+    let stopping_thread = std::thread::spawn(move || {
+        // Both dials run by then.
+        std::thread::sleep(CONNECTION_ATTEMPT_DELAY_DURATION * 2);
+        stopping_dial_stop.stop();
+    });
+
+    let dial_started_at = Instant::now();
+    let dial_result = connect_first_checked_tls_stream(
+        &server_addresses,
+        None,
+        Duration::from_secs(60),
+        Some(&dial_stop),
+    );
+    let dial_duration = dial_started_at.elapsed();
+
+    stopping_thread
+        .join()
+        .expect("the stopping thread finished");
+    assert!(dial_result.is_err());
+    assert!(
+        dial_duration < Duration::from_secs(30),
+        "the dial took {dial_duration:?}"
+    );
+}

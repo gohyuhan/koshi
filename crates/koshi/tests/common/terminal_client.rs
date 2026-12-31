@@ -4,7 +4,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
@@ -49,6 +49,34 @@ impl TerminalKoshiCommand {
         self.leader_terminal
             .write_all(typed_text.as_bytes())
             .expect("the terminal takes the typed text");
+    }
+
+    /// Give the terminal `terminal_size` and tell the command, as a terminal
+    /// window that changes its size does.
+    ///
+    /// # Panics
+    /// When the terminal refuses the size or the command is gone.
+    pub fn resize(&self, terminal_size: PtySize) {
+        let terminal_window_size = libc::winsize {
+            ws_row: terminal_size.row_count,
+            ws_col: terminal_size.column_count,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `TIOCSWINSZ` reads one `winsize`, which outlives the call.
+        let resize_answer = unsafe {
+            libc::ioctl(
+                self.leader_terminal.as_raw_fd(),
+                libc::TIOCSWINSZ,
+                &raw const terminal_window_size,
+            )
+        };
+        assert_eq!(resize_answer, 0, "the terminal refused the size");
+        let client_process_id = libc::pid_t::try_from(self.running_client.child_process.id())
+            .expect("the id fits pid_t");
+        // SAFETY: `kill` takes a process id and a signal number, and reads no
+        // memory of this process.
+        assert_eq!(unsafe { libc::kill(client_process_id, libc::SIGWINCH) }, 0);
     }
 
     /// Everything the command wrote to its terminal so far, as text.

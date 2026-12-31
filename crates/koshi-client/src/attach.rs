@@ -6554,10 +6554,11 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         viewer_open_requests.apply_viewer_open_answers(uplink, client);
         viewer_socket_requests.apply_viewer_socket_answers(uplink, client);
         forward_start_requests.apply_forward_start_answers(uplink, client, home);
-        if let Some(asked_move) = client
-            .take_move_request_answer()
-            .and_then(|is_allowed| uplink.session_mover.answer_move_question(is_allowed))
-        {
+        if let Some(asked_move) = client.take_move_request_answer().and_then(|is_allowed| {
+            uplink
+                .session_mover
+                .answer_move_question(client, is_allowed)
+        }) {
             uplink.session_mover.start_move(
                 session_move::MoveRequest {
                     home: asked_move.home,
@@ -6864,6 +6865,7 @@ fn dial_session(
                             should_show_system_notifications,
                         },
                         None,
+                        dial_stop,
                     )
                     .map_err(|join_error| {
                         if is_dial_stopped() {
@@ -7273,6 +7275,7 @@ fn dial_remote(
         viewer_consent,
         remote_link_timeout_ms,
         is_superseded,
+        dial_stop,
     )?;
     Ok(JoinedSession {
         server_access: Some(server_access),
@@ -7349,6 +7352,7 @@ fn join_remote_session(
     viewer_consent: ViewerConsent,
     remote_link_timeout_ms: u32,
     is_superseded: &AtomicBool,
+    dial_stop: Option<&TransferStop>,
 ) -> Result<JoinedSession, DialError> {
     let link_timeout = Duration::from_millis(u64::from(remote_link_timeout_ms));
     let local_address = remote_link.local_address;
@@ -7403,6 +7407,9 @@ fn join_remote_session(
     };
     let attach_answer =
         parse_attached_session(attach_result).map_err(DialError::from_session_refusal)?;
+    if let Some(dial_stop) = dial_stop {
+        dial_stop.keep_attempt_connection();
+    }
     writer
         .send(&build_attach_answer_received_request())
         .map_err(build_committed_attach_failure)?;
@@ -8994,6 +9001,7 @@ fn join_session(
     is_viewer_local_input_mode_on: bool,
     viewer_consent: ViewerConsent,
     commit_timeout: Option<Duration>,
+    dial_stop: Option<&TransferStop>,
 ) -> Result<SessionAttachAnswer, DialError> {
     let hello = IpcRequest {
         request_id: 1,
@@ -9021,6 +9029,11 @@ fn join_session(
         .map_err(DialError::Unreachable)?;
     let attach_answer =
         parse_attached_session(attach_result).map_err(DialError::from_session_refusal)?;
+    // The session holds this client from the receipt on, and a client it
+    // holds is left with `Leaving`.
+    if let Some(dial_stop) = dial_stop {
+        dial_stop.keep_attempt_connection();
+    }
     writer
         .send(&build_attach_answer_received_request())
         .map_err(build_committed_attach_failure)?;
@@ -9267,6 +9280,7 @@ fn rejoin_session(
             is_viewer_local_input_mode_on,
             viewer_consent,
             Some(RESTART_WINDOW_DURATION),
+            None,
         );
         let attach_answer = match join_result {
             Ok(attach_answer) => attach_answer,

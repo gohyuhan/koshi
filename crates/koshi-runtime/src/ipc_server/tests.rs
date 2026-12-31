@@ -10239,3 +10239,34 @@ fn what_a_caller_sees_of_a_session_start_follows_where_it_calls_from() {
         assert_eq!(seen_overview, expected_overview, "{client_origin:?}");
     }
 }
+
+#[test]
+fn a_first_join_that_ends_before_its_attach_answer_receipt_reports_no_returning_client() {
+    for is_remote in [false, true] {
+        let client_id = ClientId::new();
+        let (ipc_server, session_id, runtime_directory, dispatcher_thread, received_runtime_events) =
+            start_attachable_test_server("end-before-receipt", client_id);
+        let connection = open_attached_connection_over_link(
+            &runtime_directory,
+            session_id,
+            client_id,
+            is_remote,
+            None,
+            None,
+        );
+
+        drop(connection);
+        let RuntimeEvent::ClientDetached {
+            client_id: detached_client_id,
+            is_returning,
+            ..
+        } = receive_forwarded_event(&received_runtime_events)
+        else {
+            panic!("the closed connection detaches its client");
+        };
+        assert_eq!(detached_client_id, client_id);
+        assert!(!is_returning, "is_remote {is_remote}");
+
+        stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+    }
+}

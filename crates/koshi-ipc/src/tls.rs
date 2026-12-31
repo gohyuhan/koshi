@@ -1153,10 +1153,10 @@ pub fn connect_first_tls_stream(
 
 /// [`connect_first_tls_stream`], with the first of `server_addresses` that
 /// presents any certificate when `expected_certificate_fingerprint` is `None`.
-/// The caller of such a dial sends no secret on the stream. `dial_stop`, when
-/// given and `server_addresses` holds one address, ends the handshake of that
-/// dial as [`connect_stoppable_tls_stream`] states. The dials of several
-/// addresses end at `connection_timeout`.
+/// The caller of such a dial sends no secret on the stream.
+/// [`TransferStop::stop`] of `dial_stop`, when given, ends the handshake of
+/// every dial that runs, as [`connect_stoppable_tls_stream`] states. A name
+/// lookup and a TCP connect end at `connection_timeout`.
 ///
 /// # Errors
 /// What [`connect_first_tls_stream`] gives. With `None`, no address fails with
@@ -1207,6 +1207,9 @@ pub(crate) fn connect_first_checked_tls_stream(
         .iter()
         .map(|_| Arc::new(TransferStop::default()))
         .collect();
+    if let Some(dial_stop) = dial_stop {
+        dial_stop.register_attempt_address_dials(dial_stops.clone());
+    }
     let (address_index, (tls_reader, tls_writer, certificate_fingerprint)) =
         run_staggered_attempts(
             server_addresses

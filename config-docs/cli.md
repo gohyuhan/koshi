@@ -842,7 +842,8 @@ the screen: the move is cancelled. `koshi detach` ends the move too. If the
 session cannot be joined, or does not show a frame within 30 seconds, you stay
 where you are and a warning says why, such as `Could not move to session work:
 it did not answer within 30 seconds. You are still in this session. Run `koshi
-list-sessions` on its machine to see what runs.` An upload, a download or a
+list-sessions` to see the sessions that run.` The last sentence names the next
+step that fits the failure. An upload, a download or a
 question that the left session still had is named in a warning on the new screen.
 
 `koshi join --remote desk [SESSION]` run inside a koshi pane moves this terminal
@@ -850,7 +851,8 @@ to a session of the saved server `desk`. The terminal first asks you, with
 `Allow` and `Deny`, and connects to nothing before `Allow`. The question
 names the pane, its session and the server. Answer it in the notification center
 with `y` or `n`, or click the answer. One such question waits at a time, and
-after `Deny` this terminal asks no further one until it detaches or moves. The
+after `Deny` the terminal says once that it stays, and asks no further one until
+it detaches or moves. The
 server is looked up in the saved servers of the terminal, and the command in the
 pane answers the same for every name. If the terminal has no server of that name,
 a warning on its screen says so. With no `SESSION`, the terminal moves to the

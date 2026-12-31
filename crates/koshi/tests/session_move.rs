@@ -13,15 +13,24 @@ mod common;
 use std::thread;
 use std::time::Instant;
 
+use koshi_core::command::CliExitCode;
 use koshi_core::ids::SessionId;
+use koshi_core::process::PtySize;
+use koshi_ipc::protocol::{IpcRequestKind, IpcResult};
+use koshi_ipc::remote_servers::SavedServer;
 use koshi_ipc::remote_tokens::TokenScope;
+use koshi_terminal::grid::state::Cell;
+use tempfile::TempDir;
 
+use common::link_relay::{start_link_relay, LinkRelay};
 use common::saved_desk::{
     format_screen, wait_for_screen, SavedDesk, CLEAR_ALL_LABEL, OPEN_CENTER_KEY,
 };
 use common::terminal_client::{start_terminal_koshi_command, TerminalKoshiCommand};
 use common::{
-    connect_to_router, create_session, resolve_runtime_directory_under_home, RunningSessions,
+    build_saved_server, build_short_test_directory, connect_to_router, create_session,
+    grant_device_access, resolve_runtime_directory_under_home, start_router_with_remote_access,
+    wait_for_attached_client_count, write_saved_server_store, RunningRouter, RunningSessions,
     POLL_INTERVAL_DURATION, WAIT_DURATION,
 };
 
@@ -307,4 +316,276 @@ fn type_until_the_pane_takes_keys(terminal_client: &mut TerminalKoshiCommand) {
     }
     // Ctrl+U empties the shell's line.
     terminal_client.type_text("\x15");
+}
+
+/// A terminal of this machine on the first session, and a second session whose
+/// server does not run until [`resume`](Self::resume).
+struct StoppedTarget {
+    saved_desk: SavedDesk,
+    second_session_id: SessionId,
+    second_session: RunningSessions,
+    terminal_client: TerminalKoshiCommand,
+}
+
+impl StoppedTarget {
+    fn start() -> Self {
+        let saved_desk = SavedDesk::start(|_| TokenScope::HostWide);
+        let (second_session_id, second_session) = start_second_session(&saved_desk);
+        let terminal_client = join_as_local_client(&saved_desk);
+        send_signal(
+            second_session.session_addresses[0].process_id,
+            libc::SIGSTOP,
+        );
+        StoppedTarget {
+            saved_desk,
+            second_session_id,
+            second_session,
+            terminal_client,
+        }
+    }
+
+    /// Type the join of the stopped session and wait until the move says that
+    /// it is slow.
+    fn start_move(&mut self) {
+        type_join(&mut self.terminal_client, self.second_session_id);
+        wait_for_screen(
+            &self.terminal_client,
+            "said the move is slow",
+            |screen_text| screen_text.contains("Moving"),
+        );
+    }
+
+    /// Let the target run, and wait until the terminal is on it.
+    fn resume(&mut self) {
+        send_signal(
+            self.second_session.session_addresses[0].process_id,
+            libc::SIGCONT,
+        );
+        wait_for_client_count(&self.saved_desk, self.saved_desk.session_id, 0);
+        wait_for_client_count(&self.saved_desk, self.second_session_id, 1);
+    }
+}
+
+#[test]
+fn a_terminal_resized_during_a_move_arrives_with_its_new_size() {
+    let mut stopped_target = StoppedTarget::start();
+    stopped_target.start_move();
+
+    let resized_terminal_size = PtySize {
+        column_count: 100,
+        row_count: 30,
+    };
+    stopped_target.terminal_client.resize(resized_terminal_size);
+    stopped_target.resume();
+
+    // The pane is the terminal less the tab bar, the status bar and its frame.
+    stopped_target.terminal_client.type_text("stty size\r");
+    let wait_deadline = Instant::now() + WAIT_DURATION;
+    loop {
+        let terminal_screen = stopped_target
+            .terminal_client
+            .terminal_output
+            .build_terminal_screen(resized_terminal_size);
+        let screen_grid = terminal_screen.get_terminal_state().get_active_grid();
+        let screen_text: String = (0..resized_terminal_size.row_count)
+            .flat_map(|row_index| {
+                (0..resized_terminal_size.column_count)
+                    .filter_map(move |column_index| screen_grid.get_cell(row_index, column_index))
+            })
+            .map(Cell::get_character)
+            .collect();
+        if screen_text.contains("26 98") {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "the pane never took the new size: {screen_text}"
+        );
+        thread::sleep(POLL_INTERVAL_DURATION);
+    }
+}
+
+#[test]
+fn a_key_sequence_begun_before_a_move_does_not_finish_on_the_target() {
+    let mut stopped_target = StoppedTarget::start();
+    stopped_target.start_move();
+
+    // Ctrl+P begins `<C-p> n`, which opens a pane.
+    stopped_target.terminal_client.type_text("\x10");
+    stopped_target.resume();
+
+    echo_in_pane(&mut stopped_target.terminal_client, "arrived");
+    let screen_text = format_screen(&stopped_target.terminal_client);
+    assert_eq!(
+        screen_text.matches('╭').count(),
+        1,
+        "a pane opened:\n{screen_text}"
+    );
+}
+
+#[test]
+fn a_drag_held_during_a_move_leaves_nothing_behind_on_the_target() {
+    let mut stopped_target = StoppedTarget::start();
+    stopped_target.start_move();
+
+    // A press in the pane and a motion with the button held.
+    stopped_target
+        .terminal_client
+        .type_text("\x1b[<0;10;5M\x1b[<32;30;8M");
+    stopped_target.resume();
+    stopped_target
+        .terminal_client
+        .type_text("\x1b[<32;40;9M\x1b[<0;40;9m");
+
+    echo_in_pane(&mut stopped_target.terminal_client, "arrived");
+}
+
+#[test]
+fn the_shown_session_restarting_during_a_move_does_not_stop_it() {
+    let mut stopped_target = StoppedTarget::start();
+    stopped_target.start_move();
+
+    let runtime_directory =
+        resolve_runtime_directory_under_home(stopped_target.saved_desk.home_directory.path());
+    let (mut control_connection, _) = common::session_connection::wait_for_session_connection(
+        &runtime_directory,
+        stopped_target.saved_desk.session_id,
+    );
+    assert_eq!(
+        common::session_connection::send_session_request(
+            &mut control_connection,
+            3,
+            IpcRequestKind::Restart,
+        ),
+        IpcResult::Restarting
+    );
+    drop(control_connection);
+    stopped_target.resume();
+
+    echo_in_pane(&mut stopped_target.terminal_client, "arrived");
+}
+
+#[test]
+fn a_target_brings_its_own_title_and_cursor() {
+    let saved_desk = SavedDesk::start(|_| TokenScope::HostWide);
+    let first_session_id = saved_desk.session_id;
+    let (second_session_id, _second_session) = start_second_session(&saved_desk);
+    let mut terminal_client = join_as_local_client(&saved_desk);
+
+    type_join(&mut terminal_client, second_session_id);
+    wait_for_client_count(&saved_desk, second_session_id, 1);
+    // A title, a steady underline cursor, and then a program that waits.
+    terminal_client.type_text("printf '\\033]2;target-title\\007\\033[4 q'; sleep 600\r");
+    wait_for_screen(&terminal_client, "showed the title", |screen_text| {
+        screen_text.contains("─ target-title") || screen_text.contains(" target-title ")
+    });
+    // The pane holds a program, so the move back is typed at the command line
+    // of the first session.
+    terminal_client.type_text("\x03");
+    type_join(&mut terminal_client, first_session_id);
+    wait_for_client_count(&saved_desk, first_session_id, 1);
+    let written_byte_count = terminal_client.read_terminal_text().len();
+
+    type_join(&mut terminal_client, second_session_id);
+    wait_for_client_count(&saved_desk, second_session_id, 1);
+    wait_for_screen(&terminal_client, "showed the title again", |screen_text| {
+        screen_text.contains("target-title")
+    });
+
+    let arrival_text = terminal_client.read_terminal_text()[written_byte_count..].to_string();
+    assert!(arrival_text.contains("\x1b[4 q"), "{arrival_text:?}");
+}
+
+/// Move a terminal of a saved server to a stopped session of that server, cut
+/// the link, and let the target run again.
+fn cut_the_link_during_a_move(app_config_text: &str) -> CutLink {
+    let home_directory = build_short_test_directory();
+    let runtime_directory = resolve_runtime_directory_under_home(home_directory.path());
+    let (router, mut router_connection, listener_address, certificate_fingerprint) =
+        start_router_with_remote_access(home_directory.path(), &runtime_directory, app_config_text);
+    let first_session = create_session(&mut router_connection);
+    let second_session = create_session(&mut router_connection);
+    let second_process_id = second_session.process_id;
+    let second_session_id = second_session.session_id;
+    let session_id = first_session.session_id;
+    let session_processes = RunningSessions {
+        runtime_directory,
+        session_addresses: vec![first_session, second_session],
+    };
+    let connection_token =
+        grant_device_access(&mut router_connection, "viewer", TokenScope::HostWide, None);
+    let link_relay = start_link_relay(listener_address, std::time::Duration::ZERO);
+    write_saved_server_store(
+        home_directory.path(),
+        vec![SavedServer {
+            connection_token,
+            ..build_saved_server(
+                "desk",
+                link_relay.relay_address.to_string(),
+                Some(certificate_fingerprint),
+            )
+        }],
+    );
+    let mut terminal_client = start_terminal_koshi_command(
+        home_directory.path(),
+        &["join", "--remote", "desk", &session_id.to_string()],
+        &[],
+    );
+    wait_for_attached_client_count(
+        &session_processes.runtime_directory,
+        session_id,
+        1,
+        &mut terminal_client.running_client,
+    );
+    echo_in_pane(&mut terminal_client, "first");
+
+    send_signal(second_process_id, libc::SIGSTOP);
+    type_join(&mut terminal_client, second_session_id);
+    wait_for_screen(&terminal_client, "said the move is slow", |screen_text| {
+        screen_text.contains("Moving")
+    });
+    link_relay.cut_every_connection();
+    send_signal(second_process_id, libc::SIGCONT);
+    CutLink {
+        session_id,
+        terminal_client,
+        _link_relay: link_relay,
+        session_processes,
+        _router: router,
+        _home_directory: home_directory,
+    }
+}
+
+/// What [`cut_the_link_during_a_move`] leaves running. The fields drop in this
+/// order: the client, the relay, the sessions, the router, the home.
+struct CutLink {
+    session_id: SessionId,
+    terminal_client: TerminalKoshiCommand,
+    _link_relay: LinkRelay,
+    session_processes: RunningSessions,
+    _router: RunningRouter,
+    _home_directory: TempDir,
+}
+
+#[test]
+fn a_link_that_drops_during_a_move_with_reconnect_on_comes_back_to_the_shown_session() {
+    let mut cut_link = cut_the_link_during_a_move("remote-reconnect #true\n");
+
+    wait_for_attached_client_count(
+        &cut_link.session_processes.runtime_directory,
+        cut_link.session_id,
+        1,
+        &mut cut_link.terminal_client.running_client,
+    );
+    echo_in_pane(&mut cut_link.terminal_client, "back");
+}
+
+#[test]
+fn a_link_that_drops_during_a_move_with_reconnect_off_ends_the_terminal() {
+    let mut cut_link = cut_the_link_during_a_move("remote-reconnect #false\n");
+
+    assert_eq!(
+        cut_link.terminal_client.wait_for_exit().code(),
+        Some(CliExitCode::RuntimeAction.get_exit_code())
+    );
 }

@@ -559,14 +559,14 @@ struct AttachedStream {
     /// request's `link_timeout_ms`. `None` writes no `Pong`.
     heartbeat_interval: Option<Duration>,
     /// Whether the connection came from another machine. A connection that
-    /// ends with no `Leaving` request, after the reading loop read its first
-    /// request, reports its client as returning when this is `true`.
+    /// ends with no `Leaving` request, after `AttachAnswerReceived`, reports
+    /// its client as returning when this is `true`.
     is_remote: bool,
-    /// Whether a connection that ends with no `Leaving` request, before the
-    /// reading loop reads its first request, reports its client as returning:
-    /// `true` when the connection came from another machine, or when its
-    /// Attach named a client to come back as (`resume_client_id`).
-    is_returning_before_first_request: bool,
+    /// Whether the Attach named a client to come back as
+    /// (`resume_client_id`). Before `AttachAnswerReceived`, a connection that
+    /// ends with no `Leaving` request reports its client as returning only
+    /// then.
+    is_rejoin: bool,
 }
 
 /// What a session that can replace its own process image hands its control
@@ -1543,12 +1543,11 @@ fn serve_connection(
                 is_viewer_local_input_mode_on,
                 viewer_consent,
             } => {
-                // A connection that ends before its first request after this
-                // attach reports its client as returning when it came from
-                // another machine, or when the attach names a client to come
-                // back as.
-                let is_returning_before_first_request =
-                    handshake.is_remote_caller() || resume_client_id.is_some();
+                // A connection that ends before `AttachAnswerReceived` reports
+                // its client as returning only when the attach names a client
+                // to come back as. A first join that has not read its answer
+                // holds nothing to come back with.
+                let is_rejoin = resume_client_id.is_some();
                 let dispatch_response = request_dispatcher_response(
                     &served_connection.intake,
                     inbox_sender,
@@ -1616,7 +1615,7 @@ fn serve_connection(
                             client_id: accepted_client.client_id,
                             detached_at: SystemTime::now(),
                             is_streamed: false,
-                            is_returning: is_returning_before_first_request,
+                            is_returning: is_rejoin,
                             has_sent_leaving: false,
                         },
                     );
@@ -1635,7 +1634,7 @@ fn serve_connection(
                         graphics_capabilities,
                         heartbeat_interval: link_timeout_ms.map(compute_heartbeat_interval),
                         is_remote: handshake.is_remote_caller(),
-                        is_returning_before_first_request,
+                        is_rejoin,
                     },
                     attached_connection,
                     inbox_sender,
@@ -2228,8 +2227,9 @@ fn serve_connection(
 /// The reading loop ending detaches the client: it hands over one
 /// [`RuntimeEvent::ClientDetached`], whose `is_returning` is the value of the
 /// `Leaving` request that ended the loop. With no such request, it is
-/// `is_returning_before_first_request` when the loop read no request, and
-/// `is_remote` after the loop read one. Its `has_sent_leaving` is `true`
+/// `is_remote` once `AttachAnswerReceived` was read. Before that, it is
+/// `false` for an Attach that names no client to come back as, and for one
+/// that does, `true` until the first request is read, then `is_remote`. Its `has_sent_leaving` is `true`
 /// only when a `Leaving` request ended the loop. Example: a client on this
 /// machine whose Attach names its own id, after the session replaced its own process
 /// image, and that ends before its first request, detaches as returning. The
@@ -2310,7 +2310,7 @@ fn stream_events(
         graphics_capabilities,
         heartbeat_interval,
         is_remote,
-        is_returning_before_first_request,
+        is_rejoin,
     } = attached_stream;
     let (mut frame_reader, mut frame_writer) = connection.split();
     // Set by the reading loop when it ends on a failed read, before it hands
@@ -2570,9 +2570,9 @@ fn stream_events(
     });
 
     // A connection that ends with no `Leaving` request reports its client as
-    // returning: `is_returning_before_first_request` until the first request
-    // is read, then `is_remote`.
-    let mut is_returning = is_returning_before_first_request;
+    // returning: `is_remote` once `AttachAnswerReceived` was read. A rejoin
+    // is also returning until its first request.
+    let mut is_returning = is_rejoin;
     let mut has_sent_leaving = false;
     let mut has_attach_answer_arrived = false;
     loop {
@@ -2632,7 +2632,9 @@ fn stream_events(
                 break;
             }
         };
-        is_returning = is_remote;
+        if has_attach_answer_arrived || is_rejoin {
+            is_returning = is_remote;
+        }
         let request_kind = match incoming_request.request_kind {
             MaybeKnown::Known(request_kind) => request_kind,
             // A kind this build does not have comes from a newer koshi. The
@@ -2842,6 +2844,7 @@ fn stream_events(
             },
             IpcRequestKind::AttachAnswerReceived => {
                 has_attach_answer_arrived = true;
+                is_returning = is_remote;
                 RuntimeEvent::ClientAttachAnswerReceived { client_id }
             }
             IpcRequestKind::PaintedUpdate { update_sequence } => {

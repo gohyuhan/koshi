@@ -1256,7 +1256,7 @@ fn build_attached_held_pane() -> HeldPane {
 /// and minting `resume_token`, with the empty notification queue
 /// [`build_fixed_epoch_notification_queue`] gives and the held pane
 /// [`build_attached_held_pane`] gives.
-fn build_attached_result(
+pub(super) fn build_attached_result(
     client_id: ClientId,
     session_id: SessionId,
     pane_area: Option<PaneArea>,
@@ -1690,6 +1690,7 @@ fn a_remote_join_whose_answer_receipt_cannot_be_written_leaves_its_attach_unansw
         },
         MIN_LINK_TIMEOUT_MS,
         &AtomicBool::new(false),
+        None,
     );
 
     let Err(DialError::Unreachable(CliError::CommittedRequestUnanswered { detail })) = join_result
@@ -1745,6 +1746,7 @@ fn a_remote_join_that_a_newer_dial_overtook_commits_nothing() {
         },
         MIN_LINK_TIMEOUT_MS,
         &AtomicBool::new(true),
+        None,
     );
 
     let Err(DialError::Unreachable(CliError::Runtime { detail })) = join_result else {
@@ -1789,6 +1791,7 @@ fn a_local_join_says_it_read_the_attached_answer_right_after_it() {
                 can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
+            None,
             None,
         )
         .map(|attach_answer| attach_answer.client_id)
@@ -1895,6 +1898,7 @@ fn a_remote_join_prepares_under_the_link_deadline_commits_under_a_fresh_join_tim
         },
         MIN_LINK_TIMEOUT_MS,
         &AtomicBool::new(false),
+        None,
     )
     .expect("the session joins");
     let join_ended_at = Instant::now();
@@ -2119,6 +2123,7 @@ fn a_remote_join_carries_the_viewer_consent_it_is_given_in_its_attach() {
                 viewer_consent,
                 MIN_LINK_TIMEOUT_MS,
                 &AtomicBool::new(false),
+                None,
             );
             let _ = join_result_sender.send(join_result.map(|joined_session| {
                 (
@@ -2239,6 +2244,7 @@ fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_m
             },
             MIN_LINK_TIMEOUT_MS,
             &AtomicBool::new(false),
+            None,
         );
         let _ = join_result_sender.send(join_result.map(|joined_session| {
             (
@@ -2423,6 +2429,7 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             },
             MIN_LINK_TIMEOUT_MS,
             &AtomicBool::new(false),
+            None,
         );
         let _ = join_result_sender.send(join_result.map(|joined_session| {
             (

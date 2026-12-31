@@ -5,8 +5,9 @@ use std::time::Instant;
 use koshi_core::ids::ClientId;
 use koshi_ipc::endpoint::compute_socket_address;
 use koshi_ipc::event::SessionEvent;
-use koshi_ipc::protocol::{IpcRequest, IpcRequestKind};
+use koshi_ipc::protocol::{IpcRequest, IpcRequestKind, IpcResponse, IpcResult};
 use koshi_ipc::transport::Listener;
+use koshi_test_support::fixtures::build_accepted_hello_result;
 use koshi_test_support::fixtures::build_test_runtime_directory;
 use koshi_test_support::fixtures::write_session_endpoint_file;
 
@@ -16,6 +17,7 @@ use super::super::tests::{
 };
 use super::*;
 use crate::attach::clipboard_read_request::tests::refuse_every_host_read;
+use crate::attach::tests::build_attached_result;
 use crate::attach::{run_attachment_with_host_tools, terminal};
 use crate::input::InputReadStamp;
 use crate::tests::build_test_client;
@@ -159,9 +161,13 @@ fn a_target_that_answers_nothing_is_reported_as_slow_and_then_as_failed() {
     spawn_move(
         move |_| {
             let _ = held_receiver.recv();
-            Err("released".to_string())
+            Err(MoveFailure {
+                reason: "released".to_string(),
+                next_step: String::new(),
+            })
         },
         Duration::from_secs(1),
+        "Try again.".to_string(),
         incoming_sender,
         Arc::new(AtomicBool::new(false)),
         Arc::clone(&dial_stop),
@@ -174,10 +180,11 @@ fn a_target_that_answers_nothing_is_reported_as_slow_and_then_as_failed() {
     let SessionMoveReport::Ended { move_result, .. } = receive_report(&incoming_receiver) else {
         panic!("the move did not end");
     };
-    assert_eq!(
-        move_result.expect_err("the target answered nothing"),
-        "it did not answer within 1 seconds"
-    );
+    let Err(move_failure) = move_result else {
+        panic!("the target answered nothing");
+    };
+    assert_eq!(move_failure.reason, "it did not answer within 1 seconds");
+    assert_eq!(move_failure.next_step, "Try again.");
     assert!(dial_stop.get_stop_flag().load(Ordering::SeqCst));
 }
 
@@ -276,7 +283,7 @@ fn a_target_that_ends_before_its_first_frame_fails_the_move() {
         .expect("the client reads the event");
 
     assert_eq!(
-        arrived_session.read_first_frame(),
+        arrived_session.read_first_frame(&TransferStop::default()),
         Err("it closed the connection".to_string())
     );
 }
@@ -394,6 +401,7 @@ fn a_move_that_runs_out_of_time_closes_the_connection_to_the_target() {
     spawn_move(
         move |dial_stop| join_target(move_request, dial_stop),
         Duration::from_secs(1),
+        "Try again.".to_string(),
         incoming_sender,
         Arc::new(AtomicBool::new(false)),
         Arc::new(TransferStop::default()),
@@ -435,8 +443,8 @@ fn a_target_that_refuses_the_join_is_named_and_the_session_stays() {
         notification_texts[0].starts_with("Could not move to session work: ")
             && notification_texts[0].contains("this session takes no client")
             && notification_texts[0].ends_with(
-                ". You are still in this session. Run `koshi list-sessions` on its machine \
-                 to see what runs."
+                ". You are still in this session. Run `koshi list-sessions` to see the sessions \
+                 that run."
             ),
         "{notification_texts:?}"
     );
@@ -535,8 +543,83 @@ fn after_a_deny_a_request_to_move_posts_nothing() {
         SessionMover::from_input_relay(InputRelay::start(build_incoming_channel().0));
     let mut client = build_client();
 
-    assert!(session_mover.answer_move_question(false).is_none());
+    assert!(session_mover
+        .answer_move_question(&mut client, false)
+        .is_none());
     session_mover.ask_to_move(&mut client, "desk", None, None, "work");
 
-    assert_eq!(list_notification_texts(&client), Vec::<String>::new());
+    // The `Deny` is said once, and the request that follows says nothing.
+    assert_eq!(
+        list_notification_texts(&client),
+        [
+            "This terminal stays. No pane can ask it to move to a server until it detaches or \
+             moves. To go there yourself, detach and run `koshi join --remote <server>`."
+        ]
+    );
+}
+
+/// A stand-in session that answers a join, shows no frame, and sends each
+/// request it reads after the `Commit` on the returned channel.
+fn start_session_that_shows_no_frame(
+    runtime_directory: &std::path::Path,
+    session_id: SessionId,
+) -> mpsc::Receiver<IpcRequestKind> {
+    let listener = Listener::bind(&compute_socket_address(runtime_directory, session_id))
+        .expect("bind the stand-in session");
+    write_session_endpoint_file(runtime_directory, session_id, "token", std::process::id());
+    let (request_sender, request_receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let Ok(mut connection) = listener.accept() else {
+            return;
+        };
+        while let Ok(request) = connection.recv::<IpcRequest>() {
+            let answer_result = match request.request_kind {
+                IpcRequestKind::Hello { .. } => build_accepted_hello_result(),
+                IpcRequestKind::Prepare(_) => IpcResult::Prepared,
+                IpcRequestKind::Commit => {
+                    build_attached_result(ClientId::new(), session_id, None, None)
+                }
+                request_kind => {
+                    let is_leaving = matches!(request_kind, IpcRequestKind::Leaving { .. });
+                    let _ = request_sender.send(request_kind);
+                    if is_leaving {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            let _ = connection.send(&IpcResponse {
+                request_id: Some(request.request_id),
+                answer_result,
+            });
+        }
+    });
+    request_receiver
+}
+
+#[test]
+fn a_move_cancelled_after_its_commit_and_before_a_frame_says_it_leaves() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    let request_receiver = start_session_that_shows_no_frame(runtime_directory.path(), session_id);
+    let (incoming_sender, _incoming_receiver) = build_incoming_channel();
+    let mut session_mover =
+        SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
+    session_mover.start_move(
+        build_request_for_session(runtime_directory.path(), session_id),
+        incoming_sender,
+    );
+    assert_eq!(
+        request_receiver.recv_timeout(TEST_WAIT_DURATION),
+        Ok(IpcRequestKind::AttachAnswerReceived)
+    );
+
+    session_mover.stay(&mut build_client());
+
+    assert_eq!(
+        request_receiver.recv_timeout(TEST_WAIT_DURATION),
+        Ok(IpcRequestKind::Leaving {
+            is_returning: false
+        })
+    );
 }

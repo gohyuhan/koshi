@@ -43,7 +43,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use koshi_core::constant::compute_heartbeat_interval;
 use koshi_core::text::is_refused_character;
@@ -1242,6 +1242,8 @@ pub struct TransferStop {
     /// The handle on the running attempt's connection, or `None` while no
     /// attempt holds one.
     attempt_connection: Mutex<Option<AttemptConnection>>,
+    /// Set by [`TransferStop::keep_attempt_connection`].
+    is_attempt_connection_kept: AtomicBool,
 }
 
 /// The handle a [`TransferStop`] keeps on the connection of a running attempt.
@@ -1251,6 +1253,8 @@ enum AttemptConnection {
     RemoteSocket(TcpStream),
     /// Both directions of a local connection.
     LocalConnection(ConnectionCloser),
+    /// The dials of the several addresses of one server, one stop each.
+    AddressDials(Vec<Arc<TransferStop>>),
 }
 
 impl AttemptConnection {
@@ -1263,16 +1267,36 @@ impl AttemptConnection {
                 crate::tls::shut_down_tcp_stream(attempt_socket);
             }
             AttemptConnection::LocalConnection(connection_closer) => connection_closer.close(),
+            AttemptConnection::AddressDials(dial_stops) => {
+                dial_stops.iter().for_each(|dial_stop| dial_stop.stop());
+            }
         }
     }
 }
 
 impl TransferStop {
     /// Set the stop flag, then end the connection an attempt registered, as
-    /// [`TransferStop::end_attempt_connection`] states.
+    /// [`TransferStop::end_attempt_connection`] states, unless
+    /// [`TransferStop::keep_attempt_connection`] ran.
     pub fn stop(&self) {
+        let kept_connection = self.lock_attempt_connection();
         self.is_stopped.store(true, Ordering::SeqCst);
-        self.end_attempt_connection();
+        if self.is_attempt_connection_kept.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(attempt_connection) = &*kept_connection {
+            attempt_connection.end_connection();
+        }
+    }
+
+    /// Leave the registered connection open at each [`TransferStop::stop`]
+    /// that runs after this call: the attempt ends it itself, or with
+    /// [`TransferStop::end_attempt_connection`]. A stop that ran before this
+    /// call already ended the connection.
+    pub fn keep_attempt_connection(&self) {
+        let _kept_connection = self.lock_attempt_connection();
+        self.is_attempt_connection_kept
+            .store(true, Ordering::SeqCst);
     }
 
     /// End the connection an attempt registered in both directions, and
@@ -1304,6 +1328,13 @@ impl TransferStop {
     /// stop, the connection is closed at once.
     pub fn register_attempt_connection_closer(&self, connection_closer: ConnectionCloser) {
         self.register_attempt_connection(AttemptConnection::LocalConnection(connection_closer));
+    }
+
+    /// Keep `dial_stops`, the stop of each dial of one server with several
+    /// addresses, in place of the handle kept before. A stop of `self` stops
+    /// each of them. After a stop, each is stopped at once.
+    pub(crate) fn register_attempt_address_dials(&self, dial_stops: Vec<Arc<TransferStop>>) {
+        self.register_attempt_connection(AttemptConnection::AddressDials(dial_stops));
     }
 
     /// Keep `attempt_connection` in place of the handle kept before, and end
