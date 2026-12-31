@@ -4,7 +4,7 @@
 //! [`address_watch`] follows one network address and tells when it changes.
 //! [`process_tree`] reads the running processes and stops them.
 //! [`host_addresses`] reads the network addresses another machine can connect
-//! to. [`program_path`] reads the path of the koshi program this process runs.
+//! to. [`process_end`] ends this process. [`program_path`] reads the path of the koshi program this process runs.
 //! [`detached_process`] sets a command to start a process that outlives this
 //! one. [`viewer_tools`] names the viewer tools that koshi stands in for
 //! inside a pane. [`clipboard_reader`] reads the clipboard; on macOS,
@@ -23,6 +23,7 @@ pub mod detached_process;
 #[cfg(unix)]
 pub mod execute_permission;
 pub mod host_addresses;
+pub mod process_end;
 pub mod process_tree;
 pub mod program_path;
 pub mod socket_table;

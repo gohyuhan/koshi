@@ -82,8 +82,7 @@ fn main() -> ExitCode {
         }
     };
 
-    // Exit codes are 0..=4 and 130, always in u8 range.
-    ExitCode::from(cli_exit_code.get_exit_code() as u8)
+    koshi_host::process_end::end_process(cli_exit_code.get_exit_code())
 }
 
 /// Parse command-line arguments on a dedicated stack and return the typed CLI.

@@ -9281,7 +9281,7 @@ fn end_process_after_termination_signal() {
     #[cfg(unix)]
     if let Some(received_termination_signal) = take_received_termination_signal() {
         let _ = signal_hook::low_level::emulate_default_handler(received_termination_signal);
-        std::process::exit(128 + received_termination_signal);
+        koshi_host::process_end::end_process(128 + received_termination_signal);
     }
     #[cfg(windows)]
     if HAS_RECEIVED_CONSOLE_BREAK.swap(false, Ordering::SeqCst) {

@@ -305,7 +305,7 @@ pub fn prompt_startup_update(app_config_outcome: &AppConfigOutcome) {
     match install_result {
         Ok(()) => {
             println!("relaunch koshi to use the new version");
-            std::process::exit(0);
+            koshi_host::process_end::end_process(0);
         }
         Err(update_install_error) => eprintln!("koshi: update failed: {update_install_error}"),
     }
