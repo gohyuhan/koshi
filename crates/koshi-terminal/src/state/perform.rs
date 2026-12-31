@@ -965,7 +965,9 @@ impl vte::Perform for TerminalState {
 
     /// Handle an Operating System Command (OSC) sequence. A shell marker
     /// (OSC 133) is read from `osc_parameters`; `OSC 133 ; A` adds a
-    /// [`ProgramStatusFact::PromptStarted`]. The window/icon title (OSC
+    /// [`ProgramStatusFact::PromptStarted`]. `OSC 133 ; D` clears the OSC 0/1/2
+    /// title, and so does an `OSC 133 ; A` while a command runs: a `C` with no
+    /// `D` after it. The window/icon title (OSC
     /// 0/1/2), the working-directory report (OSC 7), the hyperlink (OSC 8) and
     /// the desktop notifications (OSC 9, OSC 777, OSC 99) take the oldest
     /// queued OSC text (`apply_next_osc_text`). Any other OSC command,
@@ -978,6 +980,10 @@ impl vte::Perform for TerminalState {
         if let Some(marker) = parse_osc133(osc_parameters) {
             match marker {
                 Osc133::Prompt => {
+                    // A prompt ends a command whose end the shell did not report.
+                    if self.shell_integration_state == ShellIntegrationState::Running {
+                        self.clear_title();
+                    }
                     let prompt_row_index = self.get_active_cursor().row;
                     self.get_active_grid_mut()
                         .set_prompt_mark(prompt_row_index, true);
@@ -997,6 +1003,7 @@ impl vte::Perform for TerminalState {
                     }
                 }
                 Osc133::CommandFinished(exit_code) => {
+                    self.clear_title();
                     if self.shell_integration_state == ShellIntegrationState::Running {
                         self.shell_integration_state = ShellIntegrationState::Prompt;
                         self.push_program_fact(ProgramFact::CommandFinished { exit_code });

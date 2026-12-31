@@ -174,6 +174,7 @@ fn a_command_pane_reports_its_argv_program_first() {
 #[test]
 fn a_pane_reports_the_title_its_child_set_and_no_argv_for_a_shell() {
     let mut server = build_test_runtime();
+    server.config.terminal.default_shell = Some("/usr/bin/fish".to_string());
     let session_id = SessionId::new();
     create_session_with_attached_client(
         &mut server,
@@ -190,7 +191,10 @@ fn a_pane_reports_the_title_its_child_set_and_no_argv_for_a_shell() {
         .get_layout_tree()
         .list_leaf_pane_ids()[0];
     let overview_before_title_update = server.build_overview().expect("one session is running");
-    assert_eq!(overview_before_title_update.panes[0].pane_title, None);
+    assert_eq!(
+        overview_before_title_update.panes[0].pane_name,
+        Some("fish".to_string())
+    );
 
     // OSC 2 sets the window title, ended here by BEL.
     server.handle_pty_output(
@@ -202,7 +206,7 @@ fn a_pane_reports_the_title_its_child_set_and_no_argv_for_a_shell() {
 
     let overview_after_title_update = server.build_overview().expect("one session is running");
     assert_eq!(
-        overview_after_title_update.panes[0].pane_title,
+        overview_after_title_update.panes[0].pane_name,
         Some("build watch".to_string())
     );
     assert_eq!(overview_after_title_update.panes[0].command_argv, None);

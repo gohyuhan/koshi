@@ -9,6 +9,7 @@
 use super::*;
 use crate::runtime::delivery_queue::DeliveryReceiver;
 use koshi_core::client::ClientOrigin;
+use koshi_core::command::TogglePaneFullscreenArgs;
 use koshi_core::event::{Event, PaneCreated, RejectReason};
 use koshi_test_support::fixtures::build_new_pane_args;
 
@@ -1086,7 +1087,7 @@ fn grabbing_the_frame_of_a_fullscreen_pane_starts_no_resize() {
     let command_envelope = CommandEnvelope::from_parts(
         CommandId::new(),
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let _ = server.dispatch(command_envelope);
     let active_tab_id = server
@@ -1125,7 +1126,7 @@ fn grabbing_the_frame_of_a_fullscreen_pane_starts_no_resize() {
     let command_envelope = CommandEnvelope::from_parts(
         CommandId::new(),
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let _ = server.dispatch(command_envelope);
     assert_eq!(

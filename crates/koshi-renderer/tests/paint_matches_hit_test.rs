@@ -7,9 +7,10 @@
 //! its committed region owns, a pane's content cells sit inside the rect
 //! [`find_pane_content_rect`] gives for that pane, a border cell carries a box
 //! glyph, a shown tiled handle cell carries `⠿` and the title cells after it
-//! hit the top border, a stack header carries the header background, every
-//! notification center and toast control carries its label, and every
-//! unclassified cell carries the letterbox backdrop.
+//! hit the top border, a pane button cell carries its mark, a stack header
+//! carries the header background, every notification center and toast control
+//! carries its label, and every unclassified cell carries the letterbox
+//! backdrop.
 
 use koshi_core::ids::FloatingPaneId;
 use koshi_test_support::fixtures::build_floating_pane_id;
@@ -42,6 +43,7 @@ use koshi_renderer::notification::{
     NotificationCenterEntries, NotificationCenterEntry, NotificationToastContent,
     NotificationToastView, NotificationView, ToastTextRowCache,
 };
+use koshi_renderer::pane_buttons::{find_pane_button, PaneButton};
 use koshi_renderer::prompt_card::{find_prompt_card_layout, PromptCard, PromptCardKind};
 use koshi_renderer::snapshot::{
     ClientSnapshot, CommittedRegions, CursorSnapshot, DrawnNotifications, FloatingPane,
@@ -53,7 +55,7 @@ use koshi_renderer::snapshot::{
 use koshi_renderer::theme::Theme;
 use koshi_renderer::{
     build_frame_geometry, find_pane_content_rect, get_cursor_position, render_frame,
-    resolve_hit_region, DrawnRows, HitRegion, ImageRenderMode,
+    resolve_hit_region, solve_painted_client_chip_groups, DrawnRows, HitRegion, ImageRenderMode,
 };
 use koshi_terminal::grid::state::{Cell, Grid};
 use koshi_terminal::style::Style as CellStyle;
@@ -76,7 +78,7 @@ const EFFECTIVE_LAYOUT_SIZE: Size = Size {
 const TAB_NAMES: [&str; 3] = ["a", "b", "c"];
 
 /// The glyphs a tiled pane's border ring is drawn with.
-const BORDER_GLYPHS: [&str; 6] = ["┌", "┐", "└", "┘", "─", "│"];
+const BORDER_GLYPHS: [&str; 6] = ["╭", "╮", "╰", "╯", "─", "│"];
 
 /// A visible pane slot whose content area is `outer_rect` inset by its one-cell
 /// border.
@@ -144,7 +146,8 @@ fn build_pane_snapshot(
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: None,
+        pane_name: None,
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: cursor_row_index,
             column_index: cursor_column_index,
@@ -761,7 +764,7 @@ fn every_prompt_card_cell_classifies_as_what_was_painted() {
 #[test]
 fn a_shown_tiled_handle_paints_and_hits_the_three_cells_before_the_title() {
     let (mut render_snapshot, left_pane_id, ..) = build_tiled_frame();
-    render_snapshot.pane_snapshots[0].pane_title = Some("user@host".to_string());
+    render_snapshot.pane_snapshots[0].pane_name = Some("user@host".to_string());
     let viewer_chrome = ViewerChrome {
         placement_handle_hover: Some(PlacementHandleHover::TiledTopBorder {
             pane_id: left_pane_id,
@@ -799,7 +802,7 @@ fn a_shown_tiled_handle_paints_and_hits_the_three_cells_before_the_title() {
 
     assert_eq!(
         get_row_text(&screen_buffer, 2, 5, 30),
-        format!("┌⠿⠿⠿ user@host {}┐", "─".repeat(9))
+        "╭⠿⠿⠿ user@ho… │ ─ ⧉ □ ✕ ╮"
     );
     let mut expected_hit_regions = vec![HitRegion::PaneBorder {
         pane_id: left_pane_id,
@@ -846,7 +849,7 @@ fn every_floating_pane_cell_classifies_as_what_was_painted() {
         0,
         0,
     );
-    floating_pane_snapshot.pane_title = Some("htop".to_string());
+    floating_pane_snapshot.pane_name = Some("htop".to_string());
     render_snapshot.pane_snapshots.push(floating_pane_snapshot);
     let committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0);
     let screen_buffer = paint_render_snapshot(
@@ -887,7 +890,7 @@ fn every_floating_pane_cell_classifies_as_what_was_painted() {
                         pane_id,
                         side: Direction::Up,
                         ..
-                    } => (1, pane_id, &["┌", "┐", "─", " ", "h", "t", "o", "p"]),
+                    } => (1, pane_id, &["╭", "╮", "─", " ", "h", "t", "o", "p"]),
                     HitRegion::PaneBorder { pane_id, .. } => (1, pane_id, &BORDER_GLYPHS),
                     HitRegion::PlacementHandle { pane_id } => (2, pane_id, &["⣿"]),
                     HitRegion::PaneTitlebar { pane_id } => (3, pane_id, &[" "]),
@@ -940,7 +943,7 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
         ));
     let mut htop_pane_snapshot =
         build_pane_snapshot(htop_pane_id, Some(build_filled_grid(22, 5, 'f')), 0, 0);
-    htop_pane_snapshot.pane_title = Some("htop".to_string());
+    htop_pane_snapshot.pane_name = Some("htop".to_string());
     render_snapshot.pane_snapshots.push(htop_pane_snapshot);
     render_snapshot.session_snapshot.floating_panes = vec![
         FloatingPane::Shown {
@@ -950,7 +953,8 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
         FloatingPane::Minimized {
             floating_pane_id: FloatingPaneId::new(),
             pane_id: PaneId::new(),
-            pane_title: Some("logs".to_string()),
+            pane_name: Some("logs".to_string()),
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         },
@@ -1002,24 +1006,24 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
     // with the selected tile's title, the label at columns 36 to 47 and the
     // close button at column 50, the separator, three rows of four slots,
     // and the bottom border.
-    let empty_slot_rows = ["┌────────┐", "│        │", "└────────┘"];
+    let empty_slot_rows = ["╭────────╮", "│        │", "╰────────╯"];
     let expected_tray_rows = vec![
-        format!("┌{}┐", "─".repeat(45)),
+        format!("╭{}╮", "─".repeat(45)),
         format!("│ htop{}minimize all  ✕  │", " ".repeat(23)),
         format!("├{}┤", "─".repeat(45)),
-        format!("│ ┌ 1 ─────┐ ┌ 2 ─────┐ {0} {0} │", empty_slot_rows[0]),
+        format!("│ ╭ 1 ─────╮ ╭ 2 ─────╮ {0} {0} │", empty_slot_rows[0]),
         format!(
             "│ │ htop   │ │ logs   │ │ + new  │ {0} │",
             empty_slot_rows[1]
         ),
-        format!("│ └────────┘ └────────┘ {0} {0} │", empty_slot_rows[2]),
+        format!("│ ╰────────╯ ╰────────╯ {0} {0} │", empty_slot_rows[2]),
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[0]),
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[1]),
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[2]),
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[0]),
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[1]),
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[2]),
-        format!("└{}┘", "─".repeat(45)),
+        format!("╰{}╯", "─".repeat(45)),
     ];
     let painted_tray_rows: Vec<String> = (1..14)
         .map(|row_index| get_row_text(&screen_buffer, row_index, 7, 54))
@@ -1151,18 +1155,18 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
     // at (37, 4) 22x7 with the entry's card on rows 4 to 7, and `Clear all`
     // at columns 43 to 51 of row 11.
     let expected_center_rows = vec![
-        format!("┌{}┐", "─".repeat(22)),
+        format!("╭{}╮", "─".repeat(22)),
         "│ Notifications     ✕  │".to_string(),
         format!("├{}┤", "─".repeat(22)),
-        format!("│┌{} ✕ ─┐│", "─".repeat(16)),
+        format!("│╭{} ✕ ─╮│", "─".repeat(16)),
         format!("││ [Koshi] Error{}││", " ".repeat(6)),
         format!("││ pane exited{}││", " ".repeat(8)),
-        format!("│└{}┘│", "─".repeat(20)),
+        format!("│╰{}╯│", "─".repeat(20)),
         format!("│{}│", " ".repeat(22)),
         format!("│{}│", " ".repeat(22)),
         format!("│{}│", " ".repeat(22)),
         "│      Clear all       │".to_string(),
-        format!("└{}┘", "─".repeat(22)),
+        format!("╰{}╯", "─".repeat(22)),
     ];
     let painted_center_rows: Vec<String> = (1..13)
         .map(|row_index| get_row_text(&screen_buffer, row_index, 36, 60))
@@ -1198,10 +1202,10 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
     // row 9, and its close control at columns 19 to 21. Every other toast
     // cell hits the toast.
     let expected_toast_rows = vec![
-        format!("┌{} ↗  ✕ ─┐", "─".repeat(15)),
+        format!("╭{} ↗  ✕ ─╮", "─".repeat(15)),
         format!("│ [Koshi] Error{}│", " ".repeat(8)),
         format!("│ pane exited{}│", " ".repeat(10)),
-        format!("└{}┘", "─".repeat(22)),
+        format!("╰{}╯", "─".repeat(22)),
     ];
     let painted_toast_rows: Vec<String> = (9..13)
         .map(|row_index| get_row_text(&screen_buffer, row_index, 0, 24))
@@ -1564,7 +1568,7 @@ fn a_zero_height_chrome_region_paints_nothing() {
     assert_eq!(
         top_row_text,
         format!(
-            "┌{}┐",
+            "╭{}╮",
             "─".repeat(usize::from(TEST_VIEWPORT_SIZE.column_count) - 2)
         )
     );
@@ -1576,4 +1580,145 @@ fn a_zero_height_chrome_region_paints_nothing() {
             corner_horizontal_side: Some(Direction::Up),
         }
     );
+}
+
+#[test]
+fn every_pane_button_cell_holds_the_painted_mark_at_each_width() {
+    let marks = ["│", "─", "⧉", "□", "✕"];
+    let kinds = |is_zoomed| {
+        [
+            PaneButton::SplitRight,
+            PaneButton::SplitDown,
+            PaneButton::Float,
+            if is_zoomed {
+                PaneButton::Unzoom
+            } else {
+                PaneButton::Zoom
+            },
+            PaneButton::Close,
+        ]
+    };
+    let mut buttoned_case_count = 0_u32;
+    for column_count in 4..=200u16 {
+        for case_index in 0..8u8 {
+            let is_waiting = case_index & 1 != 0;
+            let is_zoomed = case_index & 2 != 0;
+            let has_chip = case_index & 4 != 0;
+            let pane_id = PaneId::new();
+            let size = Size {
+                column_count,
+                row_count: 8,
+            };
+            let mut pane_snapshot = build_pane_snapshot(pane_id, None, 0, 0);
+            pane_snapshot.pane_name = Some("claude".to_string());
+            pane_snapshot.pane_folder = Some("~/code/storefront".to_string());
+            pane_snapshot.is_waiting = is_waiting;
+            let mut render_snapshot = build_render_snapshot(
+                size,
+                vec![build_pane_slot(
+                    pane_id,
+                    build_cell_rect(0, 0, column_count, 8),
+                )],
+                vec![pane_snapshot],
+                Vec::new(),
+                Some(pane_id),
+            );
+            render_snapshot.client_snapshot.viewport_size = Size {
+                column_count,
+                row_count: 10,
+            };
+            if is_zoomed {
+                render_snapshot
+                    .session_snapshot
+                    .active_tab_snapshot
+                    .layout_area
+                    .layout_mode = LayoutMode::Fullscreen {
+                    focused_pane_id: pane_id,
+                };
+            }
+            if has_chip {
+                render_snapshot.session_snapshot.peers = vec![PeerSnapshot {
+                    client_id: ClientId::new(),
+                    color_index: 1,
+                    label: "bob".to_string(),
+                    origin: ClientOrigin::Local { is_same_user: true },
+                    typed_pane_id: Some(pane_id),
+                    recent_input_pane_ids: Vec::new(),
+                }];
+            }
+            let committed_regions =
+                CommittedRegions::build_core(render_snapshot.client_snapshot.viewport_size, 0);
+            let viewer_chrome = ViewerChrome {
+                placement_handle_hover: Some(PlacementHandleHover::TiledTopBorder { pane_id }),
+                ..ViewerChrome::default()
+            };
+            let viewport_area = build_viewport_area(render_snapshot.client_snapshot.viewport_size);
+            let theme = Theme::default();
+            let screen_buffer =
+                paint_render_snapshot(&render_snapshot, &committed_regions, viewer_chrome.clone());
+            let chip_groups = solve_painted_client_chip_groups(
+                &render_snapshot,
+                &committed_regions,
+                &viewer_chrome,
+                viewport_area,
+                &theme,
+            );
+            let mouse_frame = MouseFrame::from_snapshot(
+                &render_snapshot,
+                committed_regions,
+                viewer_chrome,
+                DrawnNotifications::default(),
+                chip_groups.clone(),
+            );
+            let frame_layout = mouse_frame.build_frame_layout();
+            let case = format!(
+                "{column_count} columns, waiting {is_waiting}, zoomed {is_zoomed}, chip {has_chip}"
+            );
+            let top_row = find_pane_content_rect(frame_layout.clone(), pane_id)
+                .map(|content_rect| content_rect.origin.row - 1);
+            let Some(top_row) = top_row else {
+                continue;
+            };
+            let mut hit_columns = Vec::new();
+            for column in 0..column_count {
+                if let Some(hit) = find_pane_button(
+                    frame_layout.clone(),
+                    &chip_groups,
+                    Point {
+                        column,
+                        row: top_row,
+                    },
+                ) {
+                    assert_eq!(hit.pane_id, pane_id, "{case}");
+                    hit_columns.push((column, hit.pane_button, hit.start_column));
+                }
+            }
+            let top_text = get_row_text(&screen_buffer, top_row, 0, column_count);
+            if hit_columns.is_empty() {
+                assert!(!top_text.contains('✕'), "{case}: {top_text}");
+                continue;
+            }
+            buttoned_case_count += 1;
+            assert_eq!(hit_columns.len(), 10, "{case}: {top_text}");
+            for (index, (column, pane_button, mark_column)) in hit_columns.iter().enumerate() {
+                assert_eq!(*pane_button, kinds(is_zoomed)[index / 2], "{case}");
+                assert_eq!(*mark_column, column - (index as u16 % 2), "{case}");
+                assert_eq!(
+                    screen_buffer[(*mark_column, top_row)].symbol(),
+                    marks[index / 2],
+                    "{case}: {top_text}"
+                );
+            }
+            assert!(top_text.contains("⠿⠿⠿"), "{case}: {top_text}");
+            assert_eq!(top_text.contains('●'), is_waiting, "{case}: {top_text}");
+            assert_eq!(
+                top_text.contains("[fullscreen]"),
+                is_zoomed,
+                "{case}: {top_text}"
+            );
+        }
+    }
+    // Buttons start at 19 columns, 33 while zoomed, and 4 columns later beside
+    // one client chip; each of those 4 cases runs with and without `●`.
+    assert_eq!(buttoned_case_count, 2 * (182 + 168 + 178 + 164));
 }

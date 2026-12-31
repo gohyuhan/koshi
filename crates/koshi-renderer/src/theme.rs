@@ -19,6 +19,8 @@
 
 use ratatui::style::Color;
 
+use crate::border_glyphs::BorderGlyphSet;
+
 /// The hue step between two clients whose indexes differ by one, in degrees:
 /// 360° × (2 − φ), where φ is the golden ratio.
 const GOLDEN_ANGLE_DEGREES: f64 = 137.507_764_050_037_85;
@@ -26,6 +28,10 @@ const GOLDEN_ANGLE_DEGREES: f64 = 137.507_764_050_037_85;
 /// The contrast ratio against the bar background that a client's fill color
 /// reaches at least.
 const MINIMUM_CLIENT_FILL_CONTRAST_RATIO: f64 = 3.0;
+
+/// The contrast ratio against the bar background that chrome text of a
+/// computed color reaches at least.
+const MINIMUM_TEXT_CONTRAST_RATIO: f64 = 4.5;
 
 /// The colors one attached client draws in: the number chip in the tab strip
 /// and the cursor marker in a pane.
@@ -39,9 +45,10 @@ pub struct ClientColor {
     pub text_color: (u8, u8, u8),
 }
 
-/// Every color the renderer's chrome styles draw with. The style helper
-/// functions in [`crate::render`] and the statusline module are the
-/// only places chrome picks a color, and each reads its colors from here.
+/// How the viewer's chrome looks: every color the renderer's chrome styles draw
+/// with, and the corners of its boxes. The style helper functions in
+/// [`crate::render`] and the statusline module are the only places chrome picks
+/// a color, and each reads its colors from here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     /// First endpoint of the chrome gradient, as `(r, g, b)` channels, taken
@@ -79,6 +86,8 @@ pub struct Theme {
     /// Background filling koshi's own two rows whole: the tab bar on top and
     /// the statusline on the bottom, as `(r, g, b)` channels.
     pub bar_background_color: (u8, u8, u8),
+    /// The corners of every bordered box.
+    pub border_glyph_set: BorderGlyphSet,
 }
 
 impl Default for Theme {
@@ -102,6 +111,7 @@ impl Default for Theme {
             stack_header_background_color: Color::Rgb(0x30, 0x0f, 0x4a),
             letterbox_color: Color::Rgb(0x58, 0x58, 0x58),
             bar_background_color: (0x00, 0x00, 0x00),
+            border_glyph_set: BorderGlyphSet::Rounded,
         }
     }
 }
@@ -188,6 +198,55 @@ impl Theme {
             fill_color: fill_rgb,
             text_color,
         }
+    }
+
+    /// The quiet color of the folder in a pane's top border:
+    /// [`unfocused_border_color`](Theme::unfocused_border_color), made
+    /// readable ([`Theme::compute_readable_color`]).
+    #[must_use]
+    pub fn compute_folder_text_color(&self) -> Color {
+        self.compute_readable_color(self.unfocused_border_color)
+    }
+
+    /// `color` when it has a contrast ratio of 4.5:1 or more against
+    /// [`bar_background_color`](Theme::bar_background_color). Otherwise the
+    /// first mix of it with white in steps of 1% that does, or with black on a
+    /// bar that has a higher contrast ratio against black. A color with no RGB
+    /// channels stays as it is.
+    ///
+    /// Example: over black, `#585858` (2.95:1) gives `#767676` or a shade
+    /// next to it, and `#ffaf00` stays.
+    #[must_use]
+    pub fn compute_readable_color(&self, color: Color) -> Color {
+        let Color::Rgb(red_channel, green_channel, blue_channel) = color else {
+            return color;
+        };
+        let bar_luminance = compute_relative_luminance(self.bar_background_color);
+        let target_channel: u8 = if compute_contrast_ratio(1.0, bar_luminance)
+            >= compute_contrast_ratio(0.0, bar_luminance)
+        {
+            255
+        } else {
+            0
+        };
+        let mix_channel = |channel: u8, percentage: u16| {
+            let mixed =
+                u16::from(channel) * (100 - percentage) + u16::from(target_channel) * percentage;
+            (mixed / 100) as u8
+        };
+        (0..=100)
+            .map(|percentage| {
+                (
+                    mix_channel(red_channel, percentage),
+                    mix_channel(green_channel, percentage),
+                    mix_channel(blue_channel, percentage),
+                )
+            })
+            .find(|mixed_rgb| {
+                compute_contrast_ratio(compute_relative_luminance(*mixed_rgb), bar_luminance)
+                    >= MINIMUM_TEXT_CONTRAST_RATIO
+            })
+            .map_or(color, |(red, green, blue)| Color::Rgb(red, green, blue))
     }
 
     fn compute_ramp_rgb(

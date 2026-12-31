@@ -505,12 +505,12 @@ fn a_change_of_a_floating_panes_title_marks_the_view_of_the_client_that_minimize
             b"\x1b]7;file://host/home/user/project\x07",
             true,
         ),
-        (htop_pane_id, b"\x1b]2;vim\x07", false),
+        (htop_pane_id, b"\x1b]2;vim\x07", true),
         (htop_pane_id, b"hi", false),
-        (htop_pane_id, b"\x1b[?1049h", true),
+        (htop_pane_id, b"\x1b[?1049h", false),
         (htop_pane_id, b"\x1b]2;htop\x07", true),
-        (htop_pane_id, b"\x1b]7;file://host/tmp\x07", false),
-        (htop_pane_id, b"\x1b[?1049l", true),
+        (htop_pane_id, b"\x1b]7;file://host/tmp\x07", true),
+        (htop_pane_id, b"\x1b[?1049l", false),
         (db_pane_id, b"\x1b]7;file://host/home/user\x07", true),
     ];
     let mut step_time = first_frame_time;

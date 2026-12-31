@@ -11,7 +11,8 @@
 //! each mouse event and each painted frame find at the pointer cell; and the
 //! gestures a new frame ends. For floating panes: the grab-handle move, the
 //! pin toggle, minimize and close buttons, a corner resize, and floating pane
-//! move mode.
+//! move mode; and the press and release of the buttons on a tiled pane's top
+//! border.
 //!
 //! Each test builds a frame by hand: one tab, its tiled panes and its floating
 //! panes, and no chrome beyond the tabline and hint bar.
@@ -24,6 +25,10 @@ use koshi_config::layer::{PartialKoshiConfig, PartialMouseConfig};
 use koshi_config::types::WheelScroll;
 use koshi_core::action::ClientActionKind;
 use koshi_core::client::ClientOrigin;
+use koshi_core::command::{
+    ClosePaneArgs, NewPaneArgs, NewPanePlacement, PanePlacementTarget, PlacePaneArgs,
+    TogglePaneFullscreenArgs,
+};
 use koshi_core::geometry::{Point, Rect, Size, SplitDirection};
 use koshi_core::ids::{ClientId, CommandId, PaneId, SessionId, TabId};
 use koshi_core::key::{BindingModifierFlags, Key, KeyChord, NamedKey};
@@ -9625,5 +9630,224 @@ fn a_grab_handle_drag_keeps_the_handle_hover_on_the_moving_handle() {
     assert_eq!(
         pointer_hovers,
         [grab_handle_hover, grab_handle_hover, grab_handle_hover]
+    );
+}
+
+/// The screen column of the mark of button `button_index` on a full-width pane
+/// of the test viewport: the strip starts at column 68.
+fn get_pane_button_column(button_index: u16) -> u16 {
+    69 + 2 * button_index
+}
+
+/// The mouse input of `mouse_kind` at `column` of the first pane's top border.
+fn build_top_border_input(mouse_kind: MouseKind, column: u16) -> MouseInput {
+    MouseInput {
+        mouse_kind,
+        modifier_flags: BindingModifierFlags::default(),
+        position: Point { column, row: 1 },
+    }
+}
+
+/// A client whose pointer rests on `column` of the first pane's top border, and
+/// the frame painted with the buttons that hover shows.
+fn hover_top_border(mouse_frame: &MouseFrame, column: u16) -> (Client, MouseFrame) {
+    let mut client = build_test_client();
+    handle_mouse_and_update_pointer_hover(
+        &mut client,
+        build_top_border_input(MouseKind::Motion, column),
+        mouse_frame,
+        Instant::now(),
+    );
+    let painted_mouse_frame = repaint_mouse_frame(&client, mouse_frame);
+    (client, painted_mouse_frame)
+}
+
+/// Press the left button at `press_column` of the top border, then release it at
+/// `release_column`, painting after each event. Returns the actions of both.
+fn click_top_border(
+    client: &mut Client,
+    mouse_frame: &MouseFrame,
+    press_column: u16,
+    release_column: u16,
+) -> Vec<MouseAction> {
+    let current_time = Instant::now();
+    let mut mouse_actions = handle_mouse_and_update_pointer_hover(
+        client,
+        build_top_border_input(MouseKind::Press(MouseButton::Left), press_column),
+        mouse_frame,
+        current_time,
+    );
+    let pressed_mouse_frame = repaint_mouse_frame(client, mouse_frame);
+    mouse_actions.extend(handle_mouse_and_update_pointer_hover(
+        client,
+        build_top_border_input(MouseKind::Release(MouseButton::Left), release_column),
+        &pressed_mouse_frame,
+        current_time,
+    ));
+    mouse_actions
+}
+
+#[test]
+fn a_click_on_each_pane_button_runs_its_command_on_that_pane() {
+    let pane_id = PaneId::new();
+    let other_pane_id = PaneId::new();
+    // The pane's program asks for every mouse event, and gets none of these.
+    let mouse_frame = build_mouse_frame(
+        &[
+            MousePane {
+                mouse_tracking: MouseTracking::AnyMotion,
+                ..build_plain_mouse_pane(pane_id)
+            },
+            build_plain_mouse_pane(other_pane_id),
+        ],
+        Some(other_pane_id),
+    );
+    let build_split_command = |direction| {
+        Command::NewPane(NewPaneArgs {
+            placement: NewPanePlacement::Split {
+                source_pane_id: Some(pane_id),
+                tab_reference: None,
+                direction,
+            },
+            working_directory: None,
+            spawn_spec: None,
+            client_id: None,
+        })
+    };
+    let expected_commands = [
+        build_split_command(Direction::Right),
+        build_split_command(Direction::Down),
+        Command::PlacePane(PlacePaneArgs {
+            source_pane_id: Some(pane_id),
+            placement_target: PanePlacementTarget::Floating {
+                top_left_cell: None,
+            },
+        }),
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs {
+            pane_id: Some(pane_id),
+        }),
+        Command::ClosePane(ClosePaneArgs {
+            pane_id: Some(pane_id),
+            should_force_close: false,
+            should_kill_process_tree: false,
+        }),
+    ];
+    for (button_index, expected_command) in (0..).zip(expected_commands) {
+        let mark_column = get_pane_button_column(button_index);
+        // The mark's cell and the blank cell after it are one button.
+        for release_column in [mark_column, mark_column + 1] {
+            let (mut client, painted_mouse_frame) = hover_top_border(&mouse_frame, mark_column);
+            assert_eq!(
+                click_top_border(
+                    &mut client,
+                    &painted_mouse_frame,
+                    mark_column,
+                    release_column
+                ),
+                vec![MouseAction::Command(Box::new(expected_command.clone()))]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_release_off_the_pressed_pane_button_runs_nothing() {
+    let pane_id = PaneId::new();
+    let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
+    let close_column = get_pane_button_column(4);
+    for release_column in [get_pane_button_column(3), 30] {
+        let (mut client, painted_mouse_frame) = hover_top_border(&mouse_frame, close_column);
+        assert_eq!(
+            click_top_border(
+                &mut client,
+                &painted_mouse_frame,
+                close_column,
+                release_column
+            ),
+            Vec::new()
+        );
+    }
+}
+
+#[test]
+fn a_held_pane_button_stays_drawn_and_drags_no_border() {
+    let pane_id = PaneId::new();
+    let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
+    let close_column = get_pane_button_column(4);
+    let (mut client, mut painted_mouse_frame) = hover_top_border(&mouse_frame, close_column);
+    let current_time = Instant::now();
+    for (mouse_kind, column) in [
+        (MouseKind::Press(MouseButton::Left), close_column),
+        (MouseKind::Drag(MouseButton::Left), 30),
+        (MouseKind::Drag(MouseButton::Left), close_column),
+    ] {
+        assert_eq!(
+            handle_mouse_and_update_pointer_hover(
+                &mut client,
+                build_top_border_input(mouse_kind, column),
+                &painted_mouse_frame,
+                current_time,
+            ),
+            Vec::new()
+        );
+        painted_mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+        assert_eq!(
+            painted_mouse_frame.viewer_chrome.placement_handle_hover,
+            Some(PlacementHandleHover::TiledTopBorder { pane_id })
+        );
+    }
+    assert_eq!(
+        handle_mouse_and_update_pointer_hover(
+            &mut client,
+            build_top_border_input(MouseKind::Release(MouseButton::Left), close_column),
+            &painted_mouse_frame,
+            current_time,
+        ),
+        vec![MouseAction::Command(Box::new(Command::ClosePane(
+            ClosePaneArgs {
+                pane_id: Some(pane_id),
+                should_force_close: false,
+                should_kill_process_tree: false,
+            }
+        )))]
+    );
+}
+
+#[test]
+fn a_pane_that_closes_under_a_held_button_gets_no_command() {
+    let pane_id = PaneId::new();
+    let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
+    let close_column = get_pane_button_column(4);
+    let (mut client, painted_mouse_frame) = hover_top_border(&mouse_frame, close_column);
+    client.handle_mouse(
+        build_top_border_input(MouseKind::Press(MouseButton::Left), close_column),
+        &painted_mouse_frame,
+        Instant::now(),
+    );
+    // Another client closed the pane, and a new one took its cells.
+    let next_mouse_frame = repaint_mouse_frame(
+        &client,
+        &build_one_pane_mouse_frame(build_plain_mouse_pane(PaneId::new())),
+    );
+    client.drop_gestures_the_frame_ended(&next_mouse_frame);
+    assert_eq!(
+        client.handle_mouse(
+            build_top_border_input(MouseKind::Release(MouseButton::Left), close_column),
+            &next_mouse_frame,
+            Instant::now(),
+        ),
+        Vec::new()
+    );
+}
+
+#[test]
+fn a_press_on_a_top_border_that_shows_no_button_runs_none() {
+    let pane_id = PaneId::new();
+    let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
+    let close_column = get_pane_button_column(4);
+    let mut client = build_test_client();
+    assert_eq!(
+        click_top_border(&mut client, &mouse_frame, close_column, close_column),
+        Vec::new()
     );
 }

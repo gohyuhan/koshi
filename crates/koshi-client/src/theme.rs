@@ -5,6 +5,7 @@
 //! each time a viewer's config loads or reloads.
 
 use koshi_config::types::{RgbColor, ThemeConfig};
+use koshi_renderer::border_glyphs::BorderGlyphSet;
 use koshi_renderer::theme::Theme;
 use ratatui::style::Color;
 
@@ -12,7 +13,8 @@ use ratatui::style::Color;
 mod tests;
 
 /// Resolve a config theme into the renderer [`Theme`] a viewer paints with:
-/// each palette role's `#RRGGBB` value becomes the matching truecolor field.
+/// each palette role's `#RRGGBB` value becomes the matching truecolor field,
+/// and the boxes have rounded corners.
 /// For example, a theme with `ramp_start "#ff0000"` yields a `Theme` whose
 /// first tab ribbon paints red. Resolving the default config theme yields
 /// exactly [`Theme::default`].
@@ -34,6 +36,7 @@ pub fn resolve_theme(theme_config: &ThemeConfig) -> Theme {
         stack_header_background_color: convert_rgb_color(theme_colors.stack_header_bg),
         letterbox_color: convert_rgb_color(theme_colors.letterbox),
         bar_background_color: extract_rgb_channels(theme_colors.bar_bg),
+        border_glyph_set: BorderGlyphSet::default(),
     }
 }
 

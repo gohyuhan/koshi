@@ -3,7 +3,7 @@
 use super::*;
 
 /// The JSON form of a fresh terminal pane record with the nil uuid as its id.
-const FRESH_TERMINAL_RECORD_JSON: &str = r#"{"pane_id":"00000000-0000-0000-0000-000000000000","spawn_spec":null,"working_directory":null,"attention":null,"program_status_records":[],"notified_attention_kinds":[]}"#;
+const FRESH_TERMINAL_RECORD_JSON: &str = r#"{"pane_id":"00000000-0000-0000-0000-000000000000","spawn_spec":null,"working_directory":null,"shell_program":null,"attention":null,"program_status_records":[],"notified_attention_kinds":[]}"#;
 
 /// The `PaneId` whose uuid is all zeros.
 fn build_nil_pane_id() -> PaneId {
@@ -109,7 +109,7 @@ fn a_record_without_a_pane_id_fails_to_deserialize() {
 
     assert_eq!(
         deserialization_error.to_string(),
-        "missing field `pane_id` at line 1 column 119"
+        "missing field `pane_id` at line 1 column 140"
     );
 }
 
@@ -122,7 +122,7 @@ fn a_record_without_attention_fails_to_deserialize() {
 
     assert_eq!(
         deserialization_error.to_string(),
-        "missing field `attention` at line 1 column 151"
+        "missing field `attention` at line 1 column 172"
     );
 }
 
@@ -136,7 +136,7 @@ fn a_record_without_program_status_records_fails_to_deserialize() {
 
     assert_eq!(
         deserialization_error.to_string(),
-        "missing field `program_status_records` at line 1 column 140"
+        "missing field `program_status_records` at line 1 column 161"
     );
 }
 
@@ -150,7 +150,7 @@ fn a_record_without_notified_attention_kinds_fails_to_deserialize() {
 
     assert_eq!(
         deserialization_error.to_string(),
-        "missing field `notified_attention_kinds` at line 1 column 138"
+        "missing field `notified_attention_kinds` at line 1 column 159"
     );
 }
 

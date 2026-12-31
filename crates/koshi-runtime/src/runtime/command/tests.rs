@@ -12,6 +12,7 @@
 //! that need a live child use [`build_runtime_with_fake`], which hands back the
 //! fake backend so spawns, resizes, writes and kills can be read back.
 
+use koshi_core::command::TogglePaneFullscreenArgs;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -492,7 +493,7 @@ fn commands_needing_a_session_are_not_found_without_one() {
             is_locked: true,
             client_id: None,
         }),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     ];
 
     for command in command_records {
@@ -648,7 +649,7 @@ fn build_every_command(tab_id: TabId, pane_id: PaneId) -> Vec<Command> {
         Command::Visual(VisualCommand::ClearSelection(ClearSelectionArgs {
             pane_id,
         })),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
         Command::MoveTab(MoveTabArgs {
             tab_reference: Some(TabReference::TabId(tab_id)),
             target_tab_index: 1,
@@ -716,7 +717,7 @@ fn get_command_name(command: &Command) -> &'static str {
         Command::SetLockMode(_) => "SetLockMode",
         Command::ToggleMouseSelect => "ToggleMouseSelect",
         Command::Visual(_) => "Visual",
-        Command::TogglePaneFullscreen => "TogglePaneFullscreen",
+        Command::TogglePaneFullscreen(_) => "TogglePaneFullscreen",
         Command::MoveTab(_) => "MoveTab",
         Command::MovePane(_) => "MovePane",
         Command::PlacePane(_) => "PlacePane",
@@ -1793,8 +1794,11 @@ fn a_client_that_takes_back_a_view_showing_a_floating_pane_sizes_its_panes_again
     let (htop_pane_id, zsh_pane_id) =
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     // alice zooms `zsh` while she alone shows the floating pane.
-    let _ =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let _ = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_last_pty_size(&fake_pty_backend, zsh_pane_id),
         Some(PtySize {
@@ -3578,7 +3582,7 @@ fn client_without_focused_pane_is_not_found() {
     // Fullscreen acts on the focused pane; this client has none.
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
     assert_eq!(
@@ -3603,7 +3607,7 @@ fn focused_pane_that_no_longer_exists_is_not_found() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
     assert_eq!(
@@ -6407,7 +6411,7 @@ fn focused_default_outside_active_tab_is_not_found() {
     // Fullscreen defaults through the focused pane; it is outside the tab.
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
     assert_eq!(
@@ -14114,7 +14118,7 @@ fn next_tab_fullscreen_and_detach_from_a_pane_change_the_view_of_the_client_that
 
     let zoom_result = runtime.dispatch(build_command_envelope(
         command_source.clone(),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     ));
     assert_eq!(get_command_outcome(&zoom_result), Ok(vec!["LayoutChanged"]));
     let tab_result = runtime.dispatch(build_command_envelope(
@@ -15810,7 +15814,7 @@ fn build_fullscreen_fixture() -> ResizeFixture {
     let mut fullscreen_fixture = build_resize_fixture();
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(fullscreen_fixture.client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(
         get_command_outcome(&fullscreen_fixture.runtime.dispatch(command_envelope)),
@@ -15874,7 +15878,7 @@ fn toggle_fullscreen_promotes_the_focused_pane_and_reflows_its_pty() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
     match runtime.dispatch(command_envelope) {
@@ -15946,7 +15950,7 @@ fn toggle_fullscreen_off_restores_the_exact_prior_layout_and_sizes() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     match runtime.dispatch(command_envelope) {
         CommandResult::Ok { emitted_events, .. } => {
@@ -15996,7 +16000,10 @@ fn toggle_fullscreen_from_the_issuing_pane_moves_the_acting_focus() {
     // Issued from inside root's pane while the client's focus is on the
     // split pane: root is promoted and the focus follows it.
     let command_source = build_in_session_source(session_id, Some(client_id), root_pane_id);
-    let command_envelope = build_command_envelope(command_source, Command::TogglePaneFullscreen);
+    let command_envelope = build_command_envelope(
+        command_source,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     match runtime.dispatch(command_envelope) {
         CommandResult::Ok { emitted_events, .. } => {
             // LayoutChanged plus PaneFocused: root has no PTY to resize, and
@@ -16043,6 +16050,90 @@ fn toggle_fullscreen_from_the_issuing_pane_moves_the_acting_focus() {
 }
 
 #[test]
+fn toggle_fullscreen_of_a_named_pane_zooms_that_pane_and_rejects_a_closed_one() {
+    let ResizeFixture {
+        mut runtime,
+        session_id,
+        client_id,
+        root_pane_id,
+        ..
+    } = build_resize_fixture();
+    let tab_id = get_only_tab_id(&runtime, session_id);
+    let build_zoom_envelope = |pane_id| {
+        build_command_envelope(
+            CommandSource::from_key_binding(client_id),
+            Command::TogglePaneFullscreen(TogglePaneFullscreenArgs {
+                pane_id: Some(pane_id),
+            }),
+        )
+    };
+
+    // The client's focus is on the split pane, and the command names root.
+    assert_eq!(
+        get_command_outcome(&runtime.dispatch(build_zoom_envelope(root_pane_id))),
+        Ok(vec!["LayoutChanged", "PaneFocused"])
+    );
+    assert_eq!(
+        get_client_layout_mode(&runtime, session_id, client_id, tab_id),
+        LayoutMode::Fullscreen {
+            focused_pane_id: root_pane_id
+        }
+    );
+
+    let gone_pane_id = PaneId::new();
+    assert_eq!(
+        get_command_outcome(&runtime.dispatch(build_zoom_envelope(gone_pane_id)))
+            .map_err(|(reject_reason, _)| reject_reason),
+        Err(RejectReason::TargetNotFound)
+    );
+    assert_eq!(
+        get_client_layout_mode(&runtime, session_id, client_id, tab_id),
+        LayoutMode::Fullscreen {
+            focused_pane_id: root_pane_id
+        }
+    );
+}
+
+#[test]
+fn two_clients_closing_one_pane_close_it_once() {
+    let ResizeFixture {
+        mut runtime,
+        client_id,
+        root_pane_id,
+        split_pane_id,
+        ..
+    } = build_resize_fixture();
+    let second_client_id = attach_second_client(&mut runtime, client_id, Some(root_pane_id));
+    let build_close_envelope = |closing_client_id| {
+        build_command_envelope(
+            CommandSource::Mouse {
+                client_id: closing_client_id,
+            },
+            Command::ClosePane(ClosePaneArgs {
+                pane_id: Some(split_pane_id),
+                should_force_close: false,
+                should_kill_process_tree: false,
+            }),
+        )
+    };
+
+    assert!(matches!(
+        runtime.dispatch(build_close_envelope(client_id)),
+        CommandResult::Ok { .. }
+    ));
+    assert_eq!(
+        get_command_outcome(&runtime.dispatch(build_close_envelope(second_client_id)))
+            .map_err(|(reject_reason, _)| reject_reason),
+        Err(RejectReason::TargetNotFound)
+    );
+    let session = runtime
+        .get_session_for_client_mut(client_id)
+        .expect("the session stays");
+    assert!(session.panes.get_pane_record_by_id(root_pane_id).is_some());
+    assert!(session.panes.get_pane_record_by_id(split_pane_id).is_none());
+}
+
+#[test]
 fn toggle_fullscreen_on_an_unviewed_tab_is_rejected() {
     let (mut runtime, _runtime_event_sender) = build_runtime();
     let client_id = ClientId::new();
@@ -16062,7 +16153,10 @@ fn toggle_fullscreen_on_an_unviewed_tab_is_rejected() {
     // Issued from inside the pane of the tab that no client views: the toggle
     // is refused, and the tab stays tiled.
     let command_source = build_in_session_source(session_id, Some(client_id), second_pane_id);
-    let command_envelope = build_command_envelope(command_source, Command::TogglePaneFullscreen);
+    let command_envelope = build_command_envelope(
+        command_source,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     let command_id = command_envelope.command_id;
     assert_eq!(
         runtime.dispatch(command_envelope),
@@ -16110,7 +16204,7 @@ fn toggle_fullscreen_below_the_pane_floor_is_rejected() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
     assert_eq!(
@@ -16203,7 +16297,7 @@ fn toggle_fullscreen_uses_the_acting_clients_pane_area() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(large_client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     match runtime.dispatch(command_envelope) {
         CommandResult::Ok { .. } => {}
@@ -16399,7 +16493,7 @@ fn one_clients_zoom_leaves_another_clients_view_alone() {
     // The first client zooms the pane it has focused.
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(first_client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(
         get_command_outcome(&runtime.dispatch(command_envelope)),
@@ -16479,7 +16573,7 @@ fn a_zoom_does_not_grow_a_pane_another_client_still_shows_tiled() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(first_client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(
         get_command_outcome(&runtime.dispatch(command_envelope)),
@@ -16528,7 +16622,7 @@ fn a_zoomed_pane_grows_once_the_client_holding_it_tiled_detaches() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(first_client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(
         get_command_outcome(&runtime.dispatch(command_envelope)),
@@ -16578,7 +16672,7 @@ fn focusing_another_pane_while_zoomed_swaps_what_the_zoom_shows() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(
         get_command_outcome(&runtime.dispatch(command_envelope)),
@@ -20939,7 +21033,10 @@ fn fullscreen_from_a_clientless_pane_zooms_the_sole_client() {
     // The zoom is per-client state; with one client attached, the pane the CLI
     // was issued from fills that client's view.
     let command_source = build_in_session_source(session_id, None, split_pane_id);
-    let command_envelope = build_command_envelope(command_source, Command::TogglePaneFullscreen);
+    let command_envelope = build_command_envelope(
+        command_source,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&runtime.dispatch(command_envelope)),
         Ok(vec!["LayoutChanged", "PtyResized"])
@@ -21013,9 +21110,11 @@ fn an_explicit_target_client_zooms_that_client() {
     // The named client decides both halves: its own view flips, and the pane is
     // the one it has focused in the tab it is looking at.
     let command_source = CommandSource::from_external_cli(Some(session_id), Some(second_client_id));
-    let Ok(ClientViewPaneTarget::Tiled(fullscreen_target)) = runtime
-        .resolve_fullscreen_target(&command_source, Some(&runtime.session_by_id[&session_id]))
-    else {
+    let Ok(ClientViewPaneTarget::Tiled(fullscreen_target)) = runtime.resolve_fullscreen_target(
+        None,
+        &command_source,
+        Some(&runtime.session_by_id[&session_id]),
+    ) else {
         panic!("the named client is attached and focuses a tiled pane");
     };
 
@@ -21052,7 +21151,11 @@ fn a_target_client_in_another_session_is_not_found() {
     let command_source =
         CommandSource::from_external_cli(Some(session_id), Some(stranger_client_id));
     let rejection = runtime
-        .resolve_fullscreen_target(&command_source, Some(&runtime.session_by_id[&session_id]))
+        .resolve_fullscreen_target(
+            None,
+            &command_source,
+            Some(&runtime.session_by_id[&session_id]),
+        )
         .err()
         .expect("a client of another session is not a target here");
 
@@ -21071,7 +21174,11 @@ fn no_flag_with_two_clients_is_ambiguous() {
     // single view to flip.
     let command_source = CommandSource::from_external_cli(Some(session_id), None);
     let rejection = runtime
-        .resolve_fullscreen_target(&command_source, Some(&runtime.session_by_id[&session_id]))
+        .resolve_fullscreen_target(
+            None,
+            &command_source,
+            Some(&runtime.session_by_id[&session_id]),
+        )
         .err()
         .expect("two attached clients and no flag has no single answer");
 
@@ -21091,9 +21198,11 @@ fn no_flag_with_one_client_takes_that_client() {
 
     // One client is attached: the command acts on its view.
     let command_source = CommandSource::from_external_cli(Some(session_id), None);
-    let Ok(ClientViewPaneTarget::Tiled(fullscreen_target)) = runtime
-        .resolve_fullscreen_target(&command_source, Some(&runtime.session_by_id[&session_id]))
-    else {
+    let Ok(ClientViewPaneTarget::Tiled(fullscreen_target)) = runtime.resolve_fullscreen_target(
+        None,
+        &command_source,
+        Some(&runtime.session_by_id[&session_id]),
+    ) else {
         panic!("the sole attached client stands in and focuses a tiled pane");
     };
 
@@ -21107,7 +21216,11 @@ fn no_flag_with_no_client_is_no_client_attached() {
     // Nobody is attached, so there is no view to flip at all.
     let command_source = CommandSource::from_external_cli(Some(session_id), None);
     let rejection = runtime
-        .resolve_fullscreen_target(&command_source, Some(&runtime.session_by_id[&session_id]))
+        .resolve_fullscreen_target(
+            None,
+            &command_source,
+            Some(&runtime.session_by_id[&session_id]),
+        )
         .err()
         .expect("no attached client is no target");
 
@@ -21139,7 +21252,7 @@ fn a_named_client_zooms_only_its_own_view() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_external_cli(Some(session_id), Some(second_client_id)),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
     match runtime.dispatch(command_envelope) {
@@ -21185,8 +21298,10 @@ fn naming_the_same_client_twice_returns_that_client_to_tiled() {
 
     let command_source = CommandSource::from_external_cli(Some(session_id), Some(second_client_id));
     for _ in 0..2 {
-        let command_envelope =
-            build_command_envelope(command_source.clone(), Command::TogglePaneFullscreen);
+        let command_envelope = build_command_envelope(
+            command_source.clone(),
+            Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+        );
         let command_id = command_envelope.command_id;
         match runtime.dispatch(command_envelope) {
             CommandResult::Ok {
@@ -21348,7 +21463,10 @@ fn fullscreen_from_a_pane_on_a_tab_nobody_views_is_refused() {
     // Zooming changes what a client draws, and nobody draws this pane's tab, so
     // there is no view to change and nothing is mutated.
     let command_source = build_in_session_source(session_id, None, background_pane_id);
-    let command_envelope = build_command_envelope(command_source, Command::TogglePaneFullscreen);
+    let command_envelope = build_command_envelope(
+        command_source,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     let command_id = command_envelope.command_id;
     assert_eq!(
         runtime.dispatch(command_envelope),
@@ -24877,8 +24995,11 @@ fn a_split_while_zoomed_in_a_floating_pane_drops_the_splitting_clients_zoom() {
     let (htop_pane_id, zsh_pane_id) =
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
-    let (_, zoom_command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (_, zoom_command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&zoom_command_result),
         Ok(vec!["FloatingPaneLayoutChanged", "PtyResized"])
@@ -24958,8 +25079,11 @@ fn a_split_naming_no_client_drops_every_zoom_in_the_floating_pane_and_moves_no_f
     } = build_floating_command_fixture();
     let htop_pane_id = create_alice_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
-    let (_, zoom_command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (_, zoom_command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&zoom_command_result),
         Ok(vec!["FloatingPaneLayoutChanged"])
@@ -25102,7 +25226,7 @@ fn a_zoom_from_a_floating_panes_shell_for_a_client_that_cannot_draw_it_is_refuse
     let session_records_before = serialize_session_records(&runtime);
     let command_envelope = build_command_envelope(
         build_in_session_source(session_id, Some(bob_client_id), htop_pane_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
 
@@ -25161,8 +25285,11 @@ fn a_zoom_inside_a_floating_pane_too_small_for_the_pane_is_refused() {
     );
     let session_records_before = serialize_session_records(&runtime);
 
-    let (command_id, command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (command_id, command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
 
     assert_eq!(
         command_result,
@@ -25361,7 +25488,10 @@ fn a_tab_command_from_a_floating_panes_shell_is_refused_and_a_zoom_acts_inside_i
         .contains_key(&tab_id));
 
     // A zoom of the one pane `htop` shows it at the same `46x10`.
-    let command_envelope = build_command_envelope(in_session_source, Command::TogglePaneFullscreen);
+    let command_envelope = build_command_envelope(
+        in_session_source,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     let command_id = command_envelope.command_id;
     assert_eq!(
         runtime.dispatch(command_envelope),
@@ -25401,8 +25531,11 @@ fn fullscreen_inside_a_floating_pane_gives_the_zoomed_pane_the_whole_tree_area()
 
     // The key names no pane: alice's focused `zsh` fills the `48x12` tree,
     // `46x10` of content. The hidden `htop` keeps its `22x10`.
-    let (command_id, command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (command_id, command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         command_result,
         CommandResult::Ok {
@@ -25427,8 +25560,11 @@ fn fullscreen_inside_a_floating_pane_gives_the_zoomed_pane_the_whole_tree_area()
         }
     );
 
-    let (command_id, command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (command_id, command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         command_result,
         CommandResult::Ok {
@@ -25458,8 +25594,11 @@ fn leaving_a_zoom_on_a_pane_the_floating_panes_tree_suppresses_focuses_a_pane_it
     let (htop_pane_id, zsh_pane_id) =
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
-    let _ =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let _ = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     // alice's own `8x8` viewport gives an `8x6` pane area, which cuts the
     // floating pane to `7x4`: its `7x3` tree has no room for `zsh` beside
     // `htop`, and alice's zoom of `zsh` still fits.
@@ -25487,8 +25626,11 @@ fn leaving_a_zoom_on_a_pane_the_floating_panes_tree_suppresses_focuses_a_pane_it
     );
     assert_eq!(runtime.find_typed_pane(alice_client_id), Some(zsh_pane_id));
 
-    let (command_id, command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (command_id, command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
 
     // Only alice shows the floating pane. While her zoom of `zsh` hid `htop`,
     // `htop` kept its PTY size; her split draws `htop` at `5x1`.
@@ -25565,8 +25707,11 @@ fn two_clients_keep_their_own_focus_and_zoom_inside_one_floating_pane() {
 
     // alice zooms `zsh`. bob still draws `zsh` tiled at `22x10`, so no PTY
     // changes size.
-    let (command_id, command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (command_id, command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         command_result,
         CommandResult::Ok {
@@ -25821,8 +25966,11 @@ fn focusing_another_pane_while_zoomed_inside_a_floating_pane_moves_the_zoom_to_i
     let (htop_pane_id, zsh_pane_id) =
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
-    let (_, zoom_command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (_, zoom_command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&zoom_command_result),
         Ok(vec!["FloatingPaneLayoutChanged", "PtyResized"])
@@ -25957,8 +26105,11 @@ fn closing_a_pane_inside_a_floating_pane_removes_its_leaf_and_repairs_each_clien
         get_command_outcome(&focus_command_result),
         Ok(vec!["FloatingPaneMinimizedChanged", "PaneFocused"])
     );
-    let (_, zoom_command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (_, zoom_command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&zoom_command_result),
         Ok(vec!["FloatingPaneLayoutChanged"])
@@ -26371,8 +26522,11 @@ fn a_resize_while_zoomed_inside_a_floating_pane_moves_its_outer_edge_and_keeps_t
     let (htop_pane_id, zsh_pane_id) =
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
-    let (_, zoom_command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (_, zoom_command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&zoom_command_result),
         Ok(vec!["FloatingPaneLayoutChanged", "PtyResized"])
@@ -26433,8 +26587,11 @@ fn a_resize_naming_no_client_moves_the_inner_border_under_a_zoom() {
     let (htop_pane_id, zsh_pane_id) =
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
-    let (_, zoom_command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (_, zoom_command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&zoom_command_result),
         Ok(vec!["FloatingPaneLayoutChanged", "PtyResized"])
@@ -32250,7 +32407,7 @@ fn docking_into_the_tab_the_issuer_zooms_leaves_the_zoom() {
         split_alice_tiled_pane(&mut runtime, session_id, alice_client_id, tiled_pane_id);
     let CommandResult::Ok { .. } = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(alice_client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     )) else {
         panic!("expected alice to zoom the split pane");
     };
@@ -33252,7 +33409,7 @@ fn toggling_a_floating_pane_over_a_zoomed_pane_docks_it_beside_the_zoomed_pane()
         split_alice_tiled_pane(&mut runtime, session_id, alice_client_id, tiled_pane_id);
     let CommandResult::Ok { .. } = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(alice_client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     )) else {
         panic!("expected alice to zoom the split pane");
     };
@@ -33757,8 +33914,8 @@ fn a_client_that_pans_changes_no_pty_that_a_client_that_cannot_pan_draws() {
         resize_viewer(runtime, phone_client_id, PHONE_PANE_AREA, true);
     });
     for command in [
-        Command::TogglePaneFullscreen,
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
         Command::NewTab(NewTabArgs::default()),
         Command::FocusTab(FocusTabArgs {
             focus_target: TabTarget::Previous,
@@ -34054,7 +34211,7 @@ fn a_client_that_takes_back_a_zoomed_view_resizes_the_pane_once() {
     let desktop = attach_desktop(&mut runtime, None);
     for command in [
         Command::NewPane(build_new_pane_args()),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     ] {
         let _ = dispatch_key_binding_command(&mut runtime, desktop.client_id, command);
     }

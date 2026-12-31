@@ -1503,7 +1503,8 @@ fn both_buttons_show_with_no_floating_pane_and_no_notification_and_a_floating_pa
         .push(FloatingPane::Minimized {
             floating_pane_id: FloatingPaneId::new(),
             pane_id: PaneId::new(),
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         });
@@ -1577,7 +1578,8 @@ fn the_notification_button_sits_left_of_the_tray_button_and_ends_the_tabs_there(
         .push(FloatingPane::Minimized {
             floating_pane_id: FloatingPaneId::new(),
             pane_id: PaneId::new(),
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         });
@@ -1672,7 +1674,8 @@ fn the_tray_button_is_reversed_only_while_the_lock_mode_is_floating_pane_tray() 
         .push(FloatingPane::Minimized {
             floating_pane_id: FloatingPaneId::new(),
             pane_id: PaneId::new(),
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         });

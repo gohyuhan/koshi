@@ -25,7 +25,6 @@ use koshi_observability::repeated_warning::LOG_WINDOW_DURATION;
 use koshi_terminal::engine::{TerminalAdvance, TerminalEngine};
 use koshi_terminal::graphics::GraphicsError;
 
-use crate::runtime::snapshot::is_pane_title_input_changed;
 use crate::server::Server;
 
 #[derive(Clone, Copy)]
@@ -106,12 +105,11 @@ impl Server {
     /// with several attached clients and no operator sends the copy to none of
     /// them.
     ///
-    /// A chunk that changes an input of a floating pane's display title
-    /// (`is_pane_title_input_changed`) also marks the view changed of every
-    /// subscriber whose client is attached to the pane's session
-    /// (`mark_views_listing_floating_pane`), also a client that minimized the
-    /// pane. Example: `cd /tmp` in a floating shell that one client minimized
-    /// gives that client a frame with the new title `/tmp`.
+    /// A chunk that changes a pane's OSC title or its folder also marks the
+    /// view changed of every subscriber whose client is attached to the pane's
+    /// session (`mark_views_listing_floating_pane`), also a client that
+    /// minimized the pane. Example: `cd /tmp` in a floating shell that one
+    /// client minimized gives that client a frame with the new title `/tmp`.
     pub fn handle_pty_output(
         &mut self,
         pane_id: PaneId,
@@ -187,8 +185,8 @@ impl Server {
     /// `reference_read_at` and `reference_read_instant`, the wall time and the
     /// instant of one moment, and publish their events
     /// (`Server::apply_program_facts`), send its clipboard copies, mark the
-    /// views changed of every client of the session when an input of a
-    /// floating pane's title changed, and mark the views showing the pane
+    /// views changed of every client of the session when the pane's OSC
+    /// title or folder changed, and mark the views showing the pane
     /// changed.
     fn finish_terminal_advance(
         &mut self,
@@ -229,14 +227,11 @@ impl Server {
             - terminal_advance_state_before.pushed_line_count)
             as usize;
         let active_screen_after = terminal_engine.get_terminal_state().get_active_screen();
-        let is_title_input_changed = is_pane_title_input_changed(
-            terminal_engine.get_terminal_state(),
-            terminal_advance_state_before.active_screen,
-            terminal_advance_state_before.title_change_count
-                != terminal_engine.get_title_change_count(),
-            terminal_advance_state_before.working_directory_change_count
-                != terminal_engine.get_working_directory_change_count(),
-        );
+        // A new name, a new OSC 7 folder.
+        let is_label_reported_changed = terminal_advance_state_before.title_change_count
+            != terminal_engine.get_title_change_count()
+            || terminal_advance_state_before.working_directory_change_count
+                != terminal_engine.get_working_directory_change_count();
 
         if !reply_bytes.is_empty() {
             if let Err(write_error) = self
@@ -293,7 +288,9 @@ impl Server {
         if !clipboard_reply_bytes.is_empty() {
             self.write_osc52_read_reply_bytes(pane_id, &clipboard_reply_bytes);
         }
-        if is_title_input_changed {
+        let is_process_folder_changed =
+            self.refresh_process_folder(pane_id, reference_read_instant);
+        if is_label_reported_changed || is_process_folder_changed {
             self.mark_views_listing_floating_pane(pane_id);
         }
         self.mark_views_showing_pane(pane_id);

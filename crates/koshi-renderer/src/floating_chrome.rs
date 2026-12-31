@@ -6,11 +6,11 @@
 //! close button `✕`:
 //!
 //! ```text
-//! ┌──────────────────────┐   row 0: top border
+//! ╭──────────────────────╮   row 0: top border
 //! │ Notifications     ✕  │   row 1: titlebar
 //! ├──────────────────────┤   row 2: separator
 //! │ content              │   rows 3 to the last but one
-//! └──────────────────────┘   last row: bottom border
+//! ╰──────────────────────╯   last row: bottom border
 //! ```
 //!
 //! A floating pane draws a titlebar strip on its first row: the grab handle
@@ -20,9 +20,9 @@
 //!
 //! ```text
 //!  ⣿⣿                     [ ]  –  ✕     row 0: titlebar strip
-//! ┌─── vim ───────┐┌─── htop ──────┐    rows 1 to the last: layout area
+//! ╭─── vim ───────╮╭─── htop ──────╮    rows 1 to the last: layout area
 //! │               ││               │
-//! └───────────────┘└───────────────┘
+//! ╰───────────────╯╰───────────────╯
 //! ```
 //!
 //! Every rect here counts the same cells as the outer rect it comes from.

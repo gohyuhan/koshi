@@ -4,6 +4,7 @@
 //! may reach, host paste, and pane resize.
 
 use super::*;
+use koshi_core::command::TogglePaneFullscreenArgs;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -1917,7 +1918,7 @@ fn one_client_zooming_does_not_stop_another_client_keys() {
     dispatch_test_command(
         &mut server,
         first_client_id,
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
         &["LayoutChanged"],
     );
 

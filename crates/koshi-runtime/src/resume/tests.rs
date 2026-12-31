@@ -4437,6 +4437,22 @@ fn remove_json_field(json_value: &mut serde_json::Value, field_name: &str) -> us
     }
 }
 
+/// Removes every `shell_program` key under `resume_json`, and returns how
+/// many it removed.
+fn remove_shell_programs(resume_json: &mut serde_json::Value) -> usize {
+    match resume_json {
+        serde_json::Value::Object(fields) => {
+            usize::from(fields.remove("shell_program").is_some())
+                + fields
+                    .values_mut()
+                    .map(remove_shell_programs)
+                    .sum::<usize>()
+        }
+        serde_json::Value::Array(values) => values.iter_mut().map(remove_shell_programs).sum(),
+        _ => 0,
+    }
+}
+
 #[test]
 fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_typist_and_operator_tables() {
     // The build's own body, holding plain screens and no link on any cell.
@@ -4489,6 +4505,12 @@ fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_typist_and_o
         2,
         "each of the two clients"
     );
+    let removed_shell_program_count = remove_shell_programs(&mut resume_file_json["raw_body"]);
+    assert_eq!(
+        removed_shell_program_count,
+        expected_pane_screen_texts.len(),
+        "one record for each pane"
+    );
     std::fs::write(
         &resume_file_path,
         serde_json::to_vec(&resume_file_json).expect("the format 6 file encodes"),
@@ -4501,6 +4523,13 @@ fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_typist_and_o
     let read_body =
         read_resume_body(read_header.resume_format, &raw_body).expect("the format 6 body reads");
 
+    for pane_id in read_body.carried_pane_state_by_pane_id.keys() {
+        let pane_record = read_body.session_by_id[&session_id]
+            .panes
+            .get_pane_record_by_id(*pane_id)
+            .expect("the pane has a record");
+        assert_eq!(pane_record.shell_program, None);
+    }
     // Each pane comes back with its exact text and an empty link table, and
     // the body has empty typist and operator maps.
     assert_eq!(

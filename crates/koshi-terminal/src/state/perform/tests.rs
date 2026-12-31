@@ -9056,3 +9056,45 @@ fn a_sweep_that_removes_only_unnamed_entries_keeps_every_history_row() {
     assert!(std::sync::Arc::ptr_eq(&history_row, swept_history_row));
     assert_eq!(history_row.list_row_hyperlink_ids().len(), 1);
 }
+
+#[test]
+fn osc133_command_end_clears_the_title_and_marks_the_change() {
+    let mut terminal_state = build_terminal_state(5, 3);
+    let mut find_title = |terminal_bytes: &[u8]| {
+        process_terminal_bytes(&mut terminal_state, terminal_bytes);
+        (
+            terminal_state.get_title().map(str::to_owned),
+            terminal_state.take_title_change(),
+        )
+    };
+    let vim = Some("vim".to_string());
+
+    assert_eq!(find_title(b"\x1b]2;vim\x07"), (vim.clone(), true));
+    assert_eq!(find_title(b"\x1b]133;D\x07"), (None, true));
+    assert_eq!(find_title(b"\x1b]133;D\x07"), (None, false));
+}
+
+#[test]
+fn osc133_prompt_clears_the_title_only_while_a_command_runs() {
+    let mut terminal_state = build_terminal_state(5, 3);
+    let mut find_title = |terminal_bytes: &[u8]| {
+        process_terminal_bytes(&mut terminal_state, terminal_bytes);
+        terminal_state.get_title().map(str::to_owned)
+    };
+    let api = Some("api".to_string());
+
+    // The title a shell sets before its first prompt, and before the prompt
+    // after an empty line.
+    assert_eq!(find_title(b"\x1b]2;api\x07\x1b]133;A\x07"), api);
+    assert_eq!(find_title(b"\x1b]133;B\x07\x1b]133;A\x07"), api);
+    // The title a shell sets between the end of a command and its prompt.
+    assert_eq!(
+        find_title(b"\x1b]133;C\x07\x1b]2;vim\x07\x1b]133;D\x07\x1b]2;api\x07\x1b]133;A\x07"),
+        api
+    );
+    // A command whose end the shell never reports.
+    assert_eq!(
+        find_title(b"\x1b]133;C\x07\x1b]2;vim\x07\x1b]133;A\x07"),
+        None
+    );
+}

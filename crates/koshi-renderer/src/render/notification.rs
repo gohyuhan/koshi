@@ -90,9 +90,9 @@ pub(super) fn draw_notification_center(
 ///
 /// Example: a center whose newest entry is the `Error`
 /// `pane …a1b2 killed by signal 9` repeated twice, in a `22`-column body,
-/// reads `┌──────────────── ✕ ─┐`, `│ [Koshi] Error ×2   │`,
+/// reads `╭──────────────── ✕ ─╮`, `│ [Koshi] Error ×2   │`,
 /// `│ pane …a1b2 killed  │`, `│ by signal 9        │` and
-/// `└────────────────────┘` on its first five body rows.
+/// `╰────────────────────╯` on its first five body rows.
 fn draw_notification_center_box(
     center_layout: &NotificationCenterLayout,
     notification_center: NotificationCenter,
@@ -105,6 +105,7 @@ fn draw_notification_center_box(
     draw_floating_frame(
         place_screen_rect(center_layout.center_rect),
         frame_style,
+        theme.border_glyph_set,
         drawn_rows,
         screen_buffer,
     );
@@ -156,16 +157,16 @@ fn draw_notification_center_box(
 /// Draw `center_row` on the one-row `row_rect`, which spans the center's
 /// body, at least 8 columns wide.
 ///
-/// - A card's top border reads `┌──── ✕ ─┐` with its dismiss button at
-///   [`compute_card_dismiss_button_column`], and its bottom border `└──────┘`.
+/// - A card's top border reads `╭──── ✕ ─╮` with its dismiss button at
+///   [`compute_card_dismiss_button_column`], and its bottom border `╰──────╯`.
 ///   The card of an entry about a pane the session holds reads
-///   `┌── ↗ ✕ ─┐`, with its focus button at
+///   `╭── ↗ ✕ ─╮`, with its focus button at
 ///   [`compute_card_focus_pane_button_column`]. The card of an entry about a
-///   pane that is gone reads `┌ pane closed ✕ ─┐` when `pane closed` fits
-///   after the corner and one `─`, and `┌──── ✕ ─┐` when it does not fit.
+///   pane that is gone reads `╭ pane closed ✕ ─╮` when `pane closed` fits
+///   after the corner and one `─`, and `╭──── ✕ ─╮` when it does not fit.
 ///   The card of a question has no dismiss button: it draws the word of
 ///   each answer at [`list_card_question_answer_columns`], such as
-///   `┌───── Save Decline ─┐` for a download offer, and `┌────────┐` on a
+///   `╭───── Save Decline ─╮` for a download offer, and `╭────────╮` on a
 ///   card too narrow for every word.
 /// - A card's header and text rows read `│ <text> │`: the header
 ///   ([`format_notification_header`]) fitted to the card's text cells
@@ -202,11 +203,12 @@ fn draw_notification_center_row(
         NotificationCenterRow::CardTopBorder(center_entry) => {
             let border_style =
                 compute_card_border_style(center_entry.get_notification_entry().notification_id);
-            let dash_text = "─".repeat(usize::from(card_column_count - 2));
+            let glyphs = theme.border_glyph_set.get_border_glyphs();
+            let dash_text = glyphs.horizontal.repeat(usize::from(card_column_count - 2));
             write_text_clipped(
                 screen_buffer,
                 row_rect,
-                &format!("┌{dash_text}┐"),
+                &format!("{}{dash_text}{}", glyphs.top_left, glyphs.top_right),
                 border_style,
             );
             let dismiss_button_column = compute_card_dismiss_button_column(row_rect);
@@ -293,11 +295,12 @@ fn draw_notification_center_row(
             }
         }
         NotificationCenterRow::CardBottomBorder(notification_entry) => {
-            let dash_text = "─".repeat(usize::from(card_column_count - 2));
+            let glyphs = theme.border_glyph_set.get_border_glyphs();
+            let dash_text = glyphs.horizontal.repeat(usize::from(card_column_count - 2));
             write_text_clipped(
                 screen_buffer,
                 row_rect,
-                &format!("└{dash_text}┘"),
+                &format!("{}{dash_text}{}", glyphs.bottom_left, glyphs.bottom_right),
                 compute_card_border_style(notification_entry.notification_id),
             );
         }
@@ -394,9 +397,9 @@ fn copy_slid_box(
 /// over the rows `drawn_rows` draws ([`copy_slid_box`]).
 ///
 /// Example: a `26`-column toast of the `Error` `pane …a1b2 killed by signal 9`
-/// reads `┌──────────────────── ✕ ─┐`, `│ [Koshi] Error          │`,
+/// reads `╭──────────────────── ✕ ─╮`, `│ [Koshi] Error          │`,
 /// `│ pane …a1b2 killed by   │`, `│ signal 9               │` and
-/// `└────────────────────────┘`.
+/// `╰────────────────────────╯`.
 pub(super) fn draw_notification_toast(
     toast_layout: &NotificationToastLayout,
     shown_toast: NotificationToastView<'_>,
@@ -414,7 +417,13 @@ pub(super) fn draw_notification_toast(
     let box_area = place_screen_rect(box_rect);
     let mut box_buffer = Buffer::empty(box_area);
     let border_style = compute_focused_border_style(theme);
-    draw_pane_border(box_area, border_style, DrawnRows::Every, &mut box_buffer);
+    draw_pane_border(
+        box_area,
+        border_style,
+        theme.border_glyph_set,
+        DrawnRows::Every,
+        &mut box_buffer,
+    );
     write_text_clipped(
         &mut box_buffer,
         compute_toast_close_rect(box_rect),

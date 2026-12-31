@@ -9,6 +9,7 @@ use std::ops::Range;
 use ratatui::widgets::{Clear, Widget};
 
 use super::*;
+use crate::pane_label::shorten_to_cell_count;
 
 use crate::notification::{find_notification_button_columns, format_notification_button_text};
 use crate::region::TablineInputs;
@@ -615,25 +616,6 @@ fn format_session_place(
     } else {
         server_text
     }
-}
-
-/// `text` when it takes at most `max_cell_count` cells, else the graphemes that
-/// fit in one cell less, then `…`. `abcdef` in 4 cells gives `abc…`.
-fn shorten_to_cell_count(text: &str, max_cell_count: u16) -> String {
-    if get_text_width(text) <= max_cell_count {
-        return text.to_string();
-    }
-    let mut shortened_text = String::new();
-    let mut cell_count: u16 = 1;
-    for styled_grapheme in Span::raw(text).styled_graphemes(Style::default()) {
-        cell_count = cell_count.saturating_add(get_text_width(styled_grapheme.symbol));
-        if cell_count > max_cell_count {
-            break;
-        }
-        shortened_text.push_str(styled_grapheme.symbol);
-    }
-    shortened_text.push('…');
-    shortened_text
 }
 
 /// The left block's text and the cells it occupies, measured once by

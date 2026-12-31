@@ -2,6 +2,7 @@
 //! prefix labels, and color parsing.
 
 use super::*;
+use koshi_core::command::TogglePaneFullscreenArgs;
 
 use koshi_core::action::{ActionReference, ClientActionKind, KeybindingHintPopupScrollStep};
 use koshi_core::command::{
@@ -887,7 +888,9 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
             "normal",
             "<A-f>",
             "toggle-pane-fullscreen",
-            Ok(Command::TogglePaneFullscreen),
+            Ok(Command::TogglePaneFullscreen(
+                TogglePaneFullscreenArgs::default(),
+            )),
         ),
         build_expected_binding(
             "normal",

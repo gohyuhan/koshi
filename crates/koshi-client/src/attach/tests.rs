@@ -27,6 +27,8 @@
 //! pointer moving along a top border draws again only when the shown or marked
 //! handle changes.
 
+use koshi_renderer::pane_buttons::PaneButton;
+use koshi_renderer::{ChromeButton, ChromeButtonHover};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -8238,7 +8240,8 @@ fn build_native_image_snapshot() -> RenderSnapshot {
             pane_id,
             hyperlink_pane_number: None,
             hyperlinks: Vec::new(),
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             cursor_snapshot: CursorSnapshot {
                 row_index: 0,
                 column_index: 0,
@@ -9782,7 +9785,8 @@ fn placement_presentation_describes_both_swap_destinations() {
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: Some(String::from(pane_title)),
+        pane_name: Some(String::from(pane_title)),
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
             column_index: 0,
@@ -19308,7 +19312,8 @@ fn build_minimized_pane_snapshots(
     minimized_frame.session_snapshot.floating_panes = vec![FrameFloatingPane::Minimized {
         floating_pane_id: build_floating_pane_id(floating_slot_pane_id),
         pane_id: floating_slot_pane_id,
-        pane_title: Some(String::from("htop")),
+        pane_name: Some(String::from("htop")),
+        pane_folder: None,
         pane_count: NonZeroUsize::MIN,
         is_waiting: false,
     }];
@@ -19325,7 +19330,8 @@ fn build_minimized_pane_snapshots(
     }];
     let mut shown_snapshot = build_render_snapshot(&build_received_painted_frame(shown_frame));
     shown_snapshot.pane_snapshots.push(PaneSnapshot {
-        pane_title: Some(String::from("htop")),
+        pane_name: Some(String::from("htop")),
+        pane_folder: None,
         image_placement_snapshots: build_native_image_snapshot().pane_snapshots[0]
             .image_placement_snapshots
             .clone(),
@@ -19539,7 +19545,8 @@ fn a_minimized_pane_slides_into_the_cell_under_the_closed_trays_button() {
     assert_eq!(
         displayed_snapshot.find_pane_snapshot(floating_slot_pane_id),
         Some(&PaneSnapshot {
-            pane_title: Some(String::from("htop")),
+            pane_name: Some(String::from("htop")),
+            pane_folder: None,
             ..PaneSnapshot::from_empty_pane(floating_slot_pane_id)
         }),
         "the slide draws the pane's last content without its image"
@@ -19675,7 +19682,8 @@ fn a_restored_floating_pane_slides_when_another_of_its_panes_takes_the_input() {
     minimized_snapshot.session_snapshot.floating_panes = vec![FloatingPane::Minimized {
         floating_pane_id: build_floating_pane_id(htop_pane_id),
         pane_id: PaneId::new(),
-        pane_title: Some(String::from("vim")),
+        pane_name: Some(String::from("vim")),
+        pane_folder: None,
         pane_count: NonZeroUsize::new(2).expect("two panes"),
         is_waiting: false,
     }];
@@ -21261,9 +21269,21 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
             start_column: 75,
         }))
     );
-    for blank_column in [62, 66, 70, 74] {
+    for blank_column in [66, 70, 74] {
         assert_eq!(displayed_chip(blank_column), None);
     }
+    // The pane buttons end where the chips start.
+    assert_eq!(
+        displayed_chip(62),
+        Some(TooltipHover::ChromeButton(ChromeButtonHover {
+            chrome_button: ChromeButton::Pane {
+                pane_id,
+                pane_button: PaneButton::Close,
+            },
+            row_index: 3,
+            start_column: 61,
+        }))
+    );
     assert_eq!(
         find_tooltip_hover(
             displayed_layout,

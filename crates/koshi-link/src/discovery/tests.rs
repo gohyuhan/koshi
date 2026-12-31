@@ -144,7 +144,8 @@ fn build_session_overview(
                 pane_id: PaneId::new(),
                 layout_area_id: LayoutAreaId::Tab(tab_id),
                 session_id,
-                pane_title: Some(format!("{tab_name}-{pane_index}")),
+                pane_name: Some(format!("{tab_name}-{pane_index}")),
+                pane_folder: None,
                 working_directory: None,
                 command_argv: None,
                 lifecycle: PaneLifecycle::Running,
@@ -267,6 +268,7 @@ fn floating_pane_rows_follow_the_tiled_rows_and_name_their_floating_pane() {
     let mut expected_pane_rows = vec![PaneRow {
         pane_id: session_overview.panes[0].pane_id,
         pane_name: Some("editor-0".to_string()),
+        pane_folder: None,
         layout_area: PaneRowLayoutArea::Tab {
             tab_id: session_overview.tabs[0].tab_id,
             tab_name: "editor".to_string(),
@@ -282,7 +284,8 @@ fn floating_pane_rows_follow_the_tiled_rows_and_name_their_floating_pane() {
             pane_id,
             layout_area_id: LayoutAreaId::FloatingPane(floating_pane_id),
             session_id,
-            pane_title: Some(pane_title.to_string()),
+            pane_name: Some(pane_title.to_string()),
+            pane_folder: None,
             working_directory: None,
             command_argv: None,
             lifecycle: PaneLifecycle::Running,
@@ -293,6 +296,7 @@ fn floating_pane_rows_follow_the_tiled_rows_and_name_their_floating_pane() {
         expected_pane_rows.push(PaneRow {
             pane_id,
             pane_name: Some(pane_title.to_string()),
+            pane_folder: None,
             layout_area: PaneRowLayoutArea::FloatingPane { floating_pane_id },
             session_id,
             session_name: "amber-fox".to_string(),
@@ -320,6 +324,7 @@ fn pane_rows_carry_the_tab_and_session_they_belong_to() {
             PaneRow {
                 pane_id: session_overviews[0].panes[0].pane_id,
                 pane_name: Some("editor-0".to_string()),
+                pane_folder: None,
                 layout_area: PaneRowLayoutArea::Tab {
                     tab_id: session_overviews[0].tabs[0].tab_id,
                     tab_name: "editor".to_string(),
@@ -332,6 +337,7 @@ fn pane_rows_carry_the_tab_and_session_they_belong_to() {
             PaneRow {
                 pane_id: session_overviews[0].panes[1].pane_id,
                 pane_name: Some("editor-1".to_string()),
+                pane_folder: None,
                 layout_area: PaneRowLayoutArea::Tab {
                     tab_id: session_overviews[0].tabs[0].tab_id,
                     tab_name: "editor".to_string(),
@@ -344,6 +350,7 @@ fn pane_rows_carry_the_tab_and_session_they_belong_to() {
             PaneRow {
                 pane_id: session_overviews[1].panes[0].pane_id,
                 pane_name: Some("shell-0".to_string()),
+                pane_folder: None,
                 layout_area: PaneRowLayoutArea::Tab {
                     tab_id: session_overviews[1].tabs[0].tab_id,
                     tab_name: "shell".to_string(),
@@ -460,12 +467,13 @@ fn a_tab_holding_no_panes_is_listed_and_contributes_no_pane_row() {
 #[test]
 fn a_pane_whose_child_set_no_title_yields_a_row_with_no_name() {
     let mut session_overviews = vec![build_session_overview("quiet-lake", &[("editor", 1)])];
-    session_overviews[0].panes[0].pane_title = None;
+    session_overviews[0].panes[0].pane_name = None;
     assert_eq!(
         build_pane_rows(&session_overviews),
         vec![PaneRow {
             pane_id: session_overviews[0].panes[0].pane_id,
             pane_name: None,
+            pane_folder: None,
             layout_area: PaneRowLayoutArea::Tab {
                 tab_id: session_overviews[0].tabs[0].tab_id,
                 tab_name: "editor".to_string(),
@@ -1786,8 +1794,8 @@ fn redacting_pane_commands_changes_nothing_but_the_command() {
         original_overview.panes[0].session_id
     );
     assert_eq!(
-        redacted_overview.panes[0].pane_title,
-        original_overview.panes[0].pane_title
+        redacted_overview.panes[0].pane_name,
+        original_overview.panes[0].pane_name
     );
     assert_eq!(
         redacted_overview.panes[0].working_directory,
@@ -1833,7 +1841,7 @@ fn display_rows_filter_names_while_the_overview_keeps_them_raw() {
     // rows built for printing are filtered.
     let mut unfiltered_session_overview =
         build_session_overview("web\u{7f}srv", &[("ta\u{202e}b", 1)]);
-    unfiltered_session_overview.panes[0].pane_title = Some("ti\u{7f}tle".to_string());
+    unfiltered_session_overview.panes[0].pane_name = Some("ti\u{7f}tle".to_string());
     unfiltered_session_overview.clients[0].label = "C-swift\u{1b}-otter".to_string();
 
     assert_eq!(
@@ -1937,7 +1945,7 @@ fn a_session_row_name_of_nothing_but_filtered_characters_is_empty() {
 fn filter_reported_text_filters_every_string_the_answering_session_chose() {
     let mut answered_session_overview =
         build_session_overview("quiet\u{1b}lake", &[("edit\u{7f}or", 1)]);
-    answered_session_overview.panes[0].pane_title = Some("ssh \u{202e}gpj.exe".to_string());
+    answered_session_overview.panes[0].pane_name = Some("ssh \u{202e}gpj.exe".to_string());
     answered_session_overview.panes[0].working_directory = Some(PathBuf::from("/tmp/a\u{1b}[2Jb"));
     answered_session_overview.panes[0].command_argv = Some(vec![
         "sh".to_string(),
@@ -1957,7 +1965,7 @@ fn filter_reported_text_filters_every_string_the_answering_session_chose() {
     assert_eq!(answered_session_overview.session.session_name, "quietlake");
     assert_eq!(answered_session_overview.tabs[0].tab_name, "editor");
     assert_eq!(
-        answered_session_overview.panes[0].pane_title.as_deref(),
+        answered_session_overview.panes[0].pane_name.as_deref(),
         Some("ssh gpj.exe")
     );
     assert_eq!(

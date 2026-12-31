@@ -131,6 +131,29 @@ pub(super) fn compute_hover_border_style(theme: &Theme) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+/// The name in a pane's top border, in the terminal's own text color: bold on
+/// the focused pane, plain on every other. The name of a pane that waits for a
+/// person takes the theme's attention color, made readable, in bold.
+pub(super) fn compute_pane_name_style(theme: &Theme, is_focused: bool, is_waiting: bool) -> Style {
+    let name_style = Style::default().fg(Color::Reset);
+    if is_waiting {
+        name_style
+            .fg(theme.compute_readable_color(theme.attention_border_color))
+            .add_modifier(Modifier::BOLD)
+    } else if is_focused {
+        name_style.add_modifier(Modifier::BOLD)
+    } else {
+        name_style.remove_modifier(Modifier::BOLD)
+    }
+}
+
+/// The folder in a pane's top border: the theme's quiet color, no bold.
+pub(super) fn compute_pane_folder_style(theme: &Theme) -> Style {
+    Style::default()
+        .fg(theme.compute_folder_text_color())
+        .remove_modifier(Modifier::BOLD)
+}
+
 /// The marker of a pane that waits for a person: the theme's attention color,
 /// in bold. A waiting pane's border, its collapsed stack header, its tab's `●`,
 /// the statusline's `N waiting` and its floating pane's tray tile draw in it.

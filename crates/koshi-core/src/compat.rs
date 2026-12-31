@@ -112,6 +112,11 @@ pub struct Surface {
 /// - The `Attach` and `Resize` requests carry `can_pan_panes`: whether the
 ///   client can move its view over a pane larger than its content rect. A
 ///   request without the field fails to decode. 6 has no such field.
+/// - A pane of a frame, a minimized floating pane of a frame and a pane of the
+///   `Discovery` answer carry `pane_name` and `pane_folder`. 6 carries one
+///   `pane_title`.
+/// - The `TogglePaneFullscreen` command names a pane, or none for the focused
+///   one. 6 names none and has no arguments.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A
@@ -492,7 +497,9 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// back with a closed request, an empty body and no overflow. The
 /// `terminal_input` of a synchronized-output group holds `input_state` and
 /// `remaining_utf8_continuation_count`; the last 8 bytes that one of format 6
-/// or older also holds are not read.
+/// or older also holds are not read. Format 7 also stores the `shell_program`
+/// of each pane record, the default shell a pane with no spawn spec was started
+/// with; one of format 6 or older takes `null`.
 pub const RESUME_FORMAT: Surface = Surface {
     surface_name: "resume file format",
     minimum_version: 1,

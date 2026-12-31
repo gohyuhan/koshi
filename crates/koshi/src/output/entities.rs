@@ -246,8 +246,10 @@ struct TabListingRow {
 struct PaneListingRow {
     /// The pane id, as `pane-<uuid>`.
     pane_id: String,
-    /// The pane's title, or `None` until the child sets one.
+    /// The pane's name, or `None` when unknown.
     pane_name: Option<String>,
+    /// The pane's folder, or `None` when unknown.
+    pane_folder: Option<String>,
     /// The id of the tab whose layout holds the pane, as `tab-<uuid>`, or
     /// `None` for a floating pane.
     tab_id: Option<String>,
@@ -357,8 +359,10 @@ struct PaneReport {
     floating_pane_id: Option<String>,
     /// The id of the session holding the pane, as `session-<uuid>`.
     session_id: String,
-    /// The pane's title, or `None` until the child sets one.
-    pane_title: Option<String>,
+    /// The pane's name, or `None` when unknown.
+    pane_name: Option<String>,
+    /// The pane's folder, or `None` when unknown.
+    pane_folder: Option<String>,
     /// The pane's working directory as lossy UTF-8: bytes that are not valid
     /// UTF-8 become U+FFFD. `None` when unknown.
     working_directory: Option<String>,
@@ -467,6 +471,7 @@ fn build_pane_listing_row(pane_row: &PaneRow) -> PaneListingRow {
     PaneListingRow {
         pane_id: pane_row.pane_id.to_string(),
         pane_name: pane_row.pane_name.clone(),
+        pane_folder: pane_row.pane_folder.clone(),
         tab_id,
         tab_name,
         floating_pane_id,
@@ -545,7 +550,8 @@ fn build_pane_report(pane_discovery: &PaneDiscovery) -> PaneReport {
         tab_id,
         floating_pane_id,
         session_id: pane_discovery.session_id.to_string(),
-        pane_title: pane_discovery.pane_title.clone(),
+        pane_name: pane_discovery.pane_name.clone(),
+        pane_folder: pane_discovery.pane_folder.clone(),
         working_directory: pane_discovery
             .working_directory
             .as_ref()
@@ -593,6 +599,7 @@ const TAB_ROW_HEADERS: &[&str] = &["id", "name", "session", "session_name"];
 const PANE_ROW_HEADERS: &[&str] = &[
     "id",
     "name",
+    "folder",
     "tab",
     "tab_name",
     "floating_pane",
@@ -617,7 +624,8 @@ const PANE_HEADERS: &[&str] = &[
     "tab",
     "floating_pane",
     "session",
-    "title",
+    "name",
+    "folder",
     "cwd",
     "command",
     "state",
@@ -673,15 +681,16 @@ fn format_tab_row_cells(tab: &TabListingRow) -> Vec<String> {
 }
 
 /// One [`PaneListingRow`] as table cells, in [`PANE_ROW_HEADERS`] order. A pane
-/// the child never titled prints `-`. A floating pane prints `-` as its tab and
-/// tab name, and a tiled pane prints `-` as its floating pane. A pane that
-/// waits for nobody prints `-` as its attention. A pane with no root program
-/// status record prints `-` as its program status
+/// with no name or no folder prints `-` in that column. A floating pane prints
+/// `-` as its tab and tab name, and a tiled pane prints `-` as its floating
+/// pane. A pane that waits for nobody prints `-` as its attention. A pane with
+/// no root program status record prints `-` as its program status
 /// ([`format_program_status_cell`]).
 fn format_pane_row_cells(pane: &PaneListingRow) -> Vec<String> {
     vec![
         pane.pane_id.clone(),
         format_optional_cell(pane.pane_name.as_ref()),
+        format_optional_cell(pane.pane_folder.as_ref()),
         format_optional_cell(pane.tab_id.as_ref()),
         format_optional_cell(pane.tab_name.as_ref()),
         format_optional_cell(pane.floating_pane_id.as_ref()),
@@ -759,7 +768,8 @@ fn render_pane_fields(pane_report: &PaneReport) -> Vec<String> {
         format_optional_cell(pane_report.tab_id.as_ref()),
         format_optional_cell(pane_report.floating_pane_id.as_ref()),
         pane_report.session_id.clone(),
-        format_optional_cell(pane_report.pane_title.as_ref()),
+        format_optional_cell(pane_report.pane_name.as_ref()),
+        format_optional_cell(pane_report.pane_folder.as_ref()),
         format_optional_cell(pane_report.working_directory.as_ref()),
         match &pane_report.command_argv {
             Some(argv) => argv.join(" "),

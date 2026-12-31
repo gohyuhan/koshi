@@ -7,12 +7,15 @@
 //! each chrome row draws from, the compiled-in region solve that places those
 //! rows, and mapping a mouse cell to the region drawn under it.
 
+pub mod border_glyphs;
 pub mod floating_chrome;
 pub mod floating_pane_tray;
 pub mod hit_test;
 pub mod images;
 pub mod keybinding_hint_popup;
 pub mod notification;
+pub mod pane_buttons;
+pub mod pane_label;
 pub mod placement;
 pub mod prompt_card;
 pub mod region;

@@ -1,6 +1,7 @@
 //! Tests for the CLI side of the control socket, against a scripted
 //! stand-in session serving a real socket.
 
+use koshi_core::command::TogglePaneFullscreenArgs;
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -3177,7 +3178,7 @@ fn no_named_client_still_costs_two_round_trips() {
         session_id,
         None,
         None,
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     )
     .expect("a session this build speaks to answers a command naming no client");
 
@@ -3214,7 +3215,10 @@ fn no_named_client_still_costs_two_round_trips() {
         command_envelope.command_source,
         CommandSource::from_external_cli(Some(session_id), None),
     );
-    assert_eq!(command_envelope.command, Command::TogglePaneFullscreen);
+    assert_eq!(
+        command_envelope.command,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default())
+    );
 }
 
 /// Write an empty resume file for `session_id` in `runtime_directory`, stamped

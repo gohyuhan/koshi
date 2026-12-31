@@ -288,7 +288,7 @@ fn a_pane_without_a_terminal_engine_has_no_grid_view() {
     assert_eq!(render_snapshot.pane_snapshots[0].pane_id, pane_id);
     assert_eq!(render_snapshot.pane_snapshots[0].terminal_grid_view, None);
     assert!(!render_snapshot.pane_snapshots[0].cursor_snapshot.is_visible);
-    assert_eq!(render_snapshot.pane_snapshots[0].pane_title, None);
+    assert_eq!(render_snapshot.pane_snapshots[0].pane_name, None);
 }
 
 #[test]
@@ -1134,24 +1134,6 @@ fn snapshot_reports_a_live_offset_for_a_scrolled_client_on_the_alternate_screen(
     );
 }
 
-#[test]
-fn shorten_home_replaces_the_prefix_only_on_a_path_boundary() {
-    use super::shorten_home_path;
-    use std::path::Path;
-    let home_path = Some("/home/user");
-    assert_eq!(shorten_home_path(Path::new("/home/user"), home_path), "~");
-    assert_eq!(
-        shorten_home_path(Path::new("/home/user/koshi"), home_path),
-        "~/koshi"
-    );
-    // A sibling directory sharing the prefix text is NOT under home.
-    assert_eq!(
-        shorten_home_path(Path::new("/home/user2/x"), home_path),
-        "/home/user2/x"
-    );
-    assert_eq!(shorten_home_path(Path::new("/tmp"), None), "/tmp");
-}
-
 // ============================================================================
 // Highlight resolution: absolute line numbers to the rows a frame shows
 // ============================================================================
@@ -1542,81 +1524,33 @@ fn a_highlight_running_off_the_top_of_the_view_starts_at_the_first_visible_row()
 }
 
 // ============================================================================
-// Pane titles: the reported working directory, the OSC title, and the screen
-// that decides between them
+// A pane's name and folder in the frame
 // ============================================================================
 
-/// The title the frame carries for the client's only pane.
-fn get_pane_title(server: &Server, client_id: ClientId) -> Option<String> {
-    server
-        .build_snapshot(client_id)
-        .expect("snapshot")
-        .pane_snapshots[0]
-        .pane_title
-        .clone()
-}
-
-#[test]
-fn the_pane_title_is_the_shells_reported_directory_on_the_primary_screen() {
-    // OSC 2 names the window, OSC 7 reports the working directory. On the
-    // primary screen the directory wins.
-    let (server, _pane_id, client_id) = build_runtime_with_terminal_input(
-        b"\x1b]2;window title\x07\x1b]7;file://localhost/tmp\x07",
-    );
-
-    assert_eq!(get_pane_title(&server, client_id), Some("/tmp".to_string()));
-}
-
-#[test]
-fn the_pane_title_falls_back_to_the_osc_title_when_no_directory_was_reported() {
-    let (server, _pane_id, client_id) =
-        build_runtime_with_terminal_input(b"\x1b]2;window title\x07");
-
-    assert_eq!(
-        get_pane_title(&server, client_id),
-        Some("window title".to_string())
-    );
-}
-
-#[test]
-fn the_pane_title_on_the_alternate_screen_is_the_apps_osc_title() {
-    // `CSI ?1049h` enters the alternate screen; the reported directory no
-    // longer names the pane there.
-    let (server, _pane_id, client_id) = build_runtime_with_terminal_input(
-        b"\x1b]2;window title\x07\x1b]7;file://localhost/tmp\x07\x1b[?1049h",
-    );
-
+/// The name and the folder the frame carries for the client's only pane.
+fn get_pane_label(server: &Server, client_id: ClientId) -> (Option<String>, Option<String>) {
     let render_snapshot = server.build_snapshot(client_id).expect("snapshot");
-    assert!(render_snapshot.pane_snapshots[0].is_on_alternate_screen);
-    assert_eq!(
-        render_snapshot.pane_snapshots[0].pane_title.as_deref(),
-        Some("window title")
-    );
+    let pane_snapshot = &render_snapshot.pane_snapshots[0];
+    (
+        pane_snapshot.pane_name.clone(),
+        pane_snapshot.pane_folder.clone(),
+    )
 }
 
 #[test]
-fn a_pane_on_the_alternate_screen_with_no_osc_title_has_none() {
-    let (server, _pane_id, client_id) =
-        build_runtime_with_terminal_input(b"\x1b]7;file://localhost/tmp\x07\x1b[?1049h");
+fn a_frame_carries_the_osc_title_and_the_reported_folder_on_both_screens() {
+    for screen_switch in [&b""[..], &b"\x1b[?1049h"[..]] {
+        let mut terminal_input_bytes =
+            b"\x1b]2;window title\x07\x1b]7;file://localhost/tmp\x07".to_vec();
+        terminal_input_bytes.extend_from_slice(screen_switch);
+        let (server, _pane_id, client_id) =
+            build_runtime_with_terminal_input(&terminal_input_bytes);
 
-    assert_eq!(get_pane_title(&server, client_id), None);
-}
-
-#[test]
-fn format_display_path_is_bounded_and_filtered() {
-    use super::format_display_path;
-
-    let long_path = std::path::PathBuf::from(format!("/{}", "a".repeat(4_000)));
-    assert_eq!(
-        format_display_path(&long_path),
-        format!(
-            "/{}",
-            "a".repeat(koshi_core::text::MAX_REPORTED_TEXT_BYTE_COUNT - 1)
-        )
-    );
-
-    let hostile_path = std::path::PathBuf::from("/tmp/a\u{7f}b\u{202e}c");
-    assert_eq!(format_display_path(&hostile_path), "/tmp/abc");
+        assert_eq!(
+            get_pane_label(&server, client_id),
+            (Some("window title".to_string()), Some("/tmp".to_string()))
+        );
+    }
 }
 
 /// Add `pane_id` to `session` alone as its newest floating pane, asking for
@@ -1876,7 +1810,8 @@ fn a_floating_pane_of_two_panes_names_the_front_of_the_clients_focus_history_in_
         [FloatingPane::Minimized {
             floating_pane_id: find_floating_pane_id(&server, session_id, logs_pane_id),
             pane_id: logs_pane_id,
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::new(2).expect("2 is above 0"),
             is_waiting: false,
         }]
@@ -1918,7 +1853,8 @@ fn floating_panes_list_every_floating_pane_in_the_order_it_was_created() {
             FloatingPane::Minimized {
                 floating_pane_id: find_floating_pane_id(&server, session_id, second_pane_id),
                 pane_id: second_pane_id,
-                pane_title: None,
+                pane_name: None,
+                pane_folder: None,
                 pane_count: NonZeroUsize::MIN,
                 is_waiting: false,
             },
@@ -1963,7 +1899,8 @@ fn a_minimized_floating_pane_gets_no_slot_and_no_content() {
         [FloatingPane::Minimized {
             floating_pane_id: find_floating_pane_id(&server, session_id, htop_pane_id),
             pane_id: htop_pane_id,
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         }]
@@ -2004,7 +1941,8 @@ fn a_minimized_floating_pane_keeps_its_title_in_the_floating_pane_list() {
         [FloatingPane::Minimized {
             floating_pane_id: find_floating_pane_id(&server, session_id, htop_pane_id),
             pane_id: htop_pane_id,
-            pane_title: Some("htop".to_string()),
+            pane_name: Some("htop".to_string()),
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         }]
@@ -2034,7 +1972,8 @@ fn a_floating_pane_the_client_never_focused_gets_no_slot_and_no_content() {
         [FloatingPane::Minimized {
             floating_pane_id: find_floating_pane_id(&server, session_id, htop_pane_id),
             pane_id: htop_pane_id,
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         }]
@@ -2479,7 +2418,8 @@ fn a_waiting_pane_in_a_minimized_floating_pane_marks_that_floating_pane_and_no_t
         [FloatingPane::Minimized {
             floating_pane_id: htop_floating_pane_id,
             pane_id: logs_pane_id,
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::new(2).expect("2 is above 0"),
             is_waiting: true,
         }]

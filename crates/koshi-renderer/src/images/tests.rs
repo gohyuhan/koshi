@@ -80,7 +80,8 @@ fn build_render_snapshot(
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: None,
+        pane_name: None,
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
             column_index: 0,

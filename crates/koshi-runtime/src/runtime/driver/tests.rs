@@ -3337,6 +3337,8 @@ fn a_recent_input_pane_leaves_two_seconds_after_the_take_of_the_first_frame_that
     assert!(alice_delivery_receiver.take_frame_taken_notice());
     let take_seen_at = Instant::now().max(newer_frame_time);
     server.push_due_frames(take_seen_at);
+    // The second output of the left pane also waits for its folder read.
+    server.pane_folder_read_deadlines = Default::default();
     assert_eq!(
         server.compute_next_render_wakeup(take_seen_at),
         Some(PEER_INPUT_MARK_DURATION)

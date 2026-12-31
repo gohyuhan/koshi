@@ -83,8 +83,12 @@ pub struct PaneDiscovery {
     pub layout_area_id: LayoutAreaId,
     /// The session holding the pane.
     pub session_id: SessionId,
-    /// The pane's display title, once the child has set one.
-    pub pane_title: Option<String>,
+    /// The pane's name: its program's OSC 0/1/2 title, else the file name of
+    /// the program the pane was started with. `None` when neither is known.
+    pub pane_name: Option<String>,
+    /// The folder the pane is in, with the session machine's home as `~`, or
+    /// `host:/path` for a folder on another host. `None` when unknown.
+    pub pane_folder: Option<String>,
     /// Working directory the pane started in, when known. Serializes as
     /// the path's lossy UTF-8 string.
     #[serde(serialize_with = "serialize_path_lossy")]

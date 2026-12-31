@@ -7,6 +7,10 @@
 
 use std::path::PathBuf;
 
+/// Whether this platform can tell the working directory of another process:
+/// Linux and macOS.
+pub const IS_PROCESS_FOLDER_READABLE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
 /// This machine's hostname, or `None` when the OS cannot say.
 ///
 /// On Unix this is `gethostname(2)`, with invalid UTF-8 replaced by U+FFFD.

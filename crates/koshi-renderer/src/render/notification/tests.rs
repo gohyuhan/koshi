@@ -159,19 +159,19 @@ fn an_open_center_draws_one_card_per_entry_newest_first_then_the_wrapped_dropped
     assert_eq!(
         format_right_box_rows(&render_buffer, 1..23),
         [
-            "┌──────────────────────┐",
+            "╭──────────────────────╮",
             "│ Notifications     ✕  │",
             "├──────────────────────┤",
-            "│┌──────────────── ✕ ─┐│",
+            "│╭──────────────── ✕ ─╮│",
             "││ [Koshi] Error ×2   ││",
             "││ pane …a1b2 killed  ││",
             "││ by signal 9        ││",
-            "│└────────────────────┘│",
-            "│┌──────────────── ✕ ─┐│",
+            "│╰────────────────────╯│",
+            "│╭──────────────── ✕ ─╮│",
             "││ [Koshi] Warning    ││",
             "││ koshi.kdl: unknown ││",
             "││ key                ││",
-            "│└────────────────────┘│",
+            "│╰────────────────────╯│",
             "│ 3 older              │",
             "│ notifications were   │",
             "│ dropped              │",
@@ -180,7 +180,7 @@ fn an_open_center_draws_one_card_per_entry_newest_first_then_the_wrapped_dropped
             "│                      │",
             "│                      │",
             "│      Clear all       │",
-            "└──────────────────────┘",
+            "╰──────────────────────╯",
         ]
     );
 }
@@ -225,8 +225,8 @@ fn a_scrolled_center_draws_its_body_from_the_scrolled_row() {
         [
             format_card_text_row("[Koshi] Info"),
             format_card_text_row("entry 9"),
-            "│└────────────────────┘│".to_string(),
-            "│┌──────────────── ✕ ─┐│".to_string(),
+            "│╰────────────────────╯│".to_string(),
+            "│╭──────────────── ✕ ─╮│".to_string(),
         ]
     );
     // The last body row, row 20, draws body row 21: the header of `entry 5`.
@@ -264,10 +264,10 @@ fn a_center_scrolled_past_its_last_row_draws_its_last_row_on_its_last_body_row()
     assert_eq!(
         format_right_box_rows(&at_the_last_row, 17..21),
         [
-            "│┌──────────────── ✕ ─┐│".to_string(),
+            "│╭──────────────── ✕ ─╮│".to_string(),
             format_card_text_row("[Koshi] Info"),
             format_card_text_row("entry 0"),
-            "│└────────────────────┘│".to_string(),
+            "│╰────────────────────╯│".to_string(),
         ]
     );
     assert_eq!(
@@ -458,7 +458,7 @@ fn a_half_hidden_center_draws_its_left_columns_at_the_pane_area_edge() {
     assert_eq!(
         format_rendered_cells(&render_buffer, 1, 56..80),
         format!(
-            "{}┌───────────",
+            "{}╭───────────",
             format_rendered_cells(&plain_render_buffer, 1, 56..68)
         )
     );
@@ -515,11 +515,11 @@ fn a_toast_in_place_draws_its_close_control_its_header_and_its_text() {
     assert_eq!(
         format_right_box_rows(&render_buffer, 1..6),
         [
-            "┌────────────────── ✕ ─┐",
+            "╭────────────────── ✕ ─╮",
             "│ [Koshi] Error ×2     │",
             "│ pane …a1b2 killed by │",
             "│ signal 9             │",
-            "└──────────────────────┘",
+            "╰──────────────────────╯",
         ]
     );
 }
@@ -583,7 +583,7 @@ fn the_question_about_remote_actions_shows_its_whole_text_and_its_two_answers() 
     assert_eq!(
         format_right_box_rows(&render_buffer, 1..12),
         [
-            "┌─────── Allow Deny ✕ ─┐",
+            "╭─────── Allow Deny ✕ ─╮",
             "│ [Koshi] Info         │",
             "│ Let desk act on this │",
             "│ machine? It can open │",
@@ -593,7 +593,7 @@ fn the_question_about_remote_actions_shows_its_whole_text_and_its_two_answers() 
             "│ clipboard and ssh    │",
             "│ agent. Change it     │",
             "│ later in koshi.kdl.  │",
-            "└──────────────────────┘",
+            "╰──────────────────────╯",
         ]
     );
 }
@@ -673,7 +673,7 @@ fn a_half_hidden_right_toast_draws_its_left_columns_at_the_pane_area_edge() {
     assert_eq!(
         format_right_box_rows(&render_buffer, 1..4),
         [
-            "────────────┌───────────",
+            "────────────╭───────────",
             "            │ [Koshi] Er",
             "            │ pane …a1b2",
         ]
@@ -807,11 +807,11 @@ fn a_card_about_a_held_pane_draws_its_focus_button_left_of_its_dismiss_button() 
 
     assert_eq!(
         format_right_box_rows(&render_buffer, 4..5),
-        ["│┌────────────── ↗ ✕ ─┐│"]
+        ["│╭────────────── ↗ ✕ ─╮│"]
     );
     assert_eq!(
         format_right_box_rows(&render_buffer, 9..10),
-        ["│┌──────────────── ✕ ─┐│"],
+        ["│╭──────────────── ✕ ─╮│"],
         "the card of an entry about no pane draws no focus button"
     );
 }
@@ -834,7 +834,7 @@ fn a_card_about_a_closed_pane_draws_pane_closed_left_of_its_dismiss_button() {
 
     assert_eq!(
         format_right_box_rows(&render_buffer, 4..5),
-        ["│┌──── pane closed ✕ ─┐│"]
+        ["│╭──── pane closed ✕ ─╮│"]
     );
 }
 
@@ -860,7 +860,7 @@ fn a_card_narrower_than_19_columns_draws_no_pane_closed_text() {
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 4, 0..20),
-        "│┌──────────── ✕ ─┐│"
+        "│╭──────────── ✕ ─╮│"
     );
 }
 
@@ -891,7 +891,7 @@ fn a_download_offer_card_draws_save_and_decline_in_place_of_a_dismiss_button() {
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 4, 56..80),
-        "│┌───── Save Decline ─┐│"
+        "│╭───── Save Decline ─╮│"
     );
 }
 
@@ -914,7 +914,7 @@ fn a_download_offer_card_narrower_than_18_columns_draws_neither_word_nor_a_dismi
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 4, 0..19),
-        "│┌───────────────┐│"
+        "│╭───────────────╮│"
     );
 }
 
@@ -939,7 +939,7 @@ fn an_open_request_card_that_offers_always_draws_its_three_words_on_an_80_column
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 4, 56..80),
-        "│┌─ Open Always Deny ─┐│"
+        "│╭─ Open Always Deny ─╮│"
     );
 }
 
@@ -968,7 +968,7 @@ fn a_toast_about_a_download_offer_draws_save_and_decline_left_of_its_close_contr
 
     assert_eq!(
         format_right_box_rows(&render_buffer, 1..2),
-        ["┌───── Save Decline ✕ ─┐"]
+        ["╭───── Save Decline ✕ ─╮"]
     );
 }
 
@@ -994,6 +994,6 @@ fn a_toast_with_a_focus_control_draws_it_left_of_its_close_control() {
 
     assert_eq!(
         format_right_box_rows(&render_buffer, 1..2),
-        ["┌─────────────── ↗  ✕ ─┐"]
+        ["╭─────────────── ↗  ✕ ─╮"]
     );
 }

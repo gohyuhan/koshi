@@ -161,7 +161,7 @@ struct PaneChipRoom {
 ///
 /// Example: Bob, of index `1`, typing in a tiled pane whose `30`-column box
 /// starts at buffer `(0, 1)` gives ` 2 ` on columns `25` to `27` of row `1`:
-/// `┌─── vim ──────────────── 2 ─┐`.
+/// `╭─── vim ──────────────── 2 ─╮`.
 pub(super) fn list_frame_pane_chip_groups(
     session_snapshot: &SessionSnapshot,
     client_colors: &[ClientColor],

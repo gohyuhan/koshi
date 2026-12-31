@@ -668,9 +668,11 @@ impl Server {
                 self.handle_detach(command_id, &envelope.command_source, &command_args)
             }
             Command::DetachAll => self.handle_detach_all(command_id, &envelope.command_source),
-            Command::TogglePaneFullscreen => {
-                self.handle_toggle_pane_fullscreen(command_id, &envelope.command_source)
-            }
+            Command::TogglePaneFullscreen(command_args) => self.handle_toggle_pane_fullscreen(
+                command_id,
+                &envelope.command_source,
+                &command_args,
+            ),
             Command::MoveTab(command_args) => {
                 self.handle_move_tab(command_id, &envelope.command_source, &command_args)
             }
@@ -1455,7 +1457,7 @@ impl Server {
 /// Whether an OSC 7 report's host names this machine: no authority (`None`,
 /// which `file:///path` gives), a loopback name ([`is_loopback_host`]), or this
 /// machine's own hostname ([`is_own_hostname`]). Every other host is `false`.
-fn is_local_host(host: Option<&str>) -> bool {
+pub(crate) fn is_local_host(host: Option<&str>) -> bool {
     host.is_none_or(|host| is_loopback_host(host) || is_own_hostname(host))
 }
 

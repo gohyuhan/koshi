@@ -140,13 +140,15 @@ fn build_render_snapshot_with_images(
                     FrameFloatingPane::Minimized {
                         floating_pane_id,
                         pane_id,
-                        pane_title,
+                        pane_name,
+                        pane_folder,
                         pane_count,
                         is_waiting,
                     } => FloatingPane::Minimized {
                         floating_pane_id: *floating_pane_id,
                         pane_id: *pane_id,
-                        pane_title: pane_title.as_deref().map(sanitize_reported_text),
+                        pane_name: pane_name.as_deref().map(sanitize_reported_text),
+                        pane_folder: pane_folder.as_deref().map(sanitize_reported_text),
                         pane_count: *pane_count,
                         is_waiting: *is_waiting,
                     },
@@ -1002,7 +1004,11 @@ fn build_pane_snapshot(
     PaneSnapshot {
         pane_id: frame_pane.pane_id,
         hyperlink_pane_number: Some(hyperlink_pane_number),
-        pane_title: frame_pane.pane_title.as_deref().map(sanitize_reported_text),
+        pane_name: frame_pane.pane_name.as_deref().map(sanitize_reported_text),
+        pane_folder: frame_pane
+            .pane_folder
+            .as_deref()
+            .map(sanitize_reported_text),
         cursor_snapshot: pane_view.cursor_snapshot,
         terminal_grid_view: pane_view.terminal_grid_view.clone(),
         image_placement_snapshots: frame_pane

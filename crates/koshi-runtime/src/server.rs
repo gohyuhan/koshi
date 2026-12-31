@@ -43,6 +43,7 @@ use koshi_session::client::Client;
 use koshi_session::session::state::{Session, SessionViewChanges};
 use koshi_terminal::engine::TerminalEngine;
 
+use crate::runtime::pane_label::ProcessFolder;
 use crate::{
     ipc_server::IpcServer,
     resume::{
@@ -322,6 +323,11 @@ pub struct Server {
     /// Each pane's synchronized-output end, updated as
     /// `pane_animation_deadlines` is.
     pub(crate) pane_synchronized_output_deadlines: PaneRenderDeadlines,
+    /// The last read of the folder of each pane process
+    /// ([`refresh_process_folder`](Self::refresh_process_folder)).
+    pub(crate) process_folder_by_pane_id: HashMap<PaneId, ProcessFolder>,
+    /// Each pane whose next folder read waits for its time.
+    pub(crate) pane_folder_read_deadlines: PaneRenderDeadlines,
     /// Receiving end of the single runtime event inbox; the loop drains it.
     inbox_receiver: Receiver<RuntimeEvent>,
     /// True when a quit asked for zero-grace process teardown, in this process
@@ -476,6 +482,8 @@ impl Server {
             ipc_server: None,
             pane_animation_deadlines: PaneRenderDeadlines::default(),
             pane_synchronized_output_deadlines: PaneRenderDeadlines::default(),
+            process_folder_by_pane_id: HashMap::new(),
+            pane_folder_read_deadlines: PaneRenderDeadlines::default(),
             inbox_receiver,
             should_shutdown_immediately: false,
             is_quit_requested: false,
@@ -651,6 +659,8 @@ impl Server {
                 let _ = server.pty_backend.kill_pane(pane_id, KillPolicy::Tree);
                 continue;
             };
+            // A pane that writes nothing after the restart shows its folder.
+            server.refresh_process_folder(pane_id, restored_at);
             let Some(carried_pane_state) = carried_pane_state_by_pane_id.remove(&pane_id) else {
                 tracing::warn!(%pane_id, "a carried pane has no screen to restore; it comes back blank");
                 server.park_pane_pty(pane_id, pty_size);

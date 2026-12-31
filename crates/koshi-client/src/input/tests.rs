@@ -3536,7 +3536,8 @@ fn the_selection_passes_over_pinned_and_hidden_floating_panes() {
         .push(FloatingPane::Minimized {
             floating_pane_id: FloatingPaneId::new(),
             pane_id: PaneId::new(),
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         });

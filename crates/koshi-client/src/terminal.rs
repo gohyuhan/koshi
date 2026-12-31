@@ -47,6 +47,7 @@ use koshi_kitty::{
 use koshi_observability::cleanup::TerminalCleanupGuard;
 use koshi_renderer::keybinding_hint_popup::KeybindingHintPopupContent;
 use koshi_renderer::notification::NotificationView;
+use koshi_renderer::pane_label::fit_pane_label;
 use koshi_renderer::snapshot::{
     CommittedRegions, CursorStyle, FloatingPaneSlot, KeymapHints, PanePlacementPresentation,
     PaneSnapshot, PlacementSnapshot, PlacementTabSnapshot, RenderSnapshot, TabSnapshot,
@@ -2146,27 +2147,30 @@ pub(crate) fn resolve_cursor_style_command(cursor_style: CursorStyle) -> SetCurs
 }
 
 /// The outer emulator's window title for one frame: the session name, plus
-/// `" | "` and the focused pane's resolved title when that pane is in
-/// `render_snapshot.pane_snapshots` and its title is a non-empty string.
+/// `" | "` and the focused pane's name and folder when that pane is in
+/// `render_snapshot.pane_snapshots` and has either.
 ///
-/// Session `"quiet-lake"` with the focused pane titled `"htop"` results in
-/// `"quiet-lake | htop"`. No focused pane, a focused pane missing from
-/// `render_snapshot.pane_snapshots`, no title, or an empty title all result in
-/// `"quiet-lake"`.
+/// Session `"quiet-lake"` with the focused pane named `"zsh"` in `"~/api"`
+/// results in `"quiet-lake | zsh  ~/api"`. No focused pane, a focused pane
+/// missing from `render_snapshot.pane_snapshots`, or a pane with no name and
+/// no folder all result in `"quiet-lake"`.
 pub(crate) fn build_window_title(render_snapshot: &RenderSnapshot) -> String {
-    let focused_pane_title = render_snapshot
+    let session_name = &render_snapshot.session_snapshot.session_name;
+    let pane_label = render_snapshot
         .client_snapshot
         .focused_pane_id
         .and_then(|focused_pane_id| render_snapshot.find_pane_snapshot(focused_pane_id))
-        .and_then(|pane_snapshot| pane_snapshot.pane_title.as_deref());
-    match focused_pane_title {
-        Some(pane_title) if !pane_title.is_empty() => {
-            format!(
-                "{} | {pane_title}",
-                render_snapshot.session_snapshot.session_name
+        .map(|pane_snapshot| {
+            fit_pane_label(
+                pane_snapshot.pane_name.as_deref(),
+                pane_snapshot.pane_folder.as_deref(),
+                u16::MAX,
             )
-        }
-        _ => render_snapshot.session_snapshot.session_name.clone(),
+            .into_text()
+        });
+    match pane_label {
+        Some(pane_label) if !pane_label.is_empty() => format!("{session_name} | {pane_label}"),
+        _ => session_name.clone(),
     }
 }
 

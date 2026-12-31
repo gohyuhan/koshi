@@ -5,6 +5,8 @@
 //! drawn over the open keybinding hint popup.
 
 use super::*;
+use crate::pane_buttons::PaneButton;
+use koshi_core::ids::PaneId;
 
 use std::sync::Arc;
 
@@ -355,9 +357,41 @@ fn the_tooltip_draws_over_the_open_keybinding_hint_popup() {
             .map(|row_index| format_rendered_cells(&render_buffer, row_index, 18..40))
             .collect::<Vec<String>>(),
         vec![
-            format!("┌{}┐", "─".repeat(20)),
+            format!("╭{}╮", "─".repeat(20)),
             "│ Keybindings  Alt+/ │".to_owned(),
-            format!("└{}┘", "─".repeat(20)),
+            format!("╰{}╯", "─".repeat(20)),
         ]
     );
+}
+
+#[test]
+fn a_pane_buttons_box_names_its_action_and_its_key() {
+    for (pane_button, button_name, action_name) in [
+        (PaneButton::SplitRight, "Split right", "new-pane-right"),
+        (PaneButton::SplitDown, "Split down", "new-pane-down"),
+        (PaneButton::Float, "Float", "toggle-pane-floating"),
+        (PaneButton::Zoom, "Zoom", "toggle-pane-fullscreen"),
+        (PaneButton::Unzoom, "Unzoom", "toggle-pane-fullscreen"),
+        (PaneButton::Close, "Close", "close-pane"),
+    ] {
+        let keymap_hints = build_toggle_keymap_hints(&[(
+            build_chord_sequence(BindingModifierFlags::ALT, 'k'),
+            action_name,
+        )]);
+        let chrome_button = ChromeButton::Pane {
+            pane_id: PaneId::new(),
+            pane_button,
+        };
+        let tooltip = solve_chrome_button_tooltip(
+            &keymap_hints,
+            FORTY_BY_TWELVE_AREA,
+            build_chrome_button_hover(chrome_button, 1, 5),
+        )
+        .expect("the box fits under row 1");
+        assert_eq!(
+            tooltip.text_rows,
+            vec![build_keyed_text_row(button_name, "Alt+k")],
+            "{button_name}"
+        );
+    }
 }

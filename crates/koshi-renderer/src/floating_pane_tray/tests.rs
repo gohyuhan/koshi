@@ -74,7 +74,8 @@ pub(crate) fn build_tray_test_render_snapshot(
                     FloatingPane::Minimized {
                         floating_pane_id: build_floating_pane_id(pane_id),
                         pane_id,
-                        pane_title: Some(floating_pane_title.to_string()),
+                        pane_name: Some(floating_pane_title.to_string()),
+                        pane_folder: None,
                         pane_count: NonZeroUsize::MIN,
                         is_waiting: false,
                     }
@@ -120,7 +121,8 @@ pub(crate) fn show_tray_test_floating_pane(
     let FloatingPane::Minimized {
         floating_pane_id,
         pane_id,
-        pane_title,
+        pane_name,
+        pane_folder,
         ..
     } = floating_pane.clone()
     else {
@@ -137,7 +139,8 @@ pub(crate) fn show_tray_test_floating_pane(
             pane_id, outer_rect, false,
         ));
     render_snapshot.pane_snapshots.push(PaneSnapshot {
-        pane_title,
+        pane_name,
+        pane_folder,
         ..PaneSnapshot::from_empty_pane(pane_id)
     });
     pane_id

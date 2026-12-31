@@ -21,6 +21,7 @@ pub mod app;
 /// ending, and a broken link to a session on this machine end the client.
 pub mod attach;
 
+mod console_glyphs;
 mod floating_pane_tray;
 
 pub mod input;
@@ -72,6 +73,7 @@ use koshi_ipc::protocol::PaintedInputView;
 use koshi_ipc::transfer::TransferId;
 use koshi_layout::placement::PlacedTabLayout;
 use koshi_observability::cleanup::TerminalCleanupGuard;
+use koshi_renderer::border_glyphs::BorderGlyphSet;
 use koshi_renderer::notification::WaitingEditChoice;
 use koshi_renderer::placement::{PlacedPreview, PlacementPreviewError};
 use koshi_renderer::prompt_card::PromptCardButton;
@@ -854,7 +856,10 @@ impl Client {
         let has_keybindings_layer_gone = config_layers.find_keybindings_config_layer().is_none()
             && self.config_layers.find_keybindings_config_layer().is_some();
         self.client_config = config_layers.resolve_effective_client_config();
-        self.theme = theme::resolve_theme(&self.client_config.theme);
+        self.theme = Theme {
+            border_glyph_set: self.theme.border_glyph_set,
+            ..theme::resolve_theme(&self.client_config.theme)
+        };
         self.config_layers = config_layers;
         if let Some(keymap_layers) = applied_keymap_layers {
             self.keymap_catalog = KeymapHintCatalog::from_keymap_layers_config_and_registry(
@@ -2030,6 +2035,12 @@ impl Client {
     #[must_use]
     pub fn get_theme(&self) -> &Theme {
         &self.theme
+    }
+
+    /// Set the corners of every box in this client's frames. A config reload
+    /// keeps them.
+    pub fn set_border_glyph_set(&mut self, border_glyph_set: BorderGlyphSet) {
+        self.theme.border_glyph_set = border_glyph_set;
     }
 
     /// Whether this viewer grabs the mouse for text selection, as the session

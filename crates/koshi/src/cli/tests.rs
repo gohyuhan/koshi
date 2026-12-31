@@ -7,6 +7,7 @@ use clap::CommandFactory;
 use clap::Parser;
 use koshi_config::app_config::parse_app_config;
 use koshi_core::action::{build_core_action_seeds, ActionHandlerReference};
+use koshi_core::command::TogglePaneFullscreenArgs;
 use koshi_core::event::{RejectReason, SEVERAL_CLIENTS_ATTACHED_HELP};
 use koshi_link::error::CliError;
 use std::path::Path;
@@ -1959,7 +1960,10 @@ fn toggle_pane_fullscreen_takes_a_client_flag() {
         action_reference,
         ActionReference::from_core_action_name("toggle-pane-fullscreen").expect("valid")
     );
-    assert_eq!(mapped_command, Command::TogglePaneFullscreen);
+    assert_eq!(
+        mapped_command,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default())
+    );
 }
 
 #[test]
@@ -3625,7 +3629,7 @@ fn action_subcommands_map_to_their_exact_commands() {
         (
             vec!["koshi", "toggle-pane-fullscreen"],
             "toggle-pane-fullscreen",
-            Command::TogglePaneFullscreen,
+            Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
         ),
         (
             vec!["koshi", "new-tab"],
@@ -5047,6 +5051,7 @@ fn every_id_the_json_output_prints_parses_back_through_its_target_flag() {
         &[koshi_link::discovery::PaneRow {
             pane_id,
             pane_name: None,
+            pane_folder: None,
             layout_area: koshi_link::discovery::PaneRowLayoutArea::Tab {
                 tab_id,
                 tab_name: "editor".to_string(),

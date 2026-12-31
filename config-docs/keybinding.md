@@ -397,10 +397,11 @@ running `core:focus-pane-right`. A normal-mode binding for `<leader>p
 ### Drag a pane by its grab handle
 
 When the pointer is over the top border of a pane, the pane shows its grab
-handle `⠿⠿⠿` beside its top-left corner. In normal or locked mode, a drag of
-the handle onto another pane swaps the two panes. After the drop, the client
-stays in normal or locked mode, and typed keys go to the same pane as before
-the drag.
+handle `⠿⠿⠿` beside its top-left corner, and the
+[pane buttons](koshi.md#pane-buttons) at its right end. In normal or locked
+mode, a drag of the handle onto another pane swaps the two panes. After the
+drop, the client stays in normal or locked mode, and typed keys go to the same
+pane as before the drag.
 
 In pane placement mode, a drag of a pane onto another pane also swaps them. To
 insert the pane instead, press `<C-p> m`, wait for `PLACE PANE` in the
@@ -557,9 +558,11 @@ the button. The tray lists every floating pane of the session as a tile, in the
 order the floating panes were created, then the `+ new` tile:
 
 - A tile shows its number, `1` to `12`, on its top border, and the pane's
-  title under it. A tile is 10 cells wide. A title of 8 cells or more shows
-  the characters that fit in its first 6 cells, then `…`: `logserver` reads
-  `logser…`. A pane with no title shows its number alone.
+  [name and folder](koshi.md#pane-name-and-folder) under it, called the title
+  below. A waiting pane has `●` first. A tile is 10 cells wide. A title of 8
+  cells or more shows the characters that fit in its first 6 cells, then `…`:
+  `logserver` reads `logser…`. A pane with no name and no folder shows its
+  number alone.
 - A floating pane that holds 2 panes or more shows its pane count at the
   right end of the title row, and the title takes the cells before it, less
   one: with 3 panes, `htop` reads `htop [3]`, and `logserver` reads
@@ -705,14 +708,13 @@ The center's top row holds the title `Notifications` and the close button
 card per notification, newest first. A card shows a header above the text:
 `[Koshi] Error` above `pane …a1b2 killed by signal 9`. Only koshi's own
 notifications show `[Koshi]`. A notification from a program in a pane shows
-the pane's title, with every `[` and `]` removed, then ` · ` and the level:
-`cargo test · Warning` above `build · failed — exit 101 after 2m 14s`. A
-notification that repeats shows the count in its header: `[Koshi] Warning ×3`. Each card holds
-a dismiss button `✕` on its top border. A card about a pane also holds `↗`
-left of `✕` while the session holds that pane, and `pane closed` after the
-pane closes. When this client held more
-notifications than it keeps, the text under the last card reads
-`3 older notifications were dropped`.
+the pane's name and folder, with every `[` and `]` removed, then ` · ` and the
+level: `cargo test · Warning` above `build · failed — exit 101 after 2m 14s`. A
+notification that repeats shows the count in its header: `[Koshi] Warning ×3`.
+Each card holds a dismiss button `✕` on its top border. A card about a pane also
+holds `↗` left of `✕` while the session holds that pane, and `pane closed` after
+the pane closes. When this client held more notifications than it keeps, the
+text under the last card reads `3 older notifications were dropped`.
 
 The center opens with the newest card that asks a question selected and in
 view. When no card asks one, it opens with the newest card selected. The

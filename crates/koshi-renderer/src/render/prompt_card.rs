@@ -28,9 +28,9 @@ use super::{
 /// Every step runs only over the rows `drawn_rows` draws. A card on no drawn
 /// row is not drawn.
 ///
-/// Example: a 32-column progress card reads `┌──────────────────────────────┐`,
+/// Example: a 32-column progress card reads `╭──────────────────────────────╮`,
 /// `│ Uploading a.png to desk · 4% [Stop] │` (cut to its width) and
-/// `└──────────────────────────────┘`.
+/// `╰──────────────────────────────╯`.
 pub(super) fn draw_prompt_card(
     card_layout: &PromptCardLayout,
     prompt_card: PromptCard,
@@ -47,6 +47,7 @@ pub(super) fn draw_prompt_card(
     draw_pane_border(
         card_area,
         compute_focused_border_style(theme),
+        theme.border_glyph_set,
         drawn_rows,
         screen_buffer,
     );

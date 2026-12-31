@@ -629,7 +629,7 @@ id line.
 | `koshi detach --all [NAME_OR_ID]` | Detach every terminal of that session |
 | `koshi kill-session [NAME_OR_ID]` | End that session, or the only running one |
 | `koshi list-tabs [--session <NAME_OR_ID>]` | List tab ids, names, and owning sessions |
-| `koshi list-panes [--session <NAME_OR_ID>]` | List pane, tab, floating pane, and session ids and names, and why each pane waits |
+| `koshi list-panes [--session <NAME_OR_ID>]` | List pane, tab, floating pane, and session ids, names and folders, and why each pane waits |
 | `koshi list-clients [--session <NAME_OR_ID>]` | List client ids, numbers, labels, and owning sessions |
 | `koshi inspect session <NAME_OR_ID>` | Show one session's full record |
 | `koshi inspect tab <NAME_OR_ID>` | Show one tab's full record |
@@ -693,17 +693,19 @@ client-0192f7d0-6c1e-7a51-9d4e-000000000002  2       bob    …        work
 
 `koshi list-panes` lists the tiled panes of each session in tab order, then
 its floating panes in the order they were created, each floating pane's panes
-in layout order. The `floating_pane` column names the floating pane that holds
-the pane, as `floating-pane-<uuid>`. Every pane of one floating pane prints the
-same id. A floating pane prints `-` in the `tab` and `tab_name` columns, and a
-tiled pane prints `-` in the `floating_pane` column. `--format json` writes
+in layout order. The `name` and `folder` columns give the pane's
+[name and folder](koshi.md#pane-name-and-folder); `--format json` writes
+`"name"` and `"folder"`, and `koshi inspect pane` prints the same two. The
+`floating_pane` column names the floating pane that holds the pane, as
+`floating-pane-<uuid>`. Every pane of one floating pane prints the same id. A
+floating pane prints `-` in the `tab` and `tab_name` columns, and a tiled pane
+prints `-` in the `floating_pane` column. `--format json` writes
 `"floating_pane_id"`, with `null` for a tiled pane, and `"tab_id": null` and
 `"tab_name": null` for a floating pane. `koshi inspect pane` prints the same
 `tab` and `floating_pane` fields. A floating pane that docks into a tab and
-floats again is a new floating pane with a new id. No flag takes a floating
-pane id. A `--pane` flag finds a floating pane's session from outside koshi
-too: `koshi close-pane --pane pane-…` closes that pane inside its floating
-pane.
+floats again is a new floating pane with a new id. No flag takes a floating pane
+id. A `--pane` flag finds a floating pane's session from outside koshi too:
+`koshi close-pane --pane pane-…` closes that pane inside its floating pane.
 
 The `attention` column names the most important reason a pane waits for a
 person: `bell`, `notify`, `command-finished`, `program-blocked`,
@@ -725,11 +727,11 @@ Example: `htop` and `top` share one floating pane, `vim` and `codex` are
 tiled, `htop` rang a bell, and `codex` waits for an answer.
 
 ```text
-id      name   tab    tab_name  floating_pane       session    session_name  attention        program_status
-pane-…  vim    tab-…  editor    -                   session-…  work          -                -
-pane-…  codex  tab-…  editor    -                   session-…  work          program-blocked  blocked question codex
-pane-…  htop   -      -         floating-pane-01a…  session-…  work          bell             -
-pane-…  top    -      -         floating-pane-01a…  session-…  work          -                -
+id      name   folder      tab    tab_name  floating_pane       session    session_name  attention        program_status
+pane-…  vim    ~/code/api  tab-…  editor    -                   session-…  work          -                -
+pane-…  codex  ~/code/api  tab-…  editor    -                   session-…  work          program-blocked  blocked question codex
+pane-…  htop   ~           -      -         floating-pane-01a…  session-…  work          bell             -
+pane-…  top    ~           -      -         floating-pane-01a…  session-…  work          -                -
 ```
 
 `koshi list-sessions` names each session's machine in its `server` column:

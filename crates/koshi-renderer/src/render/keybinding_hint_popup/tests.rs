@@ -192,7 +192,7 @@ fn an_open_popup_draws_its_chrome_its_title_and_its_rows_from_the_first_row() {
             .map(|row_index| format_popup_row(&render_buffer, row_index))
             .collect::<Vec<String>>(),
         vec![
-            format!("┌{}┐", "─".repeat(30)),
+            format!("╭{}╮", "─".repeat(30)),
             format!("│ Keybindings{}✕  │", " ".repeat(15)),
             format!("├{}┤", "─".repeat(30)),
             format_body_text_row("Normal  ● current"),
@@ -201,7 +201,7 @@ fn an_open_popup_draws_its_chrome_its_title_and_its_rows_from_the_first_row() {
             format_body_text_row("Ctrl+q  Quit"),
             format_body_text_row(""),
             format_body_text_row("Normal › Ctrl+p PANE"),
-            format!("└{} 1–6 of 12 ─┘", "─".repeat(18)),
+            format!("╰{} 1–6 of 12 ─╯", "─".repeat(18)),
         ]
     );
 }
@@ -226,7 +226,7 @@ fn a_scrolled_popup_draws_its_rows_from_the_scrolled_row() {
             format_body_text_row("Locked"),
             format_body_text_row(&"─".repeat(28)),
             format_body_text_row("Ctrl+g  Unlock"),
-            format!("└{} 7–12 of 12 ─┘", "─".repeat(17)),
+            format!("╰{} 7–12 of 12 ─╯", "─".repeat(17)),
         ]
     );
 }
@@ -250,13 +250,13 @@ fn a_popup_takes_the_rows_of_its_content_and_draws_no_row_count_when_they_fit() 
             .map(|row_index| format_popup_row(&render_buffer, row_index))
             .collect::<Vec<String>>(),
         vec![
-            format!("┌{}┐", "─".repeat(30)),
+            format!("╭{}╮", "─".repeat(30)),
             format!("│ Keybindings{}✕  │", " ".repeat(15)),
             format!("├{}┤", "─".repeat(30)),
             format_body_text_row("Locked  ● current"),
             format_body_text_row(&"─".repeat(28)),
             format_body_text_row("Ctrl+g  Unlock"),
-            format!("└{}┘", "─".repeat(30)),
+            format!("╰{}╯", "─".repeat(30)),
         ]
     );
 }

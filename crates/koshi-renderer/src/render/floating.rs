@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use koshi_core::geometry::{Point, Rect};
 use koshi_core::ids::PaneId;
 
+use crate::border_glyphs::BorderGlyphSet;
 use crate::floating_chrome::{
     compute_floating_pane_layout_origin, compute_floating_pane_strip, compute_floating_titlebar,
     FloatingTitlebar, FLOATING_CHROME_SIZE,
@@ -304,21 +305,34 @@ pub(super) fn draw_floating_pane(
 /// rects. Every step runs only over the rows `drawn_rows` draws.
 ///
 /// Example: a `24`-column box at `(0, 0)` reads
-/// `┌──────────────────────┐`, `│                   ✕  │` and
+/// `╭──────────────────────╮`, `│                   ✕  │` and
 /// `├──────────────────────┤` on its first three rows.
 pub(super) fn draw_floating_frame(
     outer_area: RatatuiRect,
     chrome_style: Style,
+    border_glyph_set: BorderGlyphSet,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
 ) -> FloatingTitlebar {
     clear_overlay_area(outer_area, drawn_rows, screen_buffer);
-    draw_pane_border(outer_area, chrome_style, drawn_rows, screen_buffer);
+    draw_pane_border(
+        outer_area,
+        chrome_style,
+        border_glyph_set,
+        drawn_rows,
+        screen_buffer,
+    );
     if outer_area.width >= 2
         && outer_area.height >= FLOATING_CHROME_SIZE.row_count
         && drawn_rows.is_row_drawn(outer_area.y.saturating_add(2))
     {
-        let separator_text = format!("├{}┤", "─".repeat(usize::from(outer_area.width - 2)));
+        let glyphs = border_glyph_set.get_border_glyphs();
+        let separator_text = format!(
+            "{}{}{}",
+            glyphs.left_tee,
+            glyphs.horizontal.repeat(usize::from(outer_area.width - 2)),
+            glyphs.right_tee
+        );
         set_line_clipped(
             screen_buffer,
             outer_area.x,

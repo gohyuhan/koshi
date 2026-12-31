@@ -64,6 +64,11 @@ drawn over filled blocks.
 | `stack-header-bg` | `#RRGGBB` — background of that header | `#300f4a` | ≥ 0.1.0 |
 | `letterbox` | `#RRGGBB` — the cells a pane's grid does not cover | `#585858` | ≥ 0.1.0 |
 
+The name of a pane takes your terminal's own text color. The folder takes
+`border-unfocused`, and the `●` and the name of a waiting pane take
+`border-attention`. If one of these two colors has a contrast below 4.5:1
+against `bar-bg`, the text takes a shade of it that reaches 4.5:1.
+
 Keep the ramp readable against `bar-bg`, and keep `on-ramp` readable against
 the ramp.
 

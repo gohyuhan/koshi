@@ -4,6 +4,7 @@
 
 use super::*;
 use koshi_core::client::compute_client_number;
+use koshi_core::command::TogglePaneFullscreenArgs;
 use koshi_core::event::SEVERAL_CLIENTS_ATTACHED_HELP;
 use koshi_ipc::protocol::FiredAction;
 use std::num::NonZeroU64;
@@ -385,6 +386,10 @@ impl Server {
                 .spawn_spec
                 .is_some()
                 .then(|| spawn_spec.clone()),
+            shell_program: command_args
+                .spawn_spec
+                .is_none()
+                .then(|| spawn_spec.program.clone()),
         };
         let runtime_directory_path = koshi_paths::resolve_runtime_directory();
         add_koshi_environment(
@@ -738,7 +743,11 @@ impl Server {
     /// ([`Self::remove_pane_output_queue`]). Clear each attached client's
     /// scroll offset and selection for it. Every pane removal calls this for
     /// runtime bookkeeping.
-    pub(super) fn release_pane_bookkeeping(&mut self, session_id: SessionId, pane_id: PaneId) {
+    pub(in crate::runtime) fn release_pane_bookkeeping(
+        &mut self,
+        session_id: SessionId,
+        pane_id: PaneId,
+    ) {
         self.live_pane_ids.remove(&pane_id);
         self.pty_size_by_pane_id.remove(&pane_id);
         self.terminal_engine_by_pane_id.remove(&pane_id);
@@ -751,6 +760,9 @@ impl Server {
             .set_pane_render_deadline(pane_id, None);
         self.pane_synchronized_output_deadlines
             .set_pane_render_deadline(pane_id, None);
+        self.pane_folder_read_deadlines
+            .set_pane_render_deadline(pane_id, None);
+        self.process_folder_by_pane_id.remove(&pane_id);
         self.remove_pane_output_queue(pane_id);
         self.remove_held_mouse_buttons_in_pane(pane_id);
         let Some(session) = self.session_by_id.get_mut(&session_id) else {
@@ -2635,8 +2647,9 @@ impl Server {
     /// [`Self::resolve_fullscreen_target`] is the single resolver validation
     /// also used: the client is the one the caller named on the command line
     /// when there is one, else the issuer while it is still attached, else the
-    /// session's sole attached client; the pane is that client's focused pane,
-    /// or the issuing pane for an in-session CLI command. Example:
+    /// session's sole attached client; the pane is the one `command_args`
+    /// names, else that client's focused pane, or the issuing pane for an
+    /// in-session CLI command. Example:
     /// `koshi toggle-pane-fullscreen --client <B>` zooms B's focused pane on
     /// B's screen while every other client of that tab stays tiled, and a CLI
     /// command from a pane whose client has gone zooms that pane for the one
@@ -2663,9 +2676,12 @@ impl Server {
         &mut self,
         command_id: CommandId,
         command_source: &CommandSource,
+        command_args: &TogglePaneFullscreenArgs,
     ) -> Result<CommandResult, Rejection> {
         let acting_session = self.resolve_acting_session(command_source)?;
-        let pane_target = match self.resolve_fullscreen_target(command_source, acting_session)? {
+        let fullscreen_target =
+            self.resolve_fullscreen_target(command_args.pane_id, command_source, acting_session)?;
+        let pane_target = match fullscreen_target {
             ClientViewPaneTarget::Tiled(client_pane_target) => client_pane_target,
             ClientViewPaneTarget::Floating(floating_pane_view_target) => {
                 return self.toggle_pane_fullscreen_in_floating_pane(

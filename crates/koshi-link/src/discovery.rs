@@ -122,8 +122,10 @@ pub struct TabRow {
 pub struct PaneRow {
     /// Stable pane id.
     pub pane_id: PaneId,
-    /// The pane's title, once the child has set one.
+    /// The pane's name, as [`PaneDiscovery::pane_name`] holds it.
     pub pane_name: Option<String>,
+    /// The pane's folder, as [`PaneDiscovery::pane_folder`] holds it.
+    pub pane_folder: Option<String>,
     /// The layout tree that holds the pane.
     pub layout_area: PaneRowLayoutArea,
     /// The session holding the pane.
@@ -933,7 +935,11 @@ pub fn build_pane_rows(session_overviews: &[SessionOverview]) -> Vec<PaneRow> {
                 Some(PaneRow {
                     pane_id: pane_discovery.pane_id,
                     pane_name: pane_discovery
-                        .pane_title
+                        .pane_name
+                        .as_deref()
+                        .map(sanitize_reported_text),
+                    pane_folder: pane_discovery
+                        .pane_folder
                         .as_deref()
                         .map(sanitize_reported_text),
                     layout_area,
@@ -981,7 +987,7 @@ pub fn build_client_rows(session_overviews: &[SessionOverview]) -> Vec<ClientRow
 
 /// Filter every string `session_overview` took from the session that answered through
 /// [`sanitize_reported_text`]: the session name, each tab name, each pane's
-/// title, working directory and argv, and each client's label. Ids, times,
+/// name, folder, working directory and argv, and each client's label. Ids, times,
 /// sizes, counts and client indexes are left as they are.
 ///
 /// Every overview read off a socket passes through this before a listing row,
@@ -1001,8 +1007,12 @@ pub fn filter_session_overview_text(session_overview: &mut SessionOverview) {
         tab_discovery.tab_name = sanitize_reported_text(&tab_discovery.tab_name);
     }
     for pane_discovery in &mut session_overview.panes {
-        pane_discovery.pane_title = pane_discovery
-            .pane_title
+        pane_discovery.pane_name = pane_discovery
+            .pane_name
+            .as_deref()
+            .map(sanitize_reported_text);
+        pane_discovery.pane_folder = pane_discovery
+            .pane_folder
             .as_deref()
             .map(sanitize_reported_text);
         pane_discovery.working_directory =

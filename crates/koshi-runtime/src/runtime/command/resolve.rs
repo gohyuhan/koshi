@@ -167,7 +167,7 @@ impl Server {
                 | Command::SetFloatingPaneMinimized(_)
                 | Command::SetAllFloatingPanesMinimized(_)
                 | Command::ToggleAllFloatingPanesMinimized
-                | Command::TogglePaneFullscreen
+                | Command::TogglePaneFullscreen(_)
                 | Command::ToggleMouseSelect
                 | Command::WriteToPane(_)
                 | Command::NewTab(_)
@@ -476,8 +476,8 @@ impl Server {
             // A zoom flips one client's own view of the pane that client is
             // looking at. The pane and the client resolve together through one
             // helper the handler shares.
-            Command::TogglePaneFullscreen => self
-                .resolve_fullscreen_target(command_source, session)
+            Command::TogglePaneFullscreen(command_args) => self
+                .resolve_fullscreen_target(command_args.pane_id, command_source, session)
                 .map(drop),
             Command::CloseTab(command_args) => self
                 .resolve_tab_or_active(command_args.tab_reference.as_ref(), command_source, session)
@@ -2397,7 +2397,8 @@ impl Server {
     ///
     /// Both halves go through the target client the command source names
     /// ([`CommandSource::get_target_client_id`]), so the pane is the one that client
-    /// is looking at. Against a session with clients A and B,
+    /// is looking at. `requested_pane_id` names another pane in place of it.
+    /// Against a session with clients A and B,
     /// `koshi toggle-pane-fullscreen --client <B>` zooms B's focused pane on
     /// B's screen and leaves A tiled. A named client not attached to the acting
     /// session is [`RejectReason::TargetNotFound`]. A pane inside a floating
@@ -2410,11 +2411,12 @@ impl Server {
     /// while its client's input is on a floating pane.
     pub(super) fn resolve_fullscreen_target(
         &self,
+        requested_pane_id: Option<PaneId>,
         command_source: &CommandSource,
         session: Option<&Session>,
     ) -> Result<ClientViewPaneTarget, Rejection> {
         let pane_target = self.resolve_pane_target(
-            None,
+            requested_pane_id,
             command_source.get_target_client_id(),
             command_source,
             session,

@@ -124,7 +124,8 @@ fn build_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: Some(String::from("~/work")),
+        pane_name: Some(String::from("~/work")),
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
             column_index: 2,
@@ -412,7 +413,7 @@ fn a_pane_with_no_grid_travels_with_its_remaining_fields_at_rest() {
 
     let pane_snapshot = &painted_frame.pane_snapshots[1];
     assert_eq!(pane_snapshot.pane_id, empty_pane_id);
-    assert_eq!(pane_snapshot.pane_title, None);
+    assert_eq!(pane_snapshot.pane_name, None);
     assert_eq!(pane_snapshot.image_placement_snapshots, Vec::new());
     assert_eq!(pane_snapshot.mouse_tracking, MouseTracking::Off);
     assert!(!pane_snapshot.is_reverse_video);
@@ -432,7 +433,7 @@ fn the_title_mode_and_selection_scalars_come_through_unchanged() {
     let pane_snapshot = &painted_frame.pane_snapshots[0];
     assert_eq!(pane_snapshot.pane_id, source_pane_id);
     assert_eq!(pane_snapshot.mouse_tracking, MouseTracking::AnyMotion);
-    assert_eq!(pane_snapshot.pane_title, Some(String::from("~/work")));
+    assert_eq!(pane_snapshot.pane_name, Some(String::from("~/work")));
     assert!(pane_snapshot.is_reverse_video);
     assert!(pane_snapshot.is_alternate_scroll_enabled);
     assert!(!pane_snapshot.is_on_alt_screen);
@@ -649,7 +650,8 @@ fn floating_pane_slots_copy_straight_across_back_to_front() {
         FloatingPane::Minimized {
             floating_pane_id: build_floating_pane_id(minimized_pane_id),
             pane_id: minimized_pane_id,
-            pane_title: Some("htop".to_string()),
+            pane_name: Some("htop".to_string()),
+            pane_folder: None,
             pane_count: NonZeroUsize::new(3).expect("3 is above 0"),
             is_waiting: true,
         },
@@ -660,7 +662,8 @@ fn floating_pane_slots_copy_straight_across_back_to_front() {
         FloatingPane::Minimized {
             floating_pane_id: build_floating_pane_id(untitled_minimized_pane_id),
             pane_id: untitled_minimized_pane_id,
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         },
@@ -737,7 +740,8 @@ fn floating_pane_slots_copy_straight_across_back_to_front() {
             FrameFloatingPane::Minimized {
                 floating_pane_id: build_floating_pane_id(minimized_pane_id),
                 pane_id: minimized_pane_id,
-                pane_title: Some("htop".to_string()),
+                pane_name: Some("htop".to_string()),
+                pane_folder: None,
                 pane_count: NonZeroUsize::new(3).expect("3 is above 0"),
                 is_waiting: true,
             },
@@ -748,7 +752,8 @@ fn floating_pane_slots_copy_straight_across_back_to_front() {
             FrameFloatingPane::Minimized {
                 floating_pane_id: build_floating_pane_id(untitled_minimized_pane_id),
                 pane_id: untitled_minimized_pane_id,
-                pane_title: None,
+                pane_name: None,
+                pane_folder: None,
                 pane_count: NonZeroUsize::MIN,
                 is_waiting: false,
             },

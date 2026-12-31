@@ -529,7 +529,8 @@ fn text_under_a_floating_pane_that_slides_to_the_tray_shows_no_file() {
         *floating_pane = FloatingPane::Minimized {
             floating_pane_id: floating_pane.get_floating_pane_id(),
             pane_id: floating_pane.get_pane_id(),
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         };

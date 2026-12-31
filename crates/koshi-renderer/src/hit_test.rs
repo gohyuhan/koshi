@@ -676,8 +676,8 @@ pub struct TiledPaneTopBorder {
 
 /// The top border parts of a tiled pane whose outer rect is `outer_rect`.
 ///
-/// The top border reads `┌⠿⠿⠿ <title> ─┐` while the handle shows and
-/// `┌─── <title> ─┐` while it does not: the handle in columns 1 to 3, and
+/// The top border reads `╭⠿⠿⠿ <title> ─╮` while the handle shows and
+/// `╭─── <title> ─╮` while it does not: the handle in columns 1 to 3, and
 /// the pane label from column 4 to the column before the last `─`. The
 /// handle needs 5 columns and the label 7. A pane 5 or 6 columns wide keeps
 /// the handle and draws no label. A pane 4 columns wide or narrower has

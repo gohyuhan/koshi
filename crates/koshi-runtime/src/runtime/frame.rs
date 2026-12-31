@@ -104,13 +104,15 @@ pub(crate) fn build_wire_frame_with_content_ids(
                     FloatingPane::Minimized {
                         floating_pane_id,
                         pane_id,
-                        pane_title,
+                        pane_name,
+                        pane_folder,
                         pane_count,
                         is_waiting,
                     } => FrameFloatingPane::Minimized {
                         floating_pane_id: *floating_pane_id,
                         pane_id: *pane_id,
-                        pane_title: pane_title.clone(),
+                        pane_name: pane_name.clone(),
+                        pane_folder: pane_folder.clone(),
                         pane_count: *pane_count,
                         is_waiting: *is_waiting,
                     },
@@ -324,7 +326,8 @@ fn build_wire_pane(
     }
     FramePane {
         pane_id: pane_snapshot.pane_id,
-        pane_title: pane_snapshot.pane_title.clone(),
+        pane_name: pane_snapshot.pane_name.clone(),
+        pane_folder: pane_snapshot.pane_folder.clone(),
         image_placement_snapshots: pane_snapshot
             .image_placement_snapshots
             .iter()

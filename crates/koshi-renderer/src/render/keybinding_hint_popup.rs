@@ -63,7 +63,13 @@ pub(super) fn draw_keybinding_hint_popup(
         return;
     }
     let frame_style = compute_focused_border_style(theme);
-    draw_floating_frame(popup_area, frame_style, drawn_rows, screen_buffer);
+    draw_floating_frame(
+        popup_area,
+        frame_style,
+        theme.border_glyph_set,
+        drawn_rows,
+        screen_buffer,
+    );
     if let Some(title_rect) = popup_layout.title_rect {
         if drawn_rows.is_row_drawn(title_rect.origin.row) {
             write_text_fitted(

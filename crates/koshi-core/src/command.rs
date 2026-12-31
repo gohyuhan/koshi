@@ -55,8 +55,8 @@ pub enum Command {
     ToggleMouseSelect,
     /// Selection and copy — the commands of visual mode.
     Visual(VisualCommand),
-    /// Toggle fullscreen for the focused pane.
-    TogglePaneFullscreen,
+    /// Toggle the fullscreen zoom of a pane (defaults to the focused one).
+    TogglePaneFullscreen(TogglePaneFullscreenArgs),
     /// Move a tab to a new index.
     MoveTab(MoveTabArgs),
     /// Swap a pane with its visible neighbor in one direction, in one step:
@@ -312,6 +312,15 @@ pub enum NewPanePlacement {
         /// `top_left_cell` or at the drawn default placement.
         is_pinned: bool,
     },
+}
+
+/// Arguments for [`Command::TogglePaneFullscreen`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TogglePaneFullscreenArgs {
+    /// The pane to zoom; `None` zooms the focused pane. A client that is
+    /// already zoomed on the tab or the floating pane of the pane returns to
+    /// tiled.
+    pub pane_id: Option<PaneId>,
 }
 
 /// Arguments for [`Command::ClosePane`].

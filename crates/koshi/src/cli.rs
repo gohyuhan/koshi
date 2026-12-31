@@ -30,7 +30,8 @@ use koshi_core::command::{
     MoveFloatingPaneArgs, MovePaneArgs, MoveTabArgs, NewPaneArgs, NewPanePlacement, NewTabArgs,
     PanePlacementTarget, PlacePaneArgs, QuitArgs, ResizePaneArgs, ScrollPaneArgs,
     SetAllFloatingPanesMinimizedArgs, SetFloatingPaneMinimizedArgs, SetFloatingPanePinnedArgs,
-    SwitchSessionArgs, TabTarget, TiledPlacementTarget, ToggleLockModeArgs, WriteToPaneArgs,
+    SwitchSessionArgs, TabTarget, TiledPlacementTarget, ToggleLockModeArgs,
+    TogglePaneFullscreenArgs, WriteToPaneArgs,
 };
 use koshi_core::command_target::{SessionReference, SessionRequest, SessionTarget, TabReference};
 use koshi_core::event::{RejectReason, SEVERAL_CLIENTS_ATTACHED_HELP};
@@ -1905,9 +1906,10 @@ impl CliCommand {
                     scroll_line_count: *scroll_line_count,
                 }),
             ),
-            CliCommand::TogglePaneFullscreen { client_id: _ } => {
-                ("toggle-pane-fullscreen", Command::TogglePaneFullscreen)
-            }
+            CliCommand::TogglePaneFullscreen { client_id: _ } => (
+                "toggle-pane-fullscreen",
+                Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+            ),
             CliCommand::Input {
                 input_text,
                 pane_id,
@@ -2632,7 +2634,7 @@ pub fn build_actions_run_request(
         | Command::WriteToPane(_)
         | Command::ToggleMouseSelect
         | Command::Visual(_)
-        | Command::TogglePaneFullscreen
+        | Command::TogglePaneFullscreen(_)
         | Command::TogglePaneFloating
         | Command::DockFloatingPane(_)
         | Command::MoveTab(_)

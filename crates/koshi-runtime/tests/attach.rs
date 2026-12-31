@@ -11,6 +11,7 @@
 
 mod common;
 
+use koshi_core::command::TogglePaneFullscreenArgs;
 use std::time::{Duration, Instant};
 
 use common::{
@@ -2247,7 +2248,7 @@ fn attaching_again_with_the_token_brings_back_the_tab_focus_zoom_and_scroll() {
                 &mut caller_connection,
                 session_id,
                 Some(detached_client_id),
-                Command::TogglePaneFullscreen,
+                Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
                 5,
             );
             // Adding a tab moves the client that asked for it onto that tab.

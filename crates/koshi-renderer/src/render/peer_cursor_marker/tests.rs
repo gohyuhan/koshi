@@ -759,7 +759,8 @@ fn state_4_a_peer_in_a_floating_pane_this_viewer_minimized_draws_no_marker() {
         .push(FloatingPane::Minimized {
             floating_pane_id: build_floating_pane_id(float_pane_id),
             pane_id: float_pane_id,
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: std::num::NonZeroUsize::MIN,
             is_waiting: false,
         });

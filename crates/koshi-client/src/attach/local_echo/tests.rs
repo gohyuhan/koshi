@@ -213,7 +213,8 @@ impl EchoScene {
             self.dropped_input_request_count;
         painted_frame.pane_snapshots = vec![FramePane {
             pane_id: self.pane_id,
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             image_placement_snapshots: Vec::new(),
             hyperlinks: Vec::new(),
             is_reverse_video: false,

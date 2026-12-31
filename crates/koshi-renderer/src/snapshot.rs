@@ -1340,10 +1340,10 @@ pub enum FloatingPane {
         /// The pane that takes the viewing client's input inside the floating
         /// pane.
         pane_id: PaneId,
-        /// The pane's resolved display title, by the rule of
-        /// [`PaneSnapshot::pane_title`]. `None` when the pane has reported
-        /// neither a working directory nor a title.
-        pane_title: Option<String>,
+        /// The pane's name, as [`PaneSnapshot::pane_name`] holds it.
+        pane_name: Option<String>,
+        /// The pane's folder, as [`PaneSnapshot::pane_folder`] holds it.
+        pane_folder: Option<String>,
         /// The panes the floating pane holds.
         pane_count: NonZeroUsize,
         /// Whether a pane of the floating pane waits for a person.
@@ -1750,11 +1750,12 @@ pub struct PaneSnapshot {
     /// in a snapshot the server builds, which draws the pane's cells with no
     /// link. The client sets `Some` on every snapshot it builds.
     pub hyperlink_pane_number: Option<NonZeroU32>,
-    /// The pane's resolved display title: on the alternate screen the running
-    /// app's OSC 0/1/2 title; on the primary screen the shell's OSC 7 working
-    /// directory (`~`-shortened), falling back to the OSC title. `None` when
-    /// the pane has reported neither.
-    pub pane_title: Option<String>,
+    /// The pane's name: its program's OSC 0/1/2 title, else the file name of the
+    /// program the pane was started with. `None` when neither is known.
+    pub pane_name: Option<String>,
+    /// The pane's folder, with the session machine's home as `~`, or
+    /// `host:/path` for a folder on another host. `None` when unknown.
+    pub pane_folder: Option<String>,
     /// The cursor's position and visibility within the content area.
     pub cursor_snapshot: CursorSnapshot,
     /// The visible terminal cells. `None` for a pane that shows nothing this
@@ -1809,16 +1810,17 @@ pub struct PaneSnapshot {
 }
 
 impl PaneSnapshot {
-    /// A snapshot of `pane_id` that shows nothing: no title, no grid, no
-    /// images, a hidden non-blinking cursor at `(0, 0)` with no shape, mouse
-    /// tracking off, the primary screen at view row `0`, no highlight, no
-    /// wait for a person, and no retained scrollback lines.
+    /// A snapshot of `pane_id` that shows nothing: no name, no folder, no grid,
+    /// no images, a hidden non-blinking cursor at `(0, 0)` with no shape, mouse
+    /// tracking off, the primary screen at view row `0`, no highlight, no wait
+    /// for a person, and no retained scrollback lines.
     #[must_use]
     pub fn from_empty_pane(pane_id: PaneId) -> Self {
         Self {
             pane_id,
             hyperlink_pane_number: None,
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             cursor_snapshot: CursorSnapshot {
                 row_index: 0,
                 column_index: 0,

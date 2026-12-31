@@ -67,7 +67,8 @@ fn build_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: None,
+        pane_name: None,
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
             column_index: 0,
@@ -187,7 +188,7 @@ fn push_floating_pane_slot(
         .push(floating_pane_slot);
     for &(pane_id, pane_title) in titled_pane_ids {
         let mut pane_snapshot = build_pane_snapshot(pane_id);
-        pane_snapshot.pane_title = (!pane_title.is_empty()).then(|| pane_title.to_string());
+        pane_snapshot.pane_name = (!pane_title.is_empty()).then(|| pane_title.to_string());
         render_snapshot.pane_snapshots.push(pane_snapshot);
     }
 }
@@ -635,11 +636,11 @@ fn a_one_pane_floating_pane_draws_its_strip_over_a_bordered_pane_box() {
         &[
             format!("│{}│", " ".repeat(38)),
             format!("│      ⣿⣿{}[ ]  –  ✕ {}│", " ".repeat(13), " ".repeat(7)),
-            format!("│     ┌─── htop {}┐       │", "─".repeat(15)),
+            format!("│     ╭─── htop {}╮       │", "─".repeat(15)),
             format!("│     │top{}│       │", " ".repeat(21)),
             format!("│     │{}│       │", " ".repeat(24)),
             format!("│     │{}│       │", " ".repeat(24)),
-            format!("│     └{}┘       │", "─".repeat(24)),
+            format!("│     ╰{}╯       │", "─".repeat(24)),
             format!("│{}│", " ".repeat(38)),
         ],
     );
@@ -662,12 +663,12 @@ fn a_split_floating_pane_draws_each_pane_box_under_one_strip() {
         &render_buffer,
         &[
             format!("│  ⣿⣿{}[ ]  –  ✕  │", " ".repeat(23)),
-            "│ ┌─── vim ────────┐┌─── htop ───────┐ │".to_string(),
+            "│ ╭─── vim ────────╮╭─── htop ───────╮ │".to_string(),
             format!("│ │vim{}││htop{}│ │", " ".repeat(13), " ".repeat(12)),
             format!("│ │{0}││{0}│ │", " ".repeat(16)),
             format!("│ │{0}││{0}│ │", " ".repeat(16)),
             format!("│ │{0}││{0}│ │", " ".repeat(16)),
-            format!("│ └{0}┘└{0}┘ │", "─".repeat(16)),
+            format!("│ ╰{0}╯╰{0}╯ │", "─".repeat(16)),
         ],
     );
 }
@@ -702,11 +703,11 @@ fn a_stack_inside_a_floating_pane_draws_its_header_strip_and_its_open_member() {
         &[
             format!("│  ⣿⣿{}[ ]  –  ✕  │", " ".repeat(23)),
             format!("│ ▸ logs{}[1/2] │", " ".repeat(25)),
-            format!("│ ┌─── vim {}┐ │", "─".repeat(26)),
+            format!("│ ╭─── vim {}╮ │", "─".repeat(26)),
             format!("│ │vim{}│ │", " ".repeat(31)),
             format!("│ │{}│ │", " ".repeat(34)),
             format!("│ │{}│ │", " ".repeat(34)),
-            format!("│ └{}┘ │", "─".repeat(34)),
+            format!("│ ╰{}╯ │", "─".repeat(34)),
         ],
     );
     assert_eq!(
@@ -728,12 +729,12 @@ fn a_zoomed_pane_inside_a_floating_pane_fills_its_tree_and_tags_its_label() {
         &render_buffer,
         &[
             format!("│  ⣿⣿{}[ ]  –  ✕  │", " ".repeat(23)),
-            format!("│ ┌─── vim [fullscreen] {}┐ │", "─".repeat(13)),
+            format!("│ ╭─── vim [fullscreen] {}╮ │", "─".repeat(13)),
             format!("│ │vim{}│ │", " ".repeat(31)),
             format!("│ │{}│ │", " ".repeat(34)),
             format!("│ │{}│ │", " ".repeat(34)),
             format!("│ │{}│ │", " ".repeat(34)),
-            format!("│ └{}┘ │", "─".repeat(34)),
+            format!("│ ╰{}╯ │", "─".repeat(34)),
         ],
     );
 }
@@ -1048,7 +1049,7 @@ fn a_floating_pane_label_takes_one_column_for_the_khmer_sign_beyyal() {
     let narrow_label_cells: Vec<&str> = (6..11)
         .map(|column_index| render_buffer[(column_index, 8)].symbol())
         .collect();
-    assert_eq!(narrow_label_cells, [" ", "\u{17D8}", "x", "─", "┐"]);
+    assert_eq!(narrow_label_cells, [" ", "\u{17D8}", "x", "─", "╮"]);
     assert_eq!(render_buffer[(7, 8)].cell_width(), 1);
     let wide_label_cells: Vec<&str> = (6..12)
         .map(|column_index| render_buffer[(column_index, 3)].symbol())
@@ -1072,7 +1073,7 @@ fn floating_panes_draw_back_to_front_in_slot_order() {
         .floating_pane_slots
         .reverse();
     let render_buffer = render_default_core_frame(&render_snapshot);
-    assert_eq!(render_buffer[(21, 7)].symbol(), "┘");
+    assert_eq!(render_buffer[(21, 7)].symbol(), "╯");
 }
 
 #[test]
@@ -1093,10 +1094,10 @@ fn a_floating_pane_draws_over_the_letterbox_margin_at_its_own_cells() {
 
     // The tiled layout starts at `(10, 2)`; the floating pane starts at the
     // pane area's origin `(0, 1)`, and its pane box one row below.
-    assert_eq!(render_buffer[(10, 2)].symbol(), "┌");
+    assert_eq!(render_buffer[(10, 2)].symbol(), "╭");
     assert_eq!(render_buffer[(1, 1)].symbol(), "⣿");
     assert_eq!(render_buffer[(0, 1)].bg, Color::Reset);
-    assert_eq!(render_buffer[(0, 2)].symbol(), "┌");
+    assert_eq!(render_buffer[(0, 2)].symbol(), "╭");
     assert_eq!(render_buffer[(3, 3)].bg, Color::Reset);
     assert_eq!(render_buffer[(9, 6)].bg, Theme::default().letterbox_color);
 }
@@ -1127,7 +1128,7 @@ fn a_floating_pane_draws_over_a_fullscreen_tiled_pane() {
     );
     assert_eq!(
         format_rendered_cells(&render_buffer, 4, 6..32),
-        format!("┌─── htop {}┐", "─".repeat(15))
+        format!("╭─── htop {}╮", "─".repeat(15))
     );
 }
 
@@ -1267,7 +1268,7 @@ fn a_scrolled_back_floating_pane_shows_its_scroll_position_in_its_bottom_border(
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 7, 2..22),
-        format!("└{} 5/200 ┘", "─".repeat(11))
+        format!("╰{} 5/200 ╯", "─".repeat(11))
     );
 }
 
@@ -1284,7 +1285,7 @@ fn a_long_label_is_cut_to_the_label_cells() {
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 4, 6..18),
-        "┌─── abcde─┐"
+        "╭─── abcd…─╮"
     );
 }
 
@@ -1324,7 +1325,7 @@ fn an_untitled_floating_pane_draws_a_plain_top_border() {
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 4, 6..32),
-        format!("┌{}┐", "─".repeat(24))
+        format!("╭{}╮", "─".repeat(24))
     );
 }
 
@@ -1421,7 +1422,7 @@ fn a_floating_pane_covers_a_tiled_images_unavailable_text_in_placeholder_mode_an
     let placeholder_render_buffer = render_default_core_frame(&render_snapshot);
     assert_eq!(
         format_rendered_cells(&placeholder_render_buffer, 2, 1..31),
-        "terminal ┌─── hto─┐ailable    "
+        "terminal ╭─── ht…─╮ailable    "
     );
 
     let native_render_buffer = render_core_frame(
@@ -1431,7 +1432,7 @@ fn a_floating_pane_covers_a_tiled_images_unavailable_text_in_placeholder_mode_an
     );
     assert_eq!(
         format_rendered_cells(&native_render_buffer, 2, 1..31),
-        "         ┌─── hto─┐           "
+        "         ╭─── ht…─╮           "
     );
 }
 

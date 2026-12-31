@@ -395,3 +395,100 @@ fn over_every_shipped_bar_the_first_hundred_clients_reach_three_to_one_fill_and_
         }
     }
 }
+
+#[test]
+fn every_shipped_theme_reads_its_pane_names_folders_and_focused_border() {
+    let default_colors = ColorPalette::default();
+    let as_channels = |color: RgbColor| (color.red, color.green, color.blue);
+    let as_color = |(red, green, blue): (u8, u8, u8)| Color::Rgb(red, green, blue);
+    let themes_directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../themes-example");
+    let mut theme_palettes = vec![("the default palette".to_string(), None)];
+    for theme_directory_entry in
+        std::fs::read_dir(&themes_directory).expect("themes-example directory exists")
+    {
+        let theme_path = theme_directory_entry
+            .expect("readable directory entry")
+            .path();
+        if theme_path
+            .extension()
+            .is_some_and(|extension| extension == "kdl")
+        {
+            let theme_source_text =
+                std::fs::read_to_string(&theme_path).expect("theme file is readable");
+            let (parsed_theme, _) =
+                parse_theme(&theme_path, &theme_source_text).expect("the theme parses");
+            theme_palettes.push((theme_path.display().to_string(), parsed_theme.colors));
+        }
+    }
+    assert_eq!(theme_palettes.len(), 26);
+
+    for (theme_name, colors) in theme_palettes {
+        let colors = colors.unwrap_or_default();
+        let bar_background_color = as_channels(colors.bar_bg.unwrap_or(default_colors.bar_bg));
+        let theme = Theme {
+            bar_background_color,
+            focused_border_color: as_color(as_channels(
+                colors
+                    .border_focused
+                    .unwrap_or(default_colors.border_focused),
+            )),
+            unfocused_border_color: as_color(as_channels(
+                colors
+                    .border_unfocused
+                    .unwrap_or(default_colors.border_unfocused),
+            )),
+            attention_border_color: as_color(as_channels(
+                colors
+                    .border_attention
+                    .unwrap_or(default_colors.border_attention),
+            )),
+            ..Theme::default()
+        };
+        let compute_ratio = |color: Color| {
+            let Color::Rgb(red, green, blue) = color else {
+                panic!("a theme color has RGB channels");
+            };
+            compute_contrast_ratio(
+                compute_relative_luminance((red, green, blue)),
+                compute_relative_luminance(bar_background_color),
+            )
+        };
+        for (role_name, color, minimum_ratio) in [
+            ("folder", theme.compute_folder_text_color(), 4.5),
+            (
+                "waiting name",
+                theme.compute_readable_color(theme.attention_border_color),
+                4.5,
+            ),
+            ("focused border", theme.focused_border_color, 3.0),
+        ] {
+            let ratio = compute_ratio(color);
+            assert!(
+                ratio >= minimum_ratio,
+                "{role_name} of {theme_name}: {ratio:.3}:1"
+            );
+        }
+    }
+}
+
+#[test]
+fn compute_readable_color_lifts_a_weak_color_toward_the_far_end_of_the_bar() {
+    let theme = Theme::default();
+    assert_eq!(
+        theme.compute_readable_color(Color::Rgb(0xff, 0xaf, 0x00)),
+        Color::Rgb(0xff, 0xaf, 0x00)
+    );
+    assert_eq!(
+        theme.compute_folder_text_color(),
+        Color::Rgb(0x76, 0x76, 0x76)
+    );
+    let light_theme = Theme {
+        bar_background_color: (0xff, 0xff, 0xff),
+        ..Theme::default()
+    };
+    assert_eq!(
+        light_theme.compute_readable_color(Color::Rgb(0x88, 0x88, 0x88)),
+        Color::Rgb(0x76, 0x76, 0x76)
+    );
+    assert_eq!(theme.compute_readable_color(Color::Reset), Color::Reset);
+}

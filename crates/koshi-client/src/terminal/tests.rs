@@ -13,6 +13,7 @@
 //! step draws every row.
 
 use super::*;
+use koshi_core::command::TogglePaneFullscreenArgs;
 use koshi_renderer::build_frame_geometry;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -402,7 +403,12 @@ impl Write for FailInsideSequence {
 
 /// The frame this client is owed, as the session composes it.
 fn build_render_snapshot(server: &Server, client_id: ClientId) -> RenderSnapshot {
-    server.build_snapshot(client_id).expect("snapshot")
+    let mut render_snapshot = server.build_snapshot(client_id).expect("snapshot");
+    // A shell pane takes its name from the shell of the machine the test runs on.
+    for pane_snapshot in &mut render_snapshot.pane_snapshots {
+        pane_snapshot.pane_name = None;
+    }
+    render_snapshot
 }
 
 #[derive(Clone, Default)]
@@ -1088,7 +1094,7 @@ fn assert_pi_scrollbar_output(has_scrollbar: bool) {
 
 #[test]
 fn utf8_border_before_kitty_upload_preserves_pixels() {
-    for border_prefix in ["", "┐"] {
+    for border_prefix in ["", "╮"] {
         let mut terminal = TerminalEngine::from_pty_size(PtySize {
             column_count: 20,
             row_count: 10,
@@ -2362,7 +2368,7 @@ fn painting_records_the_window_title_it_sent() {
     render_snapshot.session_snapshot.session_name = "quiet-lake".to_string();
     render_snapshot.client_snapshot.focused_pane_id = Some(pane_id);
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = Some("htop".to_string());
+    render_snapshot.pane_snapshots[0].pane_name = Some("htop".to_string());
     let mut last_window_title = String::new();
 
     paint_frame(
@@ -2489,7 +2495,7 @@ fn window_title_with_a_titled_focused_pane_joins_session_and_title() {
     render_snapshot.session_snapshot.session_name = "quiet-lake".to_string();
     render_snapshot.client_snapshot.focused_pane_id = Some(pane_id);
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = Some("htop".to_string());
+    render_snapshot.pane_snapshots[0].pane_name = Some("htop".to_string());
 
     assert_eq!(build_window_title(&render_snapshot), "quiet-lake | htop");
 }
@@ -2503,9 +2509,9 @@ fn window_title_reads_the_focused_pane_not_the_first_one_listed() {
     let focused_pane_id = PaneId::new();
     let mut second_pane_snapshot = render_snapshot.pane_snapshots[0].clone();
     second_pane_snapshot.pane_id = focused_pane_id;
-    second_pane_snapshot.pane_title = Some("htop".to_string());
+    second_pane_snapshot.pane_name = Some("htop".to_string());
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = Some("bash".to_string());
+    render_snapshot.pane_snapshots[0].pane_name = Some("bash".to_string());
     render_snapshot.pane_snapshots.push(second_pane_snapshot);
     render_snapshot.client_snapshot.focused_pane_id = Some(focused_pane_id);
 
@@ -2518,7 +2524,7 @@ fn window_title_reads_a_focused_floating_panes_title() {
     let mut render_snapshot = build_render_snapshot(&server, client_id);
     render_snapshot.session_snapshot.session_name = "quiet-lake".to_string();
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = Some("bash".to_string());
+    render_snapshot.pane_snapshots[0].pane_name = Some("bash".to_string());
     let floating_slot_pane_id = PaneId::new();
     let floating_outer_rect = CoreRect::from_origin_and_size(
         Point { column: 4, row: 2 },
@@ -2537,7 +2543,7 @@ fn window_title_reads_a_focused_floating_panes_title() {
         ));
     let mut floating_pane_snapshot = render_snapshot.pane_snapshots[0].clone();
     floating_pane_snapshot.pane_id = floating_slot_pane_id;
-    floating_pane_snapshot.pane_title = Some("htop".to_string());
+    floating_pane_snapshot.pane_name = Some("htop".to_string());
     render_snapshot.pane_snapshots.push(floating_pane_snapshot);
     render_snapshot.client_snapshot.focused_pane_id = Some(floating_slot_pane_id);
 
@@ -2551,7 +2557,7 @@ fn window_title_with_an_untitled_focused_pane_falls_back_to_the_session_name() {
     render_snapshot.session_snapshot.session_name = "quiet-lake".to_string();
     render_snapshot.client_snapshot.focused_pane_id = Some(pane_id);
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = None;
+    render_snapshot.pane_snapshots[0].pane_name = None;
 
     assert_eq!(build_window_title(&render_snapshot), "quiet-lake");
 }
@@ -2563,7 +2569,7 @@ fn window_title_keeps_a_non_ascii_pane_title_whole() {
     render_snapshot.session_snapshot.session_name = "quiet-lake".to_string();
     render_snapshot.client_snapshot.focused_pane_id = Some(pane_id);
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = Some("日本語 🙂".to_string());
+    render_snapshot.pane_snapshots[0].pane_name = Some("日本語 🙂".to_string());
 
     assert_eq!(
         build_window_title(&render_snapshot),
@@ -2578,7 +2584,7 @@ fn window_title_with_an_empty_pane_title_falls_back_to_the_session_name() {
     render_snapshot.session_snapshot.session_name = "quiet-lake".to_string();
     render_snapshot.client_snapshot.focused_pane_id = Some(pane_id);
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = Some(String::new());
+    render_snapshot.pane_snapshots[0].pane_name = Some(String::new());
 
     assert_eq!(build_window_title(&render_snapshot), "quiet-lake");
 }
@@ -2606,7 +2612,7 @@ fn round_trip_title_through_wire(session_name: &str, pane_title: &str) -> String
     sent_render_snapshot.client_snapshot.focused_pane_id = Some(pane_id);
     for pane_snapshot in &mut sent_render_snapshot.pane_snapshots {
         if pane_snapshot.pane_id == pane_id {
-            pane_snapshot.pane_title = Some(pane_title.to_string());
+            pane_snapshot.pane_name = Some(pane_title.to_string());
         }
     }
 
@@ -4472,7 +4478,7 @@ fn placement_render_snapshot_keeps_the_floating_panes_and_their_content() {
         ));
     let mut floating_pane_snapshot = render_snapshot.pane_snapshots[0].clone();
     floating_pane_snapshot.pane_id = floating_slot_pane_id;
-    floating_pane_snapshot.pane_title = Some("htop".to_string());
+    floating_pane_snapshot.pane_name = Some("htop".to_string());
     render_snapshot
         .pane_snapshots
         .push(floating_pane_snapshot.clone());
@@ -5572,7 +5578,7 @@ fn a_floating_source_preview_shows_the_pane_in_the_destination_tab_with_its_fram
         ));
     let mut floating_pane_snapshot = render_snapshot.pane_snapshots[0].clone();
     floating_pane_snapshot.pane_id = floating_slot_pane_id;
-    floating_pane_snapshot.pane_title = Some("htop".to_string());
+    floating_pane_snapshot.pane_name = Some("htop".to_string());
     render_snapshot
         .pane_snapshots
         .push(floating_pane_snapshot.clone());
@@ -5655,7 +5661,8 @@ fn a_placement_preview_keeps_the_content_of_every_pane_of_a_floating_pane() {
         ));
     let floating_pane_snapshots =
         [(vim_pane_id, "vim"), (htop_pane_id, "htop")].map(|(pane_id, pane_title)| PaneSnapshot {
-            pane_title: Some(pane_title.to_string()),
+            pane_name: Some(pane_title.to_string()),
+            pane_folder: None,
             ..PaneSnapshot::from_empty_pane(pane_id)
         });
     render_snapshot
@@ -6046,7 +6053,11 @@ fn apply_image_session_change(
             }),
         ),
         ImageSessionChange::ToggleFullscreen => {
-            submit_client_command(server, client_id, Command::TogglePaneFullscreen);
+            submit_client_command(
+                server,
+                client_id,
+                Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+            );
         }
         ImageSessionChange::CloseImagePane => submit_client_command(
             server,

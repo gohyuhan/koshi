@@ -280,6 +280,80 @@ there for 5 s.
 | `toast-position` | `"top-right"`, `"top-left"`, `"bottom-right"` or `"bottom-left"` — the corner of the pane area the toast sits in | `"top-right"` | ≥ 0.6.0 |
 | `toast-duration-ms` | integer, `1000` to `60000` — how long a toast stays in place, in milliseconds | `3000` | ≥ 0.6.0 |
 
+## Pane name and folder
+
+The top border of a pane reads its name, two spaces, then its folder. The
+collapsed stack header, the tray, a floating pane's strip, the window title of
+your terminal, a notification, `koshi list-panes` and `koshi inspect pane`
+give the same name and folder.
+
+```text
+╭─── claude  ~/code/storefront ────────╮╭─── zsh  ~/code/api ──╮
+```
+
+The name is:
+
+1. The title that the program set with `OSC 0`, `OSC 1` or `OSC 2`.
+2. Else the file name of the program that the pane was started with, such as
+   `zsh`. Koshi does not look at the process that runs in the pane.
+
+If the shell reports the end of a command (`OSC 133 ; D`), the title that was
+set before it no longer counts. A shell that reports the start of a command
+(`OSC 133 ; C`) and no end ends the title at its next prompt
+(`OSC 133 ; A`).
+
+A pane that an older release started with the default shell has no file name,
+so it shows its title or only its folder.
+
+The folder is:
+
+1. The folder that the program reports with `OSC 7`. A folder on another host
+   reads `host:/path`.
+2. Else the folder of the pane's own process, on Linux and macOS. Koshi reads
+   it when the pane prints output, at most once a second.
+
+A folder on this machine starts with `~` in place of your home directory. If
+the name already holds the folder text, the folder is left out. If the two do
+not fit, the folder is left out first, and then the name ends in `…`.
+
+A pane that waits for a person has `●` before its name. The name of the
+focused pane is bold.
+
+Box corners are round: `╭ ╮ ╰ ╯`. A client whose console cannot draw them
+draws `┌ ┐ └ ┘`: the Linux virtual console (`TERM=linux`), and a Windows
+console with a raster font. No setting changes this.
+
+### Pane buttons
+
+If your pointer is on the top border of a tiled pane, the border shows the grab
+handle `⠿⠿⠿` and five buttons at its right end:
+
+```text
+╭⠿⠿⠿ claude  ~/code/storefront ─ │ ─ ⧉ □ ✕ ╮
+```
+
+| Button | Name | Action it runs on that pane |
+|---|---|---|
+| `│` | Split right | `core:new-pane-right` |
+| `─` | Split down | `core:new-pane-down` |
+| `⧉` | Float | `core:toggle-pane-floating` |
+| `□` | Zoom, or Unzoom on a zoomed pane | `core:toggle-pane-fullscreen` |
+| `✕` | Close | `core:close-pane` |
+
+1. Move the pointer to a button. A tooltip names the action and its key in your
+   current mode.
+2. Press the left button, then release it on the same button. The action runs.
+   A release at any other place runs nothing.
+
+The buttons act on the pane that holds them, and it does not need the focus. A
+press on a button starts no drag, and the program in the pane gets no mouse
+event. A press on the rest of the border drags as before. The buttons show in
+locked mode. If the session refuses an action, a notification says why.
+
+The buttons stay left of the number chips of other clients. A pane narrower
+than 19 columns shows none, and a zoomed pane narrower than 33 columns shows
+none. A floating pane keeps the controls of its own titlebar.
+
 ## `attention`
 
 The session applies a new reading of this block as soon as the config file
@@ -332,8 +406,9 @@ client, one change at most for each read of the program's output.
 Every attached client marks a waiting pane in the `border-attention` color of
 its theme ([theme.md](theme.md)):
 
-- The pane's border. A collapsed stack member marks its header row, and the
-  front pane of a floating pane marks the floating pane's strip.
+- The pane's border, and `●` before the pane's name. A collapsed stack member
+  marks its header row, and the front pane of a floating pane marks the
+  floating pane's strip.
 - `●` in place of the leading space of the name of each tab that holds a
   waiting pane: ` build ` becomes `● build`, at the same width.
 - ` N waiting ` at the right end of the statusline, left of the button
@@ -361,8 +436,9 @@ attached client lists it in its notification center
 notification's header reads `<pane> · <level>`, and its text reads
 `<place> · <what>`:
 
-- `<pane>` is the title on the pane's border, or `pane …a1b2` (the last four
-  hex digits of the pane id) when the pane has no title. The header drops
+- `<pane>` is the pane's [name and folder](#pane-name-and-folder), or
+  `pane …a1b2` (the last four hex digits of the pane id) when the pane has
+  neither. The header drops
   every `[` and `]` of it, so only koshi's own notifications read `[Koshi]`.
 - `<place>` is the name of the tab that holds the pane, or `floating` for a
   floating pane.

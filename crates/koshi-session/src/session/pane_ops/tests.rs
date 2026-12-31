@@ -502,6 +502,7 @@ fn commit_records_working_directory_and_spawn_spec_on_the_new_pane() {
         NewPaneSpec {
             working_directory: Some(working_directory.clone()),
             spawn_spec: Some(spawn_spec.clone()),
+            shell_program: None,
         },
     );
     let pane_record = session
@@ -676,6 +677,7 @@ fn committing_a_pane_id_already_registered_keeps_the_original_record() {
         NewPaneSpec {
             working_directory: Some(PathBuf::from("/replacement")),
             spawn_spec: None,
+            shell_program: None,
         },
     );
 

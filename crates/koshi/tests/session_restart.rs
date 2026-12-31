@@ -19,6 +19,7 @@
 //! Every process a test starts is held in a guard that ends it when the test
 //! drops it.
 
+use koshi_core::command::TogglePaneFullscreenArgs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Stdio};
@@ -1298,7 +1299,7 @@ fn a_client_that_comes_back_keeps_its_id_its_focus_and_its_zoom() {
         &mut control_connection,
         session_id,
         initial_client_stream.client_id,
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let zoomed_painted_frame = initial_client_stream.receive_painted_frame_when(|painted_frame| {
         painted_frame.painted_frame.client_snapshot.focused_pane_id == Some(focused_pane_id)

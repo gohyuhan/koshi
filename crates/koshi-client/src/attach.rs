@@ -192,6 +192,7 @@ use ratatui::crossterm::terminal::size;
 use ratatui::crossterm::tty::IsTty;
 use ratatui::layout::Rect as RatatuiRect;
 
+use crate::console_glyphs;
 use crate::floating_pane_tray::FloatingPaneTrayAnchor;
 use crate::input::{InputReadStamp, KeyOutcome, RequestedClientActionFit};
 use crate::motion::{self, SLIDE_DURATION};
@@ -4806,6 +4807,7 @@ fn attach_once(
     client.set_session_id(session_id);
     client.set_session_local(matches!(home, Home::Local { .. }));
     client.set_output_terminal(terminal_owner.is_output_terminal());
+    client.set_border_glyph_set(console_glyphs::detect_border_glyph_set());
     apply_session_notification_queue(
         &mut client,
         session_id,

@@ -127,7 +127,8 @@ fn build_render_snapshot_fixture(terminal_grid: Grid) -> RenderSnapshot {
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: Some("bash".to_string()),
+        pane_name: Some("bash".to_string()),
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
             column_index: 5,
@@ -242,7 +243,7 @@ fn render_snapshot_fixture_has_exact_field_values() {
     assert_eq!(render_snapshot.pane_snapshots.len(), 1);
     let pane_snapshot = &render_snapshot.pane_snapshots[0];
     assert_eq!(pane_snapshot.pane_id, pane_slot.pane_id);
-    assert_eq!(pane_snapshot.pane_title.as_deref(), Some("bash"));
+    assert_eq!(pane_snapshot.pane_name.as_deref(), Some("bash"));
     assert_eq!(
         pane_snapshot.cursor_snapshot,
         CursorSnapshot {
@@ -1171,7 +1172,8 @@ fn same_floating_pane_visibility_needs_the_same_panes_in_order_each_shown_or_min
         |pane_id: PaneId, pane_title: &str| FloatingPane::Minimized {
             floating_pane_id: build_floating_pane_id(pane_id),
             pane_id,
-            pane_title: Some(pane_title.to_string()),
+            pane_name: Some(pane_title.to_string()),
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         };

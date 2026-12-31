@@ -1291,7 +1291,7 @@ fn a_whole_frame_draws_the_open_box_over_the_tab_strip() {
     let title_row: String = (tooltip.rect.x..tooltip.rect.right())
         .map(|column_index| buffer[(column_index, tooltip.rect.y)].symbol())
         .collect();
-    assert_eq!(title_row, "┌ 2 bob ──┐");
+    assert_eq!(title_row, "╭ 2 bob ──╮");
     let origin_row: String = (tooltip.rect.x..tooltip.rect.right())
         .map(|column_index| buffer[(column_index, tooltip.rect.y + 1)].symbol())
         .collect();

@@ -81,7 +81,8 @@ pub(crate) fn build_tray_mouse_frame(is_shown_by_tile: &[bool]) -> (MouseFrame, 
                 .push(FloatingPane::Minimized {
                     floating_pane_id: build_floating_pane_id(floating_slot_pane_id),
                     pane_id: floating_slot_pane_id,
-                    pane_title: None,
+                    pane_name: None,
+                    pane_folder: None,
                     pane_count: NonZeroUsize::MIN,
                     is_waiting: false,
                 });
@@ -1087,7 +1088,8 @@ fn a_tray_opened_before_its_frame_repaints_leaves_the_cells_beside_it_to_the_pan
         .push(FloatingPane::Minimized {
             floating_pane_id: FloatingPaneId::new(),
             pane_id: PaneId::new(),
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         });

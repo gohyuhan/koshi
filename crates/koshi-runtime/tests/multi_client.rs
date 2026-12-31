@@ -18,6 +18,7 @@
 
 mod common;
 
+use koshi_core::command::TogglePaneFullscreenArgs;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -2754,7 +2755,7 @@ fn a_session_carried_by_0_6_0_comes_back_with_both_clients_their_numbers_views_p
                 .iter()
                 .find(|pane_snapshot| pane_snapshot.pane_id == percent_pane_id)
                 .expect("client 5 draws the 60% floating pane")
-                .pane_title
+                .pane_name
                 .clone();
 
             let (second_viewer, second_frames) = read_session_frames_until_painted_frame(
@@ -2778,7 +2779,8 @@ fn a_session_carried_by_0_6_0_comes_back_with_both_clients_their_numbers_views_p
                     &FrameFloatingPane::Minimized {
                         floating_pane_id: percent_floating_pane_id,
                         pane_id: percent_pane_id,
-                        pane_title: percent_pane_title,
+                        pane_name: percent_pane_title,
+                        pane_folder: None,
                         pane_count: NonZeroUsize::MIN,
                         is_waiting: false,
                     }
@@ -3023,7 +3025,7 @@ fn a_client_changing_its_own_view_leaves_every_field_of_another_clients_view_as_
                         focus_target: FocusTarget::Pane(layout.right_pane_id),
                         client_id: Some(layout.alice_client_id),
                     }),
-                    Command::TogglePaneFullscreen,
+                    Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
                 ]
             },
             is_shown_to_alice: |layout, frame| {
@@ -3065,7 +3067,11 @@ fn a_client_changing_its_own_view_leaves_every_field_of_another_clients_view_as_
         },
         IndependenceCase {
             case_name: "zoom a pane inside the floating pane",
-            build_alice_commands: |_| vec![Command::TogglePaneFullscreen],
+            build_alice_commands: |_| {
+                vec![Command::TogglePaneFullscreen(
+                    TogglePaneFullscreenArgs::default(),
+                )]
+            },
             is_shown_to_alice: |layout, frame| {
                 find_floating_pane_slot(frame, layout.floating_pane_id).is_some_and(
                     |floating_pane_slot| {
@@ -3549,7 +3555,7 @@ fn run_command_in_fresh_session(
                 Command::SetLockMode(_) => "SetLockMode",
                 Command::ToggleMouseSelect => "ToggleMouseSelect",
                 Command::Visual(_) => "Visual",
-                Command::TogglePaneFullscreen => "TogglePaneFullscreen",
+                Command::TogglePaneFullscreen(_) => "TogglePaneFullscreen",
                 Command::MoveTab(_) => "MoveTab",
                 Command::MovePane(_) => "MovePane",
                 Command::PlacePane(_) => "PlacePane",
@@ -3681,7 +3687,7 @@ fn every_command_from_a_remote_person_gets_the_answer_a_local_client_gets() {
                 pane_id: targets.right_pane_id,
             }))
         },
-        |_| Command::TogglePaneFullscreen,
+        |_| Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
         |targets| {
             Command::MoveTab(MoveTabArgs {
                 tab_reference: Some(TabReference::TabId(targets.second_tab_id)),

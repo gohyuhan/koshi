@@ -2442,7 +2442,8 @@ fn the_focused_pane_is_floating_only_when_the_session_lists_it_as_floating() {
     render_snapshot.session_snapshot.floating_panes = vec![FloatingPane::Minimized {
         floating_pane_id: build_floating_pane_id(floating_slot_pane_id),
         pane_id: floating_slot_pane_id,
-        pane_title: None,
+        pane_name: None,
+        pane_folder: None,
         pane_count: NonZeroUsize::MIN,
         is_waiting: false,
     }];

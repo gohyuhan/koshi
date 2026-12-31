@@ -3,6 +3,7 @@
 //! actions that need CLI arguments, and the unregistered refusal.
 
 use super::*;
+use crate::command::TogglePaneFullscreenArgs;
 
 use crate::action::{build_core_action_seeds, ClientActionKind};
 use crate::command::CommandKind;
@@ -295,7 +296,10 @@ fn build_bindable_action_table() -> Vec<(&'static str, Command)> {
                 scroll_line_count: -3,
             }),
         ),
-        ("toggle-pane-fullscreen", Command::TogglePaneFullscreen),
+        (
+            "toggle-pane-fullscreen",
+            Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+        ),
         (
             "undock-pane",
             Command::PlacePane(PlacePaneArgs {
@@ -499,7 +503,7 @@ fn find_command_kind(command: &Command) -> Option<CommandKind> {
         Command::ToggleLockMode(_) => Some(CommandKind::ToggleLockMode),
         Command::SetLockMode(_) => Some(CommandKind::SetLockMode),
         Command::ToggleMouseSelect => Some(CommandKind::ToggleMouseSelect),
-        Command::TogglePaneFullscreen => Some(CommandKind::TogglePaneFullscreen),
+        Command::TogglePaneFullscreen(_) => Some(CommandKind::TogglePaneFullscreen),
         Command::MoveTab(_) => Some(CommandKind::MoveTab),
         Command::MovePane(_) => Some(CommandKind::MovePane),
         Command::PlacePane(_) => Some(CommandKind::PlacePane),

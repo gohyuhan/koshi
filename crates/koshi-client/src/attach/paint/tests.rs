@@ -278,7 +278,8 @@ fn build_content_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: Some(String::from("~/work")),
+        pane_name: Some(String::from("~/work")),
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
             column_index: 2,
@@ -554,7 +555,8 @@ fn a_frame_that_travels_and_is_read_back_is_the_frame_that_was_sent() {
         FloatingPane::Minimized {
             floating_pane_id: FloatingPaneId::new(),
             pane_id: PaneId::new(),
-            pane_title: Some("htop".to_string()),
+            pane_name: Some("htop".to_string()),
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: true,
         },
@@ -1927,13 +1929,14 @@ fn every_name_the_answering_session_chose_reads_back_filtered() {
         String::from("build\u{9b}2J");
     expected_render_snapshot.session_snapshot.tabs_metadata[1].tab_name =
         String::from("\u{202e}gpj.exe");
-    expected_render_snapshot.pane_snapshots[0].pane_title =
+    expected_render_snapshot.pane_snapshots[0].pane_name =
         Some(String::from("~/work\u{7}\u{1b}]0;owned\u{7}"));
     let minimized_floating_slot_pane_id = PaneId::new();
     expected_render_snapshot.session_snapshot.floating_panes = vec![FloatingPane::Minimized {
         floating_pane_id: build_floating_pane_id(minimized_floating_slot_pane_id),
         pane_id: minimized_floating_slot_pane_id,
-        pane_title: Some(String::from("htop\u{1b}[2J")),
+        pane_name: Some(String::from("htop\u{1b}[2J")),
+        pane_folder: None,
         pane_count: NonZeroUsize::MIN,
         is_waiting: false,
     }];
@@ -1977,7 +1980,7 @@ fn every_name_the_answering_session_chose_reads_back_filtered() {
         "gpj.exe"
     );
     assert_eq!(
-        received_snapshot.pane_snapshots[0].pane_title.as_deref(),
+        received_snapshot.pane_snapshots[0].pane_name.as_deref(),
         Some("~/work]0;owned"),
         "the pane title reaches the window title"
     );
@@ -1986,7 +1989,8 @@ fn every_name_the_answering_session_chose_reads_back_filtered() {
         [FloatingPane::Minimized {
             floating_pane_id: build_floating_pane_id(minimized_floating_slot_pane_id),
             pane_id: minimized_floating_slot_pane_id,
-            pane_title: Some(String::from("htop[2J")),
+            pane_name: Some(String::from("htop[2J")),
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         }],
