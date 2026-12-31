@@ -2561,6 +2561,18 @@ fn wait_for_process_exit(started_process: &mut Child) -> std::process::ExitStatu
     }
 }
 
+/// Close descriptors `0` to `4095` of a forked child that runs no program. The
+/// child then holds no file, pipe or terminal of the test process, which runs
+/// other tests at the same time. Calls `close` alone.
+#[cfg(unix)]
+fn close_every_descriptor() {
+    for file_descriptor in 0..4096 {
+        // SAFETY: `close` takes a descriptor number and reads no memory. The
+        // forked child uses none of them.
+        unsafe { libc::close(file_descriptor) };
+    }
+}
+
 /// Open a pipe whose two ends close on exec, and hand back `[read end, write
 /// end]`. A test's session server writes a child's process id into the write
 /// end before its own exec.
@@ -2763,7 +2775,7 @@ fn a_resume_file_whose_header_does_not_read_lets_the_inherited_terminal_and_ende
         process_command.pre_exec(move || {
             let ended_child_process_id = libc::fork();
             if ended_child_process_id == 0 {
-                libc::close(terminal_master_file_descriptor);
+                close_every_descriptor();
                 libc::usleep(500_000);
                 libc::_exit(0);
             }
@@ -2855,13 +2867,14 @@ fn a_resume_file_whose_header_does_not_read_ends_and_reaps_a_child_that_ignores_
     // session, as a pane child does, ignores `SIGHUP`, as `nohup` makes it, and
     // sleeps for 30 seconds. The child's process id goes down the pipe.
     // SAFETY: the closure runs in the forked process before exec. It calls
-    // only `fork`, `setsid`, `signal`, `sleep`, `_exit`, and `write`,
+    // only `fork`, `close`, `setsid`, `signal`, `sleep`, `_exit`, and `write`,
     // allocates nothing, and writes only from the stack value
     // `hangup_ignoring_child_process_id`.
     unsafe {
         process_command.pre_exec(move || {
             let hangup_ignoring_child_process_id = libc::fork();
             if hangup_ignoring_child_process_id == 0 {
+                close_every_descriptor();
                 libc::setsid();
                 libc::signal(libc::SIGHUP, libc::SIG_IGN);
                 libc::sleep(30);

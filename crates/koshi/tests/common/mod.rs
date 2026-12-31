@@ -430,12 +430,21 @@ pub fn build_shell_spawn_spec(shell_script: &str) -> SpawnSpec {
 }
 
 /// Copy the `koshi` binary into `directory` and hand back the copy's path. A
-/// test that renames its binary or changes its mode owns that file alone.
+/// test that renames its binary or changes its mode owns that file alone. On
+/// Unix, `cp` writes the copy: this process never holds the copy open for
+/// writing, and no program that it forks at that moment does.
 pub fn copy_koshi_binary(directory: &Path) -> PathBuf {
     let binary_path = directory.join(if cfg!(windows) { "koshi.exe" } else { "koshi" });
+    #[cfg(windows)]
     std::fs::copy(env!("CARGO_BIN_EXE_koshi"), &binary_path).expect("the koshi binary is copied");
     #[cfg(unix)]
     {
+        let copy_status = std::process::Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_koshi"))
+            .arg(&binary_path)
+            .status()
+            .expect("cp runs");
+        assert!(copy_status.success(), "the koshi binary is copied");
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755))
             .expect("the copy runs");
