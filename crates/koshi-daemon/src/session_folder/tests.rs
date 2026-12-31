@@ -6404,6 +6404,32 @@ fn a_delete_or_a_rename_of_a_file_that_desk_no_longer_has_is_refused() {
 }
 
 #[test]
+fn a_rename_of_a_new_file_that_desk_does_not_have_waits_for_its_send() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["other.txt"]);
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    folder
+        .shared
+        .outbox
+        .create_file(&["new.txt".to_string()], 0o600, 1, false)
+        .expect("the new file lands");
+    let entry_id = assign_root_entry_id(&folder, "new.txt");
+
+    let rename_result = folder.rename_entry(
+        entry_id,
+        ROOT_ENTRY_ID,
+        "renamed.txt",
+        Some(Duration::from_millis(20)),
+    );
+
+    assert!(
+        matches!(rename_result, Err(SessionFolderError::OutboxEntrySending)),
+        "{rename_result:?}"
+    );
+    folder.close();
+}
+
+#[test]
 fn a_new_folder_shows_its_names_with_no_call() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let fake_desk = spawn_fake_desk("version-1");

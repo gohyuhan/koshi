@@ -4236,6 +4236,7 @@ impl SessionFolder {
                 ChangeRoute::Outbox(attributes) => return Ok(attributes),
                 ChangeRoute::Desk(live_connection) => live_connection,
             };
+            shared.check_changes_sent_under(from_path_names)?;
             let started = lock(&shared.kept_entries).read_stamp();
             let kept_ends = if should_ask_desk {
                 None
