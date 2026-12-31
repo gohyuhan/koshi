@@ -606,40 +606,6 @@ impl Client {
         self.answered_can_server_act_on_viewer.take()
     }
 
-    /// Post `text`, the question whether to open the file the person clicked,
-    /// arriving at `created_at`. It takes the place of the question about an
-    /// earlier clicked file. The entry queues a toast preview while toasts are
-    /// on and the center is closed.
-    ///
-    /// Returns `false`, and posts nothing, while
-    /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
-    /// entries ask a question.
-    #[must_use]
-    pub(crate) fn post_clicked_file_notification(
-        &mut self,
-        text: &str,
-        created_at: SystemTime,
-    ) -> bool {
-        self.remove_clicked_file_notification();
-        let should_show_toasts = self.client_config.notifications.should_show_toasts;
-        self.notification_history
-            .post_clicked_file_entry(text, created_at, should_show_toasts)
-    }
-
-    /// Remove the entry that asks whether to open a clicked file, and the
-    /// answer to it that was not taken yet.
-    pub(crate) fn remove_clicked_file_notification(&mut self) {
-        self.answered_should_open_clicked_file = None;
-        self.notification_history.remove_clicked_file_entry();
-    }
-
-    /// Take the answer to the question whether to open the clicked file:
-    /// `Some(true)` for `Open`, `Some(false)` for `Deny`, and `None` when no
-    /// answer was given since the last take.
-    pub(crate) fn take_clicked_file_answer(&mut self) -> Option<bool> {
-        self.answered_should_open_clicked_file.take()
-    }
-
     /// Post `text`, arriving at `created_at`, as `waiting_edit_question` about
     /// the waiting edit `entry_number` of the session folder. It takes the
     /// place of an earlier question about that edit. The entry queues a toast
@@ -682,8 +648,7 @@ impl Client {
     /// Give `question_answer` to the question the entry `notification_id`
     /// asks, and remove the entry: `SaveDownload` and `DeclineDownload`
     /// queue a download answer ([`answer_download_entry`](Self::answer_download_entry)),
-    /// `Open`, `AlwaysOpen` and `DenyOpen` queue an open request answer or say
-    /// whether the clicked file opens, and
+    /// `Open`, `AlwaysOpen` and `DenyOpen` queue an open request answer, and
     /// `AlwaysShareSocket` and `DenyShareSocket` queue a viewer socket
     /// answer. `AllowOnce` queues an answer of the entry's own kind: a clipboard
     /// read, a viewer socket or a forward. `DenyClipboardRead` queues a
@@ -759,15 +724,6 @@ impl Client {
                 return;
             }
         };
-        if self
-            .notification_history
-            .is_clicked_file_entry(notification_id)
-        {
-            self.answered_should_open_clicked_file =
-                Some(viewer_open_answer != ViewerOpenAnswer::Deny);
-            self.remove_answered_question(notification_id);
-            return;
-        }
         let Some(open_on_viewer_request_id) = self
             .notification_history
             .find_entry_open_request_id(notification_id)

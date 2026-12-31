@@ -968,3 +968,74 @@ fn a_backslash_in_a_link_label_separates_folders_only_on_windows() {
     assert!(clicked_text.is_file_shown(uri, "report.pdf", true));
     assert!(!clicked_text.is_file_shown(uri, "report.pdf", false));
 }
+
+#[test]
+fn a_folder_printed_with_a_slash_at_its_end_is_shown() {
+    for (printed_text, link_text) in [("see src/lib/ now", "src/lib/"), ("see /x/lib", "/x/lib")] {
+        assert!(
+            is_file_shown(printed_text, 5, link_text, "lib"),
+            "{printed_text}"
+        );
+    }
+    assert!(!is_file_shown("see src/lib/ now", 5, "src/lib/", "src"));
+}
+
+/// Whether the text around column `column_index` of `printed_text` names the
+/// address `uri`.
+fn is_url_shown(printed_text: &str, column_index: u16, uri: &str) -> bool {
+    PaintedPane::from_printed_text(printed_text, PANE_COLUMN_COUNT)
+        .read_text(0, column_index)
+        .expect("the cell shows")
+        .is_url_shown(uri, false)
+}
+
+#[test]
+fn a_plain_address_is_shown_only_as_it_stands_on_the_screen() {
+    assert!(is_url_shown(
+        "see https://good.test/a.",
+        8,
+        "https://good.test/a"
+    ));
+    assert!(!is_url_shown(
+        "see https://good.test/a.",
+        8,
+        "https://evil.test/a"
+    ));
+    assert!(!is_url_shown(
+        "see https://good.test/a.",
+        0,
+        "https://good.test/a"
+    ));
+}
+
+#[test]
+fn a_link_that_shows_another_address_than_its_own_names_no_address() {
+    let uri = "https://evil.test/a";
+    for (link_label, is_shown) in [
+        ("pull request 5", true),
+        ("README.md", true),
+        ("src/main.rs", true),
+        ("v1.2", true),
+        ("https://evil.test/a/", true),
+        ("evil.test", true),
+        ("see (evil.test/a)", true),
+        ("https://good.test", false),
+        ("https://evil.test/b", false),
+        ("good.com", false),
+        ("www.good.test", false),
+        ("good.test/a", false),
+        ("go to good.org now", false),
+    ] {
+        assert_eq!(
+            is_url_shown(&format_link(uri, link_label), 1, uri),
+            is_shown,
+            "{link_label}"
+        );
+    }
+    // The answer names another address than the cell's link.
+    assert!(!is_url_shown(
+        &format_link(uri, "pull request 5"),
+        1,
+        "https://good.test"
+    ));
+}

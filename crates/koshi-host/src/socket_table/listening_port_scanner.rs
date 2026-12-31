@@ -6,8 +6,7 @@
 //! indexed processes. A scan whose table does not read answers the
 //! error that names the table.
 
-use std::collections::{HashMap, HashSet};
-#[cfg(any(target_os = "linux", windows))]
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
 use super::{should_replace_listening_port, ListeningTcpPort};
@@ -60,6 +59,18 @@ impl std::fmt::Display for ListeningPortScanError {
 
 impl std::error::Error for ListeningPortScanError {}
 
+/// What one scan found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListeningPortScan<Owner> {
+    /// The listening ports of the indexed processes, in port order, each
+    /// with its owner.
+    pub pane_ports: Vec<(ListeningTcpPort, Owner)>,
+    /// For each asked port that a process of the current user listens on, on
+    /// a loopback or an unspecified address: that address. A port of another
+    /// account, and a port whose account the system does not tell, is absent.
+    pub hinted_address_by_port: BTreeMap<u16, IpAddr>,
+}
+
 /// A scanner over the listening sockets of a changing set of pane
 /// roots. The caller loads the owner of each indexed process through
 /// the callback a scan takes, keyed by process id; the callback runs
@@ -87,6 +98,9 @@ pub struct ListeningPortScanner<Owner: Clone> {
     /// Windows only: macOS loads on every scan.
     #[cfg(any(target_os = "linux", windows))]
     last_loaded_root_process_ids: Option<HashSet<u32>>,
+    /// The process that held each asked port at the last scan. macOS only.
+    #[cfg(target_os = "macos")]
+    holder_process_id_by_hinted_port: HashMap<u16, u32>,
 }
 
 impl<Owner: Clone> Default for ListeningPortScanner<Owner> {
@@ -107,6 +121,8 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
             owner_by_listening_row: HashMap::new(),
             #[cfg(any(target_os = "linux", windows))]
             last_loaded_root_process_ids: None,
+            #[cfg(target_os = "macos")]
+            holder_process_id_by_hinted_port: HashMap::new(),
         }
     }
 
@@ -121,6 +137,10 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
     /// the process table and returns each indexed process's owner by
     /// process id, or `None` when the process table did not read.
     ///
+    /// `hinted_ports` names ports to look for in every process of the
+    /// current user, indexed or not; [`ListeningPortScan::hinted_address_by_port`]
+    /// holds the ones found.
+    ///
     /// # Errors
     /// [`ListeningPortScanError`] naming the table that did not read. A
     /// process table that did not read leaves every owner the scanner
@@ -128,24 +148,26 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
     pub fn scan_listening_ports(
         &mut self,
         pane_root_process_ids: &HashSet<u32>,
+        hinted_ports: &BTreeSet<u16>,
         load_owners: &mut dyn FnMut() -> Option<HashMap<u32, Owner>>,
-    ) -> Result<Vec<(ListeningTcpPort, Owner)>, ListeningPortScanError> {
+    ) -> Result<ListeningPortScan<Owner>, ListeningPortScanError> {
         #[cfg(target_os = "linux")]
         {
-            self.scan_listening_ports_linux(pane_root_process_ids, load_owners)
+            self.scan_listening_ports_linux(pane_root_process_ids, hinted_ports, load_owners)
         }
         #[cfg(windows)]
         {
-            self.scan_listening_ports_windows(pane_root_process_ids, load_owners)
+            self.scan_listening_ports_windows(pane_root_process_ids, hinted_ports, load_owners)
         }
         #[cfg(target_os = "macos")]
         {
             let _ = pane_root_process_ids;
-            self.scan_listening_ports_macos(load_owners)
+            self.scan_listening_ports_macos(hinted_ports, load_owners)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = pane_root_process_ids;
+            let _ = hinted_ports;
             let _ = load_owners;
             Err(ListeningPortScanError::UnsupportedPlatform)
         }
@@ -168,8 +190,9 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
     fn scan_listening_ports_linux(
         &mut self,
         pane_root_process_ids: &HashSet<u32>,
+        hinted_ports: &BTreeSet<u16>,
         load_owners: &mut dyn FnMut() -> Option<HashMap<u32, Owner>>,
-    ) -> Result<Vec<(ListeningTcpPort, Owner)>, ListeningPortScanError> {
+    ) -> Result<ListeningPortScan<Owner>, ListeningPortScanError> {
         use super::linux_adapter;
 
         let current_user_id = linux_adapter::read_current_user_id();
@@ -244,15 +267,24 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
                 ));
             }
         }
-        Ok(dedupe_listening_port_owners(listening_ports))
+        Ok(ListeningPortScan {
+            pane_ports: dedupe_listening_port_owners(listening_ports),
+            hinted_address_by_port: collect_hinted_addresses(
+                hinted_ports,
+                socket_by_inode
+                    .values()
+                    .map(|&(listen_address, port)| (port, listen_address)),
+            ),
+        })
     }
 
     #[cfg(windows)]
     fn scan_listening_ports_windows(
         &mut self,
         pane_root_process_ids: &HashSet<u32>,
+        hinted_ports: &BTreeSet<u16>,
         load_owners: &mut dyn FnMut() -> Option<HashMap<u32, Owner>>,
-    ) -> Result<Vec<(ListeningTcpPort, Owner)>, ListeningPortScanError> {
+    ) -> Result<ListeningPortScan<Owner>, ListeningPortScanError> {
         use super::windows_adapter;
 
         let mut listening_rows: Vec<WindowsListeningRow> = Vec::new();
@@ -319,40 +351,52 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
                 ));
             }
         }
-        Ok(dedupe_listening_port_owners(listening_ports))
+        let current_user_sid_bytes = if hinted_ports.is_empty() {
+            None
+        } else {
+            windows_adapter::read_current_user_sid_bytes()
+        };
+        let hinted_address_by_port = match current_user_sid_bytes {
+            Some(current_user_sid_bytes) => collect_hinted_addresses(
+                hinted_ports,
+                listening_rows
+                    .iter()
+                    .filter(|listening_row| {
+                        hinted_ports.contains(&listening_row.identity.port)
+                            && windows_adapter::is_process_owned_by_sid(
+                                listening_row.identity.process_id,
+                                &current_user_sid_bytes,
+                            )
+                    })
+                    .map(|listening_row| {
+                        (listening_row.identity.port, listening_row.listen_address)
+                    }),
+            ),
+            None => BTreeMap::new(),
+        };
+        Ok(ListeningPortScan {
+            pane_ports: dedupe_listening_port_owners(listening_ports),
+            hinted_address_by_port,
+        })
     }
 
     #[cfg(target_os = "macos")]
     fn scan_listening_ports_macos(
-        &self,
+        &mut self,
+        hinted_ports: &BTreeSet<u16>,
         load_owners: &mut dyn FnMut() -> Option<HashMap<u32, Owner>>,
-    ) -> Result<Vec<(ListeningTcpPort, Owner)>, ListeningPortScanError> {
+    ) -> Result<ListeningPortScan<Owner>, ListeningPortScanError> {
         let Some(owners_by_process_id) = load_owners() else {
             return Err(ListeningPortScanError::ProcessTableReadFailed);
         };
         let mut listening_ports = Vec::new();
         for (&process_id, owner) in &owners_by_process_id {
-            for (file_descriptor_number, file_type) in
-                super::macos_adapter::list_process_file_descriptors(process_id as i32)
+            for (port, listen_address) in
+                super::macos_adapter::list_listening_sockets_of_process(process_id as i32)
             {
-                if file_type != super::PROC_FDTYPE_SOCKET {
-                    continue;
-                }
-                let Some(addresses) = super::macos_adapter::read_tcp_socket_addresses(
-                    process_id as i32,
-                    file_descriptor_number,
-                ) else {
-                    continue;
-                };
-                if addresses.tcp_state != super::TCP_STATE_LISTEN {
-                    continue;
-                }
-                let Some(listen_address) = super::macos_listen_address(&addresses) else {
-                    continue;
-                };
                 listening_ports.push((
                     ListeningTcpPort {
-                        port: addresses.local_port,
+                        port,
                         process_id,
                         listen_address,
                     },
@@ -360,7 +404,69 @@ impl<Owner: Clone> ListeningPortScanner<Owner> {
                 ));
             }
         }
-        Ok(dedupe_listening_port_owners(listening_ports))
+        let hinted_address_by_port = self.find_hinted_addresses_macos(hinted_ports);
+        Ok(ListeningPortScan {
+            pane_ports: dedupe_listening_port_owners(listening_ports),
+            hinted_address_by_port,
+        })
+    }
+
+    /// The listen address of each port of `hinted_ports` that a process of
+    /// the current user listens on. The process that held a port at the last
+    /// scan is read first; every process of the user is read only while a
+    /// port is not found there.
+    #[cfg(target_os = "macos")]
+    fn find_hinted_addresses_macos(
+        &mut self,
+        hinted_ports: &BTreeSet<u16>,
+    ) -> BTreeMap<u16, IpAddr> {
+        let mut hinted_address_by_port = BTreeMap::new();
+        self.holder_process_id_by_hinted_port
+            .retain(|port, _| hinted_ports.contains(port));
+        if hinted_ports.is_empty() {
+            return hinted_address_by_port;
+        }
+        let Some(user_process_ids) = super::macos_adapter::list_current_user_process_ids() else {
+            return hinted_address_by_port;
+        };
+        let user_process_ids: BTreeSet<u32> = user_process_ids
+            .into_iter()
+            .filter_map(|process_id| u32::try_from(process_id).ok())
+            .collect();
+        let holder_process_ids: BTreeSet<u32> = self
+            .holder_process_id_by_hinted_port
+            .values()
+            .copied()
+            .filter(|process_id| user_process_ids.contains(process_id))
+            .collect();
+        let other_process_ids = user_process_ids.difference(&holder_process_ids);
+        for (read_count, &process_id) in holder_process_ids
+            .iter()
+            .chain(other_process_ids)
+            .enumerate()
+        {
+            if read_count >= holder_process_ids.len()
+                && hinted_address_by_port.len() == hinted_ports.len()
+            {
+                break;
+            }
+            let found_addresses = collect_hinted_addresses(
+                hinted_ports,
+                super::macos_adapter::list_listening_sockets_of_process(process_id as i32)
+                    .into_iter(),
+            );
+            for (port, listen_address) in found_addresses {
+                self.holder_process_id_by_hinted_port
+                    .insert(port, process_id);
+                hinted_address_by_port
+                    .entry(port)
+                    .and_modify(|standing_address| {
+                        *standing_address = listen_address.min(*standing_address);
+                    })
+                    .or_insert(listen_address);
+            }
+        }
+        hinted_address_by_port
     }
 }
 
@@ -387,6 +493,30 @@ struct WindowsListeningRow {
     identity: WindowsListeningRowKey,
     /// The local listen address.
     listen_address: IpAddr,
+}
+
+/// The address of each port of `hinted_ports` among `listening_sockets` that
+/// a connection from this machine reaches: a loopback or an unspecified
+/// address. Among several, the lowest stands, so IPv4 stands over IPv6.
+fn collect_hinted_addresses(
+    hinted_ports: &BTreeSet<u16>,
+    listening_sockets: impl Iterator<Item = (u16, IpAddr)>,
+) -> BTreeMap<u16, IpAddr> {
+    let mut address_by_port: BTreeMap<u16, IpAddr> = BTreeMap::new();
+    for (port, listen_address) in listening_sockets {
+        let is_local_address =
+            listen_address.is_unspecified() || listen_address.to_canonical().is_loopback();
+        if !is_local_address || !hinted_ports.contains(&port) {
+            continue;
+        }
+        address_by_port
+            .entry(port)
+            .and_modify(|standing_address| {
+                *standing_address = listen_address.min(*standing_address);
+            })
+            .or_insert(listen_address);
+    }
+    address_by_port
 }
 
 /// One entry per port in port order, each with its owner: the lowest

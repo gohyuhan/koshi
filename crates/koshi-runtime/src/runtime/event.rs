@@ -485,12 +485,11 @@ pub enum RuntimeEvent {
         pane_link: koshi_ipc::protocol::PaneLink,
     },
     /// One finished pane listening-port scan from the scan thread:
-    /// the whole scanned set in port order, or the error naming the
-    /// table that did not read.
+    /// what it found, or the error naming the table that did not read.
     ListeningPortScanFinished {
         /// What the scan settled.
         scan_result: Result<
-            Vec<koshi_core::forward::PaneListeningPort>,
+            crate::runtime::command::port_detection::PaneListeningPortScanResult,
             koshi_host::socket_table::ListeningPortScanError,
         >,
     },

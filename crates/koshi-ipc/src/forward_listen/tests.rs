@@ -979,3 +979,29 @@ fn a_stopped_tcp_listener_ends_its_waiting_accept_and_every_accept_after_it() {
     );
     bind_released_address(listen_address);
 }
+
+#[test]
+fn a_default_bind_refuses_a_port_another_socket_holds_on_every_address() {
+    for wildcard_address in ["0.0.0.0:0", "[::]:0"] {
+        let Ok(holder) = TcpListener::bind(wildcard_address) else {
+            // The machine has no IPv6 to bind.
+            continue;
+        };
+        let held_port = holder.local_addr().expect("the listener address").port();
+        let listen_end = ForwardListenEnd::Tcp {
+            bind_address: None,
+            port: held_port,
+        };
+        assert_eq!(
+            bind_forward_listen_end(&listen_end).map(|_| ()),
+            Err(ForwardRegisterRefusal::ListenPortTaken { port: held_port }),
+            "{wildcard_address}"
+        );
+        drop(holder);
+        assert_eq!(
+            bind_forward_listen_end(&listen_end).map(|_| ()),
+            Ok(()),
+            "{wildcard_address}"
+        );
+    }
+}

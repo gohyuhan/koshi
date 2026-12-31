@@ -1,23 +1,23 @@
-//! A Ctrl+click on a file of the session's machine, from the press to the app
-//! of this terminal that opens the file.
+//! A Ctrl+click on a link, a file or a folder of a pane, from the press to the
+//! target that this terminal opens.
 //!
 //! 1. A left press with Ctrl and no other modifier on the content of the
 //!    focused pane sends one `FindPaneLink` for the pressed cell. The mouse
 //!    actions that this press and the events after it decide stay in the pile.
-//! 2. An answer that names a file drops the pile and opens the file through
-//!    the session folder. The program in the pane gets nothing of the click.
-//!    When the text that this terminal showed at the press does not name the
-//!    file ([`clicked_text`]), a question that names the file comes first, and
-//!    only `Open` opens it.
-//! 3. Any other answer sends the pile, and the program gets the click.
+//! 2. An answer that names a URI, a file or a folder drops the pile and gives
+//!    the target to open ([`ClickedTarget`]). The program in the pane gets
+//!    nothing of the click.
+//! 3. Any other answer sends the pile, and the program gets the click. An answer
+//!    that the path names nothing also posts one line, while the program takes
+//!    no mouse input.
 //! 4. A key press, a paste, another press, a wheel tick, or the pointer leaving
 //!    the pressed cell with the button held sends the pile first. So do
 //!    [`LINK_ANSWER_WAIT_DURATION`] with no answer and a `Resync`. An answer
 //!    that arrives after that changes nothing. Another press with Ctrl then asks
 //!    the session by itself.
 //!
-//! Only a terminal attached from another machine with a grant for the whole
-//! session machine looks a click up.
+//! A client of this user on the session machine looks a click up, and so does a
+//! terminal of another machine with a grant for the whole session machine.
 //!
 //! Example: a pane of `desk` shows `src/main.rs:42: error`. A Ctrl+click on it
 //! opens `src/main.rs` of `desk` in the app that this machine opens it with.
@@ -31,18 +31,17 @@ use koshi_core::ids::PaneId;
 use koshi_core::key::KeyEventKind;
 use koshi_core::mouse::{MouseInput, MouseKind};
 use koshi_core::notification::NotificationSeverity;
-use koshi_core::text::{
-    find_drive_path_in_url_path, parse_file_url, remove_refused_characters, sanitize_reported_text,
+use koshi_core::text::{find_drive_path_in_url_path, parse_file_url, sanitize_reported_text};
+use koshi_ipc::protocol::{
+    IpcRequestKind, PaneLink, SessionPathKind, ViewerOpenRefusal, ViewerOpenTarget,
 };
-use koshi_ipc::protocol::{IpcRequestKind, PaneLink, ViewerOpenRefusal};
 use koshi_ipc::transfer::OsFamily;
-use koshi_link::remote_client::SavedServerHandle;
 use koshi_runtime::runtime::event::RuntimeEvent;
 
 use self::clicked_text::ClickedText;
 use super::Uplink;
-use crate::notification_history::format_waiting_questions_text;
 use crate::paste_classifier::{format_quoted_path, WordQuoting};
+use crate::viewer_opener::ClickedTargetFacts;
 use crate::Client;
 
 pub(super) mod clicked_text;
@@ -60,38 +59,46 @@ pub(super) struct WaitingLinkClick {
     /// The text that this terminal showed at the press, or `None` when it
     /// showed no text there.
     clicked_text: Option<ClickedText>,
+    /// Whether the pane's program takes mouse input.
+    is_mouse_reported: bool,
+    /// The clicked pane.
+    pane_id: PaneId,
     /// When the wait ends with no answer.
     gives_up_at: Instant,
 }
 
-/// A file of the session's machine that a person clicked.
+/// What a person clicked, as this terminal opens it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ClickedFile {
-    /// The path components, as [`PaneLink::SessionPath`] states them.
-    pub(super) path_names: Vec<String>,
-    /// The `file://` URI of the file.
-    pub(super) file_uri: String,
-    /// Whether the text that this terminal showed at the press names the file
-    /// ([`ClickedText::is_file_shown`]).
-    pub(super) is_name_shown: bool,
+pub(super) struct ClickedTarget {
+    /// The clicked pane.
+    pub(super) pane_id: PaneId,
+    /// The URL, the file or the folder.
+    pub(super) open_target: ViewerOpenTarget,
+    /// What this terminal knows about it.
+    pub(super) facts: ClickedTargetFacts,
 }
 
-impl ClickedFile {
-    /// The file's own name, or `the file` for a path with no name.
-    fn get_file_name(&self) -> &str {
-        self.path_names.last().map_or("the file", String::as_str)
-    }
+/// What the answer to a click asks of this terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ClickAnswer {
+    /// Open the target. The program in the pane gets nothing of the click.
+    Open(ClickedTarget),
+    /// The clicked path, as printed, names nothing on the session's machine,
+    /// and the program takes no mouse input.
+    NothingThere(String),
 }
 
 impl Uplink {
     /// Ask the session for the link at `grid_position` in `pane_id`, and make the
     /// press on the screen cell `pressed_position` the click that waits for the
-    /// answer. `clicked_text` is the text that this terminal shows there.
+    /// answer. `clicked_text` is the text that this terminal shows there, and
+    /// `is_mouse_reported` says that the pane's program takes mouse input.
     pub(super) fn send_link_click(
         &mut self,
         pane_id: PaneId,
         grid_position: GridPosition,
         clicked_text: Option<ClickedText>,
+        is_mouse_reported: bool,
         pressed_position: Point,
         current_time: Instant,
     ) {
@@ -104,6 +111,8 @@ impl Uplink {
             request_id,
             pressed_position,
             clicked_text,
+            is_mouse_reported,
+            pane_id,
             gives_up_at: current_time + LINK_ANSWER_WAIT_DURATION,
         });
     }
@@ -134,39 +143,66 @@ impl Uplink {
         self.waiting_link_click.is_some() && is_key_release
     }
 
-    /// End the wait that `request_id` answers, and return the file when
-    /// `pane_link` names one. An answer that no click waits for changes nothing
+    /// End the wait that `request_id` answers, and return what `pane_link`
+    /// asks of this terminal. An answer that no click waits for changes nothing
     /// and returns `None`.
-    pub(super) fn take_clicked_file(
+    pub(super) fn take_click_answer(
         &mut self,
         request_id: u64,
         pane_link: PaneLink,
-    ) -> Option<ClickedFile> {
+    ) -> Option<ClickAnswer> {
         let waiting_link_click = self
             .waiting_link_click
             .take_if(|waiting_link_click| waiting_link_click.request_id == request_id)?;
-        let PaneLink::SessionPath {
-            path_names,
-            file_uri,
-            link_text,
-            ..
-        } = pane_link
-        else {
-            return None;
-        };
-        let is_name_shown = match (&waiting_link_click.clicked_text, path_names.last()) {
-            (Some(clicked_text), Some(file_name)) => clicked_text.is_file_shown(
-                &link_text,
-                file_name,
-                self.session_os_family == OsFamily::Windows,
-            ),
-            _ => false,
-        };
-        Some(ClickedFile {
-            path_names,
-            file_uri,
-            is_name_shown,
-        })
+        let pane_id = waiting_link_click.pane_id;
+        let has_windows_paths = self.session_os_family == OsFamily::Windows;
+        let clicked_text = waiting_link_click.clicked_text.as_ref();
+        match pane_link {
+            PaneLink::NoLink => None,
+            PaneLink::MissingPath { path_text } => (!waiting_link_click.is_mouse_reported)
+                .then_some(ClickAnswer::NothingThere(path_text)),
+            PaneLink::Uri { uri } => {
+                let facts = ClickedTargetFacts {
+                    is_named_on_screen: clicked_text.is_some_and(|clicked_text| {
+                        clicked_text.is_url_shown(&uri, has_windows_paths)
+                    }),
+                    session_path: None,
+                };
+                Some(ClickAnswer::Open(ClickedTarget {
+                    pane_id,
+                    open_target: ViewerOpenTarget::Url { url: uri },
+                    facts,
+                }))
+            }
+            PaneLink::SessionPath {
+                path_names,
+                file_uri,
+                path_kind,
+                link_text,
+                ..
+            } => {
+                let is_named_on_screen =
+                    clicked_text
+                        .zip(path_names.last())
+                        .is_some_and(|(clicked_text, file_name)| {
+                            clicked_text.is_file_shown(&link_text, file_name, has_windows_paths)
+                        });
+                let facts = ClickedTargetFacts {
+                    is_named_on_screen,
+                    session_path: parse_session_path(&file_uri)
+                        .map(|(session_path, _)| session_path),
+                };
+                let open_target = match path_kind {
+                    SessionPathKind::Folder => ViewerOpenTarget::Folder { path_names },
+                    SessionPathKind::File => ViewerOpenTarget::File { path_names },
+                };
+                Some(ClickAnswer::Open(ClickedTarget {
+                    pane_id,
+                    open_target,
+                    facts,
+                }))
+            }
+        }
     }
 
     /// End a wait whose time is over at `current_time`.
@@ -186,9 +222,9 @@ impl Uplink {
     }
 }
 
-/// Post `failure_text`, why a clicked file did not open, on `client` as a
+/// Post `failure_text`, why a clicked target did not open, on `client` as a
 /// `Warning`.
-pub(super) fn post_clicked_file_failure(client: &mut Client, failure_text: &str) {
+pub(super) fn post_clicked_failure(client: &mut Client, failure_text: &str) {
     client.post_core_notification(
         NotificationSeverity::Warning,
         failure_text,
@@ -197,90 +233,81 @@ pub(super) fn post_clicked_file_failure(client: &mut Client, failure_text: &str)
     );
 }
 
-/// Why `clicked_file` of the server `saved_server_handle` follows did not open,
-/// for the person who clicked it.
-pub(super) fn format_clicked_file_failure(
-    clicked_file: &ClickedFile,
-    saved_server_handle: &SavedServerHandle,
-    refusal: &ViewerOpenRefusal,
-) -> String {
-    format_clicked_file_failure_text(
-        clicked_file,
-        &saved_server_handle.refresh_server_reference(),
-        refusal,
-    )
-}
-
-/// The question whether to open `clicked_file` of the server
-/// `saved_server_handle` follows, when the clicked text does not name it.
-pub(super) fn format_clicked_file_question(
-    clicked_file: &ClickedFile,
-    saved_server_handle: &SavedServerHandle,
-) -> String {
-    format_clicked_file_question_text(
-        clicked_file,
-        &saved_server_handle.refresh_server_reference(),
-    )
-}
-
-/// Why `clicked_file` did not open while no more question could be posted.
+/// Post the line that the clicked path `path_text` names nothing on
+/// `server_reference`, or on this machine for `None`.
 ///
-/// Example: `could not open run.sh: 255 questions wait in this terminal`.
-pub(super) fn format_unasked_clicked_file(clicked_file: &ClickedFile) -> String {
-    sanitize_reported_text(&format!(
-        "could not open {}: {}",
-        clicked_file.get_file_name(),
-        format_waiting_questions_text()
-    ))
+/// Example: `no file or folder src/gone.rs on desk`.
+pub(super) fn post_missing_path(
+    client: &mut Client,
+    path_text: &str,
+    server_reference: Option<&str>,
+) {
+    let machine_words = server_reference
+        .map(|server_reference| format!(" on {server_reference}"))
+        .unwrap_or_default();
+    client.post_core_notification(
+        NotificationSeverity::Info,
+        &sanitize_reported_text(&format!("no file or folder {path_text}{machine_words}")),
+        NonZeroU32::MIN,
+        SystemTime::now(),
+    );
 }
 
-/// The question about `clicked_file` on the server `server_reference`, the name
-/// before the path.
-///
-/// Example: `Open run.sh of desk? The text you clicked may name another file.
-/// The file is /home/user/run.sh`.
-fn format_clicked_file_question_text(clicked_file: &ClickedFile, server_reference: &str) -> String {
-    let file_name = clicked_file.get_file_name();
-    let session_path = parse_session_path(&clicked_file.file_uri)
-        .map_or_else(|| file_name.to_string(), |(session_path, _)| session_path);
-    remove_refused_characters(&format!(
-        "Open {file_name} of {server_reference}? The text you clicked may name another file. \
-         The file is {session_path}"
-    ))
-}
-
-/// The sentence for `refusal` of `clicked_file` on the server
-/// `server_reference`:
+/// The sentence for `refusal` of the clicked `clicked_target` of the server
+/// `server_reference`, or of this machine for `None`:
 ///
 /// | Refusal | Text |
 /// |---|---|
 /// | `WrongTargetKind`, on a Windows viewer | `this Windows machine shows no folder of desk; koshi download /home/user/report.pdf in the pane brings a copy` |
 /// | `SessionFolderUnavailable` | `could not open main.rs: the folder of desk is not available; koshi folder desk on this machine says why` |
 /// | `MissingOpener` | `could not open main.rs: this machine has no xdg-open` |
+/// | `InvalidUrl` | `could not open file://box/a: koshi opens no such address` |
+/// | `ForwardUnavailable` | `could not open http://localhost:5173: its port is not forwarded` |
 /// | any other | `could not open main.rs: no app on this machine opened it` |
-fn format_clicked_file_failure_text(
-    clicked_file: &ClickedFile,
-    server_reference: &str,
+pub(super) fn format_clicked_failure_text(
+    clicked_target: &ClickedTarget,
+    server_reference: Option<&str>,
     refusal: &ViewerOpenRefusal,
 ) -> String {
-    let file_name = clicked_file.get_file_name();
+    let target_name = match &clicked_target.open_target {
+        ViewerOpenTarget::Url { url } => url.as_str(),
+        ViewerOpenTarget::File { path_names } | ViewerOpenTarget::Folder { path_names } => {
+            path_names.last().map_or("the folder", String::as_str)
+        }
+    };
+    let server_name = server_reference.unwrap_or("this machine");
     let failure_text = match refusal {
         ViewerOpenRefusal::WrongTargetKind => {
-            let session_path = format_session_path_word(&clicked_file.file_uri)
-                .unwrap_or_else(|| file_name.to_string());
+            let session_path = clicked_target.facts.session_path.as_deref().map_or_else(
+                || target_name.to_string(),
+                |session_path| {
+                    let session_os_family = if session_path.starts_with('/') {
+                        OsFamily::Posix
+                    } else {
+                        OsFamily::Windows
+                    };
+                    format_quoted_path(session_path, WordQuoting::Bare, session_os_family)
+                },
+            );
             format!(
-                "this Windows machine shows no folder of {server_reference}; koshi download \
+                "this Windows machine shows no folder of {server_name}; koshi download \
                  {session_path} in the pane brings a copy"
             )
         }
         ViewerOpenRefusal::SessionFolderUnavailable => format!(
-            "could not open {file_name}: the folder of {server_reference} is not available; koshi \
-             folder {server_reference} on this machine says why"
+            "could not open {target_name}: the folder of {server_name} is not available; koshi \
+             folder {server_name} on this machine says why"
         ),
         ViewerOpenRefusal::MissingOpener => {
-            format!("could not open {file_name}: this machine has no xdg-open")
+            format!("could not open {target_name}: this machine has no xdg-open")
         }
-        _ => format!("could not open {file_name}: no app on this machine opened it"),
+        ViewerOpenRefusal::InvalidUrl => {
+            format!("could not open {target_name}: koshi opens no such address")
+        }
+        ViewerOpenRefusal::ForwardUnavailable => {
+            format!("could not open {target_name}: its port is not forwarded")
+        }
+        _ => format!("could not open {target_name}: no app on this machine opened it"),
     };
     sanitize_reported_text(&failure_text)
 }
@@ -298,21 +325,6 @@ fn parse_session_path(file_uri: &str) -> Option<(String, OsFamily)> {
         Some(drive_path) => (drive_path.replace('/', "\\"), OsFamily::Windows),
         None => (url_path, OsFamily::Posix),
     })
-}
-
-/// The path that `file_uri` names, as one word of a command line on the
-/// session's machine. `None` for a text that is no `file://` URI.
-///
-/// Example: `file://desk/home/user/my%20notes.md` gives
-/// `/home/user/my\ notes.md`, and `file://desk/C:/a%20b/x.txt` gives
-/// `"C:\a b\x.txt"`.
-fn format_session_path_word(file_uri: &str) -> Option<String> {
-    let (session_path, session_os_family) = parse_session_path(file_uri)?;
-    Some(format_quoted_path(
-        &session_path,
-        WordQuoting::Bare,
-        session_os_family,
-    ))
 }
 
 #[cfg(test)]

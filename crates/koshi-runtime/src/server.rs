@@ -44,6 +44,7 @@ use koshi_session::session::state::{Session, SessionViewChanges};
 use koshi_session::session::tab_ops::find_landing_pane;
 use koshi_terminal::engine::TerminalEngine;
 
+use crate::runtime::command::port_detection::port_hint::PortHints;
 use crate::runtime::pane_label::ProcessFolder;
 use crate::{
     ipc_server::IpcServer,
@@ -448,6 +449,9 @@ pub struct Server {
     /// Whether a scan order waits on the scan thread or its finished
     /// event waits in the inbox.
     pub(crate) is_port_scan_in_flight: bool,
+    /// The ports panes printed with a loopback address, which every scan
+    /// looks for.
+    pub(crate) port_hints: PortHints,
 }
 
 impl Server {
@@ -510,6 +514,7 @@ impl Server {
             pane_listening_ports: None,
             next_port_scan_deadline: None,
             is_port_scan_in_flight: false,
+            port_hints: PortHints::default(),
             app_layer,
             config,
             client_config,
@@ -605,6 +610,11 @@ impl Server {
             .into_iter()
             .filter(|(pane_id, _)| server.get_session_for_pane(*pane_id).is_some())
             .collect();
+        let mut port_hints = PortHints::default();
+        port_hints.restore(body.port_hint_pane_id_by_port, |pane_id| {
+            server.get_session_for_pane(pane_id).is_some()
+        });
+        server.port_hints = port_hints;
         server.last_typist_client_id_by_pane_id = body
             .last_typist_client_id_by_pane_id
             .into_iter()
@@ -823,6 +833,7 @@ impl Server {
             saved_view_store: std::mem::take(&mut self.saved_view_store),
             left_running_child_process_ids: Vec::new(),
             download_offers: self.list_carried_download_offers(),
+            port_hint_pane_id_by_port: self.port_hints.list_pane_id_by_port(),
             last_operator_by_pane_id: std::mem::take(&mut self.last_operator_by_pane_id),
             last_typist_client_id_by_pane_id: std::mem::take(
                 &mut self.last_typist_client_id_by_pane_id,

@@ -2208,6 +2208,12 @@ a port, a link such as `http://localhost:5173/app`, or a pane id from
 listens on. If the pane listens on several, the command names them and forwards
 none.
 
+A link that a pane asks to open, or that you Ctrl+click, forwards the
+`localhost` port it names when nothing forwards it yet. If that port is in use
+on this machine, the forward listens on one of the 19 ports after it, and the
+link opens with that port. A port inside a query value of the link, such as a
+`redirect_uri`, keeps its number.
+
 `koshi forward list` prints one line per forward: its id, `active` or `away`, and
 its two ends. `koshi forward close 3` ends forward 3, and `koshi forward close
 --all` ends every one that you may end:
@@ -2217,8 +2223,8 @@ its two ends. `koshi forward close 3` ends forward 3, and `koshi forward close
 4  active  0.0.0.0:3000 → localhost:3000  open to other machines
 ```
 
-A port that another program holds is not forwarded. The message names the machine
-that holds it:
+`koshi forward -L` does not take a port that another program holds. The message
+names the machine that holds it:
 
 ```text
 koshi: localhost:5173 is in use on this machine; koshi forward -L 5174:5173 listens on another port
@@ -2482,7 +2488,7 @@ laptop, `~/koshi/desk/home/user/report.md` is `/home/user/report.md` of
 `koshi folder <server>` mounts the folder and prints its path. `koshi folder
 <server> --close` unmounts it. The system refuses the unmount while an app
 holds a file of the folder open. A Ctrl+click on a file path
-([koshi.md](koshi.md#opening-a-file-with-ctrlclick)) mounts the folder by
+([koshi.md](koshi.md#opening-a-link-a-file-or-a-folder-with-ctrlclick)) mounts the folder by
 itself.
 
 - Your access must open the whole server. A token for one session gives no
@@ -2916,9 +2922,9 @@ ends, so panes that started before the update keep their old `PATH` entry.
 
 ### Opening files and links
 
-Ctrl+click a file path in the focused pane of a session on another machine to
-open that file on your own machine
-([koshi.md](koshi.md#opening-a-file-with-ctrlclick)).
+Ctrl+click a link, a file path or a folder path in the focused pane to open it
+on the machine of your terminal
+([koshi.md](koshi.md#opening-a-link-a-file-or-a-folder-with-ctrlclick)).
 
 `koshi open <path or url>...` in a pane opens each target on the terminal
 attached to that session, in order. It exits 0 when that terminal opened every
@@ -2942,7 +2948,11 @@ target. Otherwise it exits 1 and prints the reason of the first failure.
    forwards a loopback port, a link that can hide where it goes, and more than
    5 targets in 10 seconds ask the person at that terminal first. A link with a
    space, a control character or a host that starts with `-` is refused. The
-   question goes when `koshi open` ends.
+   question goes when `koshi open` ends. When a file or folder can run a
+   program on that terminal, a second question follows, such as `pane …a1b2 on
+   desk asks to open desk's file /home/user/run.sh. Opening it can run a
+   program.` ([koshi.md](koshi.md#opening-a-link-a-file-or-a-folder-with-ctrlclick)
+   states what counts).
 4. A refusal prints one line, such as `no attached terminal can open the
    target`, `several terminals can open the target: client-<id>, client-<id>;
    name one with --client <id>`, `the receiving terminal does not allow

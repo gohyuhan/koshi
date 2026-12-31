@@ -70,19 +70,22 @@ pub enum ForwardListenEnd {
     },
 }
 
-/// One TCP port a pane program listens on, as the session sends it to
-/// a terminal that may receive automatic forwards.
+/// One TCP port of a pane, as the session sends it to a terminal that may
+/// receive automatic forwards: a port a program under the pane listens on, or
+/// a port the pane printed in a loopback address that the session's account
+/// listens on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneListeningPort {
-    /// The pane whose program listens.
+    /// The pane whose program listens, or the pane that printed the port.
     pub pane_id: PaneId,
-    /// The port the program listens on.
+    /// The port that is listened on.
     pub port: u16,
     /// The host a connection through the forward dials on the session
     /// machine: an IP literal, such as `127.0.0.1`.
     pub connect_host: String,
     /// The file name of the listening program, such as `vite`. Empty
-    /// when the system did not tell the session the name.
+    /// for a printed port, and when the system did not tell the session the
+    /// name.
     pub program_name: String,
 }
 

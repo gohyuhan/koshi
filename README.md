@@ -79,8 +79,8 @@ small KDL files, and shell commands can control a running session.
 - ⚙️ **Config files** — keep app settings, themes, keybindings, and layouts separate; a change applies as soon as the file is saved.
 - 💾 **Saved layouts** — start tabs, panes, commands, directories, environment values, and locked input from a profile.
 - 🪵 **Logging** — write optional per-session and router text or JSON logs without terminal content, each file capped in size, with the logs of old sessions deleted.
-- 📂 **Session folder** — the files of another machine show in `~/koshi/<server>` on yours; every app opens and saves them there, also while the network is away, and Ctrl+click on a path in a pane opens it (Linux and macOS).
-- 🔌 **Port forwards** — `koshi forward` brings a port of another machine to `localhost`, from a shell or from a pane; `auto-forward-ports` does it for each port that a program in a pane listens on, and a forward outlives a dropped link.
+- 📂 **Session folder** — the files of another machine show in `~/koshi/<server>` on yours; every app opens and saves them there, also while the network is away, and Ctrl+click on a link, a file or a folder in a pane opens it on your machine (files of another machine on Linux and macOS).
+- 🔌 **Port forwards** — `koshi forward` brings a port of another machine to `localhost`, from a shell or from a pane; `auto-forward-ports` does it for each port that a program in a pane listens on or prints, and a forward outlives a dropped link.
 - 🪄 **Your machine at hand** — `koshi open` in a pane opens a link or a file on the machine you sit at, `koshi paste` reads its clipboard, and `git` and `ssh` in the pane use its ssh agent; the first join asks whether a server may do this.
 - ⚡ **Fast on a slow link** — typed text shows at once, before the other machine answers.
 - 🌐 **Remote sessions** — attach to a session on another machine over TLS 1.3 with the hybrid post-quantum key exchange `X25519MLKEM768` only, a certificate fingerprint check, and an access token.

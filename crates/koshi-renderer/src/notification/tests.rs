@@ -833,7 +833,6 @@ fn only_a_question_s_toast_holds_more_than_2_text_rows() {
             12,
         ),
         (Some(NotificationSubject::RemoteActionRequest), 12),
-        (Some(NotificationSubject::ClickedFile), 12),
         (
             Some(NotificationSubject::WaitingEdit {
                 entry_number: 7,

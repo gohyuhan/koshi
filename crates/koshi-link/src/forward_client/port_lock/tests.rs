@@ -2,7 +2,6 @@
 //! letting go, and the wait for a release by a holder that let go or ended.
 
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 
 use super::*;
 
@@ -60,20 +59,6 @@ fn read_held_lock_text(port_lock: &ForwardPortLock) -> String {
     holder_text
 }
 
-/// Start a thread that waits for the release of `port` in
-/// `port_lock_directory`, and return the queue its outcome lands on.
-fn start_release_wait(port_lock_directory: &Path, port: u16) -> mpsc::Receiver<Result<(), String>> {
-    let (outcome_sender, outcome_receiver) = mpsc::channel();
-    let waited_directory = port_lock_directory.to_path_buf();
-    std::thread::spawn(move || {
-        let _ = outcome_sender.send(
-            wait_for_forward_port_release(&waited_directory, port)
-                .map_err(|wait_error| wait_error.to_string()),
-        );
-    });
-    outcome_receiver
-}
-
 #[test]
 fn a_held_port_is_not_taken_again_until_its_holder_lets_go() {
     let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
@@ -122,49 +107,16 @@ fn a_taken_lock_names_this_process_and_letting_go_empties_it() {
 }
 
 #[test]
-fn a_release_wait_returns_once_the_holder_lets_go() {
-    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
-    let held_lock = ForwardPortLock::try_take(port_lock_directory.path(), 5173)
-        .expect("take the lock")
-        .expect("the lock is free");
-    let outcome_receiver = start_release_wait(port_lock_directory.path(), 5173);
-    assert_eq!(
-        outcome_receiver.recv_timeout(Duration::from_millis(500)),
-        Err(mpsc::RecvTimeoutError::Timeout),
-        "the wait holds while the holder holds the port"
-    );
-
-    drop(held_lock);
-
-    assert_eq!(
-        outcome_receiver.recv_timeout(Duration::from_secs(15)),
-        Ok(Ok(()))
-    );
-}
-
-#[test]
-fn a_release_by_a_holder_that_did_not_let_go_waits_for_its_process_to_end() {
+fn a_holder_that_did_not_let_go_keeps_the_port_until_its_process_ends() {
     let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
     let mut ended_holder = spawn_long_running_child();
     let ended_holder_start = wait_for_process_start(ended_holder.id());
-    let mut lock_file =
-        open_lock_file(port_lock_directory.path(), 5173).expect("open the lock file");
-    lock_file.lock().expect("lock the file");
-    lock_file
-        .write_all(format_holder_line(ended_holder.id(), Some(ended_holder_start)).as_bytes())
-        .expect("write the holder line");
-    let first_outcome_receiver = start_release_wait(port_lock_directory.path(), 5173);
-    let second_outcome_receiver = start_release_wait(port_lock_directory.path(), 5173);
+    std::fs::write(
+        resolve_forward_port_lock_path(port_lock_directory.path(), 5173),
+        format_holder_line(ended_holder.id(), Some(ended_holder_start)),
+    )
+    .expect("write the lock file");
 
-    drop(lock_file);
-
-    for outcome_receiver in [&first_outcome_receiver, &second_outcome_receiver] {
-        assert_eq!(
-            outcome_receiver.recv_timeout(Duration::from_millis(500)),
-            Err(mpsc::RecvTimeoutError::Timeout),
-            "each wait holds while the holder's process runs"
-        );
-    }
     assert_eq!(
         ForwardPortLock::try_take(port_lock_directory.path(), 5173)
             .expect("read the lock file")
@@ -173,18 +125,8 @@ fn a_release_by_a_holder_that_did_not_let_go_waits_for_its_process_to_end() {
         "the port is not taken while the holder's process runs"
     );
     ended_holder.kill().expect("kill the holder");
-    for outcome_receiver in [&first_outcome_receiver, &second_outcome_receiver] {
-        assert_eq!(
-            outcome_receiver.recv_timeout(Duration::from_secs(15)),
-            Ok(Ok(()))
-        );
-    }
-    let _ = ended_holder.wait();
-    assert_eq!(
-        read_lock_file_text(port_lock_directory.path(), 5173),
-        format_holder_line(ended_holder.id(), Some(ended_holder_start)),
-        "the waits leave the holder line in the file"
-    );
+    ended_holder.wait().expect("the holder ends");
+
     let taken_lock = ForwardPortLock::try_take(port_lock_directory.path(), 5173)
         .expect("take the lock")
         .expect("the port is free once the holder's process ended");
@@ -197,37 +139,27 @@ fn a_release_by_a_holder_that_did_not_let_go_waits_for_its_process_to_end() {
 }
 
 #[test]
-fn a_holder_line_that_names_this_process_is_not_waited_on() {
+fn a_line_that_names_this_process_or_no_holder_does_not_hold_the_port() {
     let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
-    std::fs::write(
-        resolve_forward_port_lock_path(port_lock_directory.path(), 5173),
-        format_holder_line(std::process::id(), find_own_process_start()),
-    )
-    .expect("write the lock file");
-    let outcome_receiver = start_release_wait(port_lock_directory.path(), 5173);
-    assert_eq!(
-        outcome_receiver.recv_timeout(Duration::from_secs(15)),
-        Ok(Ok(()))
-    );
-    let taken_lock = ForwardPortLock::try_take(port_lock_directory.path(), 5173)
-        .expect("take the lock")
-        .expect("a line naming this process does not hold the port");
-    drop(taken_lock);
-}
-
-#[test]
-fn a_release_with_a_line_that_names_no_holder_waits_for_nothing_more() {
-    let port_lock_directory = tempfile::tempdir().expect("create the port lock folder");
-    for holder_text in ["", "garbage", "2 5000 0", "1 5000", "1 5000 0 7"] {
+    let own_line = format_holder_line(std::process::id(), find_own_process_start());
+    for holder_text in [
+        own_line.as_str(),
+        "",
+        "garbage",
+        "2 5000 0",
+        "1 5000",
+        "1 5000 0 7",
+    ] {
         std::fs::write(
             resolve_forward_port_lock_path(port_lock_directory.path(), 5173),
             holder_text,
         )
         .expect("write the lock file");
-        let outcome_receiver = start_release_wait(port_lock_directory.path(), 5173);
         assert_eq!(
-            outcome_receiver.recv_timeout(Duration::from_secs(15)),
-            Ok(Ok(())),
+            ForwardPortLock::try_take(port_lock_directory.path(), 5173)
+                .expect("take the lock")
+                .map(|_| ()),
+            Some(()),
             "{holder_text:?}"
         );
     }

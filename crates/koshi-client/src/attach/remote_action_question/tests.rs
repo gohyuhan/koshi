@@ -31,6 +31,7 @@ use crate::attach::{
     build_incoming_channel, run_attachment_with_host_tools, terminal, AttachmentEnding,
 };
 use crate::tests::build_test_client;
+use crate::viewer_opener::ViewerOpenAttempt;
 
 /// The longest a test waits for a request.
 const REQUEST_WAIT_LIMIT: Duration = Duration::from_secs(60);
@@ -206,7 +207,7 @@ fn run_desk_attachment(
         incoming_sender,
         incoming_receiver,
         Some(config_directory.path()),
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         None,
         refuse_every_host_read,
     );

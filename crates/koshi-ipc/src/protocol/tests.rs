@@ -4198,6 +4198,7 @@ fn a_pane_link_round_trips_as_no_link_a_uri_and_a_session_path() {
             "notes.txt".to_string(),
         ],
         file_uri: "file://host/home/user/notes.txt".to_string(),
+        path_kind: SessionPathKind::File,
         location,
         link_text: "~/notes.txt".to_string(),
     };
@@ -4207,6 +4208,12 @@ fn a_pane_link_round_trips_as_no_link_a_uri_and_a_session_path() {
     };
     for (pane_link, expected_json) in [
         (PaneLink::NoLink, json!("NoLink")),
+        (
+            PaneLink::MissingPath {
+                path_text: "src/gone.rs".to_string(),
+            },
+            json!({ "MissingPath": { "path_text": "src/gone.rs" } }),
+        ),
         (
             PaneLink::Uri {
                 uri: "https://example.com/docs".to_string(),
@@ -4218,6 +4225,7 @@ fn a_pane_link_round_trips_as_no_link_a_uri_and_a_session_path() {
             json!({ "SessionPath": {
                 "path_names": ["home", "user", "notes.txt"],
                 "file_uri": "file://host/home/user/notes.txt",
+                "path_kind": "File",
                 "link_text": "~/notes.txt",
             } }),
         ),
@@ -4226,6 +4234,7 @@ fn a_pane_link_round_trips_as_no_link_a_uri_and_a_session_path() {
             json!({ "SessionPath": {
                 "path_names": ["home", "user", "notes.txt"],
                 "file_uri": "file://host/home/user/notes.txt",
+                "path_kind": "File",
                 "location": { "line_number": 12, "column_number": 4 },
                 "link_text": "~/notes.txt",
             } }),

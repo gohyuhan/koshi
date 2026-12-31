@@ -27,6 +27,7 @@
 //! pointer moving along a top border draws again only when the shown or marked
 //! handle changes.
 
+use crate::viewer_opener::ViewerOpenAttempt;
 use koshi_renderer::pane_buttons::PaneButton;
 use koshi_renderer::{ChromeButton, ChromeButtonHover};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11154,7 +11155,7 @@ fn run_attachment_until_first_request(
         screen,
         vec![first_incoming],
         false,
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         |_| true,
     )
 }
@@ -11323,7 +11324,7 @@ fn a_viewer_open_request_with_permission_is_answered_with_the_opened_outcome() {
             },
         )],
         true,
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         is_open_on_viewer_answer,
     );
 
@@ -11357,7 +11358,7 @@ fn a_viewer_open_answer_from_another_connection_is_discarded() {
             }),
         ],
         false,
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         is_clipboard_read_answer,
     );
 
@@ -11386,7 +11387,7 @@ fn a_clipboard_read_request_is_refused_as_not_read() {
             },
         )],
         false,
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         is_clipboard_read_answer,
     );
 
@@ -11439,7 +11440,7 @@ fn run_attachment_for_clipboard_copies(
         incoming_sender,
         incoming_receiver,
         None,
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         host_clipboard_writer,
         refuse_every_host_read,
     );
@@ -11593,7 +11594,7 @@ fn run_clipboard_read_after_copy(
         incoming_sender,
         incoming_receiver,
         None,
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         Some(host_clipboard_writer),
         host_clipboard_reader,
     );

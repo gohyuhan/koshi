@@ -133,6 +133,7 @@ impl Server {
         if let Some(terminal_cell_size) = terminal_cell_size {
             terminal_engine.set_cell_size(terminal_cell_size);
         }
+        self.port_hints.read_pane_output(pane_id, output_bytes);
         let terminal_advance_state_before =
             TerminalAdvanceStateBefore::capture_terminal_advance_state(terminal_engine);
         let terminal_advance = terminal_engine.process_pty_output_at(output_bytes, read_instant);

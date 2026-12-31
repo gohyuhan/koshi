@@ -1240,46 +1240,6 @@ impl NotificationHistory {
     }
 
     /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
-    /// the viewer's own queue as the question whether to open the file the
-    /// person clicked. With `should_show_toasts`, the arrival queues a toast
-    /// preview while the center is closed.
-    ///
-    /// Returns whether the entry was posted, as
-    /// [`post_question_entry`](Self::post_question_entry) states.
-    #[must_use]
-    pub(crate) fn post_clicked_file_entry(
-        &mut self,
-        text: &str,
-        created_at: SystemTime,
-        should_show_toasts: bool,
-    ) -> bool {
-        self.post_question_entry(
-            text,
-            NotificationSubject::ClickedFile,
-            created_at,
-            should_show_toasts,
-        )
-    }
-
-    /// Remove the entry that asks whether to open a clicked file. Does nothing
-    /// when no entry asks it.
-    pub(crate) fn remove_clicked_file_entry(&mut self) {
-        self.remove_question_entry(|merged_entry| {
-            merged_entry.subject == Some(NotificationSubject::ClickedFile)
-        });
-    }
-
-    /// Whether the entry `notification_id` asks whether to open a clicked
-    /// file.
-    #[must_use]
-    pub(crate) fn is_clicked_file_entry(&self, notification_id: NotificationId) -> bool {
-        self.list_merged_entries().any(|merged_entry| {
-            merged_entry.notification_id == notification_id
-                && merged_entry.subject == Some(NotificationSubject::ClickedFile)
-        })
-    }
-
-    /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
     /// the viewer's own queue as `waiting_edit_question` about the waiting edit
     /// `entry_number`. With `should_show_toasts`, the arrival queues a toast
     /// preview while the center is closed.
@@ -1839,7 +1799,6 @@ fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<Tr
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile
         | NotificationSubject::WaitingEdit { .. } => None,
     }
 }
@@ -1859,7 +1818,6 @@ fn find_subject_open_request_id(notification_entry: &NotificationEntry) -> Optio
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile
         | NotificationSubject::WaitingEdit { .. } => None,
     }
 }
@@ -1879,7 +1837,6 @@ fn find_subject_viewer_socket_request_id(notification_entry: &NotificationEntry)
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile
         | NotificationSubject::WaitingEdit { .. } => None,
     }
 }
@@ -1898,7 +1855,6 @@ fn find_subject_clipboard_read_request_id(notification_entry: &NotificationEntry
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile
         | NotificationSubject::WaitingEdit { .. } => None,
     }
 }
@@ -1918,7 +1874,6 @@ fn find_subject_forward_start_request_id(notification_entry: &NotificationEntry)
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile
         | NotificationSubject::WaitingEdit { .. } => None,
     }
 }
@@ -1935,8 +1890,7 @@ fn find_subject_waiting_edit_number(notification_entry: &NotificationEntry) -> O
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
-        | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile => None,
+        | NotificationSubject::RemoteActionRequest => None,
     }
 }
 

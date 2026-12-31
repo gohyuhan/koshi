@@ -178,22 +178,39 @@ Example: a `40`-column pane pinned at column `20` of a `50`-column pane area is
 drawn at column `10`. Its right border dragged 3 columns left makes it `37`
 columns wide, drawn at column `13`.
 
-### Opening a file with Ctrl+click
+### Opening a link, a file or a folder with Ctrl+click
 
-When your session runs on another machine, Ctrl+click a file path in the
-focused pane to open that file on your own machine. koshi opens it through the
-[session folder](cli.md#the-session-folder), in the app that your machine opens
-that file type with.
+Ctrl+click in the focused pane to open what is under the pointer. It opens on the
+machine of your terminal. koshi reads three things, in this order:
+
+1. a link that a program prints with `OSC 8`;
+2. a plain address that starts with `http://`, `https://` or `file://`;
+3. a path of a file or a folder that exists on the machine of the session.
 
 Example: you are on your laptop, and a pane of `desk` shows
 `src/main.rs:42: error`. Ctrl+click `src/main.rs`, and `src/main.rs` of `desk`
-opens on your laptop. The app opens the file at its start, not at line 42.
+opens on your laptop, through the [session folder](cli.md#the-session-folder).
+The app opens the file at its start, not at line 42. On a session of your own
+machine, the file opens with no session folder.
+
+**Addresses.** A plain address ends before a blank, a quote, `<`, `>` or any
+character that is not plain ASCII. A `.`, `,`, `:`, `;`, `!` or `?` at its end is
+not part of it, and neither is a `)` or `]` with no partner inside it. An address
+that the terminal wrapped onto the next row is read whole. An address that a
+program broke onto two lines itself ends at the end of the first line. An
+address opens as one that `koshi open` sends: the same addresses are refused, and
+the same ones ask first. An address of a port of `desk`, such as
+`http://localhost:5173`, asks before koshi forwards the port.
+
+**Paths.**
 
 - A path may be absolute, start with `~/`, or start at the pane's working
   directory. A line and a column may follow it, such as `src/main.rs:42:7`. On
   a Windows session machine, `C:\src\main.rs:42` works too.
-- A link that a program prints with `OSC 8` and a `file://` address of the
-  session machine opens the same way.
+- A path needs a `/`, or a `\` on Windows, or an ending such as `.rs`. So
+  `src/` opens a folder, and the word `src` alone does not.
+- In a diff, `b/src/main.rs` opens `src/main.rs` of the repository when no
+  `b/src/main.rs` exists. `/dev/null` opens nothing.
 - A path with blanks opens when quotes stand around it, or a `\` before each
   blank: `"/work/my report.pdf"` or `/work/my\ report.pdf`. Without them, the
   path ends at the blank. Inside quotes every character counts, blanks too. A
@@ -201,33 +218,55 @@ opens on your laptop. The app opens the file at its start, not at line 42.
 - Outside quotes on Linux and macOS, a `\` makes the next character a part of
   the name: `my\ notes\!.md` is `my notes!.md`, and `\~/a.md` is in a folder
   named `~`. A file with a `\` in its own path does not open.
-- When the text on your screen does not clearly name the file, koshi asks first:
-  `Open run.sh of desk? The text you clicked may name another file. The file is
-  /home/user/run.sh`. `Open` opens it, and `Deny` opens nothing. This happens
-  when a link's text says something else, when a symbolic link leads to a file of
-  another name, when you click a part that has another color than the name, such
-  as the line number that `rg` prints, when the text changed as you clicked, when
-  a part of the name is or may be off your screen, and when the name is a part of
-  a longer text in quotes. A name may go on off your screen when it touches a
-  floating pane, an image or an edge of the view: `run.sh` right before a
-  floating pane may be the start of `run.sh.pdf`.
-- The path must name a file that exists. A folder does not open.
 - A path in a pane whose shell runs on a third machine over ssh does not open
   when that shell reports its working directory with `OSC 7`. A `file://`
   address there opens only when it holds the name of the session machine, not
   `localhost`. For a shell that reports none, koshi looks for the path on the
   session machine.
-- When the click names no file, the program in the pane gets the click. koshi
-  holds the click until the session answers, and for 5 seconds at most. A key
-  press, a paste or another click sends it at once.
+- On Windows, koshi reads no path of a network share and no device name, such as
+  `NUL`.
+
+**When koshi asks first.** The text comes from a program, and a program can
+print anything. `Open` opens, and `Deny` opens nothing.
+
+- The text on your screen does not clearly name what would open:
+  `Open run.sh of desk? The text you clicked may name another file. The file is
+  /home/user/run.sh`. This happens when a link's text says something else, when
+  a link shows another address than its own, when a symbolic link leads to a
+  file of another name, when you click a part that has another color than the
+  name, such as the line number that `rg` prints, when the text changed as you
+  clicked, when a part of the name is or may be off your screen, and when the
+  name is a part of a longer text in quotes. A name may go on off your screen
+  when it touches a floating pane, an image or an edge of the view.
+- Opening it can run a program. Your terminal reads the real file on your own
+  machine just before it opens it, with every link followed. A file can run a
+  program when its name ends like a program, a shortcut or a disk image, such
+  as `.app`, `.command`, `.desktop`, `.exe`, `.iso`, `.lnk` or `.url`. A file of
+  your own machine can also run a program when it has an execute bit. The
+  folder of a saved server runs no program, so an execute bit in it does not
+  count. The question is `Open run of desk? Opening it can
+  run a program. The file is /home/user/run`. When the text on your screen did
+  not clearly name the file, this is a second question, after the first one. A
+  file that your terminal cannot read does not open.
+- A name in the path holds a character that does not show, such as one that
+  turns the text around.
+- More than 5 things opened in 10 seconds.
+
+**What the click does.**
+
+- When koshi takes the click, the program in the pane gets nothing of it. Else
+  the program gets the click. koshi holds the click until the session answers,
+  and for 5 seconds at most. A key press, a paste or another click sends it at
+  once.
+- A path that names no file or folder posts `no file or folder src/gone.rs on
+  desk`, while the program in the pane takes no mouse input.
 - Hold Ctrl alone. Ctrl+Shift+click, and a click in a pane that is not focused,
   open nothing.
-- The click works with any `allow-remote-actions`. Your access must open the
-  whole session machine: a terminal that joined with access to one session
-  opens nothing.
-- A Windows machine shows no session folder. There the click posts `this
-  Windows machine shows no folder of desk; koshi download
-  /home/user/report.pdf in the pane brings a copy`.
+- The click works with any `allow-remote-actions`. A terminal that joined with
+  access to one session opens nothing.
+- A Windows machine shows no session folder. There a click on a file of `desk`
+  posts `this Windows machine shows no folder of desk; koshi download
+  /home/user/report.pdf in the pane brings a copy`. Addresses open.
 
 ## `copy`
 
@@ -569,9 +608,26 @@ server may reach through a forward with no question
 such as `localhost:3000` or `[::1]:3000`. The question for a forward adds a
 target to this list when you choose `Always`. A text that is no such target
 ignores the key with a warning.
-When another koshi terminal on this machine already forwards the same port,
-this terminal shows a notice. It forwards the port once that terminal lets go
-of it. A terminal on another machine shows a program's notification only when
+`auto-forward-ports` forwards two kinds of port:
+
+1. A port that a program under a pane listens on.
+2. A port that a pane printed in a loopback address, such as
+   `localhost:8080` or `127.0.0.1:8080`, when a program of the account that
+   runs the session listens on it. A container or a background service is such
+   a program. A printed port that no listener answers is forgotten after 30
+   seconds of looking. A session looks for at most 64 printed ports.
+
+A port of another account is never forwarded. A program in a pane can print any
+port, so with this key on it can bring any loopback service of the session's
+account to `localhost` on this machine. Each forward shows a notice.
+
+When a port is in use on this machine, the forward listens on the next free
+port of the 19 after it. A port below 1024 that this account cannot listen on
+moves up by 8000, so port 80 listens on 8080. The notice names both ports:
+`localhost:3001 → desk port 3000 (pane …a1b2, node)`. A link to
+`localhost:3000` that koshi opens for this server then opens port 3001. The
+forward stays on port 3001 when port 3000 becomes free. Two sessions that both
+forward port 3000 use 3000 and 3001. A terminal on another machine shows a program's notification only when
 `allow-remote-actions #true` for that server and `system-notifications #true`
 ([`notifications`](#notifications)) are both set. A terminal on the session
 machine needs `system-notifications #true` alone.

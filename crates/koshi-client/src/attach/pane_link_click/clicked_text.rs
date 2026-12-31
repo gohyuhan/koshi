@@ -380,15 +380,22 @@ impl ClickedText {
         list_file_paths_at(&self.text, self.clicked_byte_index, has_windows_paths)
             .iter()
             .any(|file_path| {
+                // A folder may be printed with a separator at its end.
                 let name_start = file_path.path_range.start
                     + file_path
                         .path_text
+                        .trim_end_matches(is_folder_end)
                         .rfind(is_folder_end)
                         .map_or(0, |separator_index| separator_index + 1);
                 !file_path.is_part_of_longer_text
                     && !self.can_hidden_text_extend(&file_path.path_range, has_windows_paths)
                     && printed_path.is_none_or(|printed_path| file_path.path_text == printed_path)
-                    && file_path.named_path.rsplit(is_folder_end).next() == Some(file_name)
+                    && file_path
+                        .named_path
+                        .trim_end_matches(is_folder_end)
+                        .rsplit(is_folder_end)
+                        .next()
+                        == Some(file_name)
                     && self.has_clicked_style(&(name_start..file_path.path_range.end))
             })
     }
@@ -415,11 +422,38 @@ impl ClickedText {
             })
     }
 
-    /// Whether `url`, the plain URL at the click, ends in `file_name`.
+    /// Whether this text names `uri`, the address that the session found under
+    /// the click:
+    ///
+    /// - A clicked cell with an OSC 8 link: the link's URI is `uri`, and the
+    ///   text in the clicked cell's style shows no other address
+    ///   ([`is_other_address_shown`]).
+    /// - Any other cell: `uri` is the plain URL at the click, and no text off
+    ///   the screen may make it longer ([`can_hidden_text_extend`]).
+    pub(super) fn is_url_shown(&self, uri: &str, has_windows_paths: bool) -> bool {
+        match &self.clicked_link {
+            ClickedLink::UnknownUri => false,
+            ClickedLink::Uri(link_uri) => {
+                **link_uri == *uri
+                    && !is_other_address_shown(&self.text[self.clicked_style_range.clone()], uri)
+            }
+            ClickedLink::NoLink => {
+                find_url_at(&self.text, self.clicked_byte_index) == Some(uri)
+                    && self.text.match_indices(uri).any(|(url_start, _)| {
+                        let url_range = url_start..url_start + uri.len();
+                        url_range.contains(&self.clicked_byte_index)
+                            && !self.can_hidden_text_extend(&url_range, has_windows_paths)
+                    })
+            }
+        }
+    }
+
+    /// Whether `url`, the plain URL at the click, ends in `file_name`, with or
+    /// without a `/` after it.
     fn is_url_file(&self, url: &str, file_name: &str, has_windows_paths: bool) -> bool {
-        url.ends_with(file_name)
+        url.trim_end_matches('/').ends_with(file_name)
             && self.text.match_indices(url).any(|(url_start, _)| {
-                let url_end = url_start + url.len();
+                let url_end = url_start + url.trim_end_matches('/').len();
                 !self.can_hidden_text_extend(&(url_start..url_end), has_windows_paths)
                     && self.is_clicked_name(
                         url_start,
@@ -493,6 +527,71 @@ impl ClickedText {
             && is_name_end
             && (path_start..name_range.end + location_byte_count).contains(&self.clicked_byte_index)
             && self.has_clicked_style(&name_range)
+    }
+}
+
+/// The ends of host names that [`is_other_address_shown`] reads as an address
+/// with no scheme, no `www.` and no path.
+const COMMON_HOST_ENDS: [&str; 8] = ["ai", "app", "co", "com", "dev", "io", "net", "org"];
+
+/// Whether `link_text`, the text of a link to `uri`, shows an address that
+/// `uri` is not:
+///
+/// - a word with `://` that is not `uri`, a last `/` aside;
+/// - a word that reads as a host, such as `www.good.test`, `good.test/x` or
+///   `good.com`, whose host is not the host of `uri`.
+///
+/// Example: the text `https://good.test` of a link to `https://evil.test` does,
+/// and the text `pull request 5` does not.
+fn is_other_address_shown(link_text: &str, uri: &str) -> bool {
+    let uri_host = uri
+        .split_once("://")
+        .map(|(_, after_scheme)| {
+            let authority = after_scheme
+                .split(['/', '?', '#', '\\'])
+                .next()
+                .unwrap_or("");
+            strip_port(authority.rsplit('@').next().unwrap_or(authority))
+        })
+        .unwrap_or("");
+    link_text.split_whitespace().any(|word| {
+        let word = word.trim_matches(|character: char| {
+            is_quote(character) || "()[]<>{}.,:;!?|".contains(character)
+        });
+        if word.contains("://") {
+            return !word
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(uri.trim_end_matches('/'));
+        }
+        let (host_and_port, path) = match word.split_once('/') {
+            Some((host_and_port, path)) => (host_and_port, Some(path)),
+            None => (word, None),
+        };
+        let host = strip_port(host_and_port);
+        let Some((name, host_end)) = host.rsplit_once('.') else {
+            return false;
+        };
+        let is_host_text = !name.is_empty()
+            && host_end.chars().count() >= 2
+            && host_end.chars().all(char::is_alphabetic)
+            && host
+                .chars()
+                .all(|character| character.is_alphanumeric() || matches!(character, '.' | '-'));
+        let reads_as_address = is_host_text
+            && (path.is_some()
+                || host.starts_with("www.")
+                || COMMON_HOST_ENDS
+                    .iter()
+                    .any(|common_end| common_end.eq_ignore_ascii_case(host_end)));
+        reads_as_address && !host.eq_ignore_ascii_case(uri_host)
+    })
+}
+
+/// `host_and_port` without a `:` and a number at its end.
+fn strip_port(host_and_port: &str) -> &str {
+    match host_and_port.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
+        _ => host_and_port,
     }
 }
 

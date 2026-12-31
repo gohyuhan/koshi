@@ -101,5 +101,29 @@ pub fn find_loopback_url_port(url_text: &str) -> Option<u16> {
     }
 }
 
+/// The loopback URL `url_text` with the explicit port `port`. `None` when
+/// [`find_loopback_url_port`] reads no port from it. Example:
+/// `http://localhost:5173/app` with `5174` gives
+/// `http://localhost:5174/app`.
+#[must_use]
+pub fn replace_loopback_url_port(url_text: &str, port: u16) -> Option<String> {
+    find_loopback_url_port(url_text)?;
+    let authority_start = url_text.find("://")? + "://".len();
+    let authority_end = url_text[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(url_text.len(), |offset| authority_start + offset);
+    let authority = &url_text[authority_start..authority_end];
+    // The port stands after the last colon that follows the host's bracket.
+    let host_start = authority.rfind(['@', ']']).map_or(0, |index| index + 1);
+    let host_end = authority[host_start..]
+        .rfind(':')
+        .map_or(authority.len(), |offset| host_start + offset);
+    Some(format!(
+        "{}:{port}{}",
+        &url_text[..authority_start + host_end],
+        &url_text[authority_end..]
+    ))
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

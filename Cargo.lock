@@ -1483,6 +1483,7 @@ dependencies = [
  "koshi-terminal",
  "koshi-test-support",
  "libc",
+ "memchr",
  "proptest",
  "serde",
  "serde_json",

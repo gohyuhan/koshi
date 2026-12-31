@@ -1,6 +1,6 @@
-//! Tests for a Ctrl+click on a session file: which press asks the session, which
-//! events end the wait, what each answer does with the click, and the text of a
-//! file that did not open.
+//! Tests for a Ctrl+click on a link, a file or a folder: which press asks the
+//! session, which events end the wait, what each answer does with the click, and
+//! the text of a target that did not open.
 
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Mutex;
@@ -16,6 +16,7 @@ use koshi_ipc::protocol::{
     ConnectionToken, IpcRequest, ViewerConsent, ViewerOpenOptions, ViewerOpenOutcome,
     ViewerOpenTarget, WireMouseAction,
 };
+use koshi_link::remote_client::SavedServerHandle;
 use koshi_renderer::snapshot::{MouseFrame, MousePane, PaneSnapshot, RenderSnapshot};
 use koshi_test_support::fixtures::build_fixed_epoch_notification_queue;
 use ratatui::backend::TestBackend;
@@ -25,13 +26,13 @@ use super::*;
 use crate::attach::clipboard_read_request::tests::refuse_every_host_read;
 use crate::attach::tests::{
     build_input_incoming, build_joined_answer, build_plain_chord, build_saved_remote_home,
-    build_session_event_incoming, build_test_screen, build_test_server_handle, build_test_uplink,
-    commit_test_snapshot, TEXT_ONLY_ATTACH_SETTINGS,
+    build_session_event_incoming, build_test_screen, build_test_uplink, commit_test_snapshot,
+    TEXT_ONLY_ATTACH_SETTINGS,
 };
 use crate::attach::viewer_open_request::ViewerOpenTargetOpener;
 use crate::attach::{
     build_incoming_channel, handle_terminal_input_event, run_attachment_with_host_tools, terminal,
-    AttachmentEnding, Home, Incoming, Screen, UplinkWriter, MAX_INCOMING_EVENT_COUNT_PER_PASS,
+    AttachmentEnding, Incoming, Screen, UplinkWriter, MAX_INCOMING_EVENT_COUNT_PER_PASS,
 };
 use crate::mouse::tests::{
     build_mouse_frame, build_plain_mouse_pane, build_render_snapshot_from_mouse_frame,
@@ -40,6 +41,8 @@ use crate::mouse::tests::{
 use crate::mouse::MouseAction;
 use crate::terminal::TerminalInput;
 use crate::tests::{build_input_read_stamp, build_key_input_for_chord, build_test_client};
+use crate::viewer_opener::{ClickedTargetFacts, ViewerOpenAttempt};
+use std::path::PathBuf;
 
 /// The longest a test waits for a request of the loop. It is shorter than
 /// [`LINK_ANSWER_WAIT_DURATION`], so no wait here sees the end of that time.
@@ -202,20 +205,41 @@ fn build_source_file_link() -> PaneLink {
             "main.rs".to_string(),
         ],
         file_uri: "file://desk/home/user/main.rs".to_string(),
+        path_kind: SessionPathKind::File,
         location: None,
         link_text: "src/main.rs".to_string(),
     }
 }
 
-fn build_source_clicked_file() -> ClickedFile {
-    ClickedFile {
-        path_names: vec![
-            "home".to_string(),
-            "user".to_string(),
-            "main.rs".to_string(),
-        ],
-        file_uri: "file://desk/home/user/main.rs".to_string(),
-        is_name_shown: true,
+/// The clicked target that [`build_source_file_link`] gives for a click in
+/// `pane_id`.
+fn build_source_clicked_target(pane_id: PaneId, is_named_on_screen: bool) -> ClickedTarget {
+    ClickedTarget {
+        pane_id,
+        open_target: ViewerOpenTarget::File {
+            path_names: vec![
+                "home".to_string(),
+                "user".to_string(),
+                "main.rs".to_string(),
+            ],
+        },
+        facts: ClickedTargetFacts {
+            is_named_on_screen,
+            session_path: Some("/home/user/main.rs".to_string()),
+        },
+    }
+}
+
+/// The target that the answer `pane_link` to `request_id` opens, or `None` for
+/// an answer that opens nothing.
+fn take_clicked_target(
+    uplink: &mut Uplink,
+    request_id: u64,
+    pane_link: PaneLink,
+) -> Option<ClickedTarget> {
+    match uplink.take_click_answer(request_id, pane_link) {
+        Some(ClickAnswer::Open(clicked_target)) => Some(clicked_target),
+        Some(ClickAnswer::NothingThere(_)) | None => None,
     }
 }
 
@@ -424,14 +448,19 @@ fn a_second_ctrl_click_on_the_same_cell_sends_the_first_and_asks_by_itself() {
         sent_requests[1].request_kind,
         IpcRequestKind::FindPaneLink { .. }
     ));
+    let focused_pane_id = link_click_test.get_focused_pane_id();
     let uplink = &mut link_click_test.uplink;
     assert_eq!(
-        uplink.take_clicked_file(first_request_id, build_source_file_link()),
+        take_clicked_target(uplink, first_request_id, build_source_file_link()),
         None
     );
     assert_eq!(
-        uplink.take_clicked_file(sent_requests[1].request_id, build_source_file_link()),
-        Some(build_source_clicked_file())
+        take_clicked_target(
+            uplink,
+            sent_requests[1].request_id,
+            build_source_file_link()
+        ),
+        Some(build_source_clicked_target(focused_pane_id, true))
     );
 }
 
@@ -477,20 +506,21 @@ fn only_the_answer_to_the_waiting_lookup_gives_the_file_and_ends_the_wait() {
         .try_recv()
         .expect("the link lookup")
         .request_id;
+    let focused_pane_id = link_click_test.get_focused_pane_id();
     let uplink = &mut link_click_test.uplink;
 
     assert_eq!(
-        uplink.take_clicked_file(request_id + 1, build_source_file_link()),
+        take_clicked_target(uplink, request_id + 1, build_source_file_link()),
         None
     );
     assert!(uplink.waiting_link_click.is_some());
     assert_eq!(
-        uplink.take_clicked_file(request_id, build_source_file_link()),
-        Some(build_source_clicked_file())
+        take_clicked_target(uplink, request_id, build_source_file_link()),
+        Some(build_source_clicked_target(focused_pane_id, true))
     );
     assert!(uplink.waiting_link_click.is_none());
     assert_eq!(
-        uplink.take_clicked_file(request_id, build_source_file_link()),
+        take_clicked_target(uplink, request_id, build_source_file_link()),
         None,
         "a second answer to one lookup opens nothing"
     );
@@ -501,6 +531,7 @@ fn a_file_is_shown_only_by_the_text_of_the_frame_that_was_clicked() {
     let build_file_link = |file_name: &str, link_text: &str| PaneLink::SessionPath {
         path_names: vec!["tmp".to_string(), file_name.to_string()],
         file_uri: format!("file://desk/tmp/{file_name}"),
+        path_kind: SessionPathKind::File,
         location: None,
         link_text: link_text.to_string(),
     };
@@ -540,12 +571,11 @@ fn a_file_is_shown_only_by_the_text_of_the_frame_that_was_clicked() {
             .expect("the link lookup")
             .request_id;
 
-        let clicked_file = link_click_test
-            .uplink
-            .take_clicked_file(request_id, pane_link.clone())
-            .expect("the answer names a file");
+        let clicked_target =
+            take_clicked_target(&mut link_click_test.uplink, request_id, pane_link.clone())
+                .expect("the answer names a file");
         assert_eq!(
-            clicked_file.is_name_shown, is_name_shown,
+            clicked_target.facts.is_named_on_screen, is_name_shown,
             "{pane_link:?} for {shown_text:?}"
         );
     }
@@ -568,20 +598,20 @@ fn the_system_of_the_connection_says_how_the_clicked_text_reads() {
             .try_recv()
             .expect("the link lookup")
             .request_id;
-        let clicked_file = link_click_test
-            .uplink
-            .take_clicked_file(
-                request_id,
-                PaneLink::SessionPath {
-                    path_names: vec!["C".to_string(), "x".to_string(), "report.pdf".to_string()],
-                    file_uri: file_uri.to_string(),
-                    location: None,
-                    link_text: "read\\report.pdf".to_string(),
-                },
-            )
-            .expect("the answer names a file");
+        let clicked_target = take_clicked_target(
+            &mut link_click_test.uplink,
+            request_id,
+            PaneLink::SessionPath {
+                path_names: vec!["C".to_string(), "x".to_string(), "report.pdf".to_string()],
+                file_uri: file_uri.to_string(),
+                path_kind: SessionPathKind::File,
+                location: None,
+                link_text: "read\\report.pdf".to_string(),
+            },
+        )
+        .expect("the answer names a file");
         assert_eq!(
-            clicked_file.is_name_shown, is_name_shown,
+            clicked_target.facts.is_named_on_screen, is_name_shown,
             "{file_uri} from a session on {session_os_family:?}"
         );
     }
@@ -599,6 +629,7 @@ fn a_click_with_no_painted_frame_shows_no_file() {
             column_index: 0,
         },
         None,
+        false,
         link_click.position,
         Instant::now(),
     );
@@ -608,13 +639,12 @@ fn a_click_with_no_painted_frame_shows_no_file() {
         .expect("the link lookup")
         .request_id;
     assert_eq!(
-        link_click_test
-            .uplink
-            .take_clicked_file(request_id, build_source_file_link()),
-        Some(ClickedFile {
-            is_name_shown: false,
-            ..build_source_clicked_file()
-        })
+        take_clicked_target(
+            &mut link_click_test.uplink,
+            request_id,
+            build_source_file_link()
+        ),
+        Some(build_source_clicked_target(pane_id, false))
     );
 }
 
@@ -635,6 +665,7 @@ fn the_wait_ends_five_seconds_after_the_press_and_with_the_connection() {
         pane_id,
         grid_position,
         None,
+        false,
         link_click.position,
         pressed_at,
     );
@@ -651,6 +682,7 @@ fn the_wait_ends_five_seconds_after_the_press_and_with_the_connection() {
         pane_id,
         grid_position,
         None,
+        false,
         link_click.position,
         pressed_at,
     );
@@ -669,8 +701,8 @@ fn the_wait_ends_five_seconds_after_the_press_and_with_the_connection() {
 }
 
 #[test]
-fn each_refusal_of_a_clicked_file_has_its_own_text() {
-    let clicked_file = build_source_clicked_file();
+fn each_refusal_of_a_clicked_target_has_its_own_text() {
+    let clicked_target = build_source_clicked_target(PaneId::new(), true);
     for (refusal, expected_text) in [
         (
             ViewerOpenRefusal::WrongTargetKind,
@@ -687,73 +719,81 @@ fn each_refusal_of_a_clicked_file_has_its_own_text() {
             "could not open main.rs: this machine has no xdg-open",
         ),
         (
+            ViewerOpenRefusal::InvalidUrl,
+            "could not open main.rs: koshi opens no such address",
+        ),
+        (
+            ViewerOpenRefusal::ForwardUnavailable,
+            "could not open main.rs: its port is not forwarded",
+        ),
+        (
             ViewerOpenRefusal::OpenFailed,
             "could not open main.rs: no app on this machine opened it",
         ),
     ] {
         assert_eq!(
-            format_clicked_file_failure_text(&clicked_file, "desk", &refusal),
+            format_clicked_failure_text(&clicked_target, Some("desk"), &refusal),
             expected_text
         );
     }
 }
 
 #[test]
-fn a_failure_text_names_the_saved_server_and_holds_no_control_character() {
-    let desk_home = build_saved_remote_home(Some("desk"), &["desk.invalid:7654"], "ab");
-    let Home::Remote {
-        saved_server_handle,
-    } = &desk_home.home
-    else {
-        panic!("a saved server is a remote home");
-    };
-    let clicked_file = ClickedFile {
-        path_names: vec!["\u{1b}[31mred.txt".to_string()],
-        file_uri: "file://desk/%1B[31mred.txt".to_string(),
-        is_name_shown: false,
+fn a_failure_text_holds_no_control_character_and_quotes_a_path_for_its_machine() {
+    let build_target = |file_name: &str, session_path: &str| ClickedTarget {
+        pane_id: PaneId::new(),
+        open_target: ViewerOpenTarget::File {
+            path_names: vec![file_name.to_string()],
+        },
+        facts: ClickedTargetFacts {
+            is_named_on_screen: false,
+            session_path: Some(session_path.to_string()),
+        },
     };
     assert_eq!(
-        format_clicked_file_question(&clicked_file, saved_server_handle),
-        "Open [31mred.txt of desk? The text you clicked may name another file. The file is \
-         /[31mred.txt"
-    );
-    assert_eq!(
-        format_clicked_file_failure(
-            &clicked_file,
-            saved_server_handle,
-            &ViewerOpenRefusal::SessionFolderUnavailable
+        format_clicked_failure_text(
+            &build_target("\u{1b}[31mred.txt", "/\u{1b}[31mred.txt"),
+            None,
+            &ViewerOpenRefusal::OpenFailed
         ),
-        "could not open [31mred.txt: the folder of desk is not available; koshi folder desk on \
-         this machine says why"
+        "could not open [31mred.txt: no app on this machine opened it"
     );
-    assert_eq!(
-        format_clicked_file_failure(
-            &clicked_file,
-            &build_test_server_handle("gone.invalid:7654"),
-            &ViewerOpenRefusal::SessionFolderUnavailable
-        ),
-        "could not open [31mred.txt: the folder of gone.invalid:7654 is not available; koshi \
-         folder gone.invalid:7654 on this machine says why"
-    );
+    for (session_path, expected_word) in [
+        ("/home/user/my notes.md", "/home/user/my\\ notes.md"),
+        ("C:\\a b\\x.txt", "\"C:\\a b\\x.txt\""),
+    ] {
+        assert_eq!(
+            format_clicked_failure_text(
+                &build_target("x.txt", session_path),
+                Some("desk"),
+                &ViewerOpenRefusal::WrongTargetKind
+            ),
+            format!(
+                "this Windows machine shows no folder of desk; koshi download {expected_word} \
+                 in the pane brings a copy"
+            )
+        );
+    }
 }
 
 #[test]
-fn a_session_path_is_one_word_of_the_session_machines_shell() {
-    for (file_uri, expected_word) in [
-        ("file://desk/home/user/main.rs", "/home/user/main.rs"),
+fn a_file_uri_gives_the_path_of_its_machine() {
+    for (file_uri, expected_path) in [
         (
             "file://desk/home/user/my%20notes.md",
-            "/home/user/my\\ notes.md",
+            ("/home/user/my notes.md", OsFamily::Posix),
         ),
-        ("file://desk/C:/src/main.rs", "C:\\src\\main.rs"),
-        ("file://desk/C:/a%20b/x.txt", "\"C:\\a b\\x.txt\""),
+        (
+            "file://desk/C:/src/x.txt",
+            ("C:\\src\\x.txt", OsFamily::Windows),
+        ),
     ] {
         assert_eq!(
-            format_session_path_word(file_uri),
-            Some(expected_word.to_string())
+            parse_session_path(file_uri),
+            Some((expected_path.0.to_string(), expected_path.1))
         );
     }
-    assert_eq!(format_session_path_word("https://example.com"), None);
+    assert_eq!(parse_session_path("https://example.com"), None);
 }
 
 /// Run an attachment to `desk` that shows one focused pane whose program reads
@@ -762,6 +802,7 @@ fn a_session_path_is_one_word_of_the_session_machines_shell() {
 /// the pane, and the link click. Returns the text of each warning the client
 /// holds at the end, and the uplink.
 fn run_attachment_with_pane(
+    can_find_pane_links: bool,
     open_viewer_targets: ViewerOpenTargetOpener,
     feed_loop: impl FnOnce(&SyncSender<Incoming>, &Receiver<IpcRequest>, PaneId, MouseInput)
         + Send
@@ -774,6 +815,7 @@ fn run_attachment_with_pane(
         mouse_frame,
         ..
     } = LinkClickTest::new();
+    uplink.can_find_pane_links = can_find_pane_links;
     let pane_id = mouse_frame.mouse_panes[0].pane_id;
     let link_click = MouseInput {
         mouse_kind: MouseKind::Press(MouseButton::Left),
@@ -893,7 +935,8 @@ fn record_opened_targets(
     targets: &[ViewerOpenTarget],
     options: &ViewerOpenOptions,
     saved_server_handle: Option<&SavedServerHandle>,
-) -> ViewerOpenOutcome {
+    _approved_program_paths: &[PathBuf],
+) -> ViewerOpenAttempt {
     assert!(saved_server_handle.is_some());
     let mut opened_targets = OPENED_TARGETS.lock().expect("the opened targets");
     opened_targets.extend(
@@ -901,12 +944,13 @@ fn record_opened_targets(
             .iter()
             .map(|target| (target.clone(), options.clone())),
     );
-    ViewerOpenOutcome::Opened
+    ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened)
 }
 
 #[test]
 fn a_click_on_a_file_opens_it_here_and_the_program_gets_no_part_of_the_click() {
     let (warning_texts, _) = run_attachment_with_pane(
+        true,
         record_opened_targets,
         |incoming_sender, request_receiver, pane_id, link_click| {
             let request_id = send_link_click_and_receive_lookup(
@@ -969,7 +1013,11 @@ fn a_click_on_a_file_opens_it_here_and_the_program_gets_no_part_of_the_click() {
             opened_targets,
             vec![(
                 ViewerOpenTarget::File {
-                    path_names: build_source_clicked_file().path_names,
+                    path_names: vec![
+                        "home".to_string(),
+                        "user".to_string(),
+                        "main.rs".to_string(),
+                    ],
                 },
                 ViewerOpenOptions::default(),
             )]
@@ -978,16 +1026,74 @@ fn a_click_on_a_file_opens_it_here_and_the_program_gets_no_part_of_the_click() {
     }
 }
 
+/// The targets that [`record_opened_urls`] took.
+static OPENED_URLS: Mutex<Vec<ViewerOpenTarget>> = Mutex::new(Vec::new());
+
+fn record_opened_urls(
+    targets: &[ViewerOpenTarget],
+    _options: &ViewerOpenOptions,
+    _saved_server_handle: Option<&SavedServerHandle>,
+    _approved_program_paths: &[PathBuf],
+) -> ViewerOpenAttempt {
+    OPENED_URLS
+        .lock()
+        .expect("the opened addresses")
+        .extend_from_slice(targets);
+    ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened)
+}
+
+/// The answer names another address than the text shows, so it asks first.
+#[test]
+fn a_click_on_an_address_asks_when_the_screen_shows_another_and_takes_the_click() {
+    let (warning_texts, _) = run_attachment_with_pane(
+        true,
+        record_opened_urls,
+        |incoming_sender, request_receiver, pane_id, link_click| {
+            let request_id = send_link_click_and_receive_lookup(
+                incoming_sender,
+                request_receiver,
+                pane_id,
+                link_click,
+            );
+            incoming_sender
+                .send(build_session_event_incoming(SessionEvent::PaneLinkFound {
+                    request_id,
+                    pane_link: PaneLink::Uri {
+                        uri: "https://evil.test/a".to_string(),
+                    },
+                }))
+                .expect("the loop takes the answer");
+            incoming_sender
+                .send(build_input_incoming(
+                    build_key_event(&build_test_client(), KeyEventKind::Press),
+                    Instant::now(),
+                ))
+                .expect("the loop takes the key");
+            let next_request = receive_input_request(request_receiver);
+            assert!(
+                matches!(next_request.request_kind, IpcRequestKind::Keyboard { .. }),
+                "no part of the click goes up before the key: {next_request:?}"
+            );
+        },
+    );
+    assert_eq!(
+        *OPENED_URLS.lock().expect("the opened addresses"),
+        Vec::new()
+    );
+    assert_eq!(warning_texts, Vec::<String>::new());
+}
+
 /// An opener that no test expects to run.
 fn refuse_every_target(
     targets: &[ViewerOpenTarget],
     _options: &ViewerOpenOptions,
     _saved_server_handle: Option<&SavedServerHandle>,
-) -> ViewerOpenOutcome {
-    ViewerOpenOutcome::Refused {
+    _approved_program_paths: &[PathBuf],
+) -> ViewerOpenAttempt {
+    ViewerOpenAttempt::Finished(ViewerOpenOutcome::Refused {
         failed_target: targets[0].clone(),
         refusal: ViewerOpenRefusal::OpenFailed,
-    }
+    })
 }
 
 #[test]
@@ -997,10 +1103,11 @@ fn a_click_on_no_file_reaches_the_program_after_the_answer() {
             request_id,
             pane_link: PaneLink::NoLink,
         }) as fn(u64) -> SessionEvent,
+        // The program takes the mouse, and no line posts.
         |request_id| SessionEvent::PaneLinkFound {
             request_id,
-            pane_link: PaneLink::Uri {
-                uri: "https://example.com".to_string(),
+            pane_link: PaneLink::MissingPath {
+                path_text: "src/gone.rs".to_string(),
             },
         },
         // The session dropped events, and the answer may be one of them.
@@ -1018,6 +1125,7 @@ fn a_click_on_no_file_reaches_the_program_after_the_answer() {
         },
     ] {
         let (warning_texts, _) = run_attachment_with_pane(
+            true,
             refuse_every_target,
             move |incoming_sender, request_receiver, pane_id, link_click| {
                 let request_id = send_link_click_and_receive_lookup(
@@ -1054,11 +1162,13 @@ fn a_click_on_no_file_reaches_the_program_after_the_answer() {
 #[test]
 fn the_failure_of_a_clicked_file_posts_one_warning() {
     let (warning_texts, _) = run_attachment_with_pane(
+        true,
         refuse_every_target,
         |incoming_sender, _request_receiver, _pane_id, _link_click| {
             incoming_sender
-                .send(Incoming::ClickedFileOpenFailed {
-                    failure_text: "could not open main.rs".to_string(),
+                .send(Incoming::ClickedOpenFinished {
+                    failure_text: Some("could not open main.rs".to_string()),
+                    trust_failure_detail: None,
                 })
                 .expect("the loop takes the failure");
         },
@@ -1068,9 +1178,10 @@ fn the_failure_of_a_clicked_file_posts_one_warning() {
 
 #[test]
 fn a_new_connection_sets_its_own_grant_and_session_system() {
-    // The new connection's origin is this machine.
+    // The new connection is a client of this user on the session machine.
     let (joined_answer, _session_connection) = build_joined_answer(ClientId::new());
     let (_, uplink) = run_attachment_with_pane(
+        false,
         refuse_every_target,
         move |incoming_sender, request_receiver, _pane_id, _link_click| {
             incoming_sender
@@ -1089,6 +1200,62 @@ fn a_new_connection_sets_its_own_grant_and_session_system() {
                 .expect("the loop takes the new connection");
         },
     );
-    assert!(!uplink.can_find_pane_links);
+    assert!(uplink.can_find_pane_links);
     assert_eq!(uplink.session_os_family, OsFamily::Windows);
+}
+
+#[test]
+fn a_missing_path_posts_one_line_only_while_the_program_takes_no_mouse() {
+    for (is_mouse_reported, expected_answer) in [
+        (
+            false,
+            Some(ClickAnswer::NothingThere("src/gone.rs".to_string())),
+        ),
+        (true, None),
+    ] {
+        let mut link_click_test = LinkClickTest::new();
+        let link_click = link_click_test.build_link_click();
+        let pane_id = link_click_test.get_focused_pane_id();
+        link_click_test.uplink.send_link_click(
+            pane_id,
+            GridPosition {
+                row_index: 0,
+                column_index: 0,
+            },
+            None,
+            is_mouse_reported,
+            link_click.position,
+            Instant::now(),
+        );
+        let request_id = link_click_test
+            .request_receiver
+            .try_recv()
+            .expect("the link lookup")
+            .request_id;
+        assert_eq!(
+            link_click_test.uplink.take_click_answer(
+                request_id,
+                PaneLink::MissingPath {
+                    path_text: "src/gone.rs".to_string()
+                }
+            ),
+            expected_answer
+        );
+    }
+
+    let mut client = build_test_client();
+    post_missing_path(&mut client, "src/gone.rs", Some("desk"));
+    post_missing_path(&mut client, "a.rs", None);
+    let entry_texts: Vec<String> = client
+        .get_notification_history()
+        .list_merged_entries()
+        .map(|merged_entry| merged_entry.text.clone())
+        .collect();
+    assert_eq!(
+        entry_texts,
+        vec![
+            "no file or folder src/gone.rs on desk",
+            "no file or folder a.rs"
+        ]
+    );
 }

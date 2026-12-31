@@ -2006,7 +2006,6 @@ fn a_history_full_of_questions_takes_no_other_question_and_every_notice() {
         now,
     ));
     assert!(!client.post_remote_action_request_notification("desk", now));
-    assert!(!client.post_clicked_file_notification("Open run.sh of desk?", now));
     for notice_text in ["first notice", "second notice"] {
         client.post_core_notification(
             NotificationSeverity::Info,
@@ -2823,50 +2822,4 @@ fn a_remote_action_answer_on_a_download_offer_changes_nothing() {
         list_test_download_offer_ids(&client),
         vec![TransferId::from_bytes([1; 32])]
     );
-}
-
-#[test]
-fn a_left_press_on_each_clicked_file_answer_says_whether_it_opens() {
-    for (question_answer, should_open) in [
-        (QuestionAnswer::Open, true),
-        (QuestionAnswer::DenyOpen, false),
-    ] {
-        let (mut client, mouse_frame) = build_sliding_center_client();
-        assert!(
-            client.post_clicked_file_notification("Open run.sh of desk?", SystemTime::UNIX_EPOCH)
-        );
-        let start = Instant::now();
-        client.advance_notification_clocks(start, false, &|_| false);
-        client.advance_notification_clocks(
-            compute_instant_after_milliseconds(start, 1000),
-            false,
-            &|_| false,
-        );
-        assert_eq!(
-            client.find_toast_control(),
-            Some(ToastControl::QuestionAnswers(QuestionKind::Open))
-        );
-        let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
-        let answer_cell = find_region_cell(
-            &painted_mouse_frame,
-            HitRegion::NotificationToastQuestionAnswer { question_answer },
-        );
-
-        let press_answer = client.handle_notification_toast_mouse(
-            build_left_mouse_press(answer_cell),
-            &painted_mouse_frame,
-        );
-
-        assert_eq!(press_answer, Some(Vec::new()));
-
-        assert_eq!(client.take_clicked_file_answer(), Some(should_open));
-        assert_eq!(client.take_viewer_open_answers(), Vec::new());
-        assert_eq!(
-            client
-                .get_notification_history()
-                .list_merged_entries()
-                .count(),
-            0
-        );
-    }
 }

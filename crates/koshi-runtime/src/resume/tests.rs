@@ -1760,7 +1760,7 @@ fn format_pane_state_parse_error(pane_state_json: &serde_json::Value) -> String 
 /// of one JSON object, as the map of pane states.
 fn build_raw_resume_body(pane_states_text: &str) -> Box<serde_json::value::RawValue> {
     serde_json::value::RawValue::from_string(format!(
-        r#"{{"session_by_id":{{}},"carried_pane_state_by_pane_id":{pane_states_text},"carried_quit":null,"saved_view_store":{{"connection_token_hash_by_client_id":{{}},"presented_token_hash_by_client_id":{{}},"saved_view_records":[]}},"left_running_child_process_ids":[],"download_offers":[],"last_operator_by_pane_id":{{}},"last_typist_client_id_by_pane_id":{{}}}}"#
+        r#"{{"session_by_id":{{}},"carried_pane_state_by_pane_id":{pane_states_text},"carried_quit":null,"saved_view_store":{{"connection_token_hash_by_client_id":{{}},"presented_token_hash_by_client_id":{{}},"saved_view_records":[]}},"left_running_child_process_ids":[],"download_offers":[],"last_operator_by_pane_id":{{}},"last_typist_client_id_by_pane_id":{{}},"port_hint_pane_id_by_port":{{}}}}"#
     ))
     .expect("the body is json")
 }
@@ -2050,6 +2050,7 @@ fn build_resume_body_with_quit(carried_quit: Option<CarriedQuit>) -> ResumeBody 
         download_offers: Vec::new(),
         last_operator_by_pane_id: HashMap::new(),
         last_typist_client_id_by_pane_id: HashMap::new(),
+        port_hint_pane_id_by_port: BTreeMap::new(),
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),
     }
@@ -2100,6 +2101,35 @@ fn build_resumed_server_with_config_and_exit_statuses(
         exit_status_by_pane_id,
     );
     (server, inbox_sender)
+}
+
+#[test]
+fn a_printed_port_is_looked_for_again_after_the_resume_file_is_read() {
+    let mut populated_server = build_populated_server();
+    let session_id = populated_server.session_id;
+    let pane_id = list_session_pane_ids(&populated_server.server, session_id)[0];
+    populated_server
+        .server
+        .port_hints
+        .read_pane_output(pane_id, b"listening on http://localhost:8080\n");
+    let carried_pty_panes = build_carried_pty_panes(&populated_server.server, session_id);
+    let (resume_header, resume_body) = populated_server
+        .server
+        .carry_out(&carried_pty_panes)
+        .expect("the populated server carries out");
+    let body_text = serde_json::to_string(&resume_body).expect("the body encodes");
+    let read_body = read_resume_body(
+        RESUME_FORMAT,
+        &serde_json::value::RawValue::from_string(body_text).expect("the body is json"),
+    )
+    .expect("the body reads");
+
+    let (resumed_server, _inbox_sender) = build_resumed_server(&resume_header, read_body);
+
+    assert_eq!(
+        resumed_server.port_hints.list_pane_id_by_port(),
+        BTreeMap::from([(8080, pane_id)])
+    );
 }
 
 #[test]
@@ -2173,6 +2203,10 @@ fn a_format_six_body_reads_back_with_empty_last_typist_and_operator_maps() {
         .as_object_mut()
         .expect("the body object")
         .remove("last_operator_by_pane_id");
+    body_json
+        .as_object_mut()
+        .expect("the body object")
+        .remove("port_hint_pane_id_by_port");
     let raw_body =
         serde_json::value::RawValue::from_string(body_json.to_string()).expect("raw body JSON");
 
@@ -4127,6 +4161,7 @@ fn ten_panes_with_full_history_encode_as_a_stream_of_small_pieces() {
         download_offers: Vec::new(),
         last_operator_by_pane_id: HashMap::new(),
         last_typist_client_id_by_pane_id: HashMap::new(),
+        port_hint_pane_id_by_port: BTreeMap::new(),
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),
     };
@@ -4492,6 +4527,10 @@ fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_typist_and_o
         .as_object_mut()
         .expect("the body is an object")
         .remove("last_operator_by_pane_id");
+    resume_file_json["raw_body"]
+        .as_object_mut()
+        .expect("the body is an object")
+        .remove("port_hint_pane_id_by_port");
     resume_file_json["raw_body"]["session_by_id"][session_id.get_uuid().to_string()]
         .as_object_mut()
         .expect("the session is an object")

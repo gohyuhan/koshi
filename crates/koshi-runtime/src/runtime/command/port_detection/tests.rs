@@ -5,6 +5,8 @@
 
 use super::*;
 
+use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -127,6 +129,14 @@ fn build_pane_listening_port(pane_id: PaneId) -> PaneListeningPort {
         port: 5173,
         connect_host: "127.0.0.1".to_string(),
         program_name: "vite".to_string(),
+    }
+}
+
+/// A scan that found `pane_listening_ports` and looked for no hinted port.
+fn build_scan_result(pane_listening_ports: Vec<PaneListeningPort>) -> PaneListeningPortScanResult {
+    PaneListeningPortScanResult {
+        pane_listening_ports,
+        ..PaneListeningPortScanResult::default()
     }
 }
 
@@ -300,7 +310,7 @@ fn an_eligible_client_makes_a_scan_due_and_the_scan_runs_once_per_second() {
         scan_receiver.try_recv().is_err(),
         "the scan in flight is not reordered"
     );
-    runtime.handle_port_scan_finished(Ok(Vec::new()));
+    runtime.handle_port_scan_finished(Ok(build_scan_result(Vec::new())));
     runtime.run_due_port_detection_scan(first_due_at + Duration::from_millis(500));
     assert!(
         scan_receiver.try_recv().is_err(),
@@ -338,7 +348,7 @@ fn a_changed_set_goes_only_to_eligible_subscribers() {
     drain_deliveries(&eligible_receiver);
     drain_deliveries(&ineligible_receiver);
     let pane_listening_ports = vec![build_pane_listening_port(pane_id)];
-    runtime.handle_port_scan_finished(Ok(pane_listening_ports.clone()));
+    runtime.handle_port_scan_finished(Ok(build_scan_result(pane_listening_ports.clone())));
     assert_eq!(
         eligible_receiver.try_recv(),
         Ok(Delivery::PaneListeningPortsChanged(
@@ -366,12 +376,16 @@ fn an_unchanged_scan_sends_nothing() {
         true,
     );
     drain_deliveries(&delivery_receiver);
-    runtime.handle_port_scan_finished(Ok(vec![build_pane_listening_port(pane_id)]));
+    runtime.handle_port_scan_finished(Ok(build_scan_result(vec![build_pane_listening_port(
+        pane_id,
+    )])));
     assert!(
         delivery_receiver.try_recv().is_ok(),
         "the changed set arrives"
     );
-    runtime.handle_port_scan_finished(Ok(vec![build_pane_listening_port(pane_id)]));
+    runtime.handle_port_scan_finished(Ok(build_scan_result(vec![build_pane_listening_port(
+        pane_id,
+    )])));
     assert!(
         delivery_receiver.try_recv().is_err(),
         "the unchanged set sends nothing"
@@ -493,6 +507,7 @@ fn a_second_scan_without_a_load_still_maps_the_resolved_owner() {
     let pane_id = PaneId::new();
     let scan_request = PaneListeningPortScanRequest {
         pane_roots: vec![(pane_id, std::process::id())],
+        hinted_ports: BTreeSet::new(),
     };
     let read_finished_scan = |inbox_receiver: &mpsc::Receiver<RuntimeEvent>| {
         let finished = inbox_receiver
@@ -501,7 +516,9 @@ fn a_second_scan_without_a_load_still_maps_the_resolved_owner() {
         let RuntimeEvent::ListeningPortScanFinished { scan_result } = finished else {
             panic!("the scan thread posts a finished scan");
         };
-        scan_result.expect("the scan reads its table")
+        scan_result
+            .expect("the scan reads its table")
+            .pane_listening_ports
     };
     scan_sender
         .send(scan_request.clone())
@@ -626,7 +643,7 @@ fn a_failed_scan_keeps_the_last_set_and_sends_nothing() {
     );
     drain_deliveries(&delivery_receiver);
     let held_set = vec![build_pane_listening_port(pane_id)];
-    runtime.handle_port_scan_finished(Ok(held_set.clone()));
+    runtime.handle_port_scan_finished(Ok(build_scan_result(held_set.clone())));
     drain_deliveries(&delivery_receiver);
     runtime.handle_port_scan_finished(Err(
         koshi_host::socket_table::ListeningPortScanError::ProcessTableReadFailed,
@@ -658,9 +675,101 @@ fn a_running_scan_holds_no_due_time_and_its_finish_sets_the_next_one() {
     runtime.run_due_port_detection_scan(due_time);
     assert!(scan_receiver.try_recv().is_ok(), "the due scan was ordered");
     assert_eq!(runtime.find_next_port_scan_deadline(), None);
-    runtime.handle_port_scan_finished(Ok(Vec::new()));
+    runtime.handle_port_scan_finished(Ok(build_scan_result(Vec::new())));
     let next_due_time = runtime
         .find_next_port_scan_deadline()
         .expect("the finished scan sets the next due time");
     assert!(next_due_time > due_time);
+}
+
+/// A scan that looked for `hinted_ports` and found each of `answered_ports`
+/// listening on `127.0.0.1`.
+fn build_hinted_scan_result(
+    hinted_ports: &[u16],
+    answered_ports: &[u16],
+) -> PaneListeningPortScanResult {
+    PaneListeningPortScanResult {
+        pane_listening_ports: Vec::new(),
+        hinted_ports: hinted_ports.iter().copied().collect(),
+        hinted_address_by_port: answered_ports
+            .iter()
+            .map(|&port| (port, IpAddr::from([127, 0, 0, 1])))
+            .collect(),
+    }
+}
+
+#[test]
+fn a_printed_port_that_this_user_listens_on_joins_the_set_with_its_pane() {
+    let (mut runtime, session_id, pane_id, tab_id) = build_runtime_with_session();
+    let (_client_id, _delivery_receiver) = attach_client(
+        &mut runtime,
+        session_id,
+        tab_id,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        true,
+        true,
+    );
+    runtime.handle_pty_output(
+        pane_id,
+        b"http://localhost:8080/ and 127.0.0.1:9000 ready\r\n",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+    assert_eq!(
+        runtime.port_hints.list_ports(),
+        BTreeSet::from([8080, 9000])
+    );
+
+    runtime.handle_port_scan_finished(Ok(build_hinted_scan_result(&[8080, 9000], &[8080])));
+
+    assert_eq!(
+        runtime.pane_listening_ports,
+        Some(vec![PaneListeningPort {
+            pane_id,
+            port: 8080,
+            connect_host: "127.0.0.1".to_string(),
+            program_name: String::new(),
+        }])
+    );
+}
+
+#[test]
+fn a_port_of_a_pane_process_stands_over_the_same_printed_port() {
+    let (mut runtime, session_id, pane_id, tab_id) = build_runtime_with_session();
+    let (_client_id, _delivery_receiver) = attach_client(
+        &mut runtime,
+        session_id,
+        tab_id,
+        ClientOrigin::Remote {
+            has_whole_machine_grant: true,
+        },
+        true,
+        true,
+    );
+    runtime
+        .port_hints
+        .read_pane_output(pane_id, b"localhost:5173\n");
+    let mut scan_result = build_hinted_scan_result(&[5173], &[5173]);
+    scan_result.pane_listening_ports = vec![build_pane_listening_port(pane_id)];
+
+    runtime.handle_port_scan_finished(Ok(scan_result));
+
+    assert_eq!(
+        runtime.pane_listening_ports,
+        Some(vec![build_pane_listening_port(pane_id)])
+    );
+}
+
+#[test]
+fn closing_the_pane_forgets_the_ports_it_printed() {
+    let (mut runtime, session_id, pane_id, _tab_id) = build_runtime_with_session();
+    runtime
+        .port_hints
+        .read_pane_output(pane_id, b"localhost:8080\n");
+
+    runtime.release_pane_bookkeeping(session_id, pane_id);
+
+    assert_eq!(runtime.port_hints.list_ports(), BTreeSet::new());
 }

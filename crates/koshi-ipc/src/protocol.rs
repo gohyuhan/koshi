@@ -1912,7 +1912,13 @@ pub enum PaneLink {
         /// The link URI.
         uri: String,
     },
-    /// The cell names a file that exists on the session machine.
+    /// The cell's text reads as a path of the session machine, and it names no
+    /// file and no folder there.
+    MissingPath {
+        /// The path, without its quotes, its line and its column.
+        path_text: String,
+    },
+    /// The cell names a file or a folder that exists on the session machine.
     SessionPath {
         /// The path components, root excluded. On a Windows session machine the
         /// first one is the drive letter.
@@ -1921,6 +1927,8 @@ pub enum PaneLink {
         /// The `file://` URI of the path, with the session machine's name as
         /// its host.
         file_uri: String,
+        /// What the path leads to.
+        path_kind: SessionPathKind,
         /// The optional source location in the file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         location: Option<PaneLinkLocation>,
@@ -1929,6 +1937,15 @@ pub enum PaneLink {
         /// no quotes, no line and no column.
         link_text: String,
     },
+}
+
+/// What the path of a [`PaneLink::SessionPath`] leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionPathKind {
+    /// A regular file.
+    File,
+    /// A folder.
+    Folder,
 }
 
 /// A nonzero source line and optional nonzero column in a linked file.

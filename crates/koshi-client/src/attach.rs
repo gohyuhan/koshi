@@ -2339,13 +2339,25 @@ enum Incoming {
         /// added.
         trust_failure_detail: Option<String>,
     },
+    /// An opener worker opened nothing: `programs` can run a program and the
+    /// person has not approved them.
+    ViewerOpenNeedsProgramConsent {
+        /// The request, as the worker had it.
+        viewer_open_job: Box<viewer_open_request::ViewerOpenJob>,
+        /// The targets that need approval.
+        programs: Vec<crate::viewer_opener::ProgramTarget>,
+        /// As [`Incoming::ViewerOpenFinished::trust_failure_detail`].
+        trust_failure_detail: Option<String>,
+    },
     /// What a thread of the session folder reported, boxed
     /// ([`Uplink::handle_session_folder_report`]).
     SessionFolder(Box<session_folder_follow::SessionFolderReport>),
-    /// A session file that a person clicked did not open.
-    ClickedFileOpenFailed {
-        /// Why it did not open, for that person.
-        failure_text: String,
+    /// An opener worker is done with a target that a person clicked.
+    ClickedOpenFinished {
+        /// Why it did not open, for that person, or `None` once it opened.
+        failure_text: Option<String>,
+        /// As [`Incoming::ViewerOpenFinished::trust_failure_detail`].
+        trust_failure_detail: Option<String>,
     },
     /// The last part of a painted update the session wrote, applied by the
     /// connection's reader.
@@ -3160,12 +3172,13 @@ impl Uplink {
         });
     }
 
-    /// Whether this terminal forwards the loopback port `port` to the session's
-    /// machine, for a pane, for an opened URL or for a detected port.
-    fn is_port_forwarded(&self, port: u16) -> bool {
+    /// The `localhost` port of this machine that reaches `port` of the
+    /// session's machine through a forward of this terminal, for a pane, for
+    /// an opened URL or for a detected port.
+    fn find_localhost_port(&self, port: u16) -> Option<u16> {
         self.forwarded_port_reader
             .as_ref()
-            .is_some_and(|forwarded_port_reader| forwarded_port_reader.is_port_forwarded(port))
+            .and_then(|forwarded_port_reader| forwarded_port_reader.find_localhost_port(port))
     }
 
     /// Queue `forward_worker_job` on the forward worker thread. With no
@@ -4862,7 +4875,7 @@ fn attach_once(
             matches!(home, Home::Remote { .. }),
             client.get_client_config().local_echo,
         ),
-        can_find_pane_links: client_origin.has_whole_machine_grant(),
+        can_find_pane_links: client_origin.has_session_account_access(),
         session_os_family,
         waiting_link_click: None,
         session_folder_follow: session_folder_follow::start_session_folder_follow(
@@ -5802,15 +5815,33 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         Ok(SessionEvent::PaneLinkFound {
                             request_id,
                             pane_link,
-                        }) => {
-                            if let Some(clicked_file) =
-                                uplink.take_clicked_file(request_id, pane_link)
-                            {
+                        }) => match uplink.take_click_answer(request_id, pane_link) {
+                            Some(pane_link_click::ClickAnswer::Open(clicked_target)) => {
                                 pending_mouse_actions.clear();
                                 client.forget_left_press();
-                                viewer_open_requests.open_clicked_file(client, home, clicked_file);
+                                viewer_open_requests.open_clicked_target(
+                                    uplink,
+                                    client,
+                                    home,
+                                    current_connection_index,
+                                    clicked_target,
+                                );
                             }
-                        }
+                            Some(pane_link_click::ClickAnswer::NothingThere(path_text)) => {
+                                let server_reference = match home {
+                                    Home::Local { .. } => None,
+                                    Home::Remote {
+                                        saved_server_handle,
+                                    } => Some(saved_server_handle.refresh_server_reference()),
+                                };
+                                pane_link_click::post_missing_path(
+                                    client,
+                                    &path_text,
+                                    server_reference.as_deref(),
+                                );
+                            }
+                            None => {}
+                        },
                         // A pane asked this terminal to read its clipboard.
                         Ok(SessionEvent::ClipboardReadRequested {
                             clipboard_read_request_id,
@@ -5914,8 +5945,34 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         });
                     }
                 }
-                Incoming::ClickedFileOpenFailed { failure_text } => {
-                    pane_link_click::post_clicked_file_failure(client, &failure_text);
+                Incoming::ClickedOpenFinished {
+                    failure_text,
+                    trust_failure_detail,
+                } => {
+                    viewer_open_request::post_trust_failure(
+                        client,
+                        trust_failure_detail.as_deref(),
+                    );
+                    if let Some(failure_text) = failure_text {
+                        pane_link_click::post_clicked_failure(client, &failure_text);
+                    }
+                }
+                Incoming::ViewerOpenNeedsProgramConsent {
+                    viewer_open_job,
+                    programs,
+                    trust_failure_detail,
+                } => {
+                    viewer_open_request::post_trust_failure(
+                        client,
+                        trust_failure_detail.as_deref(),
+                    );
+                    viewer_open_requests.ask_about_programs(
+                        uplink,
+                        client,
+                        current_connection_index,
+                        *viewer_open_job,
+                        programs,
+                    );
                 }
                 Incoming::SessionFolder(session_folder_report) => {
                     uplink.handle_session_folder_report(client, *session_folder_report);
@@ -6099,7 +6156,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 );
             }
             client_id = attach_answer.client_id;
-            uplink.can_find_pane_links = attach_answer.client_origin.has_whole_machine_grant();
+            uplink.can_find_pane_links = attach_answer.client_origin.has_session_account_access();
             uplink.session_os_family = attach_answer.session_os_family;
             connection_token = joined_session.connection_token;
             resume_token = attach_answer.resume_token;
@@ -6346,7 +6403,8 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::ConfigFilesRead(_)
         | Incoming::ImageOutputReady
         | Incoming::ViewerOpenFinished { .. }
-        | Incoming::ClickedFileOpenFailed { .. }
+        | Incoming::ClickedOpenFinished { .. }
+        | Incoming::ViewerOpenNeedsProgramConsent { .. }
         | Incoming::SessionFolder(_)
         | Incoming::ViewerSocketFrame { .. }
         | Incoming::ViewerSocketLocalBytes { .. }
@@ -7824,11 +7882,21 @@ fn run_without_link<B: Backend, W: Write>(
             Incoming::ViewerOpenFinished {
                 trust_failure_detail,
                 ..
+            }
+            | Incoming::ViewerOpenNeedsProgramConsent {
+                trust_failure_detail,
+                ..
             } => {
                 viewer_open_request::post_trust_failure(client, trust_failure_detail.as_deref());
             }
-            Incoming::ClickedFileOpenFailed { failure_text } => {
-                pane_link_click::post_clicked_file_failure(client, &failure_text);
+            Incoming::ClickedOpenFinished {
+                failure_text,
+                trust_failure_detail,
+            } => {
+                viewer_open_request::post_trust_failure(client, trust_failure_detail.as_deref());
+                if let Some(failure_text) = failure_text {
+                    pane_link_click::post_clicked_failure(client, &failure_text);
+                }
             }
             Incoming::SessionFolder(session_folder_report) => {
                 uplink.handle_session_folder_report(client, *session_folder_report);
@@ -9759,7 +9827,7 @@ fn handle_terminal_input_event(
                             } else {
                                 None
                             };
-                        if let Some((pane_id, grid_position)) = link_click_cell {
+                        if let Some((pane_id, grid_position, is_mouse_reported)) = link_click_cell {
                             flush_mouse_round(uplink, sent_border_moves, pending_mouse_actions);
                             let clicked_text = shown_frame.and_then(|shown_frame| {
                                 read_clicked_text(shown_frame, mouse_frame, pane_id, grid_position)
@@ -9768,6 +9836,7 @@ fn handle_terminal_input_event(
                                 pane_id,
                                 grid_position,
                                 clicked_text,
+                                is_mouse_reported,
                                 mouse_input.position,
                                 Instant::now(),
                             );

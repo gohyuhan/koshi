@@ -1,5 +1,5 @@
 //! The lock a koshi forward holds on a loopback port of this machine while
-//! it listens there, and the wait for that lock's release.
+//! it listens there.
 //!
 //! Each port has one lock file, `<port>.lock` in the port lock folder. A
 //! holder takes an exclusive lock on it before it binds the port, writes its
@@ -9,8 +9,7 @@
 //! file when the process ends.
 //!
 //! Example: viewer A holds port 5173, and viewer B's start of 5173 finds the
-//! lock held. B waits on the lock. When A stops its forward, B's wait returns
-//! and B starts 5173.
+//! lock held, so B takes another port.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -19,8 +18,6 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use koshi_core::compat::FORWARD_PORT_LOCK_FORMAT;
-
-use crate::router_ends::wait_for_exclusive_lock;
 
 #[cfg(test)]
 mod tests;
@@ -73,36 +70,6 @@ impl Drop for ForwardPortLock {
     fn drop(&mut self) {
         let _ = self.lock_file.set_len(0);
         let _ = self.lock_file.unlock();
-    }
-}
-
-/// Block until no holder holds the lock of `port` in `port_lock_directory`
-/// and the port is free of it.
-///
-/// 1. Take the lock, waiting while another open file holds it.
-/// 2. Read the holder line the file holds, and unlock it. The line stays
-///    in the file for every other waiter.
-/// 3. When the line names another process, that holder ended without
-///    letting go: wait until its process has ended, which is after the
-///    system closed its sockets. An empty file, a line that names this
-///    process, or a line that does not read as a holder line waits for
-///    nothing more.
-///
-/// # Errors
-/// The [`io::Error`] of a file that could not be created, opened, locked or
-/// read, or of a process end that could not be waited on.
-pub fn wait_for_forward_port_release(port_lock_directory: &Path, port: u16) -> io::Result<()> {
-    let mut lock_file = open_lock_file(port_lock_directory, port)?;
-    wait_for_exclusive_lock(&lock_file)?;
-    let mut holder_text = String::new();
-    let read_outcome = lock_file.read_to_string(&mut holder_text);
-    lock_file.unlock()?;
-    read_outcome?;
-    match parse_holder_line(&holder_text) {
-        Some((process_id, started_at)) if process_id != std::process::id() => {
-            koshi_host::process_tree::wait_for_process_end(process_id, started_at)
-        }
-        _ => Ok(()),
     }
 }
 

@@ -2869,7 +2869,7 @@ fn a_stream_through_a_local_forward_survives_a_router_restart() {
 }
 
 #[test]
-fn a_viewer_port_another_carrier_holds_starts_once_that_carrier_lets_go() {
+fn a_viewer_port_another_carrier_holds_is_refused_until_that_carrier_lets_go() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
@@ -2903,27 +2903,7 @@ fn a_viewer_port_another_carrier_holds_starts_once_that_carrier_lets_go() {
         "expected the port lock refusal for {viewer_port}, got {locked_result:?}"
     );
 
-    let port_lock_directory = waiting_carrier.get_port_lock_directory().to_path_buf();
-    let (released_sender, released_receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let wait_outcome = koshi_link::forward_client::port_lock::wait_for_forward_port_release(
-            &port_lock_directory,
-            viewer_port,
-        );
-        let _ = released_sender.send(wait_outcome.map_err(|wait_error| wait_error.to_string()));
-    });
-    assert_eq!(
-        released_receiver.recv_timeout(Duration::from_millis(300)),
-        Err(mpsc::RecvTimeoutError::Timeout),
-        "the wait runs while the first carrier holds the port"
-    );
-
     holding_carrier.stop_viewer_forward(&loopback_listen_end(viewer_port));
-    assert_eq!(
-        released_receiver.recv_timeout(Duration::from_secs(10)),
-        Ok(Ok(())),
-        "the wait returns once the first carrier lets go"
-    );
     waiting_carrier
         .start_forward(
             grant_credential(&granted_token),

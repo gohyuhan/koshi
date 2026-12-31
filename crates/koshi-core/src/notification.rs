@@ -127,9 +127,6 @@ pub enum NotificationSubject {
     /// the viewer's machine, not answered yet. Only a viewer's own queue holds
     /// it.
     RemoteActionRequest,
-    /// The question whether to open a session file whose name the clicked text
-    /// does not show, not answered yet. Only a viewer's own queue holds it.
-    ClickedFile,
     /// An edit that waits in the session folder of this viewer's server, and
     /// that this viewer has not answered. Only a viewer's own queue holds it.
     WaitingEdit {
@@ -221,7 +218,7 @@ pub struct NotificationEntry {
     /// `Pane` for an attention raise of a pane, `DownloadOffer` for a pane
     /// download this viewer has not answered, `OpenRequest`,
     /// `ViewerSocketRequest`, `ClipboardReadRequest`, `ForwardStartRequest`,
-    /// `RemoteActionRequest`, `ClickedFile` or `WaitingEdit` for another question this viewer has not
+    /// `RemoteActionRequest` or `WaitingEdit` for another question this viewer has not
     /// answered, and `None` for every other entry.
     pub subject: Option<NotificationSubject>,
 }
@@ -242,7 +239,6 @@ impl NotificationEntry {
                 | NotificationSubject::ClipboardReadRequest { .. }
                 | NotificationSubject::ForwardStartRequest { .. }
                 | NotificationSubject::RemoteActionRequest
-                | NotificationSubject::ClickedFile
                 | NotificationSubject::WaitingEdit { .. },
             )
             | None => None,

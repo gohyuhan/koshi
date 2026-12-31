@@ -4058,6 +4058,35 @@ fn loopback_urls_name_their_port() {
 }
 
 #[test]
+fn a_loopback_url_takes_another_port() {
+    for (url_text, moved_url) in [
+        ("http://localhost:5173/app", "http://localhost:5174/app"),
+        (
+            "http://localhost/x?next=a:1",
+            "http://localhost:5174/x?next=a:1",
+        ),
+        ("https://127.0.0.1", "https://127.0.0.1:5174"),
+        ("http://[::1]:3000/", "http://[::1]:5174/"),
+        ("http://[::1]#top", "http://[::1]:5174#top"),
+        (
+            "http://user:secret@localhost/",
+            "http://user:secret@localhost:5174/",
+        ),
+        ("HTTP://LocalHost:80", "HTTP://LocalHost:5174"),
+    ] {
+        assert_eq!(
+            replace_loopback_url_port(url_text, 5174).as_deref(),
+            Some(moved_url),
+            "{url_text}"
+        );
+    }
+    assert_eq!(
+        replace_loopback_url_port("http://example.com:5173/", 5174),
+        None
+    );
+}
+
+#[test]
 fn non_loopback_urls_name_no_port() {
     assert_eq!(find_loopback_url_port("https://example.com:5173/"), None);
     assert_eq!(find_loopback_url_port("ftp://localhost:21/"), None);

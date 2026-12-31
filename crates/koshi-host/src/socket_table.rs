@@ -10,7 +10,7 @@ use std::net::{IpAddr, TcpStream};
 
 mod listening_port_scanner;
 
-pub use listening_port_scanner::{ListeningPortScanError, ListeningPortScanner};
+pub use listening_port_scanner::{ListeningPortScan, ListeningPortScanError, ListeningPortScanner};
 
 #[cfg(test)]
 mod tests;
@@ -763,6 +763,63 @@ mod macos_adapter {
         })
     }
 
+    /// The port and listen address of each listening TCP socket of one
+    /// process. Empty when the system does not tell its descriptors.
+    pub(super) fn list_listening_sockets_of_process(process_id: i32) -> Vec<(u16, IpAddr)> {
+        let mut listening_sockets = Vec::new();
+        for (file_descriptor_number, file_type) in list_process_file_descriptors(process_id) {
+            if file_type != PROC_FDTYPE_SOCKET {
+                continue;
+            }
+            let Some(addresses) = read_tcp_socket_addresses(process_id, file_descriptor_number)
+            else {
+                continue;
+            };
+            if addresses.tcp_state != TCP_STATE_LISTEN {
+                continue;
+            }
+            if let Some(listen_address) = super::macos_listen_address(&addresses) {
+                listening_sockets.push((addresses.local_port, listen_address));
+            }
+        }
+        listening_sockets
+    }
+
+    /// The process ids of the current user. `None` when the system does not
+    /// tell them.
+    pub(super) fn list_current_user_process_ids() -> Option<Vec<i32>> {
+        // SAFETY: `geteuid` reads no memory and takes no arguments.
+        let effective_user_id = unsafe { libc::geteuid() };
+        // SAFETY: `proc_listpids` with a null buffer reports the byte count the pid list needs.
+        let pid_buffer_byte_count = unsafe {
+            libc::proc_listpids(
+                PROC_UID_ONLY_TYPE,
+                effective_user_id,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if pid_buffer_byte_count <= 0 {
+            return None;
+        }
+        let pid_count = pid_buffer_byte_count as usize / std::mem::size_of::<i32>();
+        let mut pid_buffer = vec![0i32; pid_count];
+        // SAFETY: `pid_buffer` holds `pid_buffer_byte_count` bytes of pids, the size the call reported.
+        let answer_byte_count = unsafe {
+            libc::proc_listpids(
+                PROC_UID_ONLY_TYPE,
+                effective_user_id,
+                pid_buffer.as_mut_ptr().cast::<std::ffi::c_void>(),
+                pid_buffer_byte_count,
+            )
+        };
+        if answer_byte_count < 0 {
+            return None;
+        }
+        pid_buffer.retain(|&process_id| process_id > 0);
+        Some(pid_buffer)
+    }
+
     /// The file descriptors of one process and their types.
     pub(super) fn list_process_file_descriptors(process_id: i32) -> Vec<(i32, u32)> {
         // SAFETY: `proc_pidinfo` with a null buffer reports the byte count the descriptor list needs.
@@ -850,38 +907,7 @@ mod macos_adapter {
         _own_process_id: i32,
         own_addresses: &MacosSocketAddresses,
     ) -> Option<i32> {
-        // SAFETY: `geteuid` reads no memory and takes no arguments.
-        let effective_user_id = unsafe { libc::geteuid() };
-        // SAFETY: `proc_listpids` with a null buffer reports the byte count the pid list needs.
-        let pid_buffer_byte_count = unsafe {
-            libc::proc_listpids(
-                PROC_UID_ONLY_TYPE,
-                effective_user_id,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if pid_buffer_byte_count <= 0 {
-            return None;
-        }
-        let pid_count = pid_buffer_byte_count as usize / std::mem::size_of::<i32>();
-        let mut pid_buffer = vec![0i32; pid_count];
-        // SAFETY: `pid_buffer` holds `pid_buffer_byte_count` bytes of pids, the size the call reported.
-        let answer_byte_count = unsafe {
-            libc::proc_listpids(
-                PROC_UID_ONLY_TYPE,
-                effective_user_id,
-                pid_buffer.as_mut_ptr().cast::<std::ffi::c_void>(),
-                pid_buffer_byte_count,
-            )
-        };
-        if answer_byte_count < 0 {
-            return None;
-        }
-        for &candidate_pid in &pid_buffer {
-            if candidate_pid <= 0 {
-                continue;
-            }
+        for candidate_pid in list_current_user_process_ids()? {
             for (file_descriptor_number, file_type) in list_process_file_descriptors(candidate_pid)
             {
                 if file_type != PROC_FDTYPE_SOCKET {
@@ -942,27 +968,12 @@ mod macos_adapter {
     ) -> Vec<ListeningTcpPort> {
         let mut listening_ports = Vec::new();
         for &process_id in process_ids {
-            for (file_descriptor_number, file_type) in
-                list_process_file_descriptors(process_id as i32)
-            {
-                if file_type != PROC_FDTYPE_SOCKET {
-                    continue;
-                }
-                let Some(addresses) =
-                    read_tcp_socket_addresses(process_id as i32, file_descriptor_number)
-                else {
-                    continue;
-                };
-                if addresses.tcp_state == TCP_STATE_LISTEN {
-                    let Some(listen_address) = super::macos_listen_address(&addresses) else {
-                        continue;
-                    };
-                    listening_ports.push(ListeningTcpPort {
-                        port: addresses.local_port,
-                        process_id,
-                        listen_address,
-                    });
-                }
+            for (port, listen_address) in list_listening_sockets_of_process(process_id as i32) {
+                listening_ports.push(ListeningTcpPort {
+                    port,
+                    process_id,
+                    listen_address,
+                });
             }
         }
         listening_ports
@@ -1210,7 +1221,7 @@ mod windows_adapter {
     }
 
     /// The user SID bytes of the current process.
-    fn read_current_user_sid_bytes() -> Option<Vec<u8>> {
+    pub(super) fn read_current_user_sid_bytes() -> Option<Vec<u8>> {
         let mut token_handle: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
         // SAFETY: `GetCurrentProcess` takes no arguments and gives a pseudo handle that needs no closing.
         let open_result =
@@ -1228,7 +1239,7 @@ mod windows_adapter {
 
     /// Whether `process_id` runs as the user whose SID bytes are
     /// `current_user_sid_bytes`.
-    fn is_process_owned_by_sid(process_id: u32, current_user_sid_bytes: &[u8]) -> bool {
+    pub(super) fn is_process_owned_by_sid(process_id: u32, current_user_sid_bytes: &[u8]) -> bool {
         // SAFETY: `OpenProcess` returns a handle this function closes, or null on failure.
         let process_handle =
             unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };

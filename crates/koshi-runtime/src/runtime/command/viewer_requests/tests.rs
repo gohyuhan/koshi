@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 use koshi_core::text::format_file_url;
 use koshi_ipc::file_service::build_path_names;
 use koshi_ipc::protocol::{
-    ClipboardReadOutcome, ClipboardReadRefusal, PaneLink, PaneLinkLocation, ViewerOpenOptions,
-    ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
+    ClipboardReadOutcome, ClipboardReadRefusal, PaneLink, PaneLinkLocation, SessionPathKind,
+    ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
 };
 use koshi_renderer::snapshot::Delivery;
 use koshi_terminal::selection::link_text::list_file_paths_at;
@@ -751,6 +751,11 @@ fn build_session_path(
     let host_name = koshi_pty::working_directory::get_local_hostname().unwrap_or_default();
     PaneLink::SessionPath {
         path_names: build_path_names(&real_path).expect("path names"),
+        path_kind: if real_path.is_dir() {
+            SessionPathKind::Folder
+        } else {
+            SessionPathKind::File
+        },
         file_uri: format_file_url(&host_name, &format_url_path(&real_path)),
         location: location.map(|(line_number, column_number)| PaneLinkLocation {
             line_number: line_number.try_into().expect("a line number"),
@@ -807,18 +812,100 @@ fn an_absolute_path_names_the_file_with_no_working_directory() {
 }
 
 #[test]
-fn a_path_to_nothing_and_a_path_to_a_folder_are_no_link() {
+fn a_path_to_nothing_is_missing_and_a_path_to_a_folder_names_the_folder() {
     let project_folder = build_project_folder();
     let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
     pane_link_test.report_working_directory("", project_folder.path());
-    pane_link_test.print("src/gone.rs:42\r\n./src\r\nplain words");
+    pane_link_test.print("src/gone.rs:42\r\n./src/\r\nplain words\r\n+++ /dev/null");
 
-    assert_eq!(pane_link_test.find_link_at(0, 0), PaneLink::NoLink);
-    assert_eq!(pane_link_test.find_link_at(1, 0), PaneLink::NoLink);
+    assert_eq!(
+        pane_link_test.find_link_at(0, 0),
+        PaneLink::MissingPath {
+            path_text: "src/gone.rs".to_string()
+        }
+    );
+    assert_eq!(
+        pane_link_test.find_link_at(1, 0),
+        build_session_path(&project_folder.path().join("src"), None, "./src/")
+    );
     assert_eq!(pane_link_test.find_link_at(2, 0), PaneLink::NoLink);
     // A blank cell, and a row that holds nothing.
     assert_eq!(pane_link_test.find_link_at(2, 5), PaneLink::NoLink);
+    assert_eq!(pane_link_test.find_link_at(3, 6), PaneLink::NoLink);
     assert_eq!(pane_link_test.find_link_at(90, 0), PaneLink::NoLink);
+}
+
+#[test]
+fn a_diff_path_loses_its_prefix_only_when_the_printed_path_names_nothing() {
+    let project_folder = build_project_folder();
+    let source_path = project_folder.path().join("src/main.rs");
+    std::fs::create_dir(project_folder.path().join(".git")).expect("the repository");
+    std::fs::create_dir_all(project_folder.path().join("b/src")).expect("a folder named b");
+    let printed_path = project_folder.path().join("b/src/real.rs");
+    std::fs::write(&printed_path, "").expect("a file under b");
+    std::fs::write(project_folder.path().join("src/real.rs"), "").expect("its twin");
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
+    pane_link_test.report_working_directory("", &project_folder.path().join("src"));
+    pane_link_test.print("--- a/src/main.rs\r\n+++ b/src/gone.rs");
+
+    // The shell stands in `src`, and a diff counts from the top folder.
+    assert_eq!(
+        pane_link_test.find_link_at(0, 8),
+        build_session_path(&source_path, None, "a/src/main.rs")
+    );
+    assert_eq!(
+        pane_link_test.find_link_at(1, 8),
+        PaneLink::MissingPath {
+            path_text: "b/src/gone.rs".to_string()
+        }
+    );
+
+    pane_link_test.report_working_directory("", project_folder.path());
+    pane_link_test.print("\r\n+++ b/src/real.rs");
+    assert_eq!(
+        pane_link_test.find_link_at(2, 8),
+        build_session_path(&printed_path, None, "b/src/real.rs")
+    );
+}
+#[test]
+fn a_url_that_the_terminal_wrapped_is_read_whole() {
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
+    let url = format!("https://example.com/{}", "a".repeat(100));
+    pane_link_test.print(&url);
+
+    for line_index in [0, 1] {
+        assert_eq!(
+            pane_link_test.find_link_at(line_index, 0),
+            PaneLink::Uri { uri: url.clone() }
+        );
+    }
+}
+
+/// A program that broke a URL itself printed two lines.
+#[test]
+fn a_url_that_a_program_broke_ends_at_the_end_of_its_line() {
+    let mut pane_link_test = PaneLinkTest::with_whole_machine_grant(true);
+    pane_link_test.print("https://example.com/long\r\ntail");
+
+    assert_eq!(
+        pane_link_test.find_link_at(0, 0),
+        PaneLink::Uri {
+            uri: "https://example.com/long".to_string()
+        }
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_server_path_and_a_device_name_are_never_read() {
+    let project_folder = build_project_folder();
+    for printed_path in [
+        r"\\host.invalid\share\a.txt",
+        r".\src\NUL",
+        r"\\.\pipe\a.txt",
+    ] {
+        assert!(!is_readable_path(&project_folder.path().join(printed_path)));
+    }
 }
 
 #[cfg(unix)]
@@ -873,7 +960,11 @@ fn a_url_and_an_osc_8_link_give_the_uri_ahead_of_the_printed_path() {
         ),
         (
             format!("file://{source_url_path}.gone").as_str(),
-            uri_link(&format!("file://{source_url_path}.gone")),
+            PaneLink::MissingPath {
+                path_text: PathBuf::from(format!("{}.gone", source_path.display()))
+                    .display()
+                    .to_string(),
+            },
         ),
     ]
     .into_iter()

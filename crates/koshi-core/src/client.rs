@@ -34,6 +34,20 @@ pub enum ClientOrigin {
 }
 
 impl ClientOrigin {
+    /// Whether the client reaches what the session machine's account reaches:
+    /// a client of this user on this machine, or one with a whole-machine
+    /// grant.
+    #[must_use]
+    pub const fn has_session_account_access(self) -> bool {
+        matches!(
+            self,
+            ClientOrigin::Local { is_same_user: true }
+                | ClientOrigin::Remote {
+                    has_whole_machine_grant: true
+                }
+        )
+    }
+
     /// Whether the client connected from another machine with a grant that
     /// reaches every session of the session machine.
     #[must_use]

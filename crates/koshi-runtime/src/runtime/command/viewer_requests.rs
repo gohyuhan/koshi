@@ -21,8 +21,8 @@ use koshi_ipc::event::ViewerRequest;
 use koshi_ipc::file_service::{build_path_names, validate_path_names};
 use koshi_ipc::protocol::{
     ClipboardReadOutcome, ClipboardReadRefusal, IpcErrorCode, IpcErrorPayload, IpcResponse,
-    IpcResult, PaneLink, PaneLinkLocation, ViewerConsent, ViewerOpenOutcome, ViewerOpenRefusal,
-    ViewerOpenTarget,
+    IpcResult, PaneLink, PaneLinkLocation, SessionPathKind, ViewerConsent, ViewerOpenOutcome,
+    ViewerOpenRefusal, ViewerOpenTarget,
 };
 use koshi_ipc::transport::MAX_FRAME_BYTE_COUNT;
 use koshi_terminal::selection::link_text::{FilePathText, LinkText};
@@ -95,19 +95,6 @@ pub(crate) enum ReceivingChoice {
     Refused(ReceivingRefusal, Vec<ClientId>),
 }
 
-/// Whether a caller or a client at `caller_origin` has the access of the
-/// account that runs the session: it is that account on this machine, or it
-/// holds a whole-machine grant.
-fn has_session_account_access(caller_origin: ClientOrigin) -> bool {
-    matches!(
-        caller_origin,
-        ClientOrigin::Local { is_same_user: true }
-            | ClientOrigin::Remote {
-                has_whole_machine_grant: true,
-            }
-    )
-}
-
 impl Server {
     pub(crate) fn open_on_viewer_on_receiving_client(
         &mut self,
@@ -150,7 +137,7 @@ impl Server {
             refuse(failed_target, ViewerOpenRefusal::NoReceivingTerminal);
             return;
         }
-        if !has_session_account_access(caller_origin) {
+        if !caller_origin.has_session_account_access() {
             refuse(failed_target, ViewerOpenRefusal::Denied);
             return;
         }
@@ -297,7 +284,7 @@ impl Server {
         if self.get_session_for_pane(pane_id).is_none() {
             return refuse(ClipboardReadRefusal::NoReceivingTerminal);
         }
-        if !has_session_account_access(caller_origin) {
+        if !caller_origin.has_session_account_access() {
             return refuse(ClipboardReadRefusal::MissingAccess);
         }
         if !clipboard_targets.is_empty() && clipboard_targets != "c" {
@@ -790,12 +777,16 @@ impl Server {
     /// `client_id`, before any file is looked for:
     ///
     /// 1. The OSC 8 link of the cell, else the plain URL or file path that
-    ///    covers it ([`TextView::find_link_text`]).
+    ///    covers it ([`TextView::find_link_text`]). An OSC 8 link wins over the
+    ///    text it covers, and a URL wins over a path.
     /// 2. A `file://` URI with no host, `localhost`, a loopback address or this
     ///    machine's name may be a file. Every other URI is settled.
     /// 3. A relative path starts at the pane's working directory
     ///    ([`resolve_pane_working_directory`](Self::resolve_pane_working_directory)),
-    ///    and `~/` at the home folder of the account that runs the session.
+    ///    and `~/` at the home folder of the account that runs the session. A
+    ///    path that starts with `a/` or `b/` also reads without it, from the
+    ///    repository's top folder and then from the working directory, after
+    ///    every printed reading. `/dev/null` names nothing.
     ///
     /// While the pane's last reported working directory is on another machine,
     /// as in a shell over ssh, a path names no file here, and a URI names one only
@@ -820,7 +811,7 @@ impl Server {
         let has_access = session
             .clients
             .get_client_by_id(client_id)
-            .is_some_and(|client| has_session_account_access(client.get_origin()));
+            .is_some_and(|client| client.get_origin().has_session_account_access());
         if !has_access || session.panes.get_pane_record_by_id(pane_id).is_none() {
             return NO_LINK;
         }
@@ -841,41 +832,37 @@ impl Server {
                 None => NO_LINK,
             };
         }
-        let file_paths = match text_view.find_link_text(line_index, column_index, cfg!(windows)) {
+        let mut file_paths = match text_view.find_link_text(line_index, column_index, cfg!(windows))
+        {
             Some(LinkText::Url(url)) => {
                 return build_uri_link_target(&url, is_text_from_this_machine);
             }
             Some(LinkText::FilePaths(file_paths)) if is_text_from_this_machine => file_paths,
             Some(LinkText::FilePaths(_)) | None => return NO_LINK,
         };
+        file_paths.retain(|file_path| file_path.path_text != "/dev/null");
+        let Some(first_file_path) = file_paths.first() else {
+            return NO_LINK;
+        };
+        let link_without_file = PaneLink::MissingPath {
+            path_text: first_file_path.path_text.clone(),
+        };
         let working_directory = self.resolve_pane_working_directory(session.session_id, pane_id);
-        let possible_files = file_paths
-            .iter()
-            .filter_map(|file_path| {
-                Some(PossibleFile {
-                    file_path: resolve_printed_path(file_path, working_directory.as_deref())?,
-                    location: file_path.line_number.map(|line_number| PaneLinkLocation {
-                        line_number,
-                        column_number: file_path.column_number,
-                    }),
-                    link_text: file_path.path_text.clone(),
-                })
-            })
-            .collect();
         LinkTarget::PossibleFile(PossibleFileLink {
-            possible_files,
-            link_without_file: PaneLink::NoLink,
+            possible_files: build_possible_files(&file_paths, working_directory.as_deref()),
+            link_without_file,
         })
     }
 
     /// Start a thread that looks for the files of `possible_file_link` and
     /// reports with [`RuntimeEvent::PaneLinkFileCheckFinished`]: the first one
-    /// that exists. When none exists, and when the session folder cannot name the
-    /// first one, it reports the link without a file.
+    /// that exists. When none exists, it reports the link without a file, and
+    /// when the session folder cannot name the one that does,
+    /// [`PaneLink::NoLink`].
     ///
     /// While [`MAX_RUNNING_FILE_CHECK_COUNT`] checks run for `client_id`, the
     /// lookup waits until one of them ends, in place of the one that waited
-    /// before. That one is answered with its link without a file, and so is a
+    /// before. That one is answered with [`PaneLink::NoLink`], and so is a
     /// lookup for which no thread can start.
     fn start_file_check(
         &mut self,
@@ -901,11 +888,7 @@ impl Server {
                     possible_file_link,
                 });
             if let Some(replaced_link_lookup) = replaced_link_lookup {
-                self.send_pane_link(
-                    client_id,
-                    replaced_link_lookup.request_id,
-                    replaced_link_lookup.possible_file_link.link_without_file,
-                );
+                self.send_pane_link(client_id, replaced_link_lookup.request_id, PaneLink::NoLink);
             }
             return;
         }
@@ -914,23 +897,26 @@ impl Server {
             link_without_file,
         } = possible_file_link;
         let Some(inbox_sender) = self.runtime_inbox_sender.clone() else {
-            self.send_pane_link(client_id, request_id, link_without_file);
+            self.send_pane_link(client_id, request_id, PaneLink::NoLink);
             return;
         };
         let file_check_number = waiting_viewer_requests.next_file_check_number;
         waiting_viewer_requests.next_file_check_number += 1;
-        let link_after_check = link_without_file.clone();
         let spawn_result = std::thread::Builder::new()
             .name("koshi-link-file".to_owned())
             .spawn(move || {
-                let pane_link = possible_files
-                    .iter()
-                    .find_map(|possible_file| {
-                        let real_path = find_real_file_path(&possible_file.file_path)?;
-                        Some(build_session_file_link(possible_file, &real_path))
-                    })
-                    .flatten()
-                    .unwrap_or(link_after_check);
+                let found_link = possible_files.iter().find_map(|possible_file| {
+                    let (real_path, path_kind) = find_real_path(&possible_file.resolve_path()?)?;
+                    Some(build_session_path_link(
+                        possible_file,
+                        &real_path,
+                        path_kind,
+                    ))
+                });
+                let pane_link = match found_link {
+                    Some(session_path_link) => session_path_link.unwrap_or(PaneLink::NoLink),
+                    None => link_without_file,
+                };
                 let _ = inbox_sender.send(RuntimeEvent::PaneLinkFileCheckFinished {
                     client_id,
                     request_id,
@@ -940,7 +926,7 @@ impl Server {
             });
         if let Err(spawn_error) = spawn_result {
             tracing::warn!(%spawn_error, "could not start a thread that looks for a linked file");
-            self.send_pane_link(client_id, request_id, link_without_file);
+            self.send_pane_link(client_id, request_id, PaneLink::NoLink);
             return;
         }
         waiting_viewer_requests
@@ -965,19 +951,90 @@ enum LinkTarget {
 struct PossibleFileLink {
     /// The files it may name, the most likely first.
     possible_files: Vec<PossibleFile>,
-    /// The answer when no file is named.
+    /// The answer when a check finds no file.
     link_without_file: PaneLink,
 }
 
 /// One file that text of a pane may name.
 #[derive(Debug)]
 struct PossibleFile {
-    /// Where the file would be.
+    /// Where the file would be: an absolute path, or a path under the top
+    /// folder of the repository of `repository_search_start`.
     file_path: PathBuf,
+    /// The folder whose repository `file_path` starts at, or `None` for an
+    /// absolute `file_path`.
+    repository_search_start: Option<PathBuf>,
     /// The line and the column the text names with it.
     location: Option<PaneLinkLocation>,
     /// The path, the URL or the link URI that names the file.
     link_text: String,
+}
+
+impl PossibleFile {
+    /// The absolute path of this file, or `None` when no folder from
+    /// `repository_search_start` up holds `.git`. A start that
+    /// [`is_readable_path`] refuses gives `None` before anything is read.
+    fn resolve_path(&self) -> Option<PathBuf> {
+        let Some(search_start) = &self.repository_search_start else {
+            return Some(self.file_path.clone());
+        };
+        if !is_readable_path(search_start) {
+            return None;
+        }
+        let repository_root = search_start
+            .ancestors()
+            .find(|folder| folder.join(".git").exists())?;
+        Some(repository_root.join(&self.file_path))
+    }
+}
+
+/// The files that `file_paths`, the readings of one click, may name for a pane
+/// in `working_directory`: each printed reading, then each reading that starts
+/// with `a/` or `b/` without it, from the repository's top folder and from
+/// `working_directory`.
+fn build_possible_files(
+    file_paths: &[FilePathText],
+    working_directory: Option<&Path>,
+) -> Vec<PossibleFile> {
+    let build_possible_file = |file_path: &FilePathText, path: PathBuf| PossibleFile {
+        file_path: path,
+        repository_search_start: None,
+        location: file_path.line_number.map(|line_number| PaneLinkLocation {
+            line_number,
+            column_number: file_path.column_number,
+        }),
+        link_text: file_path.path_text.clone(),
+    };
+    let mut possible_files: Vec<PossibleFile> = file_paths
+        .iter()
+        .filter_map(|file_path| {
+            let path = resolve_printed_path(file_path, working_directory)?;
+            Some(build_possible_file(file_path, path))
+        })
+        .collect();
+    let Some(working_directory) = working_directory else {
+        return possible_files;
+    };
+    for file_path in file_paths {
+        let Some(diff_path) = ["a/", "b/"]
+            .iter()
+            .find_map(|prefix| file_path.named_path.strip_prefix(prefix))
+        else {
+            continue;
+        };
+        if file_path.is_in_home_folder || diff_path.starts_with('/') {
+            continue;
+        }
+        possible_files.push(PossibleFile {
+            repository_search_start: Some(working_directory.to_path_buf()),
+            ..build_possible_file(file_path, PathBuf::from(diff_path))
+        });
+        possible_files.push(build_possible_file(
+            file_path,
+            working_directory.join(diff_path),
+        ));
+    }
+    possible_files
 }
 
 /// The target of the link `uri`: a possible file for a `file://` URI of this
@@ -1000,13 +1057,17 @@ fn build_uri_link_target(uri: &str, is_text_from_this_machine: bool) -> LinkTarg
         Some(drive_path) if cfg!(windows) => PathBuf::from(drive_path),
         _ => PathBuf::from(url_path),
     };
+    let link_without_file = PaneLink::MissingPath {
+        path_text: file_path.display().to_string(),
+    };
     LinkTarget::PossibleFile(PossibleFileLink {
         possible_files: vec![PossibleFile {
             file_path,
+            repository_search_start: None,
             location: None,
             link_text: uri.to_owned(),
         }],
-        link_without_file: uri_link,
+        link_without_file,
     })
 }
 
@@ -1029,26 +1090,41 @@ fn resolve_printed_path(
     Some(working_directory?.join(named_path))
 }
 
-/// The path of the existing regular file that `file_path` leads to, with every
-/// link in it followed. `None` when it leads to none.
-///
-/// A relative path, a path that is not valid UTF-8, and a Windows path with no
-/// drive, such as `\\server\share\a.txt`, give `None` before anything is read.
-fn find_real_file_path(file_path: &Path) -> Option<PathBuf> {
-    if !file_path.is_absolute() {
-        return None;
-    }
-    build_path_names(file_path).ok()?;
-    let real_path = std::fs::canonicalize(file_path).ok()?;
-    std::fs::metadata(&real_path)
-        .ok()?
-        .is_file()
-        .then_some(real_path)
+/// Whether `path` may be read: an absolute path whose names are UTF-8. On
+/// Windows it also has a drive and breaks no name rule, which refuses
+/// `\\server\share\a.txt` and a device name, such as `C:\x\NUL`.
+fn is_readable_path(path: &Path) -> bool {
+    path.is_absolute()
+        && build_path_names(path).is_ok_and(|path_names| {
+            !cfg!(windows) || validate_path_names(&path_names, true).is_ok()
+        })
 }
 
-/// The link to `possible_file`, which leads to the file `real_path`. `None` when
-/// the session folder cannot name that file, as with a `\` in one of its names.
-fn build_session_file_link(possible_file: &PossibleFile, real_path: &Path) -> Option<PaneLink> {
+/// The file or folder that `path` leads to, with every link in it followed, and
+/// what it is. `None` when it leads to neither, and for a path that
+/// [`is_readable_path`] refuses, before anything is read.
+fn find_real_path(path: &Path) -> Option<(PathBuf, SessionPathKind)> {
+    if !is_readable_path(path) {
+        return None;
+    }
+    let real_path = std::fs::canonicalize(path).ok()?;
+    let metadata = std::fs::metadata(&real_path).ok()?;
+    if metadata.is_dir() {
+        return Some((real_path, SessionPathKind::Folder));
+    }
+    metadata
+        .is_file()
+        .then_some((real_path, SessionPathKind::File))
+}
+
+/// The link to `possible_file`, which leads to `real_path`, a `path_kind`.
+/// `None` when the session folder cannot name that path, as with a `\` in one
+/// of its names.
+fn build_session_path_link(
+    possible_file: &PossibleFile,
+    real_path: &Path,
+    path_kind: SessionPathKind,
+) -> Option<PaneLink> {
     let path_names = build_path_names(real_path).ok()?;
     validate_path_names(&path_names, cfg!(windows)).ok()?;
     let mut url_path = String::new();
@@ -1063,6 +1139,7 @@ fn build_session_file_link(possible_file: &PossibleFile, real_path: &Path) -> Op
     Some(PaneLink::SessionPath {
         file_uri: format_file_url(&host_name, &url_path),
         path_names,
+        path_kind,
         location: possible_file.location,
         link_text: possible_file.link_text.clone(),
     })

@@ -754,6 +754,7 @@ impl Server {
         self.command_started_at_by_pane_id.remove(&pane_id);
         self.last_operator_by_pane_id.remove(&pane_id);
         self.last_typist_client_id_by_pane_id.remove(&pane_id);
+        self.port_hints.remove_pane(pane_id);
         self.withdraw_clipboard_reads_of_pane(pane_id);
         self.notification_relay_windows_by_pane_id.remove(&pane_id);
         self.pane_animation_deadlines

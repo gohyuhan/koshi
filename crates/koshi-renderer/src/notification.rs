@@ -262,7 +262,7 @@ impl QuestionAnswer {
 pub enum QuestionKind {
     /// A download offer.
     Download,
-    /// An open request, or a clicked file.
+    /// An open request, or a clicked target.
     Open,
     /// An open request whose targets this viewer can open once it trusts
     /// their one URL scheme.
@@ -1180,7 +1180,6 @@ impl NotificationCenterEntry {
             | NotificationSubject::ClipboardReadRequest { .. }
             | NotificationSubject::ForwardStartRequest { .. }
             | NotificationSubject::RemoteActionRequest
-            | NotificationSubject::ClickedFile
             | NotificationSubject::WaitingEdit { .. } => {
                 find_question_kind(notification_subject).map(CardControl::QuestionAnswers)
             }
@@ -2060,7 +2059,7 @@ pub(crate) fn compute_card_focus_pane_button_column(body_rect: Rect) -> u16 {
 
 /// The question an entry about `notification_subject` asks: `Download` for a
 /// download offer, `OpenOrTrustScheme` for an open request that can trust its
-/// URL scheme, `Open` for every other open request and for a clicked file, `ViewerSocket` for a
+/// URL scheme, `Open` for every other open request, `ViewerSocket` for a
 /// viewer socket request, `ClipboardRead` for a clipboard read request,
 /// `ForwardStartOrRememberTarget` for a forward whose target can be remembered,
 /// `ForwardStart` for every other forward,
@@ -2078,8 +2077,7 @@ pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<
         NotificationSubject::OpenRequest {
             can_trust_url_scheme: false,
             ..
-        }
-        | NotificationSubject::ClickedFile => Some(QuestionKind::Open),
+        } => Some(QuestionKind::Open),
         NotificationSubject::ViewerSocketRequest {
             server_reference, ..
         } => Some(QuestionKind::ViewerSocket {

@@ -9,10 +9,12 @@ use koshi_core::notification::{NotificationSeverity, NotificationSubject};
 use koshi_ipc::protocol::IpcRequest;
 
 use super::*;
+use crate::attach::pane_link_click::ClickedTarget;
 use crate::attach::tests::{build_remote_home, build_test_server_handle, build_test_uplink};
 use crate::attach::{build_incoming_channel, INITIAL_CONNECTION_INDEX};
 use crate::notification_center::tests::fill_with_questions;
 use crate::tests::build_test_client;
+use crate::viewer_opener::{ClickedTargetFacts, ProgramTarget, ViewerOpenAttempt};
 
 static VIEWER_OPEN_WORKERS_STARTED_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -29,9 +31,10 @@ fn counting_viewer_open_targets(
     _targets: &[ViewerOpenTarget],
     _options: &ViewerOpenOptions,
     _saved_server_handle: Option<&SavedServerHandle>,
-) -> ViewerOpenOutcome {
+    _approved_program_paths: &[PathBuf],
+) -> ViewerOpenAttempt {
     REVOKED_VIEWER_OPEN_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    ViewerOpenOutcome::Opened
+    ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened)
 }
 
 fn build_active_open_slot_for_test() -> ViewerOpenActiveSlot {
@@ -49,6 +52,7 @@ fn build_valid_access_ticket() -> ViewerOpenAccessTicket {
         shared_access: Arc::new(Mutex::new(viewer_open_access_state)),
         connection_index: INITIAL_CONNECTION_INDEX,
         revision: 1,
+        needs_permission: true,
     }
 }
 
@@ -61,6 +65,7 @@ fn capture_access_ticket(viewer_open_requests: &ViewerOpenRequests) -> ViewerOpe
         shared_access: Arc::clone(&viewer_open_requests.shared_access),
         connection_index: access.connection_index,
         revision: access.revision,
+        needs_permission: true,
     }
 }
 
@@ -68,24 +73,26 @@ fn blocking_viewer_open_targets(
     _targets: &[ViewerOpenTarget],
     _options: &ViewerOpenOptions,
     _saved_server_handle: Option<&SavedServerHandle>,
-) -> ViewerOpenOutcome {
+    _approved_program_paths: &[PathBuf],
+) -> ViewerOpenAttempt {
     VIEWER_OPEN_WORKERS_STARTED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     while !VIEWER_OPEN_WORKERS_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
         thread::yield_now();
     }
-    ViewerOpenOutcome::Opened
+    ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened)
 }
 
 fn blocking_lock_test_viewer_open_targets(
     _targets: &[ViewerOpenTarget],
     _options: &ViewerOpenOptions,
     _saved_server_handle: Option<&SavedServerHandle>,
-) -> ViewerOpenOutcome {
+    _approved_program_paths: &[PathBuf],
+) -> ViewerOpenAttempt {
     VIEWER_OPEN_LOCK_TEST_OPENER_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
     while !VIEWER_OPEN_LOCK_TEST_OPENER_RELEASED.load(std::sync::atomic::Ordering::SeqCst) {
         thread::yield_now();
     }
-    ViewerOpenOutcome::Opened
+    ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened)
 }
 
 struct ViewerOpenWorkersReleaseGuard;
@@ -112,17 +119,18 @@ fn a_full_viewer_open_queue_refuses_the_next_request_as_open_failed() {
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     let request_sender =
         start_viewer_open_workers(blocking_viewer_open_targets, &incoming_sender, &None);
-    let build_job = |open_on_viewer_request_id| {
-        OpenerWorkerJob::OpenRequest(ViewerOpenJob {
-            open_on_viewer_request_id,
-            connection_index: INITIAL_CONNECTION_INDEX,
-            targets: Vec::new(),
-            options: ViewerOpenOptions::default(),
-            saved_server_handle: None,
-            url_scheme_to_trust: None,
-            access_ticket: build_valid_access_ticket(),
-            active_open_slot: build_active_open_slot_for_test(),
-        })
+    let build_job = |open_on_viewer_request_id| ViewerOpenJob {
+        open_on_viewer_request_id,
+        connection_index: INITIAL_CONNECTION_INDEX,
+        pane_id: PaneId::new(),
+        targets: Vec::new(),
+        options: ViewerOpenOptions::default(),
+        saved_server_handle: None,
+        url_scheme_to_trust: None,
+        approved_program_paths: Vec::new(),
+        access_ticket: build_valid_access_ticket(),
+        active_open_slot: Some(build_active_open_slot_for_test()),
+        clicked_target: None,
     };
     for open_on_viewer_request_id in 0..4 {
         request_sender
@@ -143,7 +151,7 @@ fn a_full_viewer_open_queue_refuses_the_next_request_as_open_failed() {
             .expect("the queue accepts a job before it is full");
     }
     match request_sender.try_send(build_job(20)) {
-        Err(mpsc::TrySendError::Full(OpenerWorkerJob::OpenRequest(refused_job))) => {
+        Err(mpsc::TrySendError::Full(refused_job)) => {
             assert_eq!(refused_job.open_on_viewer_request_id, 20);
         }
         _ => panic!("a full viewer open queue refuses the job"),
@@ -177,8 +185,9 @@ fn opened_viewer_targets(
     _targets: &[ViewerOpenTarget],
     _options: &ViewerOpenOptions,
     _saved_server_handle: Option<&SavedServerHandle>,
-) -> ViewerOpenOutcome {
-    ViewerOpenOutcome::Opened
+    _approved_program_paths: &[PathBuf],
+) -> ViewerOpenAttempt {
+    ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened)
 }
 
 /// The pane whose label reads `pane …a1b2`.
@@ -684,12 +693,15 @@ fn hold_forwarding_open(test_viewer_open: &mut TestViewerOpen, open_on_viewer_re
                 viewer_open_job: ViewerOpenJob {
                     open_on_viewer_request_id,
                     connection_index: INITIAL_CONNECTION_INDEX,
+                    pane_id: PaneId::new(),
                     targets: vec![build_url_target("http://localhost:5173/app")],
                     options: ViewerOpenOptions::default(),
                     saved_server_handle: Some(build_test_server_handle("host:7654")),
                     url_scheme_to_trust: None,
+                    approved_program_paths: Vec::new(),
                     access_ticket,
-                    active_open_slot: build_active_open_slot_for_test(),
+                    active_open_slot: Some(build_active_open_slot_for_test()),
+                    clicked_target: None,
                 },
                 unforwarded_ports: vec![5173],
                 waiting_step: ViewerOpenWaitingStep::Forwarding,
@@ -969,17 +981,21 @@ fn a_worker_refuses_a_queued_request_after_permission_revocation() {
         shared_access: Arc::clone(&shared_access),
         connection_index: INITIAL_CONNECTION_INDEX,
         revision: 1,
+        needs_permission: true,
     };
     let target = build_url_target("https://example.com/page");
     let viewer_open_job = ViewerOpenJob {
         open_on_viewer_request_id: 7,
         connection_index: INITIAL_CONNECTION_INDEX,
+        pane_id: PaneId::new(),
         targets: vec![target.clone()],
         options: ViewerOpenOptions::default(),
         saved_server_handle: None,
         url_scheme_to_trust: None,
+        approved_program_paths: Vec::new(),
         access_ticket,
-        active_open_slot: build_active_open_slot_for_test(),
+        active_open_slot: Some(build_active_open_slot_for_test()),
+        clicked_target: None,
     };
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     let request_sender =
@@ -990,7 +1006,7 @@ fn a_worker_refuses_a_queued_request_after_permission_revocation() {
         access.revision = 2;
     }
     request_sender
-        .try_send(OpenerWorkerJob::OpenRequest(viewer_open_job))
+        .try_send(viewer_open_job)
         .expect("the worker queue accepts one job");
     let incoming = incoming_receiver
         .recv_timeout(Duration::from_secs(5))
@@ -1032,6 +1048,7 @@ fn an_opener_worker_releases_the_access_lock_while_it_opens() {
         shared_access: Arc::clone(&shared_access),
         connection_index: INITIAL_CONNECTION_INDEX,
         revision: 1,
+        needs_permission: true,
     };
     let (incoming_sender, _incoming_receiver) = build_incoming_channel();
     let opener_worker_job_sender = start_viewer_open_workers(
@@ -1040,16 +1057,19 @@ fn an_opener_worker_releases_the_access_lock_while_it_opens() {
         &None,
     );
     opener_worker_job_sender
-        .try_send(OpenerWorkerJob::OpenRequest(ViewerOpenJob {
+        .try_send(ViewerOpenJob {
             open_on_viewer_request_id: 7,
             connection_index: INITIAL_CONNECTION_INDEX,
+            pane_id: PaneId::new(),
             targets: vec![build_url_target("https://example.com")],
             options: ViewerOpenOptions::default(),
             saved_server_handle: None,
             url_scheme_to_trust: None,
+            approved_program_paths: Vec::new(),
             access_ticket,
-            active_open_slot: build_active_open_slot_for_test(),
-        }))
+            active_open_slot: Some(build_active_open_slot_for_test()),
+            clicked_target: None,
+        })
         .expect("the worker queue accepts one job");
     let start_deadline = Instant::now() + Duration::from_secs(5);
     while !VIEWER_OPEN_LOCK_TEST_OPENER_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1065,16 +1085,22 @@ fn an_opener_worker_releases_the_access_lock_while_it_opens() {
     drop(access);
 }
 
-/// The clicked file `/home/user/main.rs` of `desk`.
-fn build_clicked_file() -> ClickedFile {
-    ClickedFile {
-        path_names: vec![
-            "home".to_string(),
-            "user".to_string(),
-            "main.rs".to_string(),
-        ],
-        file_uri: "file://desk/home/user/main.rs".to_string(),
-        is_name_shown: true,
+/// The clicked file `/home/user/<file_name>` of the server, behind text that
+/// names it when `is_named_on_screen` is `true`.
+fn build_clicked_file(file_name: &str, is_named_on_screen: bool) -> ClickedTarget {
+    ClickedTarget {
+        pane_id: PaneId::new(),
+        open_target: ViewerOpenTarget::File {
+            path_names: vec![
+                "home".to_string(),
+                "user".to_string(),
+                file_name.to_string(),
+            ],
+        },
+        facts: ClickedTargetFacts {
+            is_named_on_screen,
+            session_path: Some(format!("/home/user/{file_name}")),
+        },
     }
 }
 
@@ -1083,10 +1109,47 @@ fn refuse_with_no_opener(
     targets: &[ViewerOpenTarget],
     _options: &ViewerOpenOptions,
     _saved_server_handle: Option<&SavedServerHandle>,
-) -> ViewerOpenOutcome {
-    ViewerOpenOutcome::Refused {
+    _approved_program_paths: &[PathBuf],
+) -> ViewerOpenAttempt {
+    ViewerOpenAttempt::Finished(ViewerOpenOutcome::Refused {
         failed_target: targets[0].clone(),
         refusal: ViewerOpenRefusal::MissingOpener,
+    })
+}
+
+impl TestViewerOpen {
+    /// Click `clicked_target` of `home`.
+    fn click(&mut self, home: &Home, clicked_target: ClickedTarget) {
+        self.viewer_open_requests.open_clicked_target(
+            &mut self.uplink,
+            &mut self.client,
+            home,
+            INITIAL_CONNECTION_INDEX,
+            clicked_target,
+        );
+    }
+
+    /// The failure line that a worker reports for a clicked target.
+    fn receive_clicked_failure(&self) -> Option<String> {
+        match self.incoming_receiver.recv_timeout(Duration::from_secs(5)) {
+            Ok(Incoming::ClickedOpenFinished { failure_text, .. }) => failure_text,
+            _ => panic!("the worker reports the clicked target"),
+        }
+    }
+
+    /// Answer the one question that waits with `viewer_open_answer`.
+    fn answer_clicked(&mut self, viewer_open_answer: ViewerOpenAnswer) {
+        let request_id = *self
+            .viewer_open_requests
+            .waiting_open_by_request_id
+            .keys()
+            .next()
+            .expect("a question waits");
+        self.client
+            .queued_viewer_open_answers
+            .push((request_id, viewer_open_answer));
+        self.viewer_open_requests
+            .apply_viewer_open_answers(&mut self.uplink, &mut self.client);
     }
 }
 
@@ -1100,21 +1163,11 @@ fn a_clicked_file_needs_no_permission_and_its_failure_comes_back_as_text() {
         .can_server_act_on_viewer = false;
     test_viewer_open.viewer_open_requests.open_viewer_targets = refuse_with_no_opener;
 
-    test_viewer_open.viewer_open_requests.open_clicked_file(
-        &mut test_viewer_open.client,
-        &build_remote_home(),
-        build_clicked_file(),
-    );
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("main.rs", true));
 
-    let Ok(Incoming::ClickedFileOpenFailed { failure_text }) = test_viewer_open
-        .incoming_receiver
-        .recv_timeout(Duration::from_secs(5))
-    else {
-        panic!("the worker reports the failure");
-    };
     assert_eq!(
-        failure_text,
-        "could not open main.rs: this machine has no xdg-open"
+        test_viewer_open.receive_clicked_failure(),
+        Some("could not open main.rs: this machine has no xdg-open".to_string())
     );
     assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
     assert_eq!(test_viewer_open.list_entries(), Vec::new());
@@ -1129,11 +1182,7 @@ fn a_clicked_file_that_no_worker_takes_posts_why_at_once() {
         .viewer_open_requests
         .opener_worker_job_sender = Some(full_queue_sender);
 
-    test_viewer_open.viewer_open_requests.open_clicked_file(
-        &mut test_viewer_open.client,
-        &build_remote_home(),
-        build_clicked_file(),
-    );
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("main.rs", true));
 
     let expected_text = if cfg!(windows) {
         "this Windows machine shows no folder of laptop.local:7654; koshi download \
@@ -1151,59 +1200,17 @@ fn a_clicked_file_that_no_worker_takes_posts_why_at_once() {
     );
 }
 
-/// The clicked file `/home/user/<file_name>` of the server, behind text that
-/// does not show its name.
-fn build_hidden_clicked_file(file_name: &str) -> ClickedFile {
-    ClickedFile {
-        path_names: vec![
-            "home".to_string(),
-            "user".to_string(),
-            file_name.to_string(),
-        ],
-        file_uri: format!("file://desk/home/user/{file_name}"),
-        is_name_shown: false,
-    }
-}
-
-impl TestViewerOpen {
-    /// Click `clicked_file` of a saved server.
-    fn click_file(&mut self, clicked_file: ClickedFile) {
-        self.viewer_open_requests.open_clicked_file(
-            &mut self.client,
-            &build_remote_home(),
-            clicked_file,
-        );
-    }
-
-    /// Answer the question about the clicked file with `should_open`.
-    #[cfg(unix)]
-    fn answer_clicked_file(&mut self, should_open: bool) {
-        self.client.answered_should_open_clicked_file = Some(should_open);
-        self.viewer_open_requests
-            .apply_viewer_open_answers(&mut self.uplink, &mut self.client);
-    }
-
-    /// The file whose question waits for an answer.
-    fn find_asking_file(&self) -> Option<ClickedFile> {
-        self.viewer_open_requests
-            .asking_clicked_file
-            .as_ref()
-            .map(|(clicked_file, _)| clicked_file.clone())
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn a_clicked_file_with_a_hidden_name_asks_and_only_open_opens_it() {
     let mut test_viewer_open = TestViewerOpen::new(None);
     test_viewer_open.viewer_open_requests.open_viewer_targets = refuse_with_no_opener;
 
-    test_viewer_open.click_file(build_hidden_clicked_file("run.sh"));
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("run.sh", false));
     let entries = test_viewer_open.list_entries();
     assert_eq!(entries.len(), 1);
-    let (severity, question_text, subject) = &entries[0];
+    let (severity, question_text, _) = &entries[0];
     assert_eq!(*severity, NotificationSeverity::Info);
-    assert_eq!(*subject, Some(NotificationSubject::ClickedFile));
     assert!(
         question_text.starts_with("Open run.sh of "),
         "{question_text}"
@@ -1219,83 +1226,86 @@ fn a_clicked_file_with_a_hidden_name_asks_and_only_open_opens_it() {
         .opener_worker_job_sender
         .is_none());
 
-    test_viewer_open.answer_clicked_file(false);
-    assert_eq!(test_viewer_open.find_asking_file(), None);
+    test_viewer_open.answer_clicked(ViewerOpenAnswer::Deny);
     assert!(test_viewer_open
         .viewer_open_requests
-        .opener_worker_job_sender
-        .is_none());
-    // An answer that no file waits for opens nothing.
-    test_viewer_open.answer_clicked_file(true);
+        .waiting_open_by_request_id
+        .is_empty());
+    assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
     assert!(test_viewer_open
         .viewer_open_requests
         .opener_worker_job_sender
         .is_none());
 
-    test_viewer_open.click_file(build_hidden_clicked_file("run.sh"));
-    test_viewer_open.answer_clicked_file(true);
-    let Ok(Incoming::ClickedFileOpenFailed { failure_text }) = test_viewer_open
-        .incoming_receiver
-        .recv_timeout(Duration::from_secs(5))
-    else {
-        panic!("the worker takes the file");
-    };
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("run.sh", false));
+    test_viewer_open.answer_clicked(ViewerOpenAnswer::Open);
     assert_eq!(
-        failure_text,
-        "could not open run.sh: this machine has no xdg-open"
+        test_viewer_open.receive_clicked_failure(),
+        Some("could not open run.sh: this machine has no xdg-open".to_string())
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn a_second_hidden_file_takes_the_question_and_a_new_connection_drops_it() {
+fn a_second_click_takes_the_question_and_a_new_connection_drops_it() {
     let mut test_viewer_open = TestViewerOpen::new(None);
-    test_viewer_open.click_file(build_hidden_clicked_file("first.sh"));
-    // The answer to the first question arrives before the second click is
-    // handled, and is not taken yet.
-    test_viewer_open.client.answered_should_open_clicked_file = Some(true);
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("first.sh", false));
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("second.sh", false));
 
-    test_viewer_open.click_file(build_hidden_clicked_file("second.sh"));
-    test_viewer_open
-        .viewer_open_requests
-        .apply_viewer_open_answers(&mut test_viewer_open.uplink, &mut test_viewer_open.client);
-
-    assert_eq!(
-        test_viewer_open.find_asking_file(),
-        Some(build_hidden_clicked_file("second.sh"))
-    );
     let entries = test_viewer_open.list_entries();
     assert_eq!(entries.len(), 1);
     assert!(entries[0].1.starts_with("Open second.sh of "));
+    assert_eq!(
+        test_viewer_open
+            .viewer_open_requests
+            .waiting_open_by_request_id
+            .len(),
+        1
+    );
 
     test_viewer_open
         .viewer_open_requests
         .drop_waiting_opens(&mut test_viewer_open.client);
-    assert_eq!(test_viewer_open.find_asking_file(), None);
     assert_eq!(test_viewer_open.list_entries(), Vec::new());
+}
+
+/// A session's list of waiting requests and a permission that ends take no
+/// question about a clicked target.
+#[cfg(unix)]
+#[test]
+fn a_clicked_question_outlives_the_sessions_list_and_the_end_of_permission() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("run.sh", false));
+
+    test_viewer_open
+        .viewer_open_requests
+        .withdraw_unlisted_open_requests(&mut test_viewer_open.client, &[]);
+    for can_server_act_on_viewer in [true, false] {
+        test_viewer_open.viewer_open_requests.update_viewer_access(
+            &mut test_viewer_open.uplink,
+            &mut test_viewer_open.client,
+            INITIAL_CONNECTION_INDEX,
+            can_server_act_on_viewer,
+        );
+    }
+
+    assert_eq!(test_viewer_open.list_entries().len(), 1);
+    assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
 }
 
 #[cfg(unix)]
 #[test]
 fn a_hidden_file_that_finds_no_place_for_its_question_says_so() {
     let mut test_viewer_open = TestViewerOpen::new(None);
-    test_viewer_open.click_file(build_hidden_clicked_file("first.sh"));
-    test_viewer_open.client.remove_clicked_file_notification();
     fill_with_questions(&mut test_viewer_open.client);
 
-    test_viewer_open.click_file(build_hidden_clicked_file("run.sh"));
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("run.sh", false));
 
-    assert_eq!(test_viewer_open.find_asking_file(), None);
-    let entries = test_viewer_open.list_entries();
-    assert_eq!(entries.len(), 256);
-    assert_eq!(
-        entries[255],
-        (
-            NotificationSeverity::Warning,
-            "could not open run.sh: 255 questions wait in this terminal".to_string(),
-            None
-        )
-    );
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .waiting_open_by_request_id
+        .is_empty());
+    assert_eq!(test_viewer_open.list_entries().len(), 256);
     assert!(test_viewer_open
         .viewer_open_requests
         .opener_worker_job_sender
@@ -1306,13 +1316,316 @@ fn a_hidden_file_that_finds_no_place_for_its_question_says_so() {
 #[test]
 fn a_windows_viewer_asks_nothing_about_a_hidden_name() {
     let mut test_viewer_open = TestViewerOpen::new(None);
-    test_viewer_open.click_file(build_hidden_clicked_file("run.sh"));
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("run.sh", false));
 
-    assert_eq!(test_viewer_open.find_asking_file(), None);
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .waiting_open_by_request_id
+        .is_empty());
     let entries = test_viewer_open.list_entries();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0, NotificationSeverity::Warning);
     assert!(entries[0]
         .1
         .ends_with("koshi download /home/user/run.sh in the pane brings a copy"));
+}
+
+/// A session cannot number a request as a clicked target is numbered.
+#[test]
+fn a_session_request_numbered_as_a_click_is_refused() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open
+        .uplink
+        .sent_viewer_consent
+        .can_server_act_on_viewer = true;
+
+    test_viewer_open.viewer_open_requests.take_open_request(
+        &mut test_viewer_open.uplink,
+        &mut test_viewer_open.client,
+        &build_remote_home(),
+        INITIAL_CONNECTION_INDEX,
+        CLICKED_OPEN_REQUEST_ID_START,
+        PaneId::new(),
+        vec![build_url_target("https://example.com")],
+        ViewerOpenOptions::default(),
+    );
+
+    assert_eq!(
+        test_viewer_open.take_sent_request_kinds(),
+        vec![IpcRequestKind::OpenOnViewerAnswer {
+            open_on_viewer_request_id: CLICKED_OPEN_REQUEST_ID_START,
+            outcome: ViewerOpenOutcome::Refused {
+                failed_target: build_url_target("https://example.com"),
+                refusal: ViewerOpenRefusal::OpenFailed,
+            },
+        }]
+    );
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .opener_worker_job_sender
+        .is_none());
+}
+
+#[test]
+fn a_loopback_url_takes_the_localhost_port_its_port_is_forwarded_to() {
+    let find_localhost_port = |port| match port {
+        3000 => Some(3001),
+        5173 => Some(5173),
+        _ => None,
+    };
+    for (url_text, opened_url) in [
+        (
+            "http://localhost:3000/a?redirect_uri=http%3A%2F%2Flocalhost%3A3000",
+            "http://localhost:3001/a?redirect_uri=http%3A%2F%2Flocalhost%3A3000",
+        ),
+        ("http://localhost:5173/", "http://localhost:5173/"),
+        ("http://localhost:9999/", "http://localhost:9999/"),
+        ("https://example.com:3000/", "https://example.com:3000/"),
+    ] {
+        let mut target = ViewerOpenTarget::Url {
+            url: url_text.to_string(),
+        };
+        move_loopback_url_port(&mut target, find_localhost_port);
+        assert_eq!(
+            target,
+            ViewerOpenTarget::Url {
+                url: opened_url.to_string()
+            }
+        );
+    }
+}
+
+/// Finds a program at `/home/user/real` in the first target until it is
+/// approved, then answers `Opened`.
+fn find_program_until_approved(
+    targets: &[ViewerOpenTarget],
+    _options: &ViewerOpenOptions,
+    _saved_server_handle: Option<&SavedServerHandle>,
+    approved_program_paths: &[PathBuf],
+) -> ViewerOpenAttempt {
+    if approved_program_paths == [PathBuf::from("/home/user/real")] {
+        return ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened);
+    }
+    ViewerOpenAttempt::NeedsProgramConsent(vec![ProgramTarget {
+        target: targets[0].clone(),
+        real_path: PathBuf::from("/home/user/real"),
+    }])
+}
+
+impl TestViewerOpen {
+    /// Hand what a worker found to the open requests, as the attach loop does
+    /// on the connection `current_connection_index`.
+    fn ask_about_found_program(&mut self, current_connection_index: u64) {
+        let Ok(Incoming::ViewerOpenNeedsProgramConsent {
+            viewer_open_job,
+            programs,
+            ..
+        }) = self.incoming_receiver.recv_timeout(Duration::from_secs(5))
+        else {
+            panic!("the worker hands the request back");
+        };
+        self.viewer_open_requests.ask_about_programs(
+            &mut self.uplink,
+            &mut self.client,
+            current_connection_index,
+            *viewer_open_job,
+            programs,
+        );
+    }
+}
+
+/// The attachment that opens with [`find_program_until_approved`].
+fn build_program_test() -> TestViewerOpen {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.viewer_open_requests.open_viewer_targets = find_program_until_approved;
+    test_viewer_open
+}
+
+/// The question about the clicked `/home/user/run` of this machine once a
+/// worker found that it leads to a program.
+const CLICKED_PROGRAM_QUESTION: &str = "Open run? Opening it can run a program. It leads to \
+     /home/user/real The file is /home/user/run";
+
+#[test]
+fn a_clicked_program_asks_once_and_open_opens_it_once() {
+    let mut test_viewer_open = build_program_test();
+
+    test_viewer_open.click(&build_local_home(), build_clicked_file("run", true));
+    test_viewer_open.ask_about_found_program(INITIAL_CONNECTION_INDEX);
+
+    assert_eq!(
+        test_viewer_open.list_entries(),
+        vec![build_question_entry(
+            CLICKED_PROGRAM_QUESTION,
+            CLICKED_OPEN_REQUEST_ID_START,
+            false
+        )]
+    );
+    assert!(test_viewer_open.has_no_finished_open());
+
+    test_viewer_open.answer_clicked(ViewerOpenAnswer::Open);
+    assert_eq!(test_viewer_open.receive_clicked_failure(), None);
+    assert!(test_viewer_open.has_no_finished_open());
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .waiting_open_by_request_id
+        .is_empty());
+    assert_eq!(
+        test_viewer_open
+            .viewer_open_requests
+            .recent_open_times
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_denied_program_opens_nothing_and_posts_no_failure() {
+    let mut test_viewer_open = build_program_test();
+
+    test_viewer_open.click(&build_local_home(), build_clicked_file("run", true));
+    test_viewer_open.ask_about_found_program(INITIAL_CONNECTION_INDEX);
+    test_viewer_open.answer_clicked(ViewerOpenAnswer::Deny);
+
+    assert!(test_viewer_open.has_no_finished_open());
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .waiting_open_by_request_id
+        .is_empty());
+    assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
+}
+
+/// A program found for a request of another connection, or for a click that a
+/// newer click replaced, asks nothing. A new connection drops a question that
+/// waits.
+#[test]
+fn a_new_connection_or_a_newer_click_drops_a_found_program() {
+    let mut test_viewer_open = build_program_test();
+    test_viewer_open.click(&build_local_home(), build_clicked_file("run", true));
+    test_viewer_open.ask_about_found_program(INITIAL_CONNECTION_INDEX + 1);
+    assert_eq!(test_viewer_open.list_entries(), Vec::new());
+
+    test_viewer_open.click(&build_local_home(), build_clicked_file("run", true));
+    // The second click asks first, so no worker has it yet.
+    let found_program = test_viewer_open
+        .incoming_receiver
+        .recv_timeout(Duration::from_secs(5));
+    test_viewer_open.click(&build_local_home(), build_clicked_file("run.sh", false));
+    let Ok(Incoming::ViewerOpenNeedsProgramConsent {
+        viewer_open_job,
+        programs,
+        ..
+    }) = found_program
+    else {
+        panic!("the worker hands the request back");
+    };
+    test_viewer_open.viewer_open_requests.ask_about_programs(
+        &mut test_viewer_open.uplink,
+        &mut test_viewer_open.client,
+        INITIAL_CONNECTION_INDEX,
+        *viewer_open_job,
+        programs,
+    );
+    let entries = test_viewer_open.list_entries();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].1.starts_with("Open run.sh?"), "{}", entries[0].1);
+
+    test_viewer_open
+        .viewer_open_requests
+        .drop_waiting_opens(&mut test_viewer_open.client);
+    assert_eq!(test_viewer_open.list_entries(), Vec::new());
+}
+
+/// A request of a pane's program asks to open, then asks about the program the
+/// worker found, then opens once.
+#[test]
+fn a_panes_program_asks_a_second_time_before_it_opens_a_program() {
+    let target = ViewerOpenTarget::File {
+        path_names: vec!["home".to_string(), "user".to_string(), "run".to_string()],
+    };
+    for (second_answer, expected_outcome) in [
+        (ViewerOpenAnswer::Open, Some(ViewerOpenOutcome::Opened)),
+        (ViewerOpenAnswer::Deny, None),
+    ] {
+        let mut test_viewer_open = build_program_test();
+        test_viewer_open.take_open_request(&build_local_home(), 7, vec![target.clone()]);
+        assert_eq!(
+            test_viewer_open.list_entries(),
+            vec![build_question_entry(
+                "pane …a1b2 asks to open the file /home/user/run",
+                7,
+                false
+            )]
+        );
+        test_viewer_open.answer(7, ViewerOpenAnswer::Open);
+        test_viewer_open.ask_about_found_program(INITIAL_CONNECTION_INDEX);
+        assert_eq!(
+            test_viewer_open.list_entries().last(),
+            Some(&build_question_entry(
+                "pane …a1b2 asks to open the file /home/user/run. Opening it can run a \
+                 program. It leads to /home/user/real",
+                7,
+                false
+            ))
+        );
+        assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
+
+        test_viewer_open.answer(7, second_answer);
+
+        match expected_outcome {
+            Some(outcome) => {
+                assert_eq!(test_viewer_open.receive_finished_open(), (7, outcome, None));
+                assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
+            }
+            None => assert_eq!(
+                test_viewer_open.take_sent_request_kinds(),
+                vec![build_refusal_kind(
+                    7,
+                    target.clone(),
+                    ViewerOpenRefusal::DeclinedByViewer
+                )]
+            ),
+        }
+        assert!(test_viewer_open.has_no_finished_open());
+    }
+}
+
+#[test]
+fn a_program_found_after_permission_ended_is_denied() {
+    let target = ViewerOpenTarget::File {
+        path_names: vec!["home".to_string(), "user".to_string(), "run".to_string()],
+    };
+    let mut test_viewer_open = build_program_test();
+    test_viewer_open.take_open_request(&build_local_home(), 7, vec![target.clone()]);
+    test_viewer_open.answer(7, ViewerOpenAnswer::Open);
+    let found_program = test_viewer_open
+        .incoming_receiver
+        .recv_timeout(Duration::from_secs(5));
+    test_viewer_open.viewer_open_requests.update_viewer_access(
+        &mut test_viewer_open.uplink,
+        &mut test_viewer_open.client,
+        INITIAL_CONNECTION_INDEX,
+        false,
+    );
+    let Ok(Incoming::ViewerOpenNeedsProgramConsent {
+        viewer_open_job,
+        programs,
+        ..
+    }) = found_program
+    else {
+        panic!("the worker hands the request back");
+    };
+
+    test_viewer_open.viewer_open_requests.ask_about_programs(
+        &mut test_viewer_open.uplink,
+        &mut test_viewer_open.client,
+        INITIAL_CONNECTION_INDEX,
+        *viewer_open_job,
+        programs,
+    );
+
+    assert_eq!(
+        test_viewer_open.take_sent_request_kinds(),
+        vec![build_refusal_kind(7, target, ViewerOpenRefusal::Denied)]
+    );
 }

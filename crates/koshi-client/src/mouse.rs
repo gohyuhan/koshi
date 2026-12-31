@@ -2497,7 +2497,7 @@ impl Client {
         &self,
         mouse_input: MouseInput,
         mouse_frame: &MouseFrame,
-    ) -> Option<(PaneId, GridPosition)> {
+    ) -> Option<(PaneId, GridPosition, bool)> {
         let is_link_click = mouse_input.mouse_kind == MouseKind::Press(MouseButton::Left)
             && mouse_input.modifier_flags == BindingModifierFlags::CTRL;
         if !is_link_click
@@ -2518,7 +2518,9 @@ impl Client {
         }
         let grid_position =
             self.find_grid_position_at_screen_point(mouse_frame, pane_id, mouse_input.position)?;
-        Some((pane_id, grid_position))
+        let is_mouse_reported = find_mouse_pane(mouse_frame, pane_id)
+            .is_some_and(|mouse_pane| mouse_pane.mouse_tracking != MouseTracking::Off);
+        Some((pane_id, grid_position, is_mouse_reported))
     }
 
     /// Which way the view must scroll for a drag held at `screen_point`: `-1` above the
