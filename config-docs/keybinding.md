@@ -853,6 +853,12 @@ and the center consumes every key it does not bind. No key reaches a pane.
   `Overwrite desk` or `Send the deletion`. A click on an answer gives
   that answer. Only an answer removes the card: `x` does nothing on it. `y` and
   `n` do nothing on a card that asks nothing.
+- An answer that lets something happen, such as `Allow`, `Open` or `Save`,
+  acts only after every row of its card was on the screen. Before that, `y` and
+  a click on the answer scroll the card to its next rows and answer nothing.
+  `Deny` acts at once. Example: a question of 30 rows stands in a center with
+  room for 20. The first `y` shows the last rows, and the second `y` gives the
+  answer. While the center still slides in, no row counts as shown.
 - A center that opened while a question waited closes when no question waits
   in it. An answer by key or by mouse, an answer in another terminal, a
   question that expires, a pane or a session that ends and a lost link all end
@@ -935,7 +941,9 @@ chooser or floating pane move mode is on, while a placement waits for the
 session's answer, and while the link to the session is lost. A click on ` ↗ ` that lands this client's input on a waiting pane
 ends the wait, as any other click does. A toast that asks a question shows
 its answers on its bottom border, such as ` Save` and ` Deny` for a download. A
-click on an answer gives it and removes the notification. A click on ` ✕ `
+click on an answer gives it and removes the notification. A toast that has no
+room for the whole question shows ` Deny` and ` Read` in their place. ` Read`
+opens the center at the card of the question. A click on ` ✕ `
 hides the toast, and the question stays in the center. A click anywhere else
 on a toast opens the center with that toast's notification selected. A click
 on the toast that counts notifications opens the center as `<A-n>` does. The
