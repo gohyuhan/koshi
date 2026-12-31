@@ -49,7 +49,7 @@ use self::pending_join::{request_join, JoinRequestError, JoinRequestOutcome};
 use crate::progress_line::ProgressLine;
 
 use koshi_core::command::SessionEndReport;
-use koshi_core::discovery::ServerBuild;
+use koshi_core::discovery::{ServerBuild, SessionOverview};
 use koshi_core::text::{is_refused_character, remove_refused_characters, sanitize_reported_text};
 use koshi_ipc::error::IpcError;
 use koshi_ipc::invite_code::{parse_invite_code, InviteCode, InviteCodeError, INVITE_CODE_PREFIX};
@@ -1700,6 +1700,89 @@ fn read_session_listing(frame_reader: &mut FrameReader) -> Result<RemoteSessionL
         unexpected_frame => Err(DialError::Refused(CliError::IpcUnavailable {
             detail: format_unexpected_remote_answer("the server", unexpected_frame.get_wire_name()),
         })),
+    }
+}
+
+/// What one saved server answered to [`read_saved_server_overview`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedServerOverview {
+    /// The sessions the secret reaches that described themselves, with their
+    /// texts filtered by [`sanitize_reported_text`].
+    pub session_overviews: Vec<SessionOverview>,
+    /// How many sessions the secret reaches run and did not describe
+    /// themselves.
+    pub unanswered_session_count: usize,
+    /// Whether the secret reaches every session of the user who gave it, which
+    /// lets its holder start one.
+    pub has_whole_machine_grant: bool,
+}
+
+/// The sessions, tabs and panes that the secret of `saved_server` reaches, read
+/// on one new connection. The Hello, the listing request and the description
+/// request go out without waiting for an answer between the last two. Asks the
+/// person nothing and writes no file.
+///
+/// Each connect, read and write waits at most `time_limit`, and
+/// `transfer_stop` ends the dial and the read at once.
+///
+/// # Errors
+/// [`CliError::InvalidArgs`] when the record holds no certificate
+/// fingerprint. Otherwise what [`connect_remote_server`] and
+/// [`list_remote_sessions`] report, and [`CliError::RemoteRequestFailed`] or
+/// [`CliError::IpcUnavailable`] for a description the server did not give.
+pub fn read_saved_server_overview(
+    saved_server: &SavedServer,
+    time_limit: Duration,
+    transfer_stop: &TransferStop,
+) -> Result<SavedServerOverview, CliError> {
+    let server_label = format_saved_server_label(saved_server);
+    let Some(certificate_fingerprint) = saved_server.certificate_fingerprint.as_deref() else {
+        return Err(build_missing_fingerprint_error(&server_label));
+    };
+    let mut remote_link = connect_remote_server(
+        &saved_server.list_addresses_in_dial_order(),
+        &saved_server.connection_token,
+        &server_label,
+        certificate_fingerprint,
+        Some(&RemoteClientFrame::List),
+        time_limit,
+        Some(time_limit),
+        Some(transfer_stop),
+        || {},
+    )?;
+    let describe_request = RemoteRequest::DescribeSessions {
+        session_reference: None,
+    };
+    remote_link
+        .frame_writer
+        .send(&RemoteClientFrame::Request(Box::new(describe_request)))
+        .map_err(build_listing_link_failure)?;
+    let remote_session_listing = read_session_listing(&mut remote_link.frame_reader)?;
+    let mut saved_server_overview = SavedServerOverview {
+        session_overviews: Vec::new(),
+        unanswered_session_count: remote_session_listing.unanswered_session_count,
+        has_whole_machine_grant: remote_session_listing.has_whole_machine_grant,
+    };
+    if remote_session_listing.session_rows.is_empty() {
+        return Ok(saved_server_overview);
+    }
+    let (_, request_result) = read_request_answer(&mut remote_link.frame_reader, &server_label)?;
+    let request_answer =
+        request_result.map_err(|request_failure| CliError::RemoteRequestFailed {
+            exit_code: request_failure.exit_code,
+            detail: filter_failure_message(&request_failure.message),
+        })?;
+    match filter_request_answer_text(*request_answer) {
+        RemoteRequestAnswer::Sessions {
+            session_overviews,
+            unasked_session_count,
+            ..
+        } => {
+            saved_server_overview.session_overviews = session_overviews;
+            saved_server_overview.unanswered_session_count = unasked_session_count;
+            Ok(saved_server_overview)
+        }
+        other_answer => Err(build_unexpected_request_answer_error(&other_answer)),
     }
 }
 

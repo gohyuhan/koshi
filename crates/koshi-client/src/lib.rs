@@ -37,6 +37,10 @@ mod notification_history;
 mod notification_toast;
 mod paste_classifier;
 mod prompt_card;
+
+/// The list of the sessions of this machine and of every saved server.
+pub mod session_list;
+
 mod viewer_opener;
 
 /// The outer terminal an attached client owns: its viewer, its input thread,

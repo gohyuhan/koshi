@@ -544,6 +544,23 @@ pub fn fetch_planned_session_overviews(
     census_plan: SessionCensusPlan,
     answer_deadline: Instant,
 ) -> Discovered {
+    fetch_planned_session_overviews_reporting(
+        runtime_directory,
+        census_plan,
+        answer_deadline,
+        |_| {},
+    )
+}
+
+/// Ask as [`fetch_planned_session_overviews`] does, and call `report_overview`
+/// with each description as its session gives it. `report_overview` runs on the
+/// asking threads, in the order the answers arrive.
+pub fn fetch_planned_session_overviews_reporting(
+    runtime_directory: &Path,
+    census_plan: SessionCensusPlan,
+    answer_deadline: Instant,
+    report_overview: impl Fn(&SessionOverview) + Sync,
+) -> Discovered {
     let mut discovered_sessions = Discovered {
         unasked_session_count: census_plan.unlisted_session_count,
         unread_path_count: census_plan.unread_paths.len(),
@@ -561,19 +578,25 @@ pub fn fetch_planned_session_overviews(
     let session_answers = ipc_client::ask_sessions_at_once(
         &session_asks,
         Some(answer_deadline),
-        |(session_id, foreign_session_advertisement)| match foreign_session_advertisement {
-            None => fetch_session_overview(
-                runtime_directory,
-                None,
-                *session_id,
-                None,
-                Some(answer_deadline),
-            ),
-            Some(foreign_session_advertisement) => ipc_client::fetch_foreign_session_overview(
-                *session_id,
-                &foreign_session_advertisement.socket_address,
-                answer_deadline,
-            ),
+        |(session_id, foreign_session_advertisement)| {
+            let session_answer = match foreign_session_advertisement {
+                None => fetch_session_overview(
+                    runtime_directory,
+                    None,
+                    *session_id,
+                    None,
+                    Some(answer_deadline),
+                ),
+                Some(foreign_session_advertisement) => ipc_client::fetch_foreign_session_overview(
+                    *session_id,
+                    &foreign_session_advertisement.socket_address,
+                    answer_deadline,
+                ),
+            };
+            if let Ok(session_overview) = &session_answer {
+                report_overview(session_overview);
+            }
+            session_answer
         },
     );
     for ((session_id, foreign_session_advertisement), session_answer) in
