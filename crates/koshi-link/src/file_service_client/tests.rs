@@ -533,6 +533,51 @@ fn listing_rejects_subfolder_entries_past_the_subtree_budget() {
 }
 
 #[test]
+fn listing_accepts_an_empty_subfolder_after_the_subtree_budget_is_used_up() {
+    let mut wire = Vec::new();
+    write_entries_records(&mut wire, &[], 2, 0);
+    write_answer_record(
+        &mut wire,
+        FileServiceAnswer::FolderListed {
+            folder_path_names: Vec::new(),
+            folder: make_unwatched_folder(),
+        },
+    );
+    let full_subfolder_names = vec!["full".to_string()];
+    write_entries_records(
+        &mut wire,
+        &full_subfolder_names,
+        MAX_SUBFOLDER_ENTRY_COUNT - 2,
+        0,
+    );
+    let empty_subfolder_names = vec!["empty".to_string()];
+    for subfolder_names in [&full_subfolder_names, &empty_subfolder_names] {
+        write_answer_record(
+            &mut wire,
+            FileServiceAnswer::FolderListed {
+                folder_path_names: subfolder_names.clone(),
+                folder: make_unwatched_folder(),
+            },
+        );
+    }
+    write_answer_record(&mut wire, FileServiceAnswer::ListingEnd);
+    let listed_entry_counts: Vec<(Vec<String>, usize)> =
+        read_listing(wire.as_slice(), &AtomicU64::new(0), &[])
+            .expect("the listing reads")
+            .into_iter()
+            .map(|listed_folder| (listed_folder.folder_path_names, listed_folder.entries.len()))
+            .collect();
+    assert_eq!(
+        listed_entry_counts,
+        vec![
+            (Vec::new(), 2),
+            (full_subfolder_names, MAX_SUBFOLDER_ENTRY_COUNT - 2),
+            (empty_subfolder_names, 0),
+        ]
+    );
+}
+
+#[test]
 fn canonical_requested_path_uppercases_a_drive_letter_only_with_drive_roots() {
     let lowercase_drive_path = vec!["c".to_string(), "Users".to_string()];
     assert_eq!(

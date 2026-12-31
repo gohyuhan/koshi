@@ -1478,9 +1478,7 @@ fn read_listing(
                     remaining_subfolder_entry_count =
                         remaining_subfolder_entry_count.saturating_sub(folder_entry_count);
                 } else {
-                    if remaining_subfolder_entry_count == 0
-                        || folder_entry_count > remaining_subfolder_entry_count
-                    {
+                    if folder_entry_count > remaining_subfolder_entry_count {
                         return Err(malformed_answer("subtree exceeds the entry count"));
                     }
                     remaining_subfolder_entry_count -= folder_entry_count;
