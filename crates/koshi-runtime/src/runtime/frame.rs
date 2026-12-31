@@ -175,9 +175,9 @@ pub(crate) fn build_wire_placement_preview(
             WirePlacementPreview::Available(Box::new(WirePlacementSnapshot {
                 source_pane_id: placement_snapshot.source_pane_id,
                 source: match &placement_snapshot.source {
-                    PlacementSource::Tiled(source_tab_snapshot) => {
-                        WirePlacementSource::Tiled(build_wire_placement_tab(source_tab_snapshot))
-                    }
+                    PlacementSource::Tiled(source_tab_snapshot) => WirePlacementSource::Tiled(
+                        Box::new(build_wire_placement_tab(source_tab_snapshot)),
+                    ),
                     PlacementSource::Floating => WirePlacementSource::Floating,
                 },
                 destination_tab_id: placement_snapshot.destination_tab_id,
@@ -263,6 +263,7 @@ fn build_wire_tab(tab_snapshot: &TabSnapshot) -> FrameTab {
         tab_id: tab_snapshot.tab_id,
         tab_name: tab_snapshot.tab_name.clone(),
         layout_area: build_wire_layout_area(&tab_snapshot.layout_area),
+        last_placement_command_id: tab_snapshot.last_placement_command_id,
     }
 }
 

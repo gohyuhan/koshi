@@ -66,7 +66,7 @@ fn paint_frame_with_solved_chips<B: Backend, W: Write>(
     last_window_title: &mut String,
     last_cursor_style: &mut Option<CursorStyle>,
     placement_snapshot: Option<&PlacementSnapshot>,
-    placement_display_tab_snapshot: Option<&PlacementTabSnapshot>,
+    placement_display_tab_snapshot: Option<&TabSnapshot>,
 ) -> Result<(), PaintError<B::Error>> {
     let viewport_size = client.get_viewport_size();
     let client_chip_groups = koshi_renderer::solve_painted_client_chip_groups(
@@ -4064,30 +4064,35 @@ fn placement_interpolation_returns_both_ends_and_the_exact_midpoint() {
     let target_pane_id = PaneId::new();
     let placement_snapshot =
         build_same_tab_placement_snapshot(TabId::new(), source_pane_id, target_pane_id);
-    let from_tab_snapshot = placement_snapshot
+    let from_tab_snapshot = &placement_snapshot
         .find_source_tab_snapshot()
-        .expect("the source pane is tiled");
+        .expect("the source pane is tiled")
+        .tab_snapshot;
     let to_tab_snapshot = placement_snapshot
         .build_placed_preview(&TiledPlacementTarget::Swap { target_pane_id })
         .expect("the swap target is in the tab")
-        .placed_tab_snapshot;
+        .placed_tab_snapshot
+        .tab_snapshot;
 
+    let mut start_tab_snapshot = to_tab_snapshot.clone();
+    start_tab_snapshot.layout_area.pane_slots = vec![
+        from_tab_snapshot.layout_area.pane_slots[1].clone(),
+        from_tab_snapshot.layout_area.pane_slots[0].clone(),
+    ];
     assert_eq!(
-        interpolate_placement_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 0.0),
-        *from_tab_snapshot
+        interpolate_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 0.0),
+        start_tab_snapshot
     );
     assert_eq!(
-        interpolate_placement_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 1.0),
+        interpolate_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 1.0),
         to_tab_snapshot
     );
-    let halfway_outer_rects =
-        interpolate_placement_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 0.5)
-            .tab_snapshot
-            .layout_area
-            .pane_slots
-            .iter()
-            .map(|pane_slot| (pane_slot.pane_id, pane_slot.outer_rect))
-            .collect::<Vec<_>>();
+    let halfway_outer_rects = interpolate_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 0.5)
+        .layout_area
+        .pane_slots
+        .iter()
+        .map(|pane_slot| (pane_slot.pane_id, pane_slot.outer_rect))
+        .collect::<Vec<_>>();
     let halfway_outer_rect = CoreRect::from_origin_and_size(
         Point { column: 12, row: 0 },
         Size {
@@ -4101,30 +4106,6 @@ fn placement_interpolation_returns_both_ends_and_the_exact_midpoint() {
             (target_pane_id, halfway_outer_rect),
             (source_pane_id, halfway_outer_rect),
         ]
-    );
-}
-
-#[test]
-fn placement_interpolation_between_two_tab_sizes_shows_the_end_tab() {
-    let source_pane_id = PaneId::new();
-    let target_pane_id = PaneId::new();
-    let mut placement_snapshot =
-        build_same_tab_placement_snapshot(TabId::new(), source_pane_id, target_pane_id);
-    placement_snapshot.insertion_tab_sizes.destination_tab_size = Some(Size {
-        column_count: 40,
-        row_count: 8,
-    });
-    let from_tab_snapshot = placement_snapshot
-        .find_source_tab_snapshot()
-        .expect("the source pane is tiled");
-    let to_tab_snapshot = placement_snapshot
-        .build_placed_preview(&TiledPlacementTarget::Swap { target_pane_id })
-        .expect("the swap target is in the tab")
-        .placed_tab_snapshot;
-
-    assert_eq!(
-        interpolate_placement_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 0.5),
-        to_tab_snapshot
     );
 }
 
@@ -4155,7 +4136,7 @@ fn the_target_outline_stays_at_the_target_slot_of_the_tab_size_it_was_shown_at()
         .placed_tab_snapshot;
     let displayed_render_snapshot = build_placement_render_snapshot(
         &render_snapshot,
-        &placement_display_tab_snapshot,
+        &placement_display_tab_snapshot.tab_snapshot,
         source_pane_id,
     );
     let viewport_area = Rect::new(0, 0, 80, 24);
@@ -4165,7 +4146,7 @@ fn the_target_outline_stays_at_the_target_slot_of_the_tab_size_it_was_shown_at()
 
     draw_placement_target_outline(
         &placement_snapshot,
-        &placement_display_tab_snapshot,
+        &placement_display_tab_snapshot.tab_snapshot,
         &displayed_render_snapshot,
         &placement_target,
         &theme,
@@ -4241,7 +4222,7 @@ fn pane_insertion_preview_shows_both_messages_and_terminal_contents() {
         .placed_tab_snapshot;
     let displayed_render_snapshot = build_placement_render_snapshot(
         &render_snapshot,
-        &placement_display_tab_snapshot,
+        &placement_display_tab_snapshot.tab_snapshot,
         source_pane_id,
     );
     let viewport_area = Rect::new(0, 0, 80, 24);
@@ -4296,7 +4277,7 @@ fn pane_insertion_preview_shows_both_messages_and_terminal_contents() {
     );
     draw_placement_target_outline(
         &placement_snapshot,
-        &placement_display_tab_snapshot,
+        &placement_display_tab_snapshot.tab_snapshot,
         &displayed_render_snapshot,
         &placement_target,
         &theme,
@@ -4397,8 +4378,11 @@ fn placement_render_snapshot_shows_the_placed_tab_with_the_pane_content_of_the_f
         .expect("the swap target is in the tab")
         .placed_tab_snapshot;
 
-    let displayed_render_snapshot =
-        build_placement_render_snapshot(&render_snapshot, &placed_tab_snapshot, source_pane_id);
+    let displayed_render_snapshot = build_placement_render_snapshot(
+        &render_snapshot,
+        &placed_tab_snapshot.tab_snapshot,
+        source_pane_id,
+    );
 
     assert_eq!(
         displayed_render_snapshot
@@ -4437,8 +4421,11 @@ fn placement_render_snapshot_shows_a_cross_tab_destination_in_the_pane_area() {
         .find_displayed_tab_snapshot()
         .expect("the preview carries the destination tab");
 
-    let displayed_render_snapshot =
-        build_placement_render_snapshot(&render_snapshot, destination_tab_snapshot, source_pane_id);
+    let displayed_render_snapshot = build_placement_render_snapshot(
+        &render_snapshot,
+        &destination_tab_snapshot.tab_snapshot,
+        source_pane_id,
+    );
 
     assert_eq!(
         displayed_render_snapshot
@@ -4500,8 +4487,11 @@ fn placement_render_snapshot_keeps_the_floating_panes_and_their_content() {
         .find_displayed_tab_snapshot()
         .expect("the preview carries the destination tab");
 
-    let displayed_render_snapshot =
-        build_placement_render_snapshot(&render_snapshot, destination_tab_snapshot, source_pane_id);
+    let displayed_render_snapshot = build_placement_render_snapshot(
+        &render_snapshot,
+        &destination_tab_snapshot.tab_snapshot,
+        source_pane_id,
+    );
 
     assert_eq!(
         displayed_render_snapshot
@@ -4557,83 +4547,6 @@ fn target_outline_skips_a_group_member_with_an_empty_rect() {
             layout_rect,
         ),
         Some(Rect::new(24, 0, 24, 8))
-    );
-}
-
-#[test]
-fn placement_tab_interpolation_switches_headers_and_layout_mode_at_halfway() {
-    let tab_id = TabId::new();
-    let (left_pane_id, right_pane_id) = (PaneId::new(), PaneId::new());
-    let from_tab_snapshot =
-        build_test_placement_tab_snapshot(tab_id, "work", [left_pane_id, right_pane_id]);
-    let mut to_tab_snapshot = from_tab_snapshot.clone();
-    to_tab_snapshot.tab_snapshot.layout_area.stack_headers =
-        vec![koshi_layout::solver::StackHeader {
-            pane_id: left_pane_id,
-            header_rect: CoreRect::from_origin_and_size(
-                Point { column: 0, row: 0 },
-                Size {
-                    column_count: 24,
-                    row_count: 1,
-                },
-            ),
-            member_index: 0,
-            member_count: 2,
-        }];
-    to_tab_snapshot.tab_snapshot.layout_area.layout_mode = LayoutMode::Fullscreen {
-        focused_pane_id: right_pane_id,
-    };
-    to_tab_snapshot
-        .tab_snapshot
-        .layout_area
-        .is_every_pane_suppressed = true;
-
-    let before_halfway_tab_snapshot =
-        interpolate_placement_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 0.25);
-    let after_halfway_tab_snapshot =
-        interpolate_placement_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 0.75);
-
-    assert_eq!(
-        before_halfway_tab_snapshot
-            .tab_snapshot
-            .layout_area
-            .stack_headers,
-        from_tab_snapshot.tab_snapshot.layout_area.stack_headers
-    );
-    assert_eq!(
-        before_halfway_tab_snapshot
-            .tab_snapshot
-            .layout_area
-            .layout_mode,
-        LayoutMode::Tiled
-    );
-    assert!(
-        !before_halfway_tab_snapshot
-            .tab_snapshot
-            .layout_area
-            .is_every_pane_suppressed
-    );
-    assert_eq!(
-        after_halfway_tab_snapshot
-            .tab_snapshot
-            .layout_area
-            .stack_headers,
-        to_tab_snapshot.tab_snapshot.layout_area.stack_headers
-    );
-    assert_eq!(
-        after_halfway_tab_snapshot
-            .tab_snapshot
-            .layout_area
-            .layout_mode,
-        LayoutMode::Fullscreen {
-            focused_pane_id: right_pane_id,
-        }
-    );
-    assert!(
-        after_halfway_tab_snapshot
-            .tab_snapshot
-            .layout_area
-            .is_every_pane_suppressed
     );
 }
 
@@ -4695,11 +4608,11 @@ fn build_same_tab_placement_snapshot(
 ) -> PlacementSnapshot {
     PlacementSnapshot {
         source_pane_id,
-        source: PlacementSource::Tiled(build_test_placement_tab_snapshot(
+        source: PlacementSource::Tiled(Box::new(build_test_placement_tab_snapshot(
             tab_id,
             "work",
             [source_pane_id, target_pane_id],
-        )),
+        ))),
         destination_tab_id: tab_id,
         destination_tab_snapshot: None,
         pane_sizing: PaneSizing::default(),
@@ -4722,11 +4635,11 @@ fn build_cross_tab_placement_snapshot(
 ) -> PlacementSnapshot {
     PlacementSnapshot {
         source_pane_id,
-        source: PlacementSource::Tiled(build_test_placement_tab_snapshot(
+        source: PlacementSource::Tiled(Box::new(build_test_placement_tab_snapshot(
             source_tab_id,
             "source",
             [source_pane_id, PaneId::new()],
-        )),
+        ))),
         destination_tab_id,
         destination_tab_snapshot: Some(build_test_placement_tab_snapshot(
             destination_tab_id,
@@ -4788,6 +4701,7 @@ fn build_test_placement_tab_snapshot(
                 LayoutMode::Tiled,
                 pane_sizing.gap_cell_count,
             ),
+            last_placement_command_id: None,
         },
     }
 }
@@ -4852,6 +4766,7 @@ fn committed_placement_slide_moves_shown_panes_and_keeps_every_other_slot_at_its
             is_every_pane_suppressed: false,
             gap_cell_count: 0,
         },
+        last_placement_command_id: None,
     };
     let collapsed_header_rect = build_rect(
         40,
@@ -4882,8 +4797,7 @@ fn committed_placement_slide_moves_shown_panes_and_keeps_every_other_slot_at_its
         member_count: 2,
     }];
 
-    let halfway_tab_snapshot =
-        interpolate_committed_placement_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 0.5);
+    let halfway_tab_snapshot = interpolate_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 0.5);
     let mut expected_halfway_tab_snapshot = to_tab_snapshot.clone();
     expected_halfway_tab_snapshot.layout_area.pane_slots[0] = build_committed_test_pane_slot(
         moved_pane_id,
@@ -4896,8 +4810,7 @@ fn committed_placement_slide_moves_shown_panes_and_keeps_every_other_slot_at_its
          committed slots, the leaving pane is gone, and the committed headers show"
     );
 
-    let early_tab_snapshot =
-        interpolate_committed_placement_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 0.25);
+    let early_tab_snapshot = interpolate_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 0.25);
     assert_eq!(
         early_tab_snapshot.layout_area.stack_headers,
         Vec::new(),
@@ -4908,7 +4821,7 @@ fn committed_placement_slide_moves_shown_panes_and_keeps_every_other_slot_at_its
         build_rect(10, 0, half_width_size)
     );
     assert_eq!(
-        interpolate_committed_placement_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 1.0),
+        interpolate_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 1.0),
         to_tab_snapshot
     );
     let mut expected_start_tab_snapshot = to_tab_snapshot.clone();
@@ -4916,7 +4829,7 @@ fn committed_placement_slide_moves_shown_panes_and_keeps_every_other_slot_at_its
         from_tab_snapshot.layout_area.pane_slots[0].clone();
     expected_start_tab_snapshot.layout_area.stack_headers = Vec::new();
     assert_eq!(
-        interpolate_committed_placement_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, -1.0),
+        interpolate_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, -1.0),
         expected_start_tab_snapshot,
         "a progress below 0.0 draws the start of the slide"
     );
@@ -5681,7 +5594,7 @@ fn a_floating_source_preview_shows_the_pane_in_the_destination_tab_with_its_fram
 
     let displayed_render_snapshot = build_placement_render_snapshot(
         &render_snapshot,
-        &placed_tab_snapshot,
+        &placed_tab_snapshot.tab_snapshot,
         floating_slot_pane_id,
     );
 
@@ -5757,8 +5670,11 @@ fn a_placement_preview_keeps_the_content_of_every_pane_of_a_floating_pane() {
             .expect("the split fits the tab")
             .placed_tab_snapshot;
 
-    let displayed_render_snapshot =
-        build_placement_render_snapshot(&render_snapshot, &placed_tab_snapshot, source_pane_id);
+    let displayed_render_snapshot = build_placement_render_snapshot(
+        &render_snapshot,
+        &placed_tab_snapshot.tab_snapshot,
+        source_pane_id,
+    );
 
     assert_eq!(
         displayed_render_snapshot

@@ -103,6 +103,7 @@ fn build_render_snapshot_fixture(terminal_grid: Grid) -> RenderSnapshot {
             is_every_pane_suppressed: false,
             gap_cell_count: 0,
         },
+        last_placement_command_id: None,
     };
 
     let session_snapshot = SessionSnapshot {
@@ -1105,13 +1106,17 @@ fn a_placement_snapshot_shows_the_source_tab_only_when_it_is_the_destination() {
 
     let same_tab_placement_snapshot = build_placement_snapshot(
         tiled_pane_id,
-        PlacementSource::Tiled(build_placement_tab_snapshot(source_tab_snapshot.clone())),
+        PlacementSource::Tiled(Box::new(build_placement_tab_snapshot(
+            source_tab_snapshot.clone(),
+        ))),
         source_tab_id,
         None,
     );
     let other_tab_placement_snapshot = build_placement_snapshot(
         tiled_pane_id,
-        PlacementSource::Tiled(build_placement_tab_snapshot(source_tab_snapshot.clone())),
+        PlacementSource::Tiled(Box::new(build_placement_tab_snapshot(
+            source_tab_snapshot.clone(),
+        ))),
         destination_tab_id,
         Some(build_placement_tab_snapshot(
             destination_tab_snapshot.clone(),

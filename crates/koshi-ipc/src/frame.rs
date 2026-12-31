@@ -203,6 +203,9 @@ pub struct FrameTab {
     /// pane area draws this layout at its top-left and letterboxes the
     /// remaining cells.
     pub layout_area: FrameLayoutArea,
+    /// The id of the last committed pane placement that named this tab, or
+    /// `None` for a tab that no placement has named.
+    pub last_placement_command_id: Option<CommandId>,
 }
 
 /// One layout tree solved for the viewing client into placed pane slots: a

@@ -14,7 +14,7 @@ use koshi_core::ids::SessionId;
 use koshi_renderer::snapshot::Delivery;
 use koshi_session::client::Client;
 
-use crate::runtime::bus::tests::build_test_placement_event;
+use crate::runtime::bus::tests::build_test_removal_event;
 use crate::runtime::bus::SUBSCRIBER_QUEUE_CAPACITY;
 use crate::runtime::command::tests::{
     attach_client_record, build_runtime_with_fake, create_session_with_attached_client,
@@ -564,7 +564,7 @@ fn a_terminal_with_no_subscriber_is_refused_as_not_reading() {
 fn fill_client_queue(runtime: &mut Server) {
     let (_, tab_id, _) = get_only_session_slot(runtime);
     let queued_events: Vec<Event> = (0..SUBSCRIBER_QUEUE_CAPACITY)
-        .map(|_| build_test_placement_event(tab_id))
+        .map(|_| build_test_removal_event(tab_id))
         .collect();
     runtime.publish_events(&queued_events);
 }
@@ -619,9 +619,7 @@ fn a_terminal_whose_queue_is_full_reads_the_offer_and_its_withdrawal_in_its_resy
         }]
     );
     fill_client_queue(&mut runtime);
-    runtime.publish_events(&[build_test_placement_event(
-        get_only_session_slot(&runtime).1,
-    )]);
+    runtime.publish_events(&[build_test_removal_event(get_only_session_slot(&runtime).1)]);
     runtime.withdraw_download_offer(build_download_id(1), 7);
     while laptop_queue.try_recv().is_ok() {}
     runtime.resync_lagged(Instant::now());

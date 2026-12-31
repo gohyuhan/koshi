@@ -710,15 +710,10 @@ fn sample_supervisor_events() -> Vec<SupervisorEvent> {
 
 /// One value per [`SessionEvent`] variant.
 fn sample_events() -> Vec<SessionEvent> {
-    use koshi_core::command::{PanePlacementAnchor, PanePlacementTarget, TiledPlacementTarget};
-    use koshi_core::geometry::Direction;
-    use koshi_core::ids::{CommandId, PaneId, SessionId, TabId};
+    use koshi_core::ids::{PaneId, SessionId, TabId};
 
-    let source_pane_id = PaneId::new();
     let target_pane_id = PaneId::new();
     let source_tab_id = TabId::new();
-    let destination_tab_id = TabId::new();
-    let command_id = CommandId::new();
 
     vec![
         SessionEvent::ImageCacheReset,
@@ -738,17 +733,6 @@ fn sample_events() -> Vec<SessionEvent> {
         },
         SessionEvent::ImageContentReleased {
             image_content_ids: vec![1],
-        },
-        SessionEvent::PanePlacementCommitted {
-            command_id,
-            source_pane_ids: vec![source_pane_id],
-            source_tab_id: Some(source_tab_id),
-            destination_tab_id: Some(destination_tab_id),
-            placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Split {
-                destination_tab_id,
-                anchor: PanePlacementAnchor::Pane(target_pane_id),
-                direction: Direction::Right,
-            }),
         },
         SessionEvent::PaneAttentionRaised {
             pane_id: target_pane_id,

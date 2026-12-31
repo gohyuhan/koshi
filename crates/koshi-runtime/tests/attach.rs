@@ -26,8 +26,8 @@ use common::{
 use koshi_core::action::ActionReference;
 use koshi_core::command::{
     CloseTabArgs, Command, CommandEnvelope, CommandSource, DetachArgs, FocusPaneArgs, FocusTabArgs,
-    FocusTarget, LockModeArgs, MoveFloatingPaneArgs, NewTabArgs, PanePlacementAnchor,
-    PanePlacementTarget, TabTarget, TiledPlacementTarget,
+    FocusTarget, LockModeArgs, MoveFloatingPaneArgs, NewTabArgs, PanePlacementAnchor, TabTarget,
+    TiledPlacementTarget,
 };
 use koshi_core::command_target::TabReference;
 use koshi_core::event::{Event, QuitCause, RejectReason};
@@ -1282,20 +1282,18 @@ fn an_accepted_pane_swap_delivers_its_frame_without_a_resize() {
             let committed_frame = &get_last_painted_frame(&committed_session_frames).painted_frame;
             // Each read above ends at its committed frame and returns every
             // frame that arrived before it.
-            let expected_commit_frame = SessionFrame::Event(SessionEvent::PanePlacementCommitted {
-                command_id: placement_command_id,
-                source_pane_ids: vec![source_pane_id],
-                source_tab_id: Some(active_tab_id),
-                destination_tab_id: Some(active_tab_id),
-                placement_target: PanePlacementTarget::Tiled(placement_target),
-            });
             for committed_client_frames in [
                 &committed_session_frames,
                 &observer_committed_session_frames,
             ] {
-                assert!(
-                    committed_client_frames.contains(&expected_commit_frame),
-                    "each viewer receives the exact placement commit before the committed frame"
+                assert_eq!(
+                    get_last_painted_frame(committed_client_frames)
+                        .painted_frame
+                        .session_snapshot
+                        .active_tab_snapshot
+                        .last_placement_command_id,
+                    Some(placement_command_id),
+                    "each viewer's committed tab names the placement"
                 );
             }
             assert_eq!(
@@ -1449,8 +1447,13 @@ fn a_pane_swap_confirmed_before_another_viewers_new_pane_is_rejected_to_its_view
             assert!(
                 !answer_events.iter().any(|session_frame| matches!(
                     session_frame,
-                    SessionFrame::Event(SessionEvent::PanePlacementCommitted { command_id, .. })
-                        if *command_id == placement_command_id
+                    SessionFrame::Painted(received_painted_frame)
+                        if received_painted_frame
+                            .painted_frame
+                            .session_snapshot
+                            .active_tab_snapshot
+                            .last_placement_command_id
+                            == Some(placement_command_id)
                 )),
                 "the session commits nothing for the stale swap"
             );

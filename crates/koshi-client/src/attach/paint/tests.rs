@@ -379,6 +379,7 @@ fn build_two_pane_render_snapshot(mut pane_snapshots: Vec<PaneSnapshot>) -> Rend
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_placement_command_id: None,
             },
             tabs_metadata: vec![
                 TabMetadata {

@@ -1195,8 +1195,10 @@ unconfirmed move is discarded and nothing is sent.
 
 - Pane placement mode shows a preview only in the client that opened it.
   Other clients see nothing until Enter or a mouse drop confirms the
-  placement. Then every client sees the new layout, and the other clients
-  slide to it.
+  placement. Then every client sees the new layout. In the client that opened
+  the mode, each pane stays where the preview drew it. The other clients slide
+  to it. If another person changed the layout in between, the panes slide from
+  the preview to the new layout.
 - `koshi move-pane --direction <direction> [--pane <pane-id>]` swaps a pane
   with its visible neighbor at once. It has no preview and no confirm step,
   and every client showing that tab slides to the new layout. Its action,

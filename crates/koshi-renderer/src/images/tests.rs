@@ -128,6 +128,7 @@ fn build_render_snapshot(
                     is_every_pane_suppressed,
                     gap_cell_count: 0,
                 },
+                last_placement_command_id: None,
             },
             tabs_metadata: vec![TabMetadata {
                 tab_id,

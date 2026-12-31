@@ -739,13 +739,43 @@ impl Server {
         self.commit_events_with_floating_reflow(command_id, None, emitted_events)
     }
 
+    /// Set the command id of each [`Event::PanePlacementCommitted`] in
+    /// `emitted_events` as the last placement
+    /// ([`Tab::set_last_placement_command_id`](koshi_session::session::state::Tab::set_last_placement_command_id))
+    /// of its source tab and of its destination tab. A tab that no session
+    /// holds, such as a source tab the placement closed, takes none.
+    fn record_tab_placements(&mut self, emitted_events: &[Event]) {
+        for emitted_event in emitted_events {
+            let Event::PanePlacementCommitted(pane_placement_committed) = emitted_event else {
+                continue;
+            };
+            for tab_id in [
+                pane_placement_committed.source_tab_id,
+                pane_placement_committed.destination_tab_id,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(tab) = self
+                    .session_by_id
+                    .values_mut()
+                    .find_map(|session| session.tabs.get_mut(&tab_id))
+                {
+                    tab.set_last_placement_command_id(pane_placement_committed.command_id);
+                }
+            }
+        }
+    }
+
     /// Seal `emitted_events` as one committed transaction keyed to
     /// `command_id`: emit each event into a fresh [`TransactionScope`] in
     /// order, then commit it on the server's event bus and recent-events ring
     /// ([`TransactionScope::commit`]). An empty `emitted_events` commits an
     /// empty batch.
     ///
-    /// Before the seal, the floating panes reflow once
+    /// Before the seal, each tab that a committed placement names records that
+    /// placement ([`Self::record_tab_placements`]), and the floating panes
+    /// reflow once
     /// ([`Self::reflow_floating_panes`]) in `floating_reflow_session_id`, then
     /// in each other session where `emitted_events` holds an
     /// [`Event::FloatingPaneMinimizedChanged`]. The events of each reflow
@@ -759,6 +789,7 @@ impl Server {
         floating_reflow_session_id: Option<SessionId>,
         mut emitted_events: Vec<Event>,
     ) -> CommandResult {
+        self.record_tab_placements(&emitted_events);
         let mut reflowed_session_ids: Vec<SessionId> =
             floating_reflow_session_id.into_iter().collect();
         for emitted_event in &emitted_events {

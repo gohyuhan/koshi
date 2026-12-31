@@ -38,6 +38,7 @@ fn build_region_test_render_snapshot() -> RenderSnapshot {
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_placement_command_id: None,
             },
             tabs_metadata: vec![TabMetadata {
                 tab_id,

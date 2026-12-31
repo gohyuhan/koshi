@@ -120,6 +120,7 @@ fn build_tiled_render_snapshot(viewport_size: Size, tab_size: Size) -> RenderSna
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_placement_command_id: None,
             },
             tabs_metadata: vec![TabMetadata {
                 tab_id,

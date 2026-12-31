@@ -219,6 +219,7 @@ fn build_tab_snapshot(frame_tab: &FrameTab) -> TabSnapshot {
         tab_id: frame_tab.tab_id,
         tab_name: sanitize_reported_text(&frame_tab.tab_name),
         layout_area: build_layout_area_snapshot(&frame_tab.layout_area),
+        last_placement_command_id: frame_tab.last_placement_command_id,
     }
 }
 
@@ -258,7 +259,7 @@ fn build_placement_preview(placement_preview: &PanePlacementPreview) -> Placemen
         source_pane_id: placement_snapshot.source_pane_id,
         source: match &placement_snapshot.source {
             PanePlacementSource::Tiled(source_tab_snapshot) => {
-                PlacementSource::Tiled(build_placement_tab_snapshot(source_tab_snapshot))
+                PlacementSource::Tiled(Box::new(build_placement_tab_snapshot(source_tab_snapshot)))
             }
             PanePlacementSource::Floating => PlacementSource::Floating,
         },

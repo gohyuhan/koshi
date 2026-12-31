@@ -144,8 +144,7 @@ impl Server {
     /// can slip between them. [`AttachAccepted::held_panes`] lists every pane
     /// the session holds at the subscription, and the subscription receives
     /// each later raise, clear and close of a pane. The
-    /// subscription also receives each pane placement commit, quit and
-    /// restart published after it
+    /// subscription also receives each quit and restart published after it
     /// ([`EventBus::publish`](crate::runtime::bus::EventBus::publish)), and
     /// its first frame is due at once. `None` when no session is
     /// running, or when the one running holds no tab to view — neither is

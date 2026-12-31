@@ -11,7 +11,7 @@ use koshi_core::event::SEVERAL_CLIENTS_ATTACHED_HELP;
 use koshi_core::geometry::Size;
 use koshi_renderer::snapshot::Delivery;
 
-use crate::runtime::bus::tests::build_test_placement_event;
+use crate::runtime::bus::tests::build_test_removal_event;
 use crate::runtime::bus::SUBSCRIBER_QUEUE_CAPACITY;
 use crate::runtime::command::tests::{
     attach_second_client, build_in_session_source, build_runtime_with_fake,
@@ -331,7 +331,7 @@ fn a_client_whose_queue_is_full_is_refused_as_not_reading() {
     let (_delivery_receiver, _) = runtime.subscribe(client_id, 60, None);
     runtime.handle_attach_answer_received(client_id);
     let queued_events: Vec<Event> = (0..SUBSCRIBER_QUEUE_CAPACITY)
-        .map(|_| build_test_placement_event(tab_id))
+        .map(|_| build_test_removal_event(tab_id))
         .collect();
     runtime.publish_events(&queued_events);
 

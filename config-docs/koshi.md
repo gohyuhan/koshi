@@ -1501,7 +1501,9 @@ session. A link that drops and comes back keeps the value its attach read.
 Controls placement interpolation for this viewer. With `#false`, the pane
 placement preview slides to each new destination, a pane that another viewer
 places slides to its new place on this screen in 160 ms, and a pane that this
-viewer undocks slides from its tiled place to its floating place in 160 ms.
+viewer undocks slides from its tiled place to its floating place in 160 ms. A
+pane that this viewer places stays where the preview drew it. A cancelled or
+refused placement slides the panes back.
 `#true` shows the selected destination and confirmation state without moving
 the preview through intermediate rectangles, and draws another viewer's
 accepted placement and an undocked pane at their final places at once. It
@@ -1515,7 +1517,7 @@ Example: another viewer swaps panes `A` and `B` in the tab you watch. With
 
 | Setting | Meaning | Default | Since |
 |---|---|---|---|
-| `reduced-motion` | boolean — skip placement preview interpolation, the slide after another viewer's accepted placement, the slide of an undocked pane, the slide of a minimized or restored floating pane, the slide of the notification center, and the slide of a notification toast | `#false` | ≥ 0.5.0 |
+| `reduced-motion` | boolean — skip placement preview interpolation, the slide after another viewer's accepted placement, the slide after a cancelled or refused placement, the slide of an undocked pane, the slide of a minimized or restored floating pane, the slide of the notification center, and the slide of a notification toast | `#false` | ≥ 0.5.0 |
 
 ## `stay-in-pane-placement-mode-after-placement`
 

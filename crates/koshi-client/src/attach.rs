@@ -196,7 +196,7 @@ use crate::floating_pane_tray::FloatingPaneTrayAnchor;
 use crate::input::{InputReadStamp, KeyOutcome, RequestedClientActionFit};
 use crate::mouse::MouseAction;
 use crate::PlacementInputAction;
-use crate::{compute_core_pane_area, Client, LinkStatus, PlacementTargetOutcome};
+use crate::{compute_core_pane_area, Client, LinkStatus};
 use koshi_config::layer::PartialKoshiConfig;
 use koshi_config::types::{ClientConfig, RemoteServerConfig};
 use koshi_core::action::{ActionReference, ClientActionKind};
@@ -243,8 +243,8 @@ use koshi_renderer::notification::has_notification_toast_room;
 use koshi_renderer::placement::PlacementPreviewError;
 use koshi_renderer::snapshot::{
     CommittedRegions, CursorStyle, FloatingPaneSlot, MouseFrame, PanePlacementMessage,
-    PanePlacementPresentation, PaneSnapshot, PlacementPreview, PlacementTabSnapshot, Reconnecting,
-    RenderSnapshot, TabSnapshot, ViewerChrome,
+    PanePlacementPresentation, PaneSnapshot, PlacementPreview, Reconnecting, RenderSnapshot,
+    TabSnapshot, ViewerChrome,
 };
 use koshi_renderer::{solve_painted_client_chip_groups, PaintedClientChipGroups};
 use koshi_runtime::executable_watch::ExecutableWatch;
@@ -441,51 +441,9 @@ pub(crate) struct ViewerPaint {
     pub(crate) prompt_card_text: Option<String>,
 }
 
-/// How long one placement preview change, committed placement slide,
-/// floating pane slide, or notification center slide runs: 160 ms.
+/// How long one slide of the tiled panes, a floating pane, or the notification
+/// center runs: 160 ms.
 pub(crate) const PLACEMENT_ANIMATION_DURATION: Duration = Duration::from_millis(160);
-
-/// The tab one available placement preview shows with one target placed,
-/// built once for that preview and target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PlacementView {
-    /// The available preview the view is built from.
-    placement_preview: Arc<PlacementPreview>,
-    /// The target placed in the preview's displayed tab, or `None` for the tab
-    /// as it is.
-    placement_target: Option<TiledPlacementTarget>,
-    /// The preview's displayed tab with `placement_target` placed
-    /// ([`PlacementSnapshot::build_placed_preview`](koshi_renderer::snapshot::PlacementSnapshot::build_placed_preview)),
-    /// or as it is with no target or a target the session refuses.
-    placed_tab_snapshot: PlacementTabSnapshot,
-}
-
-impl PlacementView {
-    /// The view of `placement_preview` with the target of
-    /// `placement_target_outcome`, the session's answer to a target of that
-    /// preview, placed. With no outcome, or an outcome that names a refusal,
-    /// the view shows the preview's displayed tab as it is. `None` when the
-    /// preview is unavailable or shows no tab.
-    fn build(
-        placement_preview: Arc<PlacementPreview>,
-        placement_target_outcome: Option<&PlacementTargetOutcome>,
-    ) -> Option<Self> {
-        let placement_snapshot = placement_preview.find_placement_snapshot()?;
-        let placed_tab_snapshot =
-            match placement_target_outcome.and_then(|placement_target_outcome| {
-                placement_target_outcome.placed_preview.as_ref().ok()
-            }) {
-                Some(placed_preview) => placed_preview.placed_tab_snapshot.clone(),
-                None => placement_snapshot.find_displayed_tab_snapshot()?.clone(),
-            };
-        Some(PlacementView {
-            placement_preview,
-            placement_target: placement_target_outcome
-                .map(|placement_target_outcome| placement_target_outcome.placement_target.clone()),
-            placed_tab_snapshot,
-        })
-    }
-}
 
 /// What one paint draws for a placement preview: the preview, and the tab it
 /// shows at the paint's time.
@@ -494,39 +452,17 @@ struct PlacementDisplay {
     /// The available preview the paint draws from.
     placement_preview: Arc<PlacementPreview>,
     /// The tab the paint draws in place of the active tab.
-    displayed_tab_snapshot: PlacementTabSnapshot,
+    displayed_tab_snapshot: TabSnapshot,
 }
 
-/// The viewer-owned interpolation between two tabs a placement preview shows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PlacementAnimation {
-    /// The tab drawn when this animation began.
-    from_tab_snapshot: PlacementTabSnapshot,
-    /// The tab this animation reaches.
-    to_tab_snapshot: PlacementTabSnapshot,
-    /// The monotonic time at which this interpolation began.
-    started_at: Instant,
-}
-
-impl PlacementAnimation {
-    /// Return the interpolated tab at `current_time`.
-    fn build_tab_snapshot(&self, current_time: Instant) -> PlacementTabSnapshot {
-        terminal::interpolate_placement_tab_snapshot(
-            &self.from_tab_snapshot,
-            &self.to_tab_snapshot,
-            compute_placement_animation_progress(self.started_at, current_time),
-        )
-    }
-}
-
-/// The viewer-owned slide from the tab this viewer drew to the tab after an
-/// accepted pane placement that this viewer's pane placement mode did not
-/// send: another viewer's placement, a placement from the command line, or
-/// this viewer's undock.
-#[derive(Debug)]
-struct CommittedPlacementAnimation {
-    /// The active tab as drawn when the accepted placement's frame arrived.
+/// The viewer-owned slide of the tiled panes from the tab this viewer drew to
+/// the tab the newest state gives ([`Screen::update_layout_animation`]).
+#[derive(Debug, PartialEq, Eq)]
+struct LayoutAnimation {
+    /// The tab drawn when this slide began.
     from_tab_snapshot: TabSnapshot,
+    /// The tab this slide reaches.
+    to_tab_snapshot: TabSnapshot,
     /// The monotonic time at which this slide began.
     started_at: Instant,
 }
@@ -592,7 +528,7 @@ pub(crate) fn compute_placement_animation_progress(
     1.0 - (1.0 - linear_progress).powi(3)
 }
 
-/// Return whether a committed placement can slide from `from_tab_snapshot` to
+/// Return whether a layout slide can run from `from_tab_snapshot` to
 /// `to_tab_snapshot`: both show the same tab at the same size and layout mode,
 /// and neither has every pane suppressed.
 fn can_slide_between_tab_snapshots(
@@ -958,8 +894,8 @@ fn format_placement_direction_label(direction: Direction) -> &'static str {
 ///
 /// Every draw goes through here. `draw` paints a session frame and returns its
 /// mouse view. `refresh` commits a pending frame or redraws when viewer paint or
-/// the placement display changes, or while a placement preview, a committed
-/// placement or a floated pane slides. Enter or mouse release changes the
+/// the placement display changes, or while the tiled panes or a floating pane
+/// slide. Enter or mouse release changes the
 /// in-pane message to `Placing this pane…` until the session rejects the
 /// placement, or a painted frame names it as the client's last applied
 /// placement.
@@ -983,22 +919,14 @@ struct Screen<B: Backend> {
     /// re-reading the frame. Its grids travel behind `Arc`s, and retaining it
     /// copies no cell data. `None` until the first draw.
     last_snapshot: Option<RenderSnapshot>,
-    /// The tab the held placement preview shows with the selected target
-    /// placed, or `None` with no available preview.
-    placement_view: Option<PlacementView>,
     /// The placement preview and the tab the last successful paint drew for
     /// it, or `None` when that paint drew no preview.
     shown_placement_display: Option<PlacementDisplay>,
-    /// The viewer-owned placement interpolation, if one is active.
-    placement_animation: Option<PlacementAnimation>,
     /// The active tab drawn by the last successful paint, with any placement
-    /// preview or committed-placement slide applied. `None` until the first draw.
+    /// preview and layout slide applied. `None` until the first draw.
     shown_tab_snapshot: Option<TabSnapshot>,
-    /// The tabs named by a committed placement ([`CommittedPlacementAnimation`]),
-    /// waiting for the next session frame.
-    committed_placement_tab_ids: Vec<TabId>,
-    /// The slide after a committed placement, if one is active.
-    committed_placement_animation: Option<CommittedPlacementAnimation>,
+    /// The slide of the tiled panes, if one is active.
+    layout_animation: Option<LayoutAnimation>,
     /// The running slides of floating panes after an undock or a restore, one
     /// per pane, in the order they started.
     floating_pane_slide_animations: Vec<FloatingPaneSlideAnimation>,
@@ -1055,12 +983,9 @@ impl<B: Backend> Screen<B> {
             last_cursor_style: None,
             is_shift_mouse_capture_requested: false,
             last_snapshot: None,
-            placement_view: None,
             shown_placement_display: None,
-            placement_animation: None,
             shown_tab_snapshot: None,
-            committed_placement_tab_ids: Vec::new(),
-            committed_placement_animation: None,
+            layout_animation: None,
             floating_pane_slide_animations: Vec::new(),
             floating_pane_minimize_animations: Vec::new(),
             shown_animated_floating_pane_slots: Vec::new(),
@@ -1197,14 +1122,8 @@ impl<B: Backend> Screen<B> {
         let open_floating_pane_tray_layout =
             client.update_floating_pane_tray(self.pending_snapshot.as_ref()?, &committed_regions);
         client.update_notification_center(self.pending_snapshot.as_ref()?, &committed_regions);
-        let placement_display = self.update_placement_display(client, current_time);
-        let committed_placement_tab_ids = std::mem::take(&mut self.committed_placement_tab_ids);
-        let committed_placement_tab_snapshot = self.update_committed_placement_animation(
-            client,
-            &committed_placement_tab_ids,
-            placement_display.is_some(),
-            current_time,
-        );
+        let (placement_display, slide_tab_snapshot) =
+            self.update_layout_animation(client, current_time);
         if placement_display.is_none() && !client.get_client_config().should_reduce_motion {
             self.start_undock_animations(current_time);
             let pending_snapshot = self.pending_snapshot.as_ref()?;
@@ -1230,7 +1149,7 @@ impl<B: Backend> Screen<B> {
         let displayed_render_snapshot = build_displayed_render_snapshot(
             snapshot,
             placement_display.as_ref(),
-            committed_placement_tab_snapshot,
+            slide_tab_snapshot,
             &animated_floating_pane_slots,
             &self.floating_pane_minimize_animations,
         );
@@ -1373,8 +1292,8 @@ impl<B: Backend> Screen<B> {
     }
 
     /// Commit a pending frame or redraw the last frame when viewer paint, the
-    /// placement display or `predicted_echo` changes, or while a placement
-    /// preview, a committed placement or a floated pane slides. Enter or mouse
+    /// placement display or `predicted_echo` changes, or while the tiled panes
+    /// or a floating pane slide. Enter or mouse
     /// release changes the in-pane message to `Placing this pane…` until the
     /// session rejects the placement, or a painted frame names it as the
     /// client's last applied placement.
@@ -1442,20 +1361,15 @@ impl<B: Backend> Screen<B> {
             return None;
         }
         self.last_snapshot.as_ref()?;
-        let placement_display = self.update_placement_display(client, current_time);
-        let committed_placement_tab_snapshot = self.update_committed_placement_animation(
-            client,
-            &[],
-            placement_display.is_some(),
-            current_time,
-        );
+        let (placement_display, slide_tab_snapshot) =
+            self.update_layout_animation(client, current_time);
         let animated_floating_pane_slots =
             self.update_floating_pane_animations(client, placement_display.is_some(), current_time);
         let snapshot = self.last_snapshot.as_ref()?;
         client.update_keybinding_hint_popup_content(snapshot);
         let displayed_active_tab_id = placement_display.as_ref().map_or(
             snapshot.client_snapshot.active_tab_id,
-            |placement_display| placement_display.displayed_tab_snapshot.tab_snapshot.tab_id,
+            |placement_display| placement_display.displayed_tab_snapshot.tab_id,
         );
         let mut viewer_paint = ViewerPaint::from_client(
             client,
@@ -1463,16 +1377,16 @@ impl<B: Backend> Screen<B> {
             snapshot,
             &self.committed_regions,
         );
-        let is_committed_tab_shown = placement_display.is_some()
+        let is_slide_tab_shown = placement_display.is_some()
             || self.shown_tab_snapshot.as_ref()
                 == Some(
-                    committed_placement_tab_snapshot
+                    slide_tab_snapshot
                         .as_ref()
                         .unwrap_or(&snapshot.session_snapshot.active_tab_snapshot),
                 );
         if self.shown_viewer_paint.as_ref() == Some(&viewer_paint)
             && self.shown_placement_display == placement_display
-            && is_committed_tab_shown
+            && is_slide_tab_shown
             && self.shown_animated_floating_pane_slots == animated_floating_pane_slots
             && self.shown_predicted_echo == self.predicted_echo
             && !self.image_output_state.has_unselected_results()
@@ -1482,7 +1396,7 @@ impl<B: Backend> Screen<B> {
         let displayed_render_snapshot = build_displayed_render_snapshot(
             snapshot,
             placement_display.as_ref(),
-            committed_placement_tab_snapshot,
+            slide_tab_snapshot,
             &animated_floating_pane_slots,
             &self.floating_pane_minimize_animations,
         );
@@ -1561,203 +1475,133 @@ impl<B: Backend> Screen<B> {
         ))
     }
 
-    /// Update the placement view and return what a paint at `current_time`
-    /// draws for it. The session's answer to the selected target is built
-    /// first ([`Client::update_placement_target_outcome`]).
+    /// Start, retarget or end the slide of the tiled panes, and return what a
+    /// paint at `current_time` draws: the placement display, or with no
+    /// available preview, the active tab the slide draws. The session's answer
+    /// to the selected target is built first
+    /// ([`Client::update_placement_target_outcome`]).
     ///
-    /// - With an available held preview
-    ///   ([`Client::find_held_placement_preview`]), the view is that preview
-    ///   with the target of the held answer
-    ///   ([`Client::get_placement_target_outcome`]) placed, or with no target
-    ///   placed when no answer is held ([`PlacementView::build`]). It is built
-    ///   again only when the preview or the placed target changes.
-    /// - With none, the view settles on its preview's tab as it is, and ends
-    ///   once the paint shows that tab.
-    /// - A view built again starts an animation from the tab drawn now to the
-    ///   tab the view shows ([`Self::start_placement_animation`]).
+    /// The target tab is, with an available held preview
+    /// ([`Client::find_held_placement_preview`]), that preview's displayed tab
+    /// with the accepted target of the held answer
+    /// ([`Client::get_placement_target_outcome`]) placed; else the active tab
+    /// of the pending frame, else of the last drawn frame.
     ///
-    /// Returns `None` with no view. While the animation runs, the paint draws
-    /// its tab at `current_time`, and after it ends, the view's tab.
-    fn update_placement_display(
+    /// A target whose tab id or layout area differs from the tab the screen
+    /// heads to (the running slide's end, else `shown_tab_snapshot`) ends the
+    /// running slide. A new slide starts when this paint or the last one shows
+    /// a preview, or when the target names another last placement
+    /// (`TabSnapshot::last_placement_command_id`) than the tab the screen
+    /// heads to. It starts from `shown_tab_snapshot`, else from the preview's
+    /// displayed tab, the first that passes `can_slide_between_tab_snapshots`
+    /// with the target. A target with the same tab id and layout area keeps the
+    /// running slide.
+    ///
+    /// No slide runs with reduced motion on, and a slide ends once
+    /// `PLACEMENT_ANIMATION_DURATION` has passed. Example: the confirmed frame
+    /// of a swap has the slots that the preview drew, and no pane moves.
+    fn update_layout_animation(
         &mut self,
         client: &mut Client,
         current_time: Instant,
-    ) -> Option<PlacementDisplay> {
+    ) -> (Option<PlacementDisplay>, Option<TabSnapshot>) {
         client.update_placement_target_outcome();
-        let held_placement_preview = client
-            .find_held_placement_preview()
-            .filter(|placement_preview| placement_preview.find_placement_snapshot().is_some());
-        let placement_target_outcome = client.get_placement_target_outcome();
-        let placement_target = placement_target_outcome
-            .map(|placement_target_outcome| &placement_target_outcome.placement_target);
-        let is_view_current =
-            self.placement_view.as_ref().is_some_and(
-                |placement_view| match held_placement_preview {
-                    Some(held_placement_preview) => {
-                        placement_view.placement_preview == *held_placement_preview
-                            && placement_view.placement_target.as_ref() == placement_target
-                    }
-                    None => placement_view.placement_target.is_none(),
-                },
-            );
-        if !is_view_current {
-            let placement_view = match held_placement_preview {
-                Some(held_placement_preview) => PlacementView::build(
-                    Arc::clone(held_placement_preview),
-                    placement_target_outcome,
-                ),
-                None => self.placement_view.take().and_then(|placement_view| {
-                    PlacementView::build(placement_view.placement_preview, None)
+        let held_placement_preview =
+            client
+                .find_held_placement_preview()
+                .and_then(|placement_preview| {
+                    let displayed_tab_snapshot = placement_preview
+                        .find_placement_snapshot()?
+                        .find_displayed_tab_snapshot()?;
+                    Some((placement_preview, &displayed_tab_snapshot.tab_snapshot))
+                });
+        let target_tab_snapshot = match held_placement_preview {
+            Some((_, preview_tab_snapshot)) => client
+                .get_placement_target_outcome()
+                .and_then(|placement_target_outcome| {
+                    placement_target_outcome.placed_preview.as_ref().ok()
+                })
+                .map_or(preview_tab_snapshot, |placed_preview| {
+                    &placed_preview.placed_tab_snapshot.tab_snapshot
                 }),
-            };
-            self.start_placement_animation(
-                placement_view.as_ref(),
-                client.get_client_config().should_reduce_motion,
-                current_time,
-            );
-            self.placement_view = placement_view;
-        }
-        let Some(placement_view) = self.placement_view.as_ref() else {
-            self.placement_animation = None;
-            return None;
-        };
-        let animated_tab_snapshot = match self.placement_animation.as_ref() {
-            Some(placement_animation)
-                if compute_placement_animation_progress(
-                    placement_animation.started_at,
-                    current_time,
-                ) < 1.0 =>
-            {
-                Some(placement_animation.build_tab_snapshot(current_time))
-            }
-            _ => None,
-        };
-        if animated_tab_snapshot.is_none() {
-            self.placement_animation = None;
-        }
-        let displayed_tab_snapshot = match animated_tab_snapshot {
-            Some(animated_tab_snapshot) => animated_tab_snapshot,
-            None if held_placement_preview.is_some() => placement_view.placed_tab_snapshot.clone(),
-            None => {
-                self.placement_view = None;
-                return None;
-            }
-        };
-        Some(PlacementDisplay {
-            placement_preview: Arc::clone(&placement_view.placement_preview),
-            displayed_tab_snapshot,
-        })
-    }
-
-    /// Start the animation toward the tab `placement_view` shows, from the tab
-    /// drawn now: the running animation's tab at `current_time`, else the tab
-    /// the last paint drew for a preview. A drawn tab with another tab id than
-    /// the view's tab is replaced by the view preview's tab as it is. No
-    /// animation runs with no view, with `should_reduce_motion`, or when the
-    /// drawn tab already equals the view's tab.
-    ///
-    /// A swap target selected in `[A | B]` slides `A` and `B` from their slots
-    /// to each other's slots.
-    fn start_placement_animation(
-        &mut self,
-        placement_view: Option<&PlacementView>,
-        should_reduce_motion: bool,
-        current_time: Instant,
-    ) {
-        let Some(placement_view) = placement_view.filter(|_| !should_reduce_motion) else {
-            self.placement_animation = None;
-            return;
-        };
-        let to_tab_snapshot = &placement_view.placed_tab_snapshot;
-        let drawn_tab_snapshot = match self.placement_animation.as_ref() {
-            Some(placement_animation) => Some(placement_animation.build_tab_snapshot(current_time)),
-            None => self
-                .shown_placement_display
+            None => match self
+                .pending_snapshot
                 .as_ref()
-                .map(|placement_display| placement_display.displayed_tab_snapshot.clone()),
-        }
-        .filter(|drawn_tab_snapshot| {
-            drawn_tab_snapshot.tab_snapshot.tab_id == to_tab_snapshot.tab_snapshot.tab_id
-        });
-        let from_tab_snapshot = drawn_tab_snapshot.or_else(|| {
-            placement_view
-                .placement_preview
-                .find_placement_snapshot()
-                .and_then(|placement_snapshot| placement_snapshot.find_displayed_tab_snapshot())
-                .cloned()
-        });
-        self.placement_animation = from_tab_snapshot
-            .filter(|from_tab_snapshot| from_tab_snapshot != to_tab_snapshot)
-            .map(|from_tab_snapshot| PlacementAnimation {
-                from_tab_snapshot,
-                to_tab_snapshot: to_tab_snapshot.clone(),
-                started_at: current_time,
-            });
-    }
-
-    /// Start or advance the slide after a committed placement
-    /// ([`CommittedPlacementAnimation`]), and return the active tab it draws at
-    /// `current_time`.
-    ///
-    /// The committed tab is the active tab of the pending frame, else of the
-    /// last drawn frame. A slide starts from `shown_tab_snapshot` when
-    /// `committed_placement_tab_ids` holds the committed tab's id, the two tabs
-    /// pass `can_slide_between_tab_snapshots`, and their pane slots differ. A
-    /// slide already running continues from its own start. Returns `None` and
-    /// ends the slide when `is_placement_shown` is `true`, reduced motion is on,
-    /// `PLACEMENT_ANIMATION_DURATION` has passed, or the committed tab no longer
-    /// passes `can_slide_between_tab_snapshots` with the slide's first tab.
-    fn update_committed_placement_animation(
-        &mut self,
-        client: &Client,
-        committed_placement_tab_ids: &[TabId],
-        is_placement_shown: bool,
-        current_time: Instant,
-    ) -> Option<TabSnapshot> {
-        let committed_tab_snapshot = &self
-            .pending_snapshot
+                .or(self.last_snapshot.as_ref())
+            {
+                Some(snapshot) => &snapshot.session_snapshot.active_tab_snapshot,
+                None => return (None, None),
+            },
+        };
+        let heading_tab_snapshot = self
+            .layout_animation
             .as_ref()
-            .or(self.last_snapshot.as_ref())?
-            .session_snapshot
-            .active_tab_snapshot;
-        if is_placement_shown || client.get_client_config().should_reduce_motion {
-            self.committed_placement_animation = None;
-            return None;
+            .map(|layout_animation| &layout_animation.to_tab_snapshot)
+            .or(self.shown_tab_snapshot.as_ref());
+        let is_target_moved = heading_tab_snapshot.is_some_and(|heading_tab_snapshot| {
+            heading_tab_snapshot.tab_id != target_tab_snapshot.tab_id
+                || heading_tab_snapshot.layout_area != target_tab_snapshot.layout_area
+        });
+        if client.get_client_config().should_reduce_motion {
+            self.layout_animation = None;
+        } else if is_target_moved {
+            let is_preview_change =
+                held_placement_preview.is_some() || self.shown_placement_display.is_some();
+            let is_new_placement = target_tab_snapshot.last_placement_command_id.is_some()
+                && heading_tab_snapshot.is_some_and(|heading_tab_snapshot| {
+                    heading_tab_snapshot.last_placement_command_id
+                        != target_tab_snapshot.last_placement_command_id
+                });
+            let preview_tab_snapshot =
+                held_placement_preview.map(|(_, preview_tab_snapshot)| preview_tab_snapshot);
+            self.layout_animation = [self.shown_tab_snapshot.as_ref(), preview_tab_snapshot]
+                .into_iter()
+                .flatten()
+                .find(|from_tab_snapshot| {
+                    can_slide_between_tab_snapshots(from_tab_snapshot, target_tab_snapshot)
+                })
+                .filter(|from_tab_snapshot| {
+                    (is_preview_change || is_new_placement)
+                        && from_tab_snapshot.layout_area != target_tab_snapshot.layout_area
+                })
+                .map(|from_tab_snapshot| LayoutAnimation {
+                    from_tab_snapshot: from_tab_snapshot.clone(),
+                    to_tab_snapshot: target_tab_snapshot.clone(),
+                    started_at: current_time,
+                });
+        } else if let Some(layout_animation) = self.layout_animation.as_mut() {
+            layout_animation
+                .to_tab_snapshot
+                .clone_from(target_tab_snapshot);
         }
-        let shown_tab_snapshot = self
-            .shown_tab_snapshot
-            .as_ref()
-            .filter(|shown_tab_snapshot| {
-                committed_placement_tab_ids.contains(&committed_tab_snapshot.tab_id)
-                    && can_slide_between_tab_snapshots(shown_tab_snapshot, committed_tab_snapshot)
-                    && shown_tab_snapshot.layout_area.pane_slots
-                        != committed_tab_snapshot.layout_area.pane_slots
-            });
-        if let Some(shown_tab_snapshot) = shown_tab_snapshot {
-            self.committed_placement_animation = Some(CommittedPlacementAnimation {
-                from_tab_snapshot: shown_tab_snapshot.clone(),
-                started_at: current_time,
-            });
+        let animated_tab_snapshot = self.layout_animation.as_ref().and_then(|layout_animation| {
+            let progress =
+                compute_placement_animation_progress(layout_animation.started_at, current_time);
+            (progress < 1.0).then(|| {
+                terminal::interpolate_tab_snapshot(
+                    &layout_animation.from_tab_snapshot,
+                    &layout_animation.to_tab_snapshot,
+                    progress,
+                )
+            })
+        });
+        if animated_tab_snapshot.is_none() {
+            self.layout_animation = None;
         }
-        let committed_placement_animation = self.committed_placement_animation.as_ref()?;
-        let progress = compute_placement_animation_progress(
-            committed_placement_animation.started_at,
-            current_time,
-        );
-        if progress >= 1.0
-            || !can_slide_between_tab_snapshots(
-                &committed_placement_animation.from_tab_snapshot,
-                committed_tab_snapshot,
-            )
-        {
-            self.committed_placement_animation = None;
-            return None;
+        match held_placement_preview {
+            Some((placement_preview, _)) => {
+                let displayed_tab_snapshot =
+                    animated_tab_snapshot.unwrap_or_else(|| target_tab_snapshot.clone());
+                (
+                    Some(PlacementDisplay {
+                        placement_preview: Arc::clone(placement_preview),
+                        displayed_tab_snapshot,
+                    }),
+                    None,
+                )
+            }
+            None => (None, animated_tab_snapshot),
         }
-        Some(terminal::interpolate_committed_placement_tab_snapshot(
-            &committed_placement_animation.from_tab_snapshot,
-            committed_tab_snapshot,
-            progress,
-        ))
     }
 
     /// Start one slide at `current_time` for each pane that the pending frame
@@ -2040,15 +1884,6 @@ impl<B: Backend> Screen<B> {
         animated_floating_pane_slots
     }
 
-    /// Record the tabs a committed placement ([`CommittedPlacementAnimation`])
-    /// changed. The next session frame whose active tab is one of `tab_ids` slides from the
-    /// tab this screen drew. A `None` names the floating side of a placement
-    /// and records no tab.
-    fn note_committed_placement(&mut self, tab_ids: [Option<TabId>; 2]) {
-        self.committed_placement_tab_ids
-            .extend(tab_ids.into_iter().flatten());
-    }
-
     /// Return the wait before the retry of a native image frame that failed
     /// to paint, or `None` when no such frame waits. New image pixels wake
     /// the loop through [`Incoming::ImageOutputReady`], not through this
@@ -2064,8 +1899,8 @@ impl<B: Backend> Screen<B> {
         is_native_frame_pending.then_some(retry_delay)
     }
 
-    /// Return the next redraw interval for an active placement preview
-    /// interpolation, committed-placement slide or floating pane slide: the shorter of
+    /// Return the next redraw interval for an active layout slide or floating
+    /// pane slide: the shorter of
     /// `frame_interval` and the time the animation has left. `None` when no
     /// animation runs.
     fn compute_next_placement_animation_wakeup_at(
@@ -2074,15 +1909,10 @@ impl<B: Backend> Screen<B> {
         frame_interval: Duration,
     ) -> Option<Duration> {
         let animation_started_at = self
-            .placement_animation
+            .layout_animation
             .as_ref()
-            .map(|placement_animation| placement_animation.started_at)
+            .map(|layout_animation| layout_animation.started_at)
             .into_iter()
-            .chain(
-                self.committed_placement_animation
-                    .as_ref()
-                    .map(|committed_placement_animation| committed_placement_animation.started_at),
-            )
             .chain(
                 self.floating_pane_slide_animations
                     .iter()
@@ -2142,10 +1972,8 @@ impl<B: Backend> Screen<B> {
         self.image_output_state.reset_connection();
         self.native_retry_delay = FIRST_IMAGE_OUTPUT_RETRY_DELAY_DURATION;
         self.native_retry_at = None;
-        self.placement_animation = None;
         self.shown_placement_display = None;
-        self.committed_placement_tab_ids.clear();
-        self.committed_placement_animation = None;
+        self.layout_animation = None;
         self.floating_pane_slide_animations.clear();
         self.floating_pane_minimize_animations.clear();
     }
@@ -2171,17 +1999,17 @@ impl<B: Backend> Screen<B> {
 ///
 /// - with `placement_display`, `snapshot` showing that display's tab
 ///   ([`terminal::build_placement_render_snapshot`]);
-/// - else with `committed_placement_tab_snapshot` or a non-empty
+/// - else with `slide_tab_snapshot` or a non-empty
 ///   `animated_floating_pane_slots`, `snapshot` with that slide frame, if any,
 ///   as its active tab, and with `animated_floating_pane_slots`
-///   ([`terminal::build_committed_placement_render_snapshot`]). The content
+///   ([`terminal::build_slide_render_snapshot`]). The content
 ///   of each pane of each floating pane that `floating_pane_minimize_animations`
 ///   slides joins its pane snapshots;
 /// - else `None`, and `snapshot` is painted as it is.
 fn build_displayed_render_snapshot(
     snapshot: &RenderSnapshot,
     placement_display: Option<&PlacementDisplay>,
-    committed_placement_tab_snapshot: Option<TabSnapshot>,
+    slide_tab_snapshot: Option<TabSnapshot>,
     animated_floating_pane_slots: &[FloatingPaneSlot],
     floating_pane_minimize_animations: &[FloatingPaneMinimizeAnimation],
 ) -> Option<RenderSnapshot> {
@@ -2193,21 +2021,20 @@ fn build_displayed_render_snapshot(
             source_pane_id,
         ));
     }
-    if committed_placement_tab_snapshot.is_none() && animated_floating_pane_slots.is_empty() {
+    if slide_tab_snapshot.is_none() && animated_floating_pane_slots.is_empty() {
         return None;
     }
-    let mut committed_placement_render_snapshot =
-        terminal::build_committed_placement_render_snapshot(
-            snapshot,
-            committed_placement_tab_snapshot,
-            animated_floating_pane_slots,
-        );
-    committed_placement_render_snapshot.pane_snapshots.extend(
+    let mut slide_render_snapshot = terminal::build_slide_render_snapshot(
+        snapshot,
+        slide_tab_snapshot,
+        animated_floating_pane_slots,
+    );
+    slide_render_snapshot.pane_snapshots.extend(
         floating_pane_minimize_animations
             .iter()
             .flat_map(|minimize_animation| minimize_animation.pane_snapshots.iter().cloned()),
     );
-    Some(committed_placement_render_snapshot)
+    Some(slide_render_snapshot)
 }
 
 fn warn_paint_error<BackendError: std::fmt::Debug>(
@@ -5457,17 +5284,6 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                 tracing::warn!(%transfer_error, "could not start an image transfer");
                                 attachment_ending = Some(AttachmentEnding::ConnectionDied);
                                 break;
-                            }
-                        }
-                        Ok(SessionEvent::PanePlacementCommitted {
-                            command_id,
-                            source_tab_id,
-                            destination_tab_id,
-                            ..
-                        }) => {
-                            if !client.is_pending_placement_command(command_id) {
-                                screen
-                                    .note_committed_placement([source_tab_id, destination_tab_id]);
                             }
                         }
                         // A rejection ends the placement or move that waits

@@ -38,7 +38,7 @@ use koshi_terminal::engine::TerminalEngine;
 use koshi_test_support::fake_pty::FakePtyBackend;
 use koshi_test_support::fixtures::build_key_input_for_chord;
 
-use crate::runtime::bus::tests::{build_test_placement_delivery, build_test_placement_event};
+use crate::runtime::bus::tests::{build_test_removal_delivery, build_test_removal_event};
 use crate::runtime::command::tests::{
     attach_client_through_server, attach_second_client, build_floating_new_pane_args,
     create_floating_pane, create_session_with_attached_client,
@@ -3311,7 +3311,7 @@ fn a_recent_input_pane_leaves_two_seconds_after_the_take_of_the_first_frame_that
     let destination_tab_id = TabId::new();
     let _ = server
         .event_bus
-        .publish(&build_test_placement_event(destination_tab_id));
+        .publish(&build_test_removal_event(destination_tab_id));
     server.handle_pty_output(
         *left_pane_id,
         b"more output\r\n",
@@ -3339,7 +3339,7 @@ fn a_recent_input_pane_leaves_two_seconds_after_the_take_of_the_first_frame_that
 
     assert_eq!(
         alice_delivery_receiver.try_recv(),
-        Ok(build_test_placement_delivery(destination_tab_id))
+        Ok(build_test_removal_delivery(destination_tab_id))
     );
     assert_eq!(
         list_queued_frame_peers(alice_delivery_receiver),
@@ -3380,7 +3380,7 @@ fn one_pass_counts_the_recent_input_marks_of_every_frame_the_writing_thread_took
     server.push_due_frames(right_mark_frame_time);
     let _ = server
         .event_bus
-        .publish(&build_test_placement_event(TabId::new()));
+        .publish(&build_test_removal_event(TabId::new()));
     server.forward_mouse_to_pane_with_input_sequence(
         *bob_client_id,
         left_pane_id,
@@ -3450,7 +3450,7 @@ fn a_pass_that_counts_a_taken_frame_asks_to_hear_of_the_take_of_the_next_waiting
     let destination_tab_id = TabId::new();
     let _ = server
         .event_bus
-        .publish(&build_test_placement_event(destination_tab_id));
+        .publish(&build_test_removal_event(destination_tab_id));
     server.forward_mouse_to_pane_with_input_sequence(
         *bob_client_id,
         left_pane_id,
@@ -3475,7 +3475,7 @@ fn a_pass_that_counts_a_taken_frame_asks_to_hear_of_the_take_of_the_next_waiting
 
     assert_eq!(
         alice_delivery_receiver.try_recv(),
-        Ok(build_test_placement_delivery(destination_tab_id))
+        Ok(build_test_removal_delivery(destination_tab_id))
     );
     assert_eq!(
         list_queued_frame_peers(alice_delivery_receiver),

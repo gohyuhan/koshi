@@ -102,6 +102,10 @@ pub struct Surface {
 /// - The client of each frame carries `last_taken_request_id` and
 ///   `input_refusal_count`, and the `AcceptInputAfterRefusal` request answers a
 ///   refusal. A frame of 6 has no such fields, and 6 has no such request.
+/// - Each tab of a frame and of a placement preview carries
+///   `last_placement_command_id`, the last pane placement that named the tab.
+///   6 has no such field.
+/// - 7 has no `PanePlacementCommitted` event.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A

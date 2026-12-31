@@ -86,9 +86,9 @@ pub enum Command {
     ///   placing. This command is the first change the session sees.
     /// - The session emits
     ///   [`PanePlacementCommitted`](crate::event::PanePlacementCommitted)
-    ///   first. The client that confirmed in pane placement mode skips the
-    ///   slide. Every other viewer showing the source or destination tab
-    ///   slides to the new layout.
+    ///   first. On the client that confirmed in pane placement mode, each pane
+    ///   stays where the preview drew it. Every other viewer showing the source
+    ///   or destination tab slides to the new layout.
     PlacePane(PlacePaneArgs),
     /// Float the pane that the command source acts on while it is tiled or
     /// stacked, and dock it while it floats, as one [`Command::PlacePane`].

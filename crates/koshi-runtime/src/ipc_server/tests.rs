@@ -54,7 +54,7 @@ use koshi_test_support::fixtures::{
 };
 
 use crate::executable_watch::RESTART_RETRY_INTERVAL_DURATION;
-use crate::runtime::bus::tests::{build_test_pane_placement_committed, build_test_placement_event};
+use crate::runtime::bus::tests::{build_test_pane_removed, build_test_removal_event};
 use crate::runtime::bus::SUBSCRIBER_QUEUE_CAPACITY;
 use crate::runtime::delivery_queue::{create_delivery_queue, DeliverySender};
 use crate::runtime::event::{AttachAccepted, EndingNotice, SessionEnding};
@@ -159,16 +159,11 @@ fn spawn_answering_dispatcher(
     })
 }
 
-/// The wire frame the writing thread writes for the placement
-/// [`build_test_pane_placement_committed`] builds into `tab_id`.
-fn build_test_placement_frame(tab_id: TabId) -> SessionEvent {
-    let pane_placement_committed = build_test_pane_placement_committed(tab_id);
-    SessionEvent::PanePlacementCommitted {
-        command_id: pane_placement_committed.command_id,
-        source_pane_ids: pane_placement_committed.source_pane_ids,
-        source_tab_id: pane_placement_committed.source_tab_id,
-        destination_tab_id: pane_placement_committed.destination_tab_id,
-        placement_target: pane_placement_committed.placement_target,
+/// The wire frame the writing thread writes for the removal
+/// [`build_test_pane_removed`] builds from `tab_id`.
+fn build_test_removal_frame(tab_id: TabId) -> SessionEvent {
+    SessionEvent::PaneRemoved {
+        pane_id: build_test_pane_removed(tab_id).pane_id,
     }
 }
 
@@ -254,6 +249,7 @@ fn build_image_snapshot(client_id: ClientId, image_record: Arc<ImageRecord>) -> 
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_placement_command_id: None,
             },
             tabs_metadata: Vec::new(),
             floating_pane_slots: Vec::new(),
@@ -824,7 +820,7 @@ fn a_client_whose_queue_is_full_is_still_told_the_session_is_ending() {
         event_bus.release_attach_answer_hold(subscriber_id);
         let tab_id = TabId::new();
         for _ in 0..SUBSCRIBER_QUEUE_CAPACITY {
-            event_bus.publish(&build_test_placement_event(tab_id));
+            event_bus.publish(&build_test_removal_event(tab_id));
         }
         let ending_notice = Arc::clone(event_bus.get_ending_notice());
         event_bus.publish(&ending_event);
@@ -856,7 +852,7 @@ fn a_client_the_server_detached_reads_its_own_goodbye_when_the_session_ends() {
     let mut event_bus = EventBus::new();
     let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
     event_bus.release_attach_answer_hold(subscriber_id);
-    event_bus.publish(&build_test_placement_event(TabId::new()));
+    event_bus.publish(&build_test_removal_event(TabId::new()));
     event_bus.unsubscribe(subscriber_id);
     let ending_notice = Arc::clone(event_bus.get_ending_notice());
     event_bus.publish(&Event::Quit(QuitCause::Requested));
@@ -888,7 +884,7 @@ fn a_client_reads_the_quit_frame_alone_when_the_events_that_ended_the_session_ar
     let mut event_bus = EventBus::new();
     let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
     event_bus.release_attach_answer_hold(subscriber_id);
-    event_bus.publish(&build_test_placement_event(TabId::new()));
+    event_bus.publish(&build_test_removal_event(TabId::new()));
     let ending_notice = Arc::clone(event_bus.get_ending_notice());
     event_bus.publish(&Event::Quit(QuitCause::Requested));
     assert_eq!(
@@ -933,7 +929,7 @@ fn host_writes_queued_before_the_session_ends_reach_the_client_ahead_of_its_last
         let mut event_bus = EventBus::new();
         let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
         event_bus.release_attach_answer_hold(subscriber_id);
-        event_bus.publish(&build_test_placement_event(TabId::new()));
+        event_bus.publish(&build_test_removal_event(TabId::new()));
         assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("c", b"one")));
         assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("p", b"two")));
         let ending_notice = Arc::clone(event_bus.get_ending_notice());
@@ -983,13 +979,13 @@ fn viewer_action_requests_queued_before_the_session_ends_reach_the_client_ahead_
         let mut event_bus = EventBus::new();
         let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
         event_bus.release_attach_answer_hold(subscriber_id);
-        event_bus.publish(&build_test_placement_event(TabId::new()));
+        event_bus.publish(&build_test_removal_event(TabId::new()));
         assert!(event_bus.try_send_client_action_request(
             subscriber_id,
             7,
             action_reference.clone()
         ));
-        event_bus.publish(&build_test_placement_event(TabId::new()));
+        event_bus.publish(&build_test_removal_event(TabId::new()));
         let ending_notice = Arc::clone(event_bus.get_ending_notice());
         event_bus.publish(&ending_event);
 
@@ -1062,7 +1058,7 @@ fn a_host_write_whose_wake_found_the_queue_full_still_reaches_the_client() {
     let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
     event_bus.release_attach_answer_hold(subscriber_id);
     for _ in 0..SUBSCRIBER_QUEUE_CAPACITY {
-        event_bus.publish(&build_test_placement_event(tab_id));
+        event_bus.publish(&build_test_removal_event(tab_id));
     }
     assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("c", b"one")));
     event_bus.unsubscribe(subscriber_id);
@@ -1078,7 +1074,7 @@ fn a_host_write_whose_wake_found_the_queue_full_still_reaches_the_client() {
 
     let mut expected_frames = vec![build_test_copy_event("c", b"one")];
     expected_frames.extend(vec![
-        build_test_placement_frame(tab_id);
+        build_test_removal_frame(tab_id);
         SUBSCRIBER_QUEUE_CAPACITY
     ]);
     expected_frames.push(SessionEvent::Detached);
@@ -1099,7 +1095,7 @@ fn a_dropped_frame_wakes_the_dispatcher_for_its_client_after_the_next_read() {
     let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
     event_bus.release_attach_answer_hold(subscriber_id);
     for _ in 0..SUBSCRIBER_QUEUE_CAPACITY {
-        event_bus.publish(&build_test_placement_event(tab_id));
+        event_bus.publish(&build_test_removal_event(tab_id));
     }
     assert_eq!(
         event_bus.try_send_frame(
@@ -1150,7 +1146,7 @@ fn a_dropped_frame_wakes_the_dispatcher_for_its_client_after_the_next_read() {
 
     assert_eq!(
         connection.recv::<SessionEvent>().expect("the first event"),
-        build_test_placement_frame(tab_id)
+        build_test_removal_frame(tab_id)
     );
     assert!(
         matches!(
@@ -1164,7 +1160,7 @@ fn a_dropped_frame_wakes_the_dispatcher_for_its_client_after_the_next_read() {
     for _ in 1..SUBSCRIBER_QUEUE_CAPACITY {
         assert_eq!(
             connection.recv::<SessionEvent>().expect("the next event"),
-            build_test_placement_frame(tab_id)
+            build_test_removal_frame(tab_id)
         );
     }
     event_bus.unsubscribe(subscriber_id);
@@ -8846,7 +8842,7 @@ fn a_resynced_client_reads_the_resync_then_the_frame_it_resumes_from() {
     let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
     event_bus.release_attach_answer_hold(subscriber_id);
     for _ in 0..=SUBSCRIBER_QUEUE_CAPACITY {
-        event_bus.publish(&build_test_placement_event(tab_id));
+        event_bus.publish(&build_test_removal_event(tab_id));
     }
     assert_eq!(
         delivery_receiver.try_iter().count(),

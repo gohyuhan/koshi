@@ -47,8 +47,8 @@ use koshi_core::attention::{AttentionReasonKind, HeldPane};
 use koshi_core::client::ClientOrigin;
 use koshi_core::command::{
     ClearSelectionArgs, CliExitCode, CloseTabArgs, FocusTabArgs, GridPosition, NewTabArgs,
-    PanePlacementAnchor, PanePlacementTarget, QuitArgs, Selection, SelectionKind, SetSelectionArgs,
-    TabTarget, TiledPlacementTarget, VisualCommand,
+    PanePlacementAnchor, QuitArgs, Selection, SelectionKind, SetSelectionArgs, TabTarget,
+    TiledPlacementTarget, VisualCommand,
 };
 use koshi_core::constant::{DEFAULT_MAX_FRAMES_PER_SECOND, MIN_LINK_TIMEOUT_MS};
 use koshi_core::event::{HeldCommandRejection, RejectReason};
@@ -92,8 +92,8 @@ use koshi_renderer::snapshot::{
     ClientSnapshot, CommittedRegions, CursorSnapshot, FloatingPane, FloatingPaneMoveDraft,
     FloatingPaneSlot, FloatingPaneTray, GridView, ImagePlacementSnapshot, LayoutAreaSnapshot,
     MousePane, NotificationCenter, NotificationToast, PaneSlot, PaneSnapshot, PeerSnapshot,
-    PlacementHandleHover, PlacementSnapshot, PlacementSource, RenderSnapshot, ScrollbackMetadata,
-    SessionSnapshot, TabMetadata, TabSnapshot,
+    PlacementHandleHover, PlacementSnapshot, PlacementSource, PlacementTabSnapshot, RenderSnapshot,
+    ScrollbackMetadata, SessionSnapshot, TabMetadata, TabSnapshot,
 };
 use koshi_renderer::{
     build_frame_geometry_with_client_chip_groups, find_tooltip_hover, resolve_hit_region,
@@ -123,7 +123,10 @@ use crate::tests::{
     build_one_pane_floating_pane_slot, build_test_client, create_session_with_attached_client,
     float_placement_source_pane, get_source_tab_snapshot_mut, NO_ROOM_TAB_SIZE, TEST_VIEWPORT_SIZE,
 };
-use crate::{FloatingPaneMoveSelection, PaneMoveMode, PlacementMode, PlacementModeLifetime};
+use crate::{
+    FloatingPaneMoveSelection, PaneMoveMode, PlacementMode, PlacementModeLifetime,
+    PlacementTargetOutcome,
+};
 use koshi_core::ids::FloatingPaneId;
 use koshi_runtime::runtime::painted_update::{PaintedUpdateSender, ReceivedPaintedFrame};
 use koshi_runtime::runtime::pty_inbox::InboxSink;
@@ -289,6 +292,7 @@ fn build_test_painted_frame_with_lock_mode(lock_mode: LockMode) -> PaintedFrame 
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_placement_command_id: None,
             },
             tab_snapshots: Vec::new(),
             floating_pane_slots: Vec::new(),
@@ -662,7 +666,6 @@ fn a_transport_failure_ends_the_stream_as_a_death() {
 
 #[test]
 fn every_other_frame_keeps_the_stream_reading() {
-    let tab_id = TabId::new();
     let mut notification_queue =
         NotificationQueue::from_owner(NotificationQueueOwner::Session(SessionId::new()));
     let posted_entry = notification_queue
@@ -677,17 +680,6 @@ fn every_other_frame_keeps_the_stream_reading() {
     let session_events = [
         SessionEvent::ImageContentReleased {
             image_content_ids: vec![7],
-        },
-        SessionEvent::PanePlacementCommitted {
-            command_id: CommandId::new(),
-            source_pane_ids: vec![PaneId::new()],
-            source_tab_id: Some(tab_id),
-            destination_tab_id: Some(tab_id),
-            placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Split {
-                destination_tab_id: tab_id,
-                anchor: PanePlacementAnchor::Tab,
-                direction: Direction::Right,
-            }),
         },
         SessionEvent::NotificationPosted {
             revision: 1,
@@ -8217,6 +8209,7 @@ fn build_native_image_snapshot() -> RenderSnapshot {
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_placement_command_id: None,
             },
             tabs_metadata: vec![TabMetadata {
                 tab_id,
@@ -9641,17 +9634,6 @@ fn assert_attachment_commits_pane_swap_without_waiting_for_resize(
             && confirmed_placement_target == producer_placement_target
             && confirmed_placed_tab_layout == expected_placed_tab_layout
             && confirmed_fired_action == expected_fired_action;
-        producer_sender
-            .send(build_session_event_incoming(
-                SessionEvent::PanePlacementCommitted {
-                    command_id,
-                    source_pane_ids: vec![source_pane_id],
-                    source_tab_id: Some(active_tab_id),
-                    destination_tab_id: Some(active_tab_id),
-                    placement_target: PanePlacementTarget::Tiled(producer_placement_target),
-                },
-            ))
-            .map_err(|send_error| send_error.to_string())?;
         committed_frame
             .client_snapshot
             .last_applied_placement_command_id = Some(command_id);
@@ -15309,6 +15291,10 @@ fn build_swapped_pane_frames(
         build_frame_slot(left_pane_id, right_outer_rect),
         build_frame_slot(right_pane_id, left_outer_rect),
     ];
+    committed_frame
+        .session_snapshot
+        .active_tab_snapshot
+        .last_placement_command_id = Some(CommandId::new());
     (initial_frame, committed_frame)
 }
 
@@ -15358,19 +15344,16 @@ fn another_viewers_accepted_swap_slides_both_panes_to_their_new_rects() {
         .active_tab_snapshot
         .clone();
 
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
-    assert_eq!(
-        screen.refresh_at(&mut client, Some(active_tab_id), started_at),
-        None,
-        "the notice waits for the session frame that carries the placement"
-    );
     screen.pending_snapshot = Some(committed_snapshot);
     let committed_mouse_frame = screen
         .commit_pending_snapshot(&mut client, started_at)
         .expect("the committed frame paints");
     assert_eq!(
-        screen.shown_tab_snapshot.as_ref(),
-        Some(&initial_tab_snapshot),
+        screen.shown_tab_snapshot,
+        Some(TabSnapshot {
+            last_placement_command_id: committed_tab_snapshot.last_placement_command_id,
+            ..initial_tab_snapshot
+        }),
         "the slide starts from the rects already on screen"
     );
     assert_eq!(
@@ -15456,48 +15439,21 @@ fn another_viewers_accepted_swap_slides_both_panes_to_their_new_rects() {
 }
 
 #[test]
-fn a_committed_frame_without_a_placement_notice_draws_the_new_rects_at_once() {
+fn a_committed_frame_with_no_new_placement_draws_the_new_rects_at_once() {
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (_, _, committed_snapshot) =
+    let (_, _, mut committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    committed_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .last_placement_command_id = None;
     let committed_tab_snapshot = committed_snapshot
         .session_snapshot
         .active_tab_snapshot
         .clone();
 
-    screen.pending_snapshot = Some(committed_snapshot);
-    screen
-        .commit_pending_snapshot(&mut client, started_at)
-        .expect("the committed frame paints");
-
-    assert_eq!(
-        screen.shown_tab_snapshot.as_ref(),
-        Some(&committed_tab_snapshot)
-    );
-    assert_eq!(
-        screen.compute_next_placement_animation_wakeup_at(
-            started_at,
-            FRAME_INTERVAL_DURATION_AT_60_FRAMES_PER_SECOND
-        ),
-        None
-    );
-}
-
-#[test]
-fn a_placement_notice_for_another_tab_draws_the_new_rects_at_once() {
-    let mut client = build_test_client();
-    let mut screen = build_test_screen();
-    let started_at = Instant::now();
-    let (_, _, committed_snapshot) =
-        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
-    let committed_tab_snapshot = committed_snapshot
-        .session_snapshot
-        .active_tab_snapshot
-        .clone();
-
-    screen.note_committed_placement([Some(TabId::new()), Some(TabId::new())]);
     screen.pending_snapshot = Some(committed_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
@@ -15522,14 +15478,13 @@ fn reduced_motion_draws_another_viewers_accepted_placement_at_once() {
     client.client_config.should_reduce_motion = true;
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (active_tab_id, _, committed_snapshot) =
+    let (_, _, committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
     let committed_tab_snapshot = committed_snapshot
         .session_snapshot
         .active_tab_snapshot
         .clone();
 
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
     screen.pending_snapshot = Some(committed_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
@@ -15553,9 +15508,8 @@ fn a_frame_for_another_tab_during_a_committed_placement_slide_draws_that_tab_at_
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (active_tab_id, _, committed_snapshot) =
+    let (_, _, committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
     screen.pending_snapshot = Some(committed_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
@@ -15586,27 +15540,11 @@ fn a_frame_for_another_tab_during_a_committed_placement_slide_draws_that_tab_at_
     );
 }
 
-/// When [`run_attachment_with_committed_swap_notice`] detaches the viewer,
-/// counted from the draw of the committed frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ViewerDetachMoment {
-    /// Once twice [`PLACEMENT_ANIMATION_DURATION`] has passed.
-    AfterTwoSlideDurations,
-    /// Once the viewer has drawn a third frame and its drawn cells equal a
-    /// fresh viewer's draw of the committed frame.
-    AfterCommittedLayoutDrawn,
-}
-
-/// Run an attachment that paints the swapped-pane frames with a commit notice
-/// for `notice_command_id` between them. With `pending_command_id` set, the
-/// client waits for that placement command. The session detaches the viewer at
-/// `viewer_detach_moment`. Returns the draw count, the tab drawn last, and the
-/// committed frame's tab.
-fn run_attachment_with_committed_swap_notice(
-    pending_command_id: Option<CommandId>,
-    notice_command_id: CommandId,
-    viewer_detach_moment: ViewerDetachMoment,
-) -> (usize, Option<TabSnapshot>, TabSnapshot) {
+/// Run an attachment that paints the two swapped-pane frames. The session
+/// detaches the viewer once it has drawn a third frame whose cells equal a
+/// fresh viewer's draw of the second frame. Returns the draw count, the
+/// tab drawn last, and the second frame's tab.
+fn run_attachment_with_committed_swap() -> (usize, Option<TabSnapshot>, TabSnapshot) {
     let mut client = build_test_client();
     let client_id = client.get_client_id();
     let session_id = SessionId::new();
@@ -15614,7 +15552,6 @@ fn run_attachment_with_committed_swap_notice(
     let right_pane_id = PaneId::new();
     let (mut initial_frame, mut committed_frame) =
         build_swapped_pane_frames(left_pane_id, right_pane_id);
-    let active_tab_id = initial_frame.client_snapshot.active_tab_id;
     for painted_frame in [&mut initial_frame, &mut committed_frame] {
         painted_frame.session_snapshot.session_id = session_id;
         painted_frame.client_snapshot.client_id = client_id;
@@ -15626,19 +15563,6 @@ fn run_attachment_with_committed_swap_notice(
         .session_snapshot
         .active_tab_snapshot;
     client.set_session_id(session_id);
-    if let Some(pending_command_id) = pending_command_id {
-        client.placement_state.placement_mode = Some(PlacementMode {
-            source_pane_id: left_pane_id,
-            source_tab_id: Some(active_tab_id),
-            destination_tab_id: active_tab_id,
-            placement_direction: Direction::Right,
-            placement_target: Some(TiledPlacementTarget::Swap {
-                target_pane_id: right_pane_id,
-            }),
-            pending_placement_command_id: Some(pending_command_id),
-        });
-    }
-
     let draw_count = Arc::new(AtomicUsize::new(0));
     let failing_backend = FailingBackend::from_terminal_size_with_draw_count(
         TEST_VIEWPORT_SIZE,
@@ -15652,11 +15576,6 @@ fn run_attachment_with_committed_swap_notice(
     let producer_sender = incoming_sender.clone();
     let producer_draw_count = Arc::clone(&draw_count);
     let producer_thread = thread::spawn(move || -> Result<(), String> {
-        let send_session_event = |session_event: SessionEvent| {
-            producer_sender
-                .send(build_session_event_incoming(session_event))
-                .map_err(|send_error| send_error.to_string())
-        };
         producer_sender
             .send(Incoming::Painted {
                 connection_index: INITIAL_CONNECTION_INDEX,
@@ -15667,15 +15586,6 @@ fn run_attachment_with_committed_swap_notice(
             let _ = producer_sender.send(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
             return Err(String::from("the first frame was not drawn"));
         }
-        send_session_event(SessionEvent::PanePlacementCommitted {
-            command_id: notice_command_id,
-            source_pane_ids: vec![left_pane_id],
-            source_tab_id: Some(active_tab_id),
-            destination_tab_id: Some(active_tab_id),
-            placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Swap {
-                target_pane_id: right_pane_id,
-            }),
-        })?;
         producer_sender
             .send(Incoming::Painted {
                 connection_index: INITIAL_CONNECTION_INDEX,
@@ -15686,26 +15596,20 @@ fn run_attachment_with_committed_swap_notice(
             let _ = producer_sender.send(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
             return Err(String::from("the committed frame was not drawn"));
         }
-        match viewer_detach_moment {
-            ViewerDetachMoment::AfterTwoSlideDurations => {
-                thread::sleep(PLACEMENT_ANIMATION_DURATION * 2);
-            }
-            ViewerDetachMoment::AfterCommittedLayoutDrawn => {
-                if !wait_for_drawn_buffer(
-                    &producer_draw_count,
-                    3,
-                    &drawn_buffer,
-                    &committed_layout_buffer,
-                ) {
-                    let _ = producer_sender
-                        .send(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
-                    return Err(String::from(
-                        "the slide did not end on the committed layout",
-                    ));
-                }
-            }
+        if !wait_for_drawn_buffer(
+            &producer_draw_count,
+            3,
+            &drawn_buffer,
+            &committed_layout_buffer,
+        ) {
+            let _ = producer_sender.send(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
+            return Err(String::from(
+                "the slide did not end on the committed layout",
+            ));
         }
-        send_session_event(SessionEvent::Detached)
+        producer_sender
+            .send(build_session_event_incoming(SessionEvent::Detached))
+            .map_err(|send_error| send_error.to_string())
     });
     let mut cell_size_query = terminal::CellSizeQuery::from_current_measurement(None, false, false);
     let attachment_ending = run_attachment(
@@ -15739,11 +15643,7 @@ fn run_attachment_with_committed_swap_notice(
 #[test]
 fn an_attached_viewer_slides_a_placement_another_viewer_committed() {
     let (draw_count, shown_tab_snapshot, committed_tab_snapshot) =
-        run_attachment_with_committed_swap_notice(
-            None,
-            CommandId::new(),
-            ViewerDetachMoment::AfterCommittedLayoutDrawn,
-        );
+        run_attachment_with_committed_swap();
 
     assert!(
         draw_count >= 3,
@@ -15754,39 +15654,20 @@ fn an_attached_viewer_slides_a_placement_another_viewer_committed() {
 }
 
 #[test]
-fn an_attached_viewer_draws_its_own_committed_placement_without_a_second_slide() {
-    let command_id = CommandId::new();
-    let (draw_count, shown_tab_snapshot, committed_tab_snapshot) =
-        run_attachment_with_committed_swap_notice(
-            Some(command_id),
-            command_id,
-            ViewerDetachMoment::AfterTwoSlideDurations,
-        );
-
-    assert_eq!(
-        draw_count, 2,
-        "only the first frame and the committed frame draw"
-    );
-    assert_eq!(shown_tab_snapshot, Some(committed_tab_snapshot));
-}
-
-#[test]
-fn a_connection_reset_ends_a_committed_placement_slide_and_drops_waiting_notices() {
+fn a_connection_reset_ends_a_committed_placement_slide() {
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (active_tab_id, _, committed_snapshot) =
+    let (_, _, committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
     let committed_tab_snapshot = committed_snapshot
         .session_snapshot
         .active_tab_snapshot
         .clone();
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
     screen.pending_snapshot = Some(committed_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
         .expect("the committed frame paints");
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
 
     screen.reset_connection();
 
@@ -15804,7 +15685,7 @@ fn a_connection_reset_ends_a_committed_placement_slide_and_drops_waiting_notices
     assert_eq!(
         screen.shown_tab_snapshot.as_ref(),
         Some(&committed_tab_snapshot),
-        "a notice from before the reset starts no slide"
+        "the frame on the screen before the reset starts no slide"
     );
     assert_eq!(
         screen.compute_next_placement_animation_wakeup_at(
@@ -15816,22 +15697,32 @@ fn a_connection_reset_ends_a_committed_placement_slide_and_drops_waiting_notices
 }
 
 #[test]
-fn a_placement_notice_whose_frame_keeps_every_rect_starts_no_slide() {
+fn a_placement_whose_frame_keeps_every_rect_starts_no_slide() {
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (active_tab_id, initial_tab_snapshot, _) =
+    let (_, initial_tab_snapshot, _) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
 
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
-    screen.pending_snapshot = screen.last_snapshot.clone();
+    let mut unchanged_snapshot = screen.last_snapshot.clone().expect("the initial frame");
+    unchanged_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .last_placement_command_id = Some(CommandId::new());
+    screen.pending_snapshot = Some(unchanged_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
         .expect("the unchanged frame paints");
 
     assert_eq!(
         screen.shown_tab_snapshot.as_ref(),
-        Some(&initial_tab_snapshot)
+        Some(&TabSnapshot {
+            last_placement_command_id: screen.last_snapshot.as_ref().and_then(|snapshot| snapshot
+                .session_snapshot
+                .active_tab_snapshot
+                .last_placement_command_id),
+            ..initial_tab_snapshot
+        })
     );
     assert_eq!(
         screen.compute_next_placement_animation_wakeup_at(
@@ -15881,7 +15772,7 @@ fn hold_same_tab_placement_preview(
     let tab_size = tab_snapshot.layout_area.solved_size;
     let placement_preview = Arc::new(PlacementPreview::Available(Box::new(PlacementSnapshot {
         source_pane_id,
-        source: PlacementSource::Tiled(build_frame_placement_tab_snapshot(tab_snapshot)),
+        source: PlacementSource::Tiled(Box::new(build_frame_placement_tab_snapshot(tab_snapshot))),
         destination_tab_id: active_tab_id,
         destination_tab_snapshot: None,
         pane_sizing: koshi_layout::solver::PaneSizing::default(),
@@ -15969,7 +15860,9 @@ fn a_floating_placement_source_paints_the_tab_as_it_is_until_it_selects_a_target
         screen.shown_placement_display,
         Some(PlacementDisplay {
             placement_preview: Arc::clone(&placement_preview),
-            displayed_tab_snapshot: get_displayed_tab_snapshot(&placement_preview).clone(),
+            displayed_tab_snapshot: get_displayed_tab_snapshot(&placement_preview)
+                .tab_snapshot
+                .clone(),
         })
     );
 
@@ -15998,7 +15891,7 @@ fn a_floating_placement_source_paints_the_tab_as_it_is_until_it_selects_a_target
         screen.shown_placement_display,
         Some(PlacementDisplay {
             placement_preview,
-            displayed_tab_snapshot: placed_tab_snapshot,
+            displayed_tab_snapshot: placed_tab_snapshot.tab_snapshot,
         }),
         "the selected target draws the tab with the floating pane placed"
     );
@@ -16048,7 +15941,9 @@ fn a_floating_source_target_with_no_room_paints_the_tab_as_it_is_and_names_the_r
 
     let expected_placement_display = PlacementDisplay {
         placement_preview: Arc::clone(&refused_placement_preview),
-        displayed_tab_snapshot: get_displayed_tab_snapshot(&refused_placement_preview).clone(),
+        displayed_tab_snapshot: get_displayed_tab_snapshot(&refused_placement_preview)
+            .tab_snapshot
+            .clone(),
     };
     let expected_placement_presentation = PanePlacementPresentation {
         source_pane_id: floating_slot_pane_id,
@@ -16118,43 +16013,43 @@ fn a_new_preview_animation_starts_from_the_last_visible_layout() {
         .outer_rect
         .origin
         .column = 12;
-    screen.shown_placement_display = Some(PlacementDisplay {
-        placement_preview: Arc::clone(&placement_preview),
-        displayed_tab_snapshot: shown_tab_snapshot.clone(),
-    });
+    screen.shown_tab_snapshot = Some(shown_tab_snapshot.tab_snapshot.clone());
 
-    let placement_display = screen.update_placement_display(&mut client, started_at);
+    let displayed_layout = screen.update_layout_animation(&mut client, started_at);
 
     assert_eq!(
-        placement_display,
-        Some(PlacementDisplay {
-            placement_preview,
-            displayed_tab_snapshot: shown_tab_snapshot.clone(),
-        })
+        displayed_layout,
+        (
+            Some(PlacementDisplay {
+                placement_preview,
+                displayed_tab_snapshot: shown_tab_snapshot.tab_snapshot.clone(),
+            }),
+            None
+        )
     );
     assert_eq!(
-        screen.placement_animation,
-        Some(PlacementAnimation {
-            from_tab_snapshot: shown_tab_snapshot,
-            to_tab_snapshot: base_tab_snapshot,
+        screen.layout_animation,
+        Some(LayoutAnimation {
+            from_tab_snapshot: shown_tab_snapshot.tab_snapshot,
+            to_tab_snapshot: base_tab_snapshot.tab_snapshot,
             started_at,
         })
     );
 }
 
 #[test]
-fn a_placement_preview_ends_a_committed_placement_slide() {
+fn a_preview_of_the_tab_a_slide_reaches_keeps_the_slide() {
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
     let (active_tab_id, _, committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
-    let committed_tab_snapshot = committed_snapshot
+    let source_pane_id = committed_snapshot
         .session_snapshot
         .active_tab_snapshot
-        .clone();
-    let source_pane_id = committed_tab_snapshot.layout_area.pane_slots[0].pane_id;
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
+        .layout_area
+        .pane_slots[0]
+        .pane_id;
     screen.pending_snapshot = Some(committed_snapshot.clone());
     screen
         .commit_pending_snapshot(&mut client, started_at)
@@ -16167,16 +16062,16 @@ fn a_placement_preview_ends_a_committed_placement_slide() {
         .expect("the placement preview paints");
 
     assert_eq!(
-        screen.shown_tab_snapshot.as_ref(),
-        Some(&committed_tab_snapshot),
-        "the preview draws its own tab in place of the slide"
+        list_shown_pane_rects(&screen)[0].0.origin,
+        Point { column: 36, row: 0 },
+        "the preview draws the slide 80 ms in"
     );
     assert_eq!(
         screen.compute_next_placement_animation_wakeup_at(
             halfway_time,
             FRAME_INTERVAL_DURATION_AT_60_FRAMES_PER_SECOND
         ),
-        None
+        Some(FRAME_INTERVAL_DURATION_AT_60_FRAMES_PER_SECOND)
     );
 }
 
@@ -16208,12 +16103,15 @@ fn a_session_frame_with_no_preview_drops_the_placement_preview_before_painting()
         .expect("the committed frame paints");
 
     assert_eq!(client.find_held_placement_preview(), None);
-    assert_eq!(screen.placement_view, None);
     assert_eq!(screen.shown_placement_display, None);
     assert_eq!(
-        screen.shown_tab_snapshot.as_ref(),
-        Some(&committed_tab_snapshot),
-        "the committed rects draw in place of the preview"
+        screen.layout_animation,
+        Some(LayoutAnimation {
+            from_tab_snapshot: initial_tab_snapshot,
+            to_tab_snapshot: committed_tab_snapshot,
+            started_at,
+        }),
+        "the panes slide from the preview to the committed tab"
     );
 }
 
@@ -16234,34 +16132,31 @@ fn a_screen_preview_the_client_no_longer_holds_is_dropped_at_the_next_refresh() 
         initial_tab_snapshot.layout_area.pane_slots[0].pane_id,
     );
     client.cancel_placement_mode();
-    screen.placement_view = PlacementView::build(placement_preview, None);
+    screen.shown_placement_display = Some(PlacementDisplay {
+        placement_preview,
+        displayed_tab_snapshot: initial_tab_snapshot,
+    });
     assert_eq!(client.get_placement_snapshot(), None);
 
     screen.refresh_at(&mut client, Some(active_tab_id), started_at);
 
-    assert_eq!(screen.placement_view, None);
+    assert_eq!(screen.shown_placement_display, None);
 }
 
 #[test]
-fn a_frame_with_no_preview_slides_the_preview_back_to_its_tab_then_ends_it_while_the_placement_waits(
-) {
+fn a_frame_with_no_preview_slides_from_the_preview_to_its_tab_while_the_placement_waits() {
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (active_tab_id, initial_tab_snapshot, committed_snapshot) =
+    let (active_tab_id, initial_tab_snapshot, _) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
     let initial_snapshot = screen
         .last_snapshot
         .clone()
         .expect("the first frame is shown");
-    let committed_tab_snapshot = committed_snapshot
-        .session_snapshot
-        .active_tab_snapshot
-        .clone();
     let source_pane_id = initial_tab_snapshot.layout_area.pane_slots[0].pane_id;
     let target_pane_id = initial_tab_snapshot.layout_area.pane_slots[1].pane_id;
-    let placement_preview =
-        hold_same_tab_placement_preview(&mut client, &initial_snapshot, source_pane_id);
+    hold_same_tab_placement_preview(&mut client, &initial_snapshot, source_pane_id);
     let placement_mode = client
         .placement_state
         .placement_mode
@@ -16272,9 +16167,12 @@ fn a_frame_with_no_preview_slides_the_preview_back_to_its_tab_then_ends_it_while
     screen
         .refresh_at(&mut client, Some(active_tab_id), started_at)
         .expect("the swap target paints");
+    let frame_time = started_at + PLACEMENT_ANIMATION_DURATION;
+    screen
+        .refresh_at(&mut client, Some(active_tab_id), frame_time)
+        .expect("the swap target settles");
 
-    let frame_time = started_at + Duration::from_millis(10);
-    screen.pending_snapshot = Some(committed_snapshot);
+    screen.pending_snapshot = Some(initial_snapshot);
     screen
         .commit_pending_snapshot(&mut client, frame_time)
         .expect("the frame with no preview paints");
@@ -16282,15 +16180,12 @@ fn a_frame_with_no_preview_slides_the_preview_back_to_its_tab_then_ends_it_while
     assert!(client.is_placement_confirmation_pending());
     assert_eq!(client.find_held_placement_preview(), None);
     assert_eq!(
-        screen
-            .placement_animation
-            .as_ref()
-            .map(|placement_animation| (
-                &placement_animation.to_tab_snapshot,
-                placement_animation.started_at
-            )),
-        Some((get_displayed_tab_snapshot(&placement_preview), frame_time)),
-        "the preview slides back to its tab as it is"
+        screen.layout_animation.as_ref().map(|layout_animation| (
+            &layout_animation.to_tab_snapshot,
+            layout_animation.started_at
+        )),
+        Some((&initial_tab_snapshot, frame_time)),
+        "the panes slide to the frame's tab"
     );
 
     let settled_time = frame_time + PLACEMENT_ANIMATION_DURATION;
@@ -16298,7 +16193,7 @@ fn a_frame_with_no_preview_slides_the_preview_back_to_its_tab_then_ends_it_while
         .refresh_at(&mut client, Some(active_tab_id), settled_time)
         .expect("the frame without the preview paints");
 
-    assert_eq!(screen.placement_view, None);
+    assert_eq!(screen.shown_placement_display, None);
     assert_eq!(
         screen.compute_next_placement_animation_wakeup_at(
             settled_time,
@@ -16308,7 +16203,7 @@ fn a_frame_with_no_preview_slides_the_preview_back_to_its_tab_then_ends_it_while
     );
     assert_eq!(
         screen.shown_tab_snapshot.as_ref(),
-        Some(&committed_tab_snapshot)
+        Some(&initial_tab_snapshot)
     );
 }
 
@@ -16322,7 +16217,7 @@ fn assert_committed_tab_change_starts_no_slide(
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (active_tab_id, _, mut committed_snapshot) =
+    let (_, _, mut committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
     apply_tab_change(&mut committed_snapshot.session_snapshot.active_tab_snapshot);
     let committed_tab_snapshot = committed_snapshot
@@ -16330,7 +16225,6 @@ fn assert_committed_tab_change_starts_no_slide(
         .active_tab_snapshot
         .clone();
 
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
     screen.pending_snapshot = Some(committed_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
@@ -16369,15 +16263,530 @@ fn a_committed_frame_with_another_tab_size_layout_mode_or_no_room_starts_no_slid
     });
 }
 
+/// How a test ends the pane placement mode or keeps it after a confirmation.
+const CONFIRMING_MODES: [(PlacementModeLifetime, bool); 3] = [
+    (PlacementModeLifetime::UntilDragEnds, false),
+    (PlacementModeLifetime::UntilCancelled, false),
+    (PlacementModeLifetime::UntilCancelled, true),
+];
+
+/// How far each pane `screen` drew last is from its slot in `end_tab_snapshot`:
+/// the columns and rows between the two outer rects, added up, in slot order of
+/// `end_tab_snapshot`. A pane that is not drawn is left out.
+fn list_pane_distances(screen: &Screen<TestBackend>, end_tab_snapshot: &TabSnapshot) -> Vec<u32> {
+    let shown_tab_snapshot = screen
+        .shown_tab_snapshot
+        .as_ref()
+        .expect("the screen drew a tab");
+    end_tab_snapshot
+        .layout_area
+        .pane_slots
+        .iter()
+        .filter_map(|end_pane_slot| {
+            let shown_rect = shown_tab_snapshot
+                .layout_area
+                .pane_slots
+                .iter()
+                .find(|pane_slot| pane_slot.pane_id == end_pane_slot.pane_id)?
+                .outer_rect;
+            let end_rect = end_pane_slot.outer_rect;
+            Some(
+                [
+                    (shown_rect.origin.column, end_rect.origin.column),
+                    (shown_rect.origin.row, end_rect.origin.row),
+                    (shown_rect.size.column_count, end_rect.size.column_count),
+                    (shown_rect.size.row_count, end_rect.size.row_count),
+                ]
+                .map(|(shown, end)| u32::from(shown.abs_diff(end)))
+                .iter()
+                .sum(),
+            )
+        })
+        .collect()
+}
+
+/// Put `client` in pane placement mode on the drawn swapped-pane frame, select
+/// `placement_target` for the left pane, draw the preview at `started_at`, and
+/// record a pending confirmation. Returns the confirmed frame, which shows the
+/// preview's placed tab, and that tab.
+fn confirm_placement_from_preview(
+    client: &mut Client,
+    screen: &mut Screen<TestBackend>,
+    (lifetime, should_stay): (PlacementModeLifetime, bool),
+    build_placement_target: impl Fn(TabId, PaneId) -> TiledPlacementTarget,
+    started_at: Instant,
+) -> (RenderSnapshot, TabSnapshot) {
+    client
+        .client_config
+        .should_stay_in_pane_placement_mode_after_placement = should_stay;
+    let (active_tab_id, initial_tab_snapshot, _) =
+        paint_initial_swapped_pane_frame(client, screen, started_at);
+    let initial_snapshot = screen.last_snapshot.clone().expect("the first frame");
+    let source_pane_id = initial_tab_snapshot.layout_area.pane_slots[0].pane_id;
+    let target_pane_id = initial_tab_snapshot.layout_area.pane_slots[1].pane_id;
+    let placement_preview =
+        hold_same_tab_placement_preview(client, &initial_snapshot, source_pane_id);
+    client.placement_state.placement_mode_lifetime = lifetime;
+    let placement_target = build_placement_target(active_tab_id, target_pane_id);
+    let command_id = CommandId::new();
+    let placement_mode = client
+        .placement_state
+        .placement_mode
+        .as_mut()
+        .expect("pane placement mode is on");
+    placement_mode.placement_target = Some(placement_target.clone());
+    screen
+        .refresh_at(client, Some(active_tab_id), started_at)
+        .expect("the target paints");
+    let placed_tab_snapshot = placement_preview
+        .find_placement_snapshot()
+        .and_then(|placement_snapshot| {
+            placement_snapshot
+                .build_placed_preview(&placement_target)
+                .ok()
+        })
+        .expect("the tab takes the placement")
+        .placed_tab_snapshot
+        .tab_snapshot;
+    client
+        .placement_state
+        .placement_mode
+        .as_mut()
+        .expect("pane placement mode is on")
+        .pending_placement_command_id = Some(command_id);
+
+    let mut confirmed_snapshot = initial_snapshot;
+    confirmed_snapshot.session_snapshot.active_tab_snapshot = TabSnapshot {
+        last_placement_command_id: Some(command_id),
+        ..placed_tab_snapshot.clone()
+    };
+    confirmed_snapshot
+        .client_snapshot
+        .last_applied_placement_command_id = Some(command_id);
+    confirmed_snapshot.placement_preview = should_stay.then(|| {
+        let mut confirmed_client = build_test_client();
+        hold_same_tab_placement_preview(&mut confirmed_client, &confirmed_snapshot, source_pane_id)
+    });
+    (confirmed_snapshot, placed_tab_snapshot)
+}
+
 #[test]
-fn a_committed_placement_records_only_the_tab_ids_it_names() {
+fn a_confirmed_placement_draws_no_frame_with_a_pane_farther_from_its_new_place() {
+    let placement_targets: [fn(TabId, PaneId) -> TiledPlacementTarget; 3] = [
+        |_, target_pane_id| TiledPlacementTarget::Swap { target_pane_id },
+        |destination_tab_id, target_pane_id| TiledPlacementTarget::Split {
+            destination_tab_id,
+            anchor: PanePlacementAnchor::Pane(target_pane_id),
+            direction: Direction::Down,
+        },
+        |_, target_pane_id| TiledPlacementTarget::Stack { target_pane_id },
+    ];
+    // Before the preview's slide ends, and 400 ms after the confirmation.
+    let answer_delays = [Duration::from_millis(40), Duration::from_millis(400)];
+
+    for confirming_mode in CONFIRMING_MODES {
+        for build_placement_target in placement_targets {
+            for (answer_delay, is_reconnected) in answer_delays
+                .into_iter()
+                .flat_map(|answer_delay| [(answer_delay, false), (answer_delay, true)])
+            {
+                let mut client = build_test_client();
+                let mut screen = build_test_screen();
+                let started_at = Instant::now();
+                let (confirmed_snapshot, placed_tab_snapshot) = confirm_placement_from_preview(
+                    &mut client,
+                    &mut screen,
+                    confirming_mode,
+                    build_placement_target,
+                    started_at,
+                );
+                let active_tab_id = placed_tab_snapshot.tab_id;
+                let mut distances = vec![list_pane_distances(&screen, &placed_tab_snapshot)];
+
+                let frame_time = started_at + answer_delay;
+                screen.refresh_at(&mut client, Some(active_tab_id), frame_time);
+                distances.push(list_pane_distances(&screen, &placed_tab_snapshot));
+                if is_reconnected {
+                    screen.reset_connection();
+                }
+                screen.pending_snapshot = Some(confirmed_snapshot);
+                screen
+                    .commit_pending_snapshot(&mut client, frame_time)
+                    .expect("the confirmed frame paints");
+                distances.push(list_pane_distances(&screen, &placed_tab_snapshot));
+                for elapsed_ms in [20, 60, 100, 160, 200] {
+                    screen.refresh_at(
+                        &mut client,
+                        Some(active_tab_id),
+                        frame_time + Duration::from_millis(elapsed_ms),
+                    );
+                    distances.push(list_pane_distances(&screen, &placed_tab_snapshot));
+                }
+
+                for drawn_pair in distances.windows(2) {
+                    assert!(
+                        drawn_pair[1]
+                            .iter()
+                            .zip(&drawn_pair[0])
+                            .all(|(next_distance, previous_distance)| next_distance <= previous_distance),
+                        "{confirming_mode:?} after {answer_delay:?}, reconnected {is_reconnected}: {distances:?}"
+                    );
+                }
+                assert_eq!(
+                    distances
+                        .last()
+                        .map(|pane_distances| pane_distances.iter().sum()),
+                    Some(0_u32),
+                    "{confirming_mode:?} after {answer_delay:?}, reconnected {is_reconnected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_confirmed_placement_another_person_changed_slides_from_the_screen_to_the_new_tab() {
+    let mut client = build_test_client();
     let mut screen = build_test_screen();
-    let destination_tab_id = TabId::new();
+    let started_at = Instant::now();
+    let (mut confirmed_snapshot, placed_tab_snapshot) = confirm_placement_from_preview(
+        &mut client,
+        &mut screen,
+        CONFIRMING_MODES[1],
+        |_, target_pane_id| TiledPlacementTarget::Swap { target_pane_id },
+        started_at,
+    );
+    let active_tab_id = placed_tab_snapshot.tab_id;
+    let frame_time = started_at + PLACEMENT_ANIMATION_DURATION;
+    screen.refresh_at(&mut client, Some(active_tab_id), frame_time);
+    // Another person moves the panes back before the confirmed frame arrives.
+    let tab_snapshot = &mut confirmed_snapshot.session_snapshot.active_tab_snapshot;
+    let first_rect = tab_snapshot.layout_area.pane_slots[0].outer_rect;
+    let second_rect = tab_snapshot.layout_area.pane_slots[1].outer_rect;
+    tab_snapshot.layout_area.pane_slots[0].outer_rect = second_rect;
+    tab_snapshot.layout_area.pane_slots[1].outer_rect = first_rect;
+    tab_snapshot.last_placement_command_id = Some(CommandId::new());
+    let changed_tab_snapshot = tab_snapshot.clone();
 
-    screen.note_committed_placement([None, Some(destination_tab_id)]);
-    screen.note_committed_placement([None, None]);
+    screen.pending_snapshot = Some(confirmed_snapshot);
+    screen
+        .commit_pending_snapshot(&mut client, frame_time)
+        .expect("the confirmed frame paints");
 
-    assert_eq!(screen.committed_placement_tab_ids, vec![destination_tab_id]);
+    assert_eq!(
+        screen.layout_animation,
+        Some(LayoutAnimation {
+            from_tab_snapshot: placed_tab_snapshot,
+            to_tab_snapshot: changed_tab_snapshot,
+            started_at: frame_time,
+        })
+    );
+}
+
+#[test]
+fn a_refused_or_cancelled_placement_slides_back_to_the_frames_tab() {
+    for is_refused in [true, false] {
+        let mut client = build_test_client();
+        let mut screen = build_test_screen();
+        let started_at = Instant::now();
+        let (_, placed_tab_snapshot) = confirm_placement_from_preview(
+            &mut client,
+            &mut screen,
+            CONFIRMING_MODES[1],
+            |_, target_pane_id| TiledPlacementTarget::Swap { target_pane_id },
+            started_at,
+        );
+        let active_tab_id = placed_tab_snapshot.tab_id;
+        let frame_tab_snapshot = screen
+            .last_snapshot
+            .as_ref()
+            .expect("the first frame")
+            .session_snapshot
+            .active_tab_snapshot
+            .clone();
+        let settled_time = started_at + PLACEMENT_ANIMATION_DURATION;
+        screen.refresh_at(&mut client, Some(active_tab_id), settled_time);
+
+        let command_id = client
+            .placement_state
+            .placement_mode
+            .as_ref()
+            .and_then(|placement_mode| placement_mode.pending_placement_command_id)
+            .expect("a confirmation waits");
+        if is_refused {
+            client.reject_sent_command(command_id);
+        } else {
+            client.cancel_placement_mode();
+            client.clear_placement_draft();
+            client.cancel_placement_mode();
+        }
+        screen.refresh_at(&mut client, Some(active_tab_id), settled_time);
+
+        assert_eq!(
+            screen.layout_animation,
+            Some(LayoutAnimation {
+                from_tab_snapshot: placed_tab_snapshot,
+                to_tab_snapshot: frame_tab_snapshot,
+                started_at: settled_time,
+            }),
+            "is_refused: {is_refused}"
+        );
+    }
+}
+
+#[test]
+fn a_confirmed_dock_moves_no_pane() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (active_tab_id, target_pane_id, placement_preview) =
+        select_floating_placement_source(&mut client, &mut screen, started_at);
+    let placement_target = TiledPlacementTarget::Split {
+        destination_tab_id: active_tab_id,
+        anchor: PanePlacementAnchor::Pane(target_pane_id),
+        direction: Direction::Right,
+    };
+    let placed_tab_snapshot = placement_preview
+        .find_placement_snapshot()
+        .and_then(|placement_snapshot| {
+            placement_snapshot
+                .build_placed_preview(&placement_target)
+                .ok()
+        })
+        .expect("the tab takes the floating pane")
+        .placed_tab_snapshot
+        .tab_snapshot;
+
+    assert_confirmed_frame_moves_no_pane(
+        &mut client,
+        &mut screen,
+        placement_target,
+        placed_tab_snapshot,
+        started_at,
+    );
+}
+
+#[test]
+fn a_confirmed_move_to_another_tab_moves_no_pane() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (active_tab_id, initial_tab_snapshot, _) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    let initial_snapshot = screen.last_snapshot.clone().expect("the first frame");
+    let source_pane_id = initial_tab_snapshot.layout_area.pane_slots[0].pane_id;
+    let mut destination_tab_snapshot = initial_tab_snapshot.clone();
+    destination_tab_snapshot.tab_id = TabId::new();
+    destination_tab_snapshot.layout_area.pane_slots[0].pane_id = PaneId::new();
+    destination_tab_snapshot.layout_area.pane_slots[1].pane_id = PaneId::new();
+    let destination_tab_id = destination_tab_snapshot.tab_id;
+    let target_pane_id = destination_tab_snapshot.layout_area.pane_slots[0].pane_id;
+    let placement_preview = Arc::new(PlacementPreview::Available(Box::new(PlacementSnapshot {
+        source_pane_id,
+        source: PlacementSource::Tiled(Box::new(build_frame_placement_tab_snapshot(
+            initial_tab_snapshot,
+        ))),
+        destination_tab_id,
+        destination_tab_snapshot: Some(build_frame_placement_tab_snapshot(
+            destination_tab_snapshot.clone(),
+        )),
+        pane_sizing: koshi_layout::solver::PaneSizing::default(),
+        insertion_tab_sizes: koshi_layout::placement::PlacementTabSizes {
+            destination_tab_size: Some(
+                initial_snapshot
+                    .session_snapshot
+                    .active_tab_snapshot
+                    .layout_area
+                    .solved_size,
+            ),
+            source_tab_size: None,
+        },
+        swap_tab_sizes: Vec::new(),
+    })));
+    client.placement_state.placement_preview = Some(Arc::clone(&placement_preview));
+    client.placement_state.placement_mode = Some(PlacementMode {
+        source_pane_id,
+        source_tab_id: Some(active_tab_id),
+        destination_tab_id,
+        placement_direction: Direction::Right,
+        placement_target: None,
+        pending_placement_command_id: None,
+    });
+    client.placement_state.placement_mode_lifetime = PlacementModeLifetime::UntilDragEnds;
+    let placement_target = TiledPlacementTarget::Split {
+        destination_tab_id,
+        anchor: PanePlacementAnchor::Pane(target_pane_id),
+        direction: Direction::Right,
+    };
+    let placed_tab_snapshot = placement_preview
+        .find_placement_snapshot()
+        .and_then(|placement_snapshot| {
+            placement_snapshot
+                .build_placed_preview(&placement_target)
+                .ok()
+        })
+        .expect("the other tab takes the pane")
+        .placed_tab_snapshot
+        .tab_snapshot;
+
+    assert_confirmed_frame_moves_no_pane(
+        &mut client,
+        &mut screen,
+        placement_target,
+        placed_tab_snapshot,
+        started_at,
+    );
+}
+
+/// Select `placement_target` in the pane placement mode `client` is in, draw
+/// its preview until the preview's slide ends, and confirm it. Then draw the
+/// confirmed frame, whose active tab is `placed_tab_snapshot`, and assert that
+/// it draws that tab with no slide.
+fn assert_confirmed_frame_moves_no_pane(
+    client: &mut Client,
+    screen: &mut Screen<TestBackend>,
+    placement_target: TiledPlacementTarget,
+    placed_tab_snapshot: TabSnapshot,
+    started_at: Instant,
+) {
+    let initial_snapshot = screen.last_snapshot.clone().expect("the first frame");
+    let active_tab_id = initial_snapshot.client_snapshot.active_tab_id;
+    client
+        .placement_state
+        .placement_mode
+        .as_mut()
+        .expect("pane placement mode is on")
+        .placement_target = Some(placement_target);
+    screen.refresh_at(client, Some(active_tab_id), started_at);
+    let settled_time = started_at + PLACEMENT_ANIMATION_DURATION;
+    screen.refresh_at(client, Some(active_tab_id), settled_time);
+    assert_eq!(
+        screen.shown_tab_snapshot.as_ref(),
+        Some(&placed_tab_snapshot)
+    );
+
+    let command_id = CommandId::new();
+    client
+        .placement_state
+        .placement_mode
+        .as_mut()
+        .expect("pane placement mode is on")
+        .pending_placement_command_id = Some(command_id);
+    let confirmed_tab_snapshot = TabSnapshot {
+        last_placement_command_id: Some(command_id),
+        ..placed_tab_snapshot
+    };
+    let mut confirmed_snapshot = initial_snapshot;
+    confirmed_snapshot.client_snapshot.active_tab_id = confirmed_tab_snapshot.tab_id;
+    confirmed_snapshot
+        .client_snapshot
+        .last_applied_placement_command_id = Some(command_id);
+    confirmed_snapshot.session_snapshot.active_tab_snapshot = confirmed_tab_snapshot.clone();
+    screen.pending_snapshot = Some(confirmed_snapshot);
+    screen
+        .commit_pending_snapshot(client, settled_time)
+        .expect("the confirmed frame paints");
+
+    assert_eq!(screen.layout_animation, None);
+    assert_eq!(screen.shown_tab_snapshot, Some(confirmed_tab_snapshot));
+}
+
+#[test]
+fn a_frame_whose_tab_names_no_placement_starts_no_slide_from_a_tab_that_named_one() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (_, initial_tab_snapshot, mut committed_snapshot) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    screen.shown_tab_snapshot = Some(TabSnapshot {
+        last_placement_command_id: Some(CommandId::new()),
+        ..initial_tab_snapshot
+    });
+    committed_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .last_placement_command_id = None;
+    screen.pending_snapshot = Some(committed_snapshot);
+
+    screen
+        .commit_pending_snapshot(&mut client, started_at)
+        .expect("the frame paints");
+
+    assert_eq!(screen.layout_animation, None);
+}
+
+#[test]
+fn a_tab_renamed_during_a_slide_draws_the_new_name_and_keeps_the_slide() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (_, _, committed_snapshot) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    let mut renamed_snapshot = committed_snapshot.clone();
+    renamed_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .tab_name = "logs".to_string();
+    screen.pending_snapshot = Some(committed_snapshot);
+    screen
+        .commit_pending_snapshot(&mut client, started_at)
+        .expect("the committed frame paints");
+
+    screen.pending_snapshot = Some(renamed_snapshot);
+    screen
+        .commit_pending_snapshot(&mut client, started_at + Duration::from_millis(80))
+        .expect("the renamed frame paints");
+
+    assert_eq!(
+        screen
+            .shown_tab_snapshot
+            .as_ref()
+            .map(|tab_snapshot| tab_snapshot.tab_name.as_str()),
+        Some("logs")
+    );
+    assert_eq!(
+        list_shown_pane_rects(&screen)[0].0.origin,
+        Point { column: 36, row: 0 },
+        "80 ms into the slide that began with the first committed frame"
+    );
+}
+
+#[test]
+fn a_preview_of_a_zoomed_tab_slides_from_the_preview_tab() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (active_tab_id, initial_tab_snapshot, _) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    let initial_snapshot = screen.last_snapshot.clone().expect("the first frame");
+    let source_pane_id = initial_tab_snapshot.layout_area.pane_slots[0].pane_id;
+    let target_pane_id = initial_tab_snapshot.layout_area.pane_slots[1].pane_id;
+    screen.shown_tab_snapshot = Some(TabSnapshot {
+        layout_area: LayoutAreaSnapshot {
+            layout_mode: LayoutMode::Fullscreen {
+                focused_pane_id: source_pane_id,
+            },
+            ..initial_tab_snapshot.layout_area.clone()
+        },
+        ..initial_tab_snapshot.clone()
+    });
+    hold_same_tab_placement_preview(&mut client, &initial_snapshot, source_pane_id);
+    client
+        .placement_state
+        .placement_mode
+        .as_mut()
+        .expect("pane placement mode is on")
+        .placement_target = Some(TiledPlacementTarget::Swap { target_pane_id });
+
+    screen.refresh_at(&mut client, Some(active_tab_id), started_at);
+
+    assert_eq!(
+        screen
+            .layout_animation
+            .as_ref()
+            .map(|layout_animation| &layout_animation.from_tab_snapshot),
+        Some(&initial_tab_snapshot)
+    );
 }
 
 #[test]
@@ -17952,6 +18361,10 @@ fn build_undocked_pane_frames(
         floating_pane_id: build_floating_pane_id(undocked_pane_id),
         pane_id: undocked_pane_id,
     }];
+    undocked_frame
+        .session_snapshot
+        .active_tab_snapshot
+        .last_placement_command_id = Some(CommandId::new());
     (initial_frame, undocked_frame)
 }
 
@@ -17973,7 +18386,6 @@ fn paint_undocked_pane_frames<B: Backend>(
         .commit_pending_snapshot(client, started_at)
         .expect("the first frame paints");
     let active_tab_id = initial_frame.client_snapshot.active_tab_id;
-    screen.note_committed_placement([Some(active_tab_id), None]);
     let undocked_snapshot = build_render_snapshot(&build_received_painted_frame(undocked_frame));
     screen.pending_snapshot = Some(undocked_snapshot.clone());
     (active_tab_id, undocked_snapshot)
@@ -18291,7 +18703,6 @@ fn an_undock_slide_with_no_tab_slide_keeps_the_screen_waking() {
     let started_at = Instant::now();
     let (initial_frame, undocked_frame) =
         build_sole_pane_undock_frames(PaneId::new(), undocked_pane_id);
-    let source_tab_id = initial_frame.client_snapshot.active_tab_id;
     let landing_tab_id = undocked_frame.client_snapshot.active_tab_id;
     screen.pending_snapshot = Some(build_render_snapshot(&build_received_painted_frame(
         initial_frame,
@@ -18299,7 +18710,6 @@ fn an_undock_slide_with_no_tab_slide_keeps_the_screen_waking() {
     screen
         .commit_pending_snapshot(&mut client, started_at)
         .expect("the first frame paints");
-    screen.note_committed_placement([Some(source_tab_id), None]);
     screen.pending_snapshot = Some(build_render_snapshot(&build_received_painted_frame(
         undocked_frame,
     )));
@@ -18307,7 +18717,7 @@ fn an_undock_slide_with_no_tab_slide_keeps_the_screen_waking() {
         .commit_pending_snapshot(&mut client, started_at)
         .expect("the undocked frame paints");
     assert!(
-        screen.committed_placement_animation.is_none(),
+        screen.layout_animation.is_none(),
         "the landing tab is not a tab the placement changed"
     );
 
@@ -18346,7 +18756,6 @@ fn an_attached_viewer_redraws_an_undock_slide_with_no_new_session_frame() {
     let undocked_pane_id = PaneId::new();
     let (mut initial_frame, mut undocked_frame) =
         build_sole_pane_undock_frames(PaneId::new(), undocked_pane_id);
-    let source_tab_id = initial_frame.client_snapshot.active_tab_id;
     for painted_frame in [&mut initial_frame, &mut undocked_frame] {
         painted_frame.session_snapshot.session_id = session_id;
         painted_frame.client_snapshot.client_id = client_id;
@@ -18378,17 +18787,6 @@ fn an_attached_viewer_redraws_an_undock_slide_with_no_new_session_frame() {
             let _ = send_incoming(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
             return Err(String::from("the first frame was not drawn"));
         }
-        send_incoming(build_session_event_incoming(
-            SessionEvent::PanePlacementCommitted {
-                command_id: CommandId::new(),
-                source_pane_ids: vec![undocked_pane_id],
-                source_tab_id: Some(source_tab_id),
-                destination_tab_id: None,
-                placement_target: PanePlacementTarget::Floating {
-                    top_left_cell: None,
-                },
-            },
-        ))?;
         send_incoming(Incoming::Painted {
             connection_index: INITIAL_CONNECTION_INDEX,
             received_painted_frame: Box::new(build_received_painted_frame(undocked_frame)),
@@ -18487,13 +18885,7 @@ fn a_placement_preview_ends_running_undock_slides() {
         Vec::new(),
         "the preview draws the floated pane at its floating box"
     );
-    assert_eq!(
-        screen.compute_next_placement_animation_wakeup_at(
-            halfway_time,
-            FRAME_INTERVAL_DURATION_AT_60_FRAMES_PER_SECOND
-        ),
-        None
-    );
+    assert!(screen.floating_pane_slide_animations.is_empty());
 }
 
 // ---------------------------- the keys of one read go up in one request ----

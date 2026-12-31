@@ -244,6 +244,7 @@ fn build_one_pane_placement_tab_snapshot(
                 is_every_pane_suppressed: false,
                 gap_cell_count: 0,
             },
+            last_placement_command_id: None,
         },
     }
 }
@@ -261,11 +262,11 @@ pub(crate) fn build_test_placement_snapshot(
     let destination_pane_id = PaneId::new();
     PlacementSnapshot {
         source_pane_id,
-        source: PlacementSource::Tiled(build_one_pane_placement_tab_snapshot(
+        source: PlacementSource::Tiled(Box::new(build_one_pane_placement_tab_snapshot(
             source_tab_id,
             "source",
             source_pane_id,
-        )),
+        ))),
         destination_tab_id,
         destination_tab_snapshot: Some(build_one_pane_placement_tab_snapshot(
             destination_tab_id,
@@ -363,7 +364,7 @@ pub(crate) fn float_placement_source_pane(placement_snapshot: &mut PlacementSnap
     else {
         panic!("the test placement preview's source pane is tiled");
     };
-    placement_snapshot.destination_tab_snapshot = Some(source_tab_snapshot);
+    placement_snapshot.destination_tab_snapshot = Some(*source_tab_snapshot);
     placement_snapshot.swap_tab_sizes.clear();
 }
 
@@ -1599,6 +1600,7 @@ pub(crate) fn build_render_snapshot(
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_placement_command_id: None,
             },
             tabs_metadata: Vec::new(),
             floating_pane_slots: Vec::new(),

@@ -28,8 +28,7 @@ use koshi_core::command::{
     ToggleLockModeArgs,
 };
 use koshi_core::event::{
-    InputModeChanged, PaneClosing, PaneFocused, PanePlacementCommitted, PaneProcessExited,
-    PaneRemoved, SubscriberLagged,
+    InputModeChanged, PaneClosing, PaneFocused, PaneProcessExited, PaneRemoved, SubscriberLagged,
 };
 use koshi_core::geometry::{Direction, FloatingPanePosition, PaneArea, Point};
 use koshi_core::ids::{CommandId, TabId};
@@ -54,9 +53,7 @@ use koshi_terminal::state::ProgramFact;
 use koshi_test_support::fake_pty::FakePtyBackend;
 
 use super::*;
-use crate::runtime::bus::tests::{
-    build_test_copy, build_test_copy_event, build_test_pane_placement_committed,
-};
+use crate::runtime::bus::tests::{build_test_copy, build_test_copy_event, build_test_pane_removed};
 use crate::runtime::bus::SUBSCRIBER_QUEUE_CAPACITY;
 use crate::runtime::command::tests::{
     attach_client_through_server, build_floating_new_pane_args, build_tab, create_floating_pane,
@@ -1426,17 +1423,15 @@ fn list_recorded_pty_resizes(server: &Server, pane_ids: &[PaneId]) -> Vec<PaneId
         .collect()
 }
 
-/// Publish one committed pane placement [`SUBSCRIBER_QUEUE_CAPACITY`] times,
-/// which fills the queue of every subscriber whose queue was empty and leaves
-/// it live. Returns the placement.
-fn fill_subscriber_queues(server: &mut Server) -> PanePlacementCommitted {
-    let pane_placement_committed = build_test_pane_placement_committed(TabId::new());
+/// Publish one pane removal [`SUBSCRIBER_QUEUE_CAPACITY`] times, which fills
+/// the queue of every subscriber whose queue was empty and leaves it live.
+/// Returns the removal.
+fn fill_subscriber_queues(server: &mut Server) -> PaneRemoved {
+    let pane_removed = build_test_pane_removed(TabId::new());
     for _ in 0..SUBSCRIBER_QUEUE_CAPACITY {
-        server.event_bus.publish(&Event::PanePlacementCommitted(
-            pane_placement_committed.clone(),
-        ));
+        server.event_bus.publish(&Event::PaneRemoved(pane_removed));
     }
-    pane_placement_committed
+    pane_removed
 }
 
 #[test]
@@ -1448,7 +1443,7 @@ fn freed_slots_on_two_full_queues_give_each_client_one_frame_and_owe_nothing_mor
     server.handle_attach_answer_received(local_client_id);
     let (remote_receiver, remote_writer_handoff) = server.subscribe(remote_client_id, 60, None);
     server.handle_attach_answer_received(remote_client_id);
-    let placement_delivery = Delivery::PanePlacementCommitted(fill_subscriber_queues(&mut server));
+    let removal_delivery = Delivery::PaneRemoved(fill_subscriber_queues(&mut server));
     // The first frames find both queues full: both frames are dropped, and
     // both subscribers are owed a frame.
     let render_time = Instant::now();
@@ -1464,7 +1459,7 @@ fn freed_slots_on_two_full_queues_give_each_client_one_frame_and_owe_nothing_mor
         (&local_receiver, &local_writer_handoff),
     ];
     for (pass_number, (delivery_receiver, writer_handoff)) in (1..).zip(wakes) {
-        assert_eq!(delivery_receiver.recv(), Ok(placement_delivery.clone()));
+        assert_eq!(delivery_receiver.recv(), Ok(removal_delivery.clone()));
         assert!(writer_handoff.take_owed_frame_mark());
         let control_flow = server.handle_runtime_event(RuntimeEvent::QueueRoomFreed);
         assert_eq!(control_flow, std::ops::ControlFlow::Continue(()));
@@ -1477,13 +1472,13 @@ fn freed_slots_on_two_full_queues_give_each_client_one_frame_and_owe_nothing_mor
     );
     assert!(!local_writer_handoff.take_owed_frame_mark());
     let mut expected_local_deliveries =
-        vec![placement_delivery.clone(); SUBSCRIBER_QUEUE_CAPACITY - 1];
+        vec![removal_delivery.clone(); SUBSCRIBER_QUEUE_CAPACITY - 1];
     expected_local_deliveries.push(Delivery::Frame(Box::new(local_frame)));
     assert_eq!(
         local_receiver.try_iter().collect::<Vec<_>>(),
         expected_local_deliveries
     );
-    let mut expected_remote_deliveries = vec![placement_delivery; SUBSCRIBER_QUEUE_CAPACITY - 1];
+    let mut expected_remote_deliveries = vec![removal_delivery; SUBSCRIBER_QUEUE_CAPACITY - 1];
     expected_remote_deliveries.push(Delivery::Frame(Box::new(remote_frame)));
     assert_eq!(
         remote_receiver.try_iter().collect::<Vec<_>>(),
@@ -1496,16 +1491,14 @@ fn a_freed_slot_taken_before_the_frame_owes_the_subscriber_a_frame_again() {
     let (mut server, client_id) = boot_server();
     let (delivery_receiver, writer_handoff) = server.subscribe(client_id, 60, None);
     server.handle_attach_answer_received(client_id);
-    let pane_placement_committed = fill_subscriber_queues(&mut server);
-    let placement_delivery = Delivery::PanePlacementCommitted(pane_placement_committed.clone());
+    let pane_removed = fill_subscriber_queues(&mut server);
+    let removal_delivery = Delivery::PaneRemoved(pane_removed);
     let frame_time = Instant::now();
     server.push_frames(frame_time);
-    assert_eq!(delivery_receiver.recv(), Ok(placement_delivery.clone()));
+    assert_eq!(delivery_receiver.recv(), Ok(removal_delivery.clone()));
     assert!(writer_handoff.take_owed_frame_mark());
     // An event takes the freed slot before the session reads the wake.
-    server.event_bus.publish(&Event::PanePlacementCommitted(
-        pane_placement_committed.clone(),
-    ));
+    server.event_bus.publish(&Event::PaneRemoved(pane_removed));
 
     let _ = server.handle_runtime_event(RuntimeEvent::QueueRoomFreed);
     server.push_due_frames(frame_time);
@@ -1513,7 +1506,7 @@ fn a_freed_slot_taken_before_the_frame_owes_the_subscriber_a_frame_again() {
     assert!(writer_handoff.take_owed_frame_mark());
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),
-        vec![placement_delivery; SUBSCRIBER_QUEUE_CAPACITY]
+        vec![removal_delivery; SUBSCRIBER_QUEUE_CAPACITY]
     );
 }
 
@@ -1560,11 +1553,11 @@ fn a_render_offers_a_subscriber_owed_a_frame_nothing_until_its_writer_takes_the_
     let (mut server, client_id) = boot_server();
     let (delivery_receiver, writer_handoff) = server.subscribe(client_id, 60, None);
     server.handle_attach_answer_received(client_id);
-    let placement_delivery = Delivery::PanePlacementCommitted(fill_subscriber_queues(&mut server));
+    let removal_delivery = Delivery::PaneRemoved(fill_subscriber_queues(&mut server));
     let frame_time = Instant::now();
     server.push_frames(frame_time);
     // The writing thread reads one delivery and has not taken its mark yet.
-    assert_eq!(delivery_receiver.recv(), Ok(placement_delivery.clone()));
+    assert_eq!(delivery_receiver.recv(), Ok(removal_delivery.clone()));
 
     server.push_frames(frame_time);
     let owed_deliveries: Vec<Delivery> = delivery_receiver.try_iter().collect();
@@ -1574,7 +1567,7 @@ fn a_render_offers_a_subscriber_owed_a_frame_nothing_until_its_writer_takes_the_
 
     assert_eq!(
         owed_deliveries,
-        vec![placement_delivery; SUBSCRIBER_QUEUE_CAPACITY - 1]
+        vec![removal_delivery; SUBSCRIBER_QUEUE_CAPACITY - 1]
     );
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),

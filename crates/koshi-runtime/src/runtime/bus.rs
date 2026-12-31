@@ -3,8 +3,8 @@
 //! `EventBus::subscribe` registers a subscriber and hands back its id, the
 //! receiving end of that subscriber's own bounded queue, and its
 //! [`WriterHandoff`].
-//! `EventBus::publish` clones each pane placement, pane attention raise and
-//! clear, quit and restart event into every subscriber's queue,
+//! `EventBus::publish` clones each pane attention raise and clear, pane
+//! removal, quit and restart event into every subscriber's queue,
 //! `EventBus::publish_notification_post` clones one post of the session's
 //! notification queue into every subscriber's queue,
 //! `EventBus::try_send_frame` puts the frame the session composed for one
@@ -124,7 +124,7 @@ enum DeliveryState {
     Desynced {
         /// How many deliveries the subscriber has missed: the one that paused
         /// it when it was not a command rejection, plus each delivery to every
-        /// subscriber since: a pane placement commit, a notification post, or
+        /// subscriber since: a published event, a notification post, or
         /// a last frame its full queue had no room for. A download offer and a
         /// set of listening ports for this subscriber count too.
         dropped_event_count: u64,
@@ -454,12 +454,12 @@ impl EventBus {
     /// the caller can drop whatever it keeps alongside the subscription. The
     /// returned list is empty on every publish that removes nobody.
     ///
-    /// Only [`Event::PanePlacementCommitted`], [`Event::PaneAttentionRaised`],
+    /// Only [`Event::PaneAttentionRaised`],
     /// [`Event::PaneAttentionCleared`], [`Event::PaneRemoved`], [`Event::Quit`]
     /// and [`Event::Restarting`] reach a subscriber, as
-    /// [`Delivery::PanePlacementCommitted`], [`Delivery::PaneAttentionRaised`],
-    /// [`Delivery::PaneAttentionCleared`], [`Delivery::PaneRemoved`],
-    /// [`Delivery::Quit`] and [`Delivery::Restarting`]. Every other event
+    /// [`Delivery::PaneAttentionRaised`], [`Delivery::PaneAttentionCleared`],
+    /// [`Delivery::PaneRemoved`], [`Delivery::Quit`] and
+    /// [`Delivery::Restarting`]. Every other event
     /// reaches no subscriber, counts as missed by no desynced subscriber, and
     /// returns an empty list.
     /// The match names every [`Event`] variant and takes no wildcard arm.
@@ -469,10 +469,6 @@ impl EventBus {
     )]
     pub(crate) fn publish(&mut self, event: &Event) -> Vec<SubscriberId> {
         let (delivery, session_ending) = match event {
-            Event::PanePlacementCommitted(pane_placement_committed) => (
-                Delivery::PanePlacementCommitted(pane_placement_committed.clone()),
-                None,
-            ),
             Event::PaneAttentionRaised(pane_attention_raised) => (
                 Delivery::PaneAttentionRaised(pane_attention_raised.clone()),
                 None,
@@ -489,6 +485,7 @@ impl EventBus {
             | Event::PaneClosing(_)
             | Event::PaneFocused(_)
             | Event::LayoutChanged(_)
+            | Event::PanePlacementCommitted(_)
             | Event::FloatingPaneLayoutChanged(_)
             | Event::TabCreated(_)
             | Event::TabClosed(_)
@@ -1520,10 +1517,7 @@ fn hold_command_rejection(
 /// [`SessionEvent::DownloadOfferWithdrawn`], each carrying the id that its 32
 /// bytes hold.
 ///
-/// A [`Delivery::PanePlacementCommitted`] becomes
-/// [`SessionEvent::PanePlacementCommitted`] carrying the same command id,
-/// source panes, source and destination tabs, and placement target. A
-/// [`Delivery::ViewerRequestWithdrawn`] becomes
+/// A [`Delivery::ViewerRequestWithdrawn`] becomes
 /// [`SessionEvent::ViewerRequestWithdrawn`] naming the same request. A
 /// [`Delivery::PaneAttentionRaised`] becomes
 /// [`SessionEvent::PaneAttentionRaised`] carrying the same pane, tab, reason
@@ -1542,15 +1536,6 @@ fn hold_command_rejection(
 )]
 pub fn build_wire_event(delivery: &Delivery) -> Option<SessionEvent> {
     match delivery {
-        Delivery::PanePlacementCommitted(pane_placement_committed) => {
-            Some(SessionEvent::PanePlacementCommitted {
-                command_id: pane_placement_committed.command_id,
-                source_pane_ids: pane_placement_committed.source_pane_ids.clone(),
-                source_tab_id: pane_placement_committed.source_tab_id,
-                destination_tab_id: pane_placement_committed.destination_tab_id,
-                placement_target: pane_placement_committed.placement_target.clone(),
-            })
-        }
         Delivery::PaneAttentionRaised(pane_attention_raised) => {
             Some(SessionEvent::PaneAttentionRaised {
                 pane_id: pane_attention_raised.pane_id,

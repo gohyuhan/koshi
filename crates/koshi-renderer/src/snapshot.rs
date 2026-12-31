@@ -39,8 +39,8 @@ use koshi_core::client::ClientOrigin;
 use koshi_core::constant::FLOATING_TITLEBAR_STRIP_ROW_COUNT;
 use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::event::{
-    HeldCommandRejection, PaneAttentionCleared, PaneAttentionRaised, PanePlacementCommitted,
-    PaneRemoved, RejectReason, SubscriberLagged,
+    HeldCommandRejection, PaneAttentionCleared, PaneAttentionRaised, PaneRemoved, RejectReason,
+    SubscriberLagged,
 };
 use koshi_core::geometry::{Point, Rect, Size};
 use koshi_core::ids::{ClientId, CommandId, FloatingPaneId, PaneId, SessionId, TabId};
@@ -169,7 +169,7 @@ pub struct PlacementSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlacementSource {
     /// A leaf of this tab's layout: the source tab's tree and solved layout.
-    Tiled(PlacementTabSnapshot),
+    Tiled(Box<PlacementTabSnapshot>),
     /// A floating pane.
     Floating,
 }
@@ -331,10 +331,9 @@ impl CommittedRegions {
     }
 }
 
-/// One item on a subscriber's queue: a pane placement the session committed,
-/// a pane that began or stopped waiting for a person, a pane that closed,
-/// the end of the session, the frame composed for the subscriber's client, a
-/// fresh frame that resyncs a subscriber whose queue overflowed, one post the
+/// One item on a subscriber's queue: a pane that began or stopped waiting for
+/// a person, a pane that closed, the end of the session, the frame composed
+/// for the subscriber's client, a fresh frame that resyncs a subscriber whose queue overflowed, one post the
 /// session's notification queue took, the answers to one round of mouse
 /// actions, a wake-up for the bytes that wait for the subscriber's own
 /// terminal, the session its client moves to, a command from the
@@ -345,8 +344,6 @@ impl CommittedRegions {
 /// reads the backlog it already had, then the frame, then live events again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
-    /// A pane placement the session committed.
-    PanePlacementCommitted(PanePlacementCommitted),
     /// A pane began to wait for a person, or the reason it waits changed.
     PaneAttentionRaised(PaneAttentionRaised),
     /// A pane stopped waiting for a person.
@@ -1416,6 +1413,9 @@ pub struct TabSnapshot {
     /// While every pane is suppressed, the renderer fills the whole frame
     /// with the "terminal too small" overlay.
     pub layout_area: LayoutAreaSnapshot,
+    /// The id of the last committed pane placement that named this tab, or
+    /// `None` for a tab that no placement has named.
+    pub last_placement_command_id: Option<CommandId>,
 }
 
 /// One layout tree solved for the viewing client into placed pane slots: a

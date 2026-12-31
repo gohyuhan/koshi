@@ -10558,6 +10558,10 @@ fn move_pane_swaps_the_focused_pane_with_its_directional_neighbor_and_announces_
         session.tabs[&tab_id].get_layout_tree().list_leaf_pane_ids(),
         vec![split_pane_id, root_pane_id]
     );
+    assert_eq!(
+        session.tabs[&tab_id].get_last_placement_command_id(),
+        Some(command_id)
+    );
 }
 
 #[test]
@@ -11339,10 +11343,15 @@ fn a_cross_tab_split_commits_at_the_destination_tab_size_its_preview_shows() {
         previewed_destination_tab_size
     );
 
+    let source_tab_id = runtime.session_by_id[&session_id]
+        .find_tab_by_pane_id(moved_pane_id)
+        .expect("the moved pane is tiled")
+        .get_tab_id();
+    let command_id = CommandId::new();
     let command_result = confirm_previewed_placement(
         &mut runtime,
         acting_client_id,
-        CommandId::new(),
+        command_id,
         &placement_snapshot,
         TiledPlacementTarget::Split {
             destination_tab_id,
@@ -11358,6 +11367,16 @@ fn a_cross_tab_split_commits_at_the_destination_tab_size_its_preview_shows() {
     assert_eq!(
         runtime.session_by_id[&session_id].get_tab_size(destination_tab_id),
         Some(previewed_destination_tab_size)
+    );
+    for tab_id in [source_tab_id, destination_tab_id] {
+        if let Some(tab) = runtime.session_by_id[&session_id].tabs.get(&tab_id) {
+            assert_eq!(tab.get_last_placement_command_id(), Some(command_id));
+        }
+    }
+    assert_eq!(
+        runtime.session_by_id[&session_id].tabs[&destination_tab_id]
+            .get_last_placement_command_id(),
+        Some(command_id)
     );
 }
 
@@ -22779,7 +22798,7 @@ fn a_switch_is_refused_when_the_clients_queue_is_full() {
 
     // Nothing reads the queue: publishing its whole capacity fills it.
     let queued_events: Vec<Event> = (0..crate::runtime::bus::SUBSCRIBER_QUEUE_CAPACITY)
-        .map(|_| crate::runtime::bus::tests::build_test_placement_event(tab_id))
+        .map(|_| crate::runtime::bus::tests::build_test_removal_event(tab_id))
         .collect();
     runtime.publish_events(&queued_events);
 
@@ -31198,10 +31217,16 @@ fn an_undock_naming_no_pane_floats_the_issuing_pane_or_the_focused_pane() {
 
     // An in-session CLI floats the pane it runs in: `tiled_pane_id`, not the
     // split pane that takes alice's input.
-    let CommandResult::Ok { .. } = runtime.dispatch(build_command_envelope(
+    let tab_id = runtime.session_by_id[&session_id]
+        .find_tab_by_pane_id(tiled_pane_id)
+        .expect("the pane is tiled")
+        .get_tab_id();
+    let command_envelope = build_command_envelope(
         build_in_session_source(session_id, Some(alice_client_id), tiled_pane_id),
         undock_naming_no_pane.clone(),
-    )) else {
+    );
+    let undock_command_id = command_envelope.command_id;
+    let CommandResult::Ok { .. } = runtime.dispatch(command_envelope) else {
         panic!("the in-session undock applies");
     };
     let floating_set_pane_ids: Vec<PaneId> = runtime.session_by_id[&session_id]
@@ -31229,6 +31254,11 @@ fn an_undock_naming_no_pane_floats_the_issuing_pane_or_the_focused_pane() {
             .map(|tab| tab.get_layout_tree().clone())
             .collect::<Vec<LayoutNode>>(),
         vec![LayoutNode::Pane(split_pane_id)]
+    );
+    assert_eq!(
+        runtime.session_by_id[&session_id].tabs[&tab_id].get_last_placement_command_id(),
+        Some(undock_command_id),
+        "the refused undock leaves the tab naming the undock that ran"
     );
 }
 
@@ -32376,10 +32406,12 @@ fn a_dock_that_names_no_tab_goes_to_the_tab_of_the_client_that_typed_or_of_the_i
             Direction::Right,
         ),
     ] {
-        let command_result = runtime.dispatch(build_command_envelope(
+        let command_envelope = build_command_envelope(
             build_in_session_source(session_id, Some(alice_client_id), issuing_pane_id),
             command,
-        ));
+        );
+        let command_id = command_envelope.command_id;
+        let command_result = runtime.dispatch(command_envelope);
         let CommandResult::Ok { emitted_events, .. } = command_result else {
             panic!("the pane docks: {command_result:?}");
         };
@@ -32403,6 +32435,11 @@ fn a_dock_that_names_no_tab_goes_to_the_tab_of_the_client_that_typed_or_of_the_i
                 .find_tab_by_pane_id(docked_pane_id)
                 .map(|tab| tab.get_tab_id()),
             Some(expected_tab_id)
+        );
+        assert_eq!(
+            runtime.session_by_id[&session_id].tabs[&expected_tab_id]
+                .get_last_placement_command_id(),
+            Some(command_id)
         );
     }
 }

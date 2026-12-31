@@ -16,7 +16,7 @@ use koshi_core::{
         compute_percent_cell_count, FloatingPaneDimension, FloatingPanePosition, FloatingPaneSize,
         PixelCellSize, Rect, RequiredSize, Size,
     },
-    ids::{ClientId, FloatingPaneId, LayoutAreaId, PaneId, SessionId, TabId},
+    ids::{ClientId, CommandId, FloatingPaneId, LayoutAreaId, PaneId, SessionId, TabId},
     notification::{NotificationQueue, NotificationQueueOwner},
     process::PtySize,
 };
@@ -180,6 +180,11 @@ pub struct Tab {
     /// duplicate. Capped at [`MAX_TAB_FOCUS_MRU_ENTRY_COUNT`]. The first pane
     /// is this tab's most-recently-focused pane.
     focus_mru: Vec<PaneId>,
+    /// The id of the last committed pane placement that named this tab as its
+    /// source or its destination, or `None` for a tab that no placement has
+    /// named. Serialization skips the id, and a restored tab holds `None`.
+    #[serde(skip)]
+    last_placement_command_id: Option<CommandId>,
 }
 
 impl Tab {
@@ -197,6 +202,7 @@ impl Tab {
             tab_index,
             layout_tree,
             focus_mru: Vec::new(),
+            last_placement_command_id: None,
         }
     }
 
@@ -223,6 +229,19 @@ impl Tab {
     #[must_use]
     pub fn get_layout_tree(&self) -> &LayoutNode {
         &self.layout_tree
+    }
+
+    /// The id of the last committed pane placement that named this tab, or
+    /// `None` when no placement has named it.
+    #[must_use]
+    pub fn get_last_placement_command_id(&self) -> Option<CommandId> {
+        self.last_placement_command_id
+    }
+
+    /// Record `command_id` as the last committed pane placement that named
+    /// this tab.
+    pub fn set_last_placement_command_id(&mut self, command_id: CommandId) {
+        self.last_placement_command_id = Some(command_id);
     }
 
     /// Set this tab's display position. Returns whether the position

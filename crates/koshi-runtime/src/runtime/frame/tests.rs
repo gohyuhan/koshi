@@ -212,6 +212,7 @@ pub(crate) fn build_render_snapshot(
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_placement_command_id: None,
             },
             tabs_metadata: vec![
                 TabMetadata {
@@ -352,6 +353,7 @@ fn a_placement_preview_travels_field_for_field() {
             LayoutMode::Tiled,
             pane_sizing.gap_cell_count,
         ),
+        last_placement_command_id: None,
     };
     let insertion_tab_sizes = PlacementTabSizes {
         destination_tab_size: Some(tab_size),
@@ -359,11 +361,11 @@ fn a_placement_preview_travels_field_for_field() {
     };
     let placement_preview = PlacementPreview::Available(Box::new(PlacementSnapshot {
         source_pane_id,
-        source: PlacementSource::Tiled(PlacementTabSnapshot {
+        source: PlacementSource::Tiled(Box::new(PlacementTabSnapshot {
             layout_tree: layout_tree.clone(),
             focus_history: vec![source_pane_id],
             tab_snapshot: tab_snapshot.clone(),
-        }),
+        })),
         destination_tab_id: tab_id,
         destination_tab_snapshot: None,
         pane_sizing,
@@ -375,11 +377,11 @@ fn a_placement_preview_travels_field_for_field() {
 
     let expected_wire_placement_snapshot = WirePlacementSnapshot {
         source_pane_id,
-        source: WirePlacementSource::Tiled(WirePlacementTabSnapshot {
+        source: WirePlacementSource::Tiled(Box::new(WirePlacementTabSnapshot {
             layout_tree,
             focus_history: vec![source_pane_id],
             tab_snapshot: build_wire_tab(&tab_snapshot),
-        }),
+        })),
         destination_tab_id: tab_id,
         destination_tab_snapshot: None,
         pane_sizing: WirePlacementSizing::from(pane_sizing),
