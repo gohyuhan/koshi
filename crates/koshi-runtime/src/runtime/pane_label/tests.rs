@@ -77,6 +77,38 @@ fn a_title_names_a_pane_until_its_command_ends() {
 }
 
 #[test]
+fn a_title_that_starts_with_the_path_of_the_program_shows_the_rest() {
+    let (mut server, _fake_pty_backend, _session_id, pane_id) = build_shell_pane();
+    let mut find_name = |title: &str| {
+        let output_bytes = format!("\x1b]2;{title}\x07");
+        write_pane_output(
+            &mut server,
+            pane_id,
+            output_bytes.as_bytes(),
+            Instant::now(),
+        );
+        server
+            .resolve_pane_label(pane_id)
+            .pane_name
+            .expect("a name")
+    };
+
+    for (title, expected_name) in [
+        (r"C:\tools\fish.exe", "fish"),
+        (r"c:\Tools\FISH.EXE", "fish"),
+        (r"C:\tools\fish.exe - ping  host", "ping  host"),
+        (r"C:\tools\fish.exe - a - b", "a - b"),
+        (r"C:\tools\top.exe", r"C:\tools\top.exe"),
+        (r"C:\tools\fish.exe.txt", r"C:\tools\fish.exe.txt"),
+        (r"\\host\tools\fish.exe", r"\\host\tools\fish.exe"),
+        ("fish.exe - ping host", "fish.exe - ping host"),
+        ("notes - fish", "notes - fish"),
+    ] {
+        assert_eq!(find_name(title), expected_name, "{title}");
+    }
+}
+
+#[test]
 fn a_folder_on_another_host_keeps_its_host_and_its_whole_path() {
     let (mut server, _fake_pty_backend, _session_id, pane_id) = build_shell_pane();
 

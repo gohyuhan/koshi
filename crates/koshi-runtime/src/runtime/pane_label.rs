@@ -41,8 +41,9 @@ pub(crate) struct ProcessFolder {
 /// last read of its process folder. Each is bounded and filtered by
 /// [`sanitize_reported_text`], and `None` when it has no text left.
 ///
-/// The name is the program's OSC 0/1/2 title, else the file name of the
-/// program the pane was started with. The folder is the OSC 7 folder, else
+/// The name is the program's OSC 0/1/2 title without the path of the program
+/// the pane was started with ([`strip_program_path`]), else the file name of
+/// that program. The folder is the OSC 7 folder, else
 /// `process_folder`. An OSC 7 folder that names another host reads
 /// `host:/path`. A folder on this machine starts with `~` in place of the home
 /// directory.
@@ -55,20 +56,18 @@ pub(crate) fn resolve_pane_label(
     process_folder: Option<&ProcessFolder>,
 ) -> PaneLabel {
     let keep_text = |text: String| (!text.is_empty()).then_some(text);
-    let program_name = || {
-        let pane_record = pane_record?;
-        let program_path = match &pane_record.spawn_spec {
-            Some(spawn_spec) => &spawn_spec.program,
-            None => pane_record.shell_program.as_ref()?,
-        };
-        keep_text(sanitize_reported_text(
-            &program_path.file_name()?.to_string_lossy(),
-        ))
-    };
+    let program_name = pane_record
+        .and_then(|pane_record| match &pane_record.spawn_spec {
+            Some(spawn_spec) => Some(&spawn_spec.program),
+            None => pane_record.shell_program.as_ref(),
+        })
+        .and_then(|program_path| program_path.file_name())
+        .and_then(|file_name| keep_text(sanitize_reported_text(&file_name.to_string_lossy())));
     let pane_name = terminal_state
         .and_then(TerminalState::get_title)
+        .map(|title| strip_program_path(title, program_name.as_deref().unwrap_or("")))
         .and_then(|title| keep_text(sanitize_reported_text(title)))
-        .or_else(program_name);
+        .or(program_name);
     let reported_folder = terminal_state.and_then(TerminalState::get_current_working_directory);
     let pane_folder = match reported_folder {
         Some(reported_folder) => {
@@ -87,6 +86,34 @@ pub(crate) fn resolve_pane_label(
     PaneLabel {
         pane_name,
         pane_folder,
+    }
+}
+
+/// The part of `title` that says more than the path of the program
+/// `program_name`. Windows titles a console with the path of its program, and
+/// `cmd.exe` adds ` - ` and the command that runs. The letter case and a
+/// `.exe` at the end do not matter. Every other title is returned whole.
+///
+/// Example: with `cmd.exe`, `C:\Windows\system32\cmd.exe` gives an empty text,
+/// `C:\Windows\system32\cmd.exe - ping host` gives `ping host`, and
+/// `C:\tools\top.exe` stays whole.
+fn strip_program_path<'title>(title: &'title str, program_name: &str) -> &'title str {
+    let (program_path, command_text) = title.split_once(" - ").unwrap_or((title, ""));
+    let is_drive_path = matches!(
+        program_path.as_bytes(),
+        [drive_letter, b':', b'\\', ..] if drive_letter.is_ascii_alphabetic()
+    );
+    let Some((_, file_name)) = program_path.rsplit_once('\\') else {
+        return title;
+    };
+    let strip_extension = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        name.strip_suffix(".exe").unwrap_or(&name).to_owned()
+    };
+    if is_drive_path && strip_extension(file_name) == strip_extension(program_name) {
+        command_text
+    } else {
+        title
     }
 }
 

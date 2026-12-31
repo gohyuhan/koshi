@@ -293,7 +293,9 @@ give the same name and folder.
 
 The name is:
 
-1. The title that the program set with `OSC 0`, `OSC 1` or `OSC 2`.
+1. The title that the program set with `OSC 0`, `OSC 1` or `OSC 2`. Windows
+   titles a pane with the path of its program. Koshi leaves that path out:
+   `C:\Windows\system32\cmd.exe - ping host` reads `ping host`.
 2. Else the file name of the program that the pane was started with, such as
    `zsh`. Koshi does not look at the process that runs in the pane.
 
