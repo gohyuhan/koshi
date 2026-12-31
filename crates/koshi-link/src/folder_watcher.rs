@@ -50,6 +50,10 @@ const REPORT_INTERVAL: Duration = Duration::from_millis(100);
 /// next one.
 const PASS_WAIT_FACTOR: u32 = 20;
 
+/// The longest wait of the watch thread after a pass. A change gives its event
+/// after this wait and two passes at most.
+const MAX_PASS_WAIT_DURATION: Duration = Duration::from_secs(2);
+
 /// How often at most the attributes of the entries with no kernel events are
 /// checked.
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -57,10 +61,13 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// How many times longer than the last check the next check waits.
 const CHECK_WAIT_FACTOR: u32 = 100;
 
+/// The longest wait between the end of a check and the next check.
+const MAX_CHECK_WAIT_DURATION: Duration = Duration::from_secs(10);
+
 /// The most entries with no kernel events that one watcher follows.
 const MAX_CHECKED_ENTRY_COUNT: usize = 1024;
 
-/// The most events that one pass takes from the kernel queue.
+/// The most events that one call takes from the kernel queue.
 const MAX_QUEUE_EVENT_COUNT: usize = 256;
 
 /// The identity of the user event that wakes the watch thread.
@@ -1215,8 +1222,30 @@ fn add_queue_events(kernel_queue: &OwnedFd, queue_events: &[libc::kevent]) -> io
     Ok(())
 }
 
-/// Wait for events of `kernel_queue`, at most `wait_limit`. No events are given at the
+/// Wait for events of `kernel_queue`, at most `wait_limit`, and take every event that
+/// waits then: calls of [`MAX_QUEUE_EVENT_COUNT`] events until one call gives fewer,
+/// or until the events are at least `count_registered()`. No events are given at the
 /// limit and after an interrupted wait.
+fn wait_for_every_queue_event(
+    kernel_queue: &OwnedFd,
+    wait_limit: Option<Duration>,
+    count_registered: impl FnOnce() -> usize,
+) -> io::Result<Vec<libc::kevent>> {
+    let mut queue_events = wait_for_queue_events(kernel_queue, wait_limit)?;
+    let mut batch_length = queue_events.len();
+    if batch_length == MAX_QUEUE_EVENT_COUNT {
+        let registered_count = count_registered();
+        while batch_length == MAX_QUEUE_EVENT_COUNT && queue_events.len() < registered_count {
+            let batch = wait_for_queue_events(kernel_queue, Some(Duration::ZERO))?;
+            batch_length = batch.len();
+            queue_events.extend(batch);
+        }
+    }
+    Ok(queue_events)
+}
+
+/// Wait for events of `kernel_queue`, at most `wait_limit`, and take at most
+/// [`MAX_QUEUE_EVENT_COUNT`] of them.
 fn wait_for_queue_events(
     kernel_queue: &OwnedFd,
     wait_limit: Option<Duration>,
@@ -1254,6 +1283,24 @@ fn wait_for_queue_events(
     Ok(queue_events)
 }
 
+/// How long the watch thread waits after a pass that took `pass_duration`: 20
+/// times that, at least [`REPORT_INTERVAL`] and at most
+/// [`MAX_PASS_WAIT_DURATION`].
+fn compute_pass_wait(pass_duration: Duration) -> Duration {
+    pass_duration
+        .saturating_mul(PASS_WAIT_FACTOR)
+        .clamp(REPORT_INTERVAL, MAX_PASS_WAIT_DURATION)
+}
+
+/// How long the next check waits after a check that took `check_duration`: 100
+/// times that, at least [`CHECK_INTERVAL`] and at most
+/// [`MAX_CHECK_WAIT_DURATION`].
+fn compute_check_wait(check_duration: Duration) -> Duration {
+    check_duration
+        .saturating_mul(CHECK_WAIT_FACTOR)
+        .clamp(CHECK_INTERVAL, MAX_CHECK_WAIT_DURATION)
+}
+
 /// The body of the watch thread. Returns once the [`FolderWatcher`] is dropped, and
 /// when the kernel queue fails.
 fn run_watch_loop(
@@ -1267,7 +1314,9 @@ fn run_watch_loop(
         let has_checked_entries = !lock(watched_folders).checked_entries.is_empty();
         let wait_limit =
             has_checked_entries.then(|| next_check_time.saturating_duration_since(Instant::now()));
-        let queue_events = match wait_for_queue_events(kernel_queue, wait_limit) {
+        let queue_events = match wait_for_every_queue_event(kernel_queue, wait_limit, || {
+            lock(watched_folders).target_by_follow_number.len() + 1
+        }) {
             Ok(queue_events) => queue_events,
             Err(wait_error) => {
                 tracing::warn!(%wait_error, "folders are no longer watched");
@@ -1284,15 +1333,13 @@ fn run_watch_loop(
         if has_checked_entries && Instant::now() >= next_check_time {
             let check_start = Instant::now();
             lock(watched_folders).check_entries(&mut events);
-            let check_wait_duration = check_start.elapsed() * CHECK_WAIT_FACTOR;
-            next_check_time = Instant::now() + check_wait_duration.max(CHECK_INTERVAL);
+            next_check_time = Instant::now() + compute_check_wait(check_start.elapsed());
         }
         for event in events {
             report_event(event);
         }
         if !queue_events.is_empty() {
-            let pass_wait_duration = pass_start.elapsed() * PASS_WAIT_FACTOR;
-            std::thread::sleep(pass_wait_duration.max(REPORT_INTERVAL));
+            std::thread::sleep(compute_pass_wait(pass_start.elapsed()));
         }
     }
 }

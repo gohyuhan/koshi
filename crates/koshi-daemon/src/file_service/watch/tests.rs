@@ -1051,24 +1051,34 @@ fn unwatching_an_old_watch_keeps_a_newer_watch_of_the_same_folder() {
 }
 
 #[test]
-fn a_full_raw_event_queue_marks_every_connection_lost() {
-    let registry = watch::create_watch_registry_with_limit(4);
-    let connection = registry.register_connection();
-    let (raw_sender, _raw_receiver) =
-        std::sync::mpsc::sync_channel::<notify::Result<notify::Event>>(2);
-    let overflow_flag = std::sync::atomic::AtomicBool::new(false);
-    for _event_index in 0..3 {
-        enqueue_raw_event(
-            &raw_sender,
-            &overflow_flag,
-            Ok(notify::Event::new(notify::EventKind::Other)),
-        );
+fn a_full_raw_event_queue_reads_lost_with_no_further_event() {
+    let raw_event_queue = RawEventQueue::new();
+    for _event_index in 0..=MAX_RAW_EVENT_COUNT {
+        raw_event_queue.push_event(Ok(notify::Event::new(notify::EventKind::Other)));
     }
-    assert!(overflow_flag.load(std::sync::atomic::Ordering::SeqCst));
-    insert_connection_queue(&registry, &connection);
-    assert!(!connection.change_queue.lock_queue().has_lost_changes);
-    assert!(registry.handle_raw_event_queue_overflow(&overflow_flag));
-    assert!(connection.change_queue.lock_queue().has_lost_changes);
+    assert!(matches!(raw_event_queue.take_batch(), RawEventBatch::Lost));
+    raw_event_queue.push_event(Ok(notify::Event::new(notify::EventKind::Any)));
+    match raw_event_queue.take_batch() {
+        RawEventBatch::Events(event_results) => {
+            let event_kinds: Vec<notify::EventKind> = event_results
+                .into_iter()
+                .map(|event_result| event_result.expect("an event").kind)
+                .collect();
+            assert_eq!(event_kinds, [notify::EventKind::Any]);
+        }
+        other_batch => panic!("the batch is {other_batch:?}"),
+    }
+}
+
+#[test]
+fn a_waiting_drain_ends_when_the_registry_is_gone() {
+    let registry = watch::create_watch_registry_with_limit(4);
+    let raw_event_queue = Arc::clone(&registry.raw_event_queue);
+    drop(registry);
+    assert!(matches!(
+        raw_event_queue.take_batch(),
+        RawEventBatch::Closed
+    ));
 }
 
 #[test]
@@ -1500,9 +1510,9 @@ fn an_attribute_answer_follows_its_entry_alone_and_a_listing_follows_every_entry
 #[cfg(target_os = "macos")]
 fn create_small_watcher_server(maximum_followed_count: usize) -> Arc<FileServiceCallServer> {
     let server = create_watch_test_server(128);
-    let event_sender = server.watch_registry.raw_event_sender.clone();
+    let raw_event_queue = Arc::clone(&server.watch_registry.raw_event_queue);
     let small_watcher = FolderWatcher::start(maximum_followed_count, move |event| {
-        let _ = event_sender.send(Ok(event));
+        raw_event_queue.push_event(Ok(event));
     })
     .expect("the watcher starts");
     assert!(server
