@@ -56,6 +56,7 @@ use std::io::{IsTerminal, Read, StdinLock, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
+use std::time::Duration;
 
 use koshi_host::program_path::resolve_program_path;
 use koshi_host::viewer_tools::{find_real_viewer_tool, CLIPBOARD_TOOL_NAMES, VIEWER_TOOL_NAMES};
@@ -971,6 +972,7 @@ fn route_copy_input(
         has_local_clipboard_tool,
         &runtime_directory,
         &in_session_context,
+        SERVER_ANSWER_TIMEOUT_DURATION,
     )
 }
 
@@ -983,7 +985,7 @@ fn route_copy_input(
 ///    ([`open_clipboard_copy_exchange`]). Each part after the first goes out
 ///    after the session took the part before it
 ///    ([`ClipboardCopyExchange::send_copy_part`](koshi_link::ipc_client::ClipboardCopyExchange::send_copy_part)).
-///    The session has [`SERVER_ANSWER_TIMEOUT_DURATION`] to answer each
+///    The session has `server_answer_timeout` to answer each
 ///    part.
 /// 2. A part after the first that meets the session while it replaces its
 ///    process image ([`is_ended_by_image_replacement`]) leaves no part in the
@@ -1009,6 +1011,7 @@ fn route_copy_input_to_session(
     has_local_clipboard_tool: bool,
     runtime_directory: &Path,
     in_session_context: &InSessionContext,
+    server_answer_timeout: Duration,
 ) -> std::io::Result<CopyRouting> {
     let mut has_reopened_after_restart = false;
     'copy_exchange: loop {
@@ -1024,7 +1027,7 @@ fn route_copy_input_to_session(
             first_copy_part,
             is_last_part,
             has_local_clipboard_tool,
-            SERVER_ANSWER_TIMEOUT_DURATION,
+            server_answer_timeout,
         ) {
             Ok(opened_exchange) => opened_exchange,
             Err(copy_error) => return Ok(classify_copy_failure(copy_error)),

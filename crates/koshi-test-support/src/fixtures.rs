@@ -645,14 +645,14 @@ pub fn spawn_stand_in_session(
     });
 }
 
-/// The refusal a session answers a request with once it has started to
-/// replace its process image: `Restarting`, reading `the session is
-/// restarting; ask again in a moment`.
+/// The refusal a session answers a request with once it has started to replace
+/// its process image: `Restarting`, reading `The session is restarting. Ask
+/// again in a moment.`.
 #[must_use]
 pub fn build_restarting_refusal() -> IpcResult {
     IpcResult::Error(IpcErrorPayload {
         code: IpcErrorCode::Restarting,
-        message: "the session is restarting; ask again in a moment".to_string(),
+        message: "The session is restarting. Ask again in a moment.".to_string(),
     })
 }
 

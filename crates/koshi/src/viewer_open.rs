@@ -190,7 +190,7 @@ pub fn format_viewer_open_refusal(refusal: &ViewerOpenRefusal) -> String {
             "the receiving terminal left the session".to_string()
         }
         ViewerOpenRefusal::Denied => {
-            "the receiving terminal does not allow koshi to open on it; allow-remote-actions"
+            "the receiving terminal does not allow koshi to open on it. To allow it, set `allow-remote-actions` for this server in koshi.kdl on its machine."
                 .to_string()
         }
         ViewerOpenRefusal::MissingOpener => {

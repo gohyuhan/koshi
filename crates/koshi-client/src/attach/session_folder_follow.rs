@@ -21,8 +21,8 @@
 //!    wait for it, or it saved them. Each such post takes the place of the one
 //!    before it. Saves that follow each other within
 //!    [`SAVE_BURST_GAP_DURATION`] are counted together, and the first one alone
-//!    raises a toast. Example: a `git commit` that writes 12 files shows
-//!    `12 files → desk · saved`.
+//!    raises a toast. Example: a `git commit` that writes 12 files shows `12
+//!    files → desk · saved`.
 //! 8. An answer goes to the router on a connection of its own. An answer that
 //!    fails posts a `Warning`, and the question comes back.
 //!
@@ -105,7 +105,7 @@ impl SaveBurst {
             MAX_COUNTED_SAVED_FILE_COUNT => format!("{MAX_COUNTED_SAVED_FILE_COUNT}+ files"),
             saved_file_count => format!("{saved_file_count} files"),
         };
-        format!("{saved_text} → {server_reference} · saved")
+        format!("{saved_text} → {server_reference} · saved.")
     }
 }
 
@@ -371,8 +371,8 @@ impl SessionFolderFollow {
     /// - remove the question of each edit that no longer waits, or whose path,
     ///   state or bytes changed;
     /// - post one question for each edit that waits for a person;
-    /// - while the server is not reachable, show in one entry how many edits wait
-    ///   for it, or that it is not reachable when no edit waits;
+    /// - while the server is not reachable, show in one entry how many edits
+    ///   wait for it, or that it is not reachable when no edit waits;
     /// - post what the change says happened. A save shows in that same entry.
     fn apply_folder_change(
         &mut self,
@@ -440,10 +440,10 @@ impl SessionFolderFollow {
                 .count();
             let waiting_text = match waiting_edit_count {
                 1 => format!(
-                    "{}: an edit waits for {server_reference}",
+                    "An edit of {} waits for {server_reference}.",
                     format_edit_file_name(&path_names)
                 ),
-                _ => format!("{waiting_edit_count} edits wait for {server_reference}"),
+                _ => format!("{waiting_edit_count} edits wait for {server_reference}."),
             };
             self.post_folder_notice(client, &waiting_text, !is_any_edit_told_waiting);
         }
@@ -457,7 +457,7 @@ impl SessionFolderFollow {
             self.post_folder_notice(
                 client,
                 &format!(
-                    "{server_reference} is not reachable; the files you read before still open in {}",
+                    "{server_reference} is not reachable. The files you read before still open in `{}`.",
                     mount_path.display()
                 ),
                 true,
@@ -475,7 +475,7 @@ impl SessionFolderFollow {
             }) => post_warning(
                 client,
                 &format!(
-                    "{server_reference} kept {}, which you deleted: {reason_text}",
+                    "{server_reference} kept {}, which you deleted: {reason_text}.",
                     format_edit_file_name(&path_names)
                 ),
             ),
@@ -526,7 +526,7 @@ impl SessionFolderFollow {
                 post_info(
                     client,
                     &format!(
-                        "{} is kept at {}",
+                        "{} is kept at `{}`.",
                         format_edit_file_name(&waiting_edit.path_names),
                         kept_path.display()
                     ),
@@ -641,9 +641,9 @@ impl SessionFolderFollow {
             WaitingEditChoice::CreateAgain => WaitingEditAnswer::CreateAgain,
             WaitingEditChoice::KeepOnViewer => {
                 let Some(download_directory) = client.find_download_directory() else {
-                    let failure_text = "this machine has no download folder; set download-folder \
-                                        in koshi.kdl"
-                        .to_string();
+                    let failure_text =
+                        "This machine has no download folder. Set download-folder in koshi.kdl."
+                            .to_string();
                     self.apply_ended_answer(client, &waiting_edit, Err(failure_text));
                     return;
                 };
@@ -716,8 +716,7 @@ impl Uplink {
             } => post_warning(
                 client,
                 &format!(
-                    "{server_reference} does not have all your edits, and its folder did not \
-                     open: {failure_text}. They wait in the session folder's outbox"
+                    "{server_reference} does not have all your edits, and its folder did not open: {failure_text}. They wait in the session folder's outbox."
                 ),
             ),
             SessionFolderReport::AnswerEnded {
@@ -868,22 +867,19 @@ fn build_waiting_edit_question(
         WaitingEditState::WaitingToSend => None,
         WaitingEditState::NeedsChoice => Some((
             format!(
-                "{file_name} has an edit that {server_reference} does not have. Send it, discard \
-                 it, or show it first"
+                "{file_name} has an edit that {server_reference} does not have. Send it, discard it, or show it first."
             ),
             WaitingEditQuestion::SendEdit,
         )),
         WaitingEditState::DeletionNeedsChoice => Some((
             format!(
-                "{file_name} is deleted on this machine, and {server_reference} still has it. \
-                 Keep the file, or send the deletion"
+                "{file_name} is deleted on this machine, and {server_reference} still has it. Keep the file, or send the deletion."
             ),
             WaitingEditQuestion::SendDeletion,
         )),
         WaitingEditState::ChangedOnServer { copy_file_name } => Some((
             format!(
-                "{server_reference}'s {file_name} changed since you opened it. Yours can be \
-                 saved as {copy_file_name}, or replace it"
+                "{server_reference}'s {file_name} changed since you opened it. Yours can be saved as {copy_file_name}, or replace it."
             ),
             WaitingEditQuestion::ReplaceChangedFile {
                 server_reference: sanitize_reported_text(server_reference),
@@ -892,8 +888,7 @@ fn build_waiting_edit_question(
         )),
         WaitingEditState::GoneFromServer => Some((
             format!(
-                "{server_reference}'s {file_name} is gone. Yours can create it again, or be kept \
-                 on this machine"
+                "{server_reference}'s {file_name} is gone. Yours can create it again, or be kept on this machine."
             ),
             WaitingEditQuestion::RestoreDeletedFile,
         )),
@@ -907,13 +902,13 @@ fn build_waiting_edit_question(
             );
             Some(if *can_send_again {
                 (
-                    format!("{refusal_text}. Send it again, discard it, or show it first"),
+                    format!("{refusal_text}. Send it again, discard it, or show it first."),
                     WaitingEditQuestion::SendEdit,
                 )
             } else {
                 (
                     format!(
-                        "{refusal_text}. Keep it on this machine, discard it, or show it first"
+                        "{refusal_text}. Keep it on this machine, discard it, or show it first."
                     ),
                     WaitingEditQuestion::KeepRefusedEdit,
                 )
@@ -921,8 +916,7 @@ fn build_waiting_edit_question(
         }
         WaitingEditState::Unreadable { reason_text } => Some((
             format!(
-                "the edit of {file_name} that waits for {server_reference} does not read: \
-                 {reason_text}. Keep it in the session folder's outbox, or discard it"
+                "The edit of {file_name} that waits for {server_reference} does not read: {reason_text}. Keep it in the session folder's outbox, or discard it."
             ),
             WaitingEditQuestion::KeepUnreadableEdit,
         )),
@@ -937,8 +931,8 @@ fn format_edit_file_name(path_names: &[String]) -> &str {
 
 /// The details of `shown_edit`: `docs/report.pdf: 2.4 MB with your edit;
 /// changed: 4.1 KB from byte 0, 512 B from byte 1200000, and 3 more parts`. An
-/// edit with no changed part reads `docs/report.pdf: 0 B with your edit; only
-/// the length changed`.
+/// edit with no changed part reads `docs/report.pdf: 0 B with your edit. Only
+/// the length changed.`.
 fn format_shown_edit_text(shown_edit: &ShownEdit) -> String {
     let length_text = format!(
         "{}: {} with your edit",
@@ -946,7 +940,7 @@ fn format_shown_edit_text(shown_edit: &ShownEdit) -> String {
         format_byte_count(shown_edit.file_length_bytes)
     );
     if shown_edit.first_written_ranges.is_empty() {
-        return format!("{length_text}; only the length changed");
+        return format!("{length_text}. Only the length changed.");
     }
     let mut changed_parts: Vec<String> = shown_edit
         .first_written_ranges
@@ -967,12 +961,12 @@ fn format_shown_edit_text(shown_edit: &ShownEdit) -> String {
         1 => changed_parts.push("and 1 more part".to_string()),
         _ => changed_parts.push(format!("and {unlisted_part_count} more parts")),
     }
-    format!("{length_text}; changed: {}", changed_parts.join(", "))
+    format!("{length_text}. Changed: {}.", changed_parts.join(", "))
 }
 
 /// The entries of one folder that this machine cannot show: `desk's
-/// /home/user/proj holds 5 names that this machine cannot show: a\b, c\d, e\f and
-/// 2 more`.
+/// /home/user/proj holds 5 names that this machine cannot show: a\.b, c\d, e\f
+/// and 2 more`.
 fn format_hidden_names_text(server_reference: &str, hidden_names: &HiddenNames) -> String {
     let unlisted_name_count = hidden_names
         .hidden_name_count
@@ -982,7 +976,7 @@ fn format_hidden_names_text(server_reference: &str, hidden_names: &HiddenNames) 
         _ => format!(" and {unlisted_name_count} more"),
     };
     format!(
-        "{server_reference}'s {} holds {} that this machine cannot show: {}{unlisted_text}",
+        "{server_reference}'s {} holds {} that this machine cannot show: {}{unlisted_text}.",
         hidden_names.folder_path,
         format_counted_noun(hidden_names.hidden_name_count, "name", "names"),
         hidden_names.first_hidden_names.join(", "),
@@ -992,11 +986,11 @@ fn format_hidden_names_text(server_reference: &str, hidden_names: &HiddenNames) 
 /// What the end of the grant means for `waiting_edit_count` edits.
 fn format_grant_ended_text(server_reference: &str, waiting_edit_count: usize) -> String {
     let edit_text = match waiting_edit_count {
-        0 => "its files no longer show here".to_string(),
-        1 => "your edit waits in the session folder's outbox".to_string(),
-        _ => format!("your {waiting_edit_count} edits wait in the session folder's outbox"),
+        0 => "Its files no longer show here.".to_string(),
+        1 => "Your edit waits in the session folder's outbox.".to_string(),
+        _ => format!("Your {waiting_edit_count} edits wait in the session folder's outbox."),
     };
-    format!("{server_reference} no longer accepts this terminal; {edit_text}")
+    format!("{server_reference} no longer accepts this terminal. {edit_text}")
 }
 
 /// Post `text` from koshi at `Info`, arriving now.

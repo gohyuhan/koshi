@@ -13,7 +13,7 @@ Select a theme in [`koshi.kdl`](koshi.md):
 
 ```kdl
 // koshi.kdl
-version 2
+version 3
 theme "midnight"        // reads themes/midnight.kdl
 ```
 
@@ -92,7 +92,7 @@ Every theme field at its default value:
 
 ```kdl
 // themes/midnight.kdl — every color, at its default value.
-version 2
+version 3
 
 colors {
     ramp-start "#d0a5ff"

@@ -282,7 +282,7 @@ fn keys_describe_refuses_a_sequence_that_is_no_binding_and_starts_none() {
         run_koshi_under_home(home_directory.path(), &["keys", "describe", "<C-z>"]),
         KoshiRunOutput {
             standard_output: String::new(),
-            standard_error: "koshi: nothing is bound on `<C-z>` in any mode\n".to_string(),
+            standard_error: "koshi: nothing is bound on `<C-z>` in any mode.\n".to_string(),
             exit_code: Some(2),
         }
     );

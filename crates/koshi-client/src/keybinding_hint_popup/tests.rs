@@ -638,8 +638,7 @@ fn koshi_actions_run_toggles_in_every_mode_scrolls_only_in_the_popup_and_close_h
             "scroll-keybinding-hint-popup-down"
         ),
         RequestedClientActionFit::RunsOnlyIn {
-            refusal_help: "core:scroll-keybinding-hint-popup-down runs only in \
-                keybinding-hint-popup mode; the client is in locked mode"
+            refusal_help: "core:scroll-keybinding-hint-popup-down runs only in keybinding-hint-popup mode, and the client is in locked mode."
                 .to_owned(),
         }
     );
@@ -690,8 +689,7 @@ fn koshi_actions_run_over_the_popup_checks_any_other_action_against_the_mode_und
             "select-pane-target-left"
         ),
         RequestedClientActionFit::RunsOnlyIn {
-            refusal_help: "core:select-pane-target-left runs only in pane-placement mode; the \
-                client is in normal mode"
+            refusal_help: "core:select-pane-target-left runs only in pane-placement mode, and the client is in normal mode."
                 .to_owned(),
         }
     );

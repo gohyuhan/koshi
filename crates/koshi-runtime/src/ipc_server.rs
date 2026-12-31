@@ -163,7 +163,7 @@ const PANE_PORT_LIST_ORIGIN_REFUSAL: &str =
 /// The sentence that refuses, with [`IpcErrorCode::Restarting`], a request
 /// read while the session replaces its process image.
 pub(crate) const SESSION_RESTARTING_MESSAGE: &str =
-    "the session is restarting; ask again in a moment";
+    "The session is restarting. Ask again in a moment.";
 
 /// Reads the `allow-other-users` setting from the configuration again and
 /// reports whether it is on. Called for each connection from another local

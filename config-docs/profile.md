@@ -79,7 +79,7 @@ Terminals that attach later start unlocked: the node names the state the first
 terminal opens in, not a setting the session keeps.
 
 ```kdl
-version 2
+version 3
 lock
 
 tab {
@@ -112,7 +112,7 @@ first terminal with input unlocked.
 
 ```kdl
 // profile/dev.kdl — every top-level key, layout form, pane setting, and sizing key.
-version 2
+version 3
 // lock                                    // the first terminal starts with input locked
 
 tab {
@@ -121,7 +121,7 @@ tab {
         pane {
             command "nvim" "src/main.rs"    // program + its arguments
             cwd "/home/me/proj"             // absolute path (~ is not expanded)
-            env "RUST_LOG" "debug"          // one env var...
+            env "RUST_LOG" "debug"          // one env var..
             env "NO_COLOR" "1"              // ...repeat for more
             size "60%"                      // fixed share of the split
             focus                           // the first terminal focuses this pane
@@ -131,7 +131,7 @@ tab {
             pane {
                 command "cargo" "watch" "-x" "test"
                 cwd "/home/me/proj"
-                weight 2                     // twice the leftover share of...
+                weight 2                     // twice the leftover share of..
                 min 5                        // ...but never below 5 rows,
                 preferred 20                 // ...aiming for 20 when there's room
             }

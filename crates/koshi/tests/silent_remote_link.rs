@@ -99,10 +99,7 @@ fn a_silent_link_ends_the_remote_viewer_and_its_session_removes_it() {
     assert_eq!(
         client_error_text,
         format!(
-            "koshi: the session ended unexpectedly\n  \
-             run `koshi join --remote desk` to see that server's sessions; \
-             if session {session_id} is among them, reattach with \
-             `koshi join --remote desk {session_id}`\n"
+            "koshi: The session ended unexpectedly.\n  Run `koshi join --remote desk` to see that server's sessions. If session {session_id} is among them, reattach with `koshi join --remote desk {session_id}`.\n"
         )
     );
 }

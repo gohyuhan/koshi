@@ -1142,7 +1142,7 @@ fn a_router_that_cannot_make_its_runtime_directory_writes_the_failure_to_its_log
     );
     assert_eq!(
         router_process.format_error_tail(),
-        format!("koshi: {runtime_directory_error}")
+        format!("koshi: {runtime_directory_error}.")
     );
     let router_log_path =
         resolve_log_directory_under_home(test_home_directory.path()).join("koshi-log-router.log");

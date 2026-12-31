@@ -526,8 +526,7 @@ fn the_endpoint_file_of_an_open_koshi_0_1_0_window_names_that_window() {
     assert_eq!(
         detail,
         format!(
-            "endpoint file {} is unreadable: a koshi 0.1.0 window wrote it, and this koshi \
-             cannot talk to that window; the window ends when its terminal closes",
+            "endpoint file {} is unreadable: a koshi 0.1.0 window wrote it, and this koshi cannot talk to that window. The window ends when its terminal closes.",
             endpoint_file_path.display()
         )
     );
@@ -2034,8 +2033,7 @@ fn a_session_named_with_this_users_id_is_refused_naming_its_id_alone() {
     assert_eq!(
         detail,
         format!(
-            "{own_user_id}/{session_id} names a session of yours; name it by its id alone: \
-             `{session_id}`"
+            "{own_user_id}/{session_id} names a session of yours. Name it by its id alone: `{session_id}`"
         )
     );
 }
@@ -3279,8 +3277,7 @@ fn an_id_sockets_in_two_folders_advertise_is_reached_through_neither() {
         plant_session_socket(&user_directory.join(format!("{duplicated_session_id}.sock")));
     }
     let expected_refusal_text = format!(
-        "session {duplicated_session_id} is advertised 2 times in the shared directory, by user \
-         id {own_user_id}; koshi reaches none of them"
+        "Session {duplicated_session_id} is advertised 2 times in the shared directory, by user id {own_user_id}. koshi reaches none of them"
     );
 
     let foreign_session_listing =
@@ -3345,8 +3342,7 @@ fn a_duplicated_session_names_each_owner_once() {
         }
         .to_string(),
         format!(
-            "session {session_id} is advertised 3 times in the shared directory, by user ids \
-             1001, 1002; koshi reaches none of them"
+            "Session {session_id} is advertised 3 times in the shared directory, by user ids 1001, 1002. koshi reaches none of them"
         )
     );
 }
@@ -3364,9 +3360,7 @@ fn a_duplicated_session_names_how_to_reach_the_owner_advertising_it_once() {
         }
         .to_string(),
         format!(
-            "session {session_id} is advertised 3 times in the shared directory, by user ids \
-             1001, 1002; koshi reaches none of them; name the owner to reach one, such as \
-             1002/{session_id}"
+            "Session {session_id} is advertised 3 times in the shared directory, by user ids 1001, 1002. koshi reaches none of them. Name the owner to reach one, such as 1002/{session_id}"
         )
     );
 }
@@ -3476,7 +3470,7 @@ fn a_resume_file_of_this_users_keeps_a_foreign_socket_of_that_id_out() {
     };
     assert_eq!(
         detail,
-        format!("session {restarting_session_id} is restarting; ask again in a moment")
+        format!("session {restarting_session_id} is restarting. Ask again in a moment.")
     );
 }
 
@@ -4118,7 +4112,7 @@ fn an_exchange_refused_while_restarting_gives_its_refusal_when_no_new_endpoint_c
     };
     assert_eq!(
         detail,
-        format!("session {session_id} is restarting; ask again in a moment")
+        format!("session {session_id} is restarting. Ask again in a moment.")
     );
     assert!(
         Instant::now() >= answer_deadline,
@@ -4436,8 +4430,7 @@ fn a_session_of_koshi_0_4_0_names_restart_servers_without_waiting_for_a_restart(
         .expect("the stand-in served its connection");
     assert_eq!(
         submit_error.to_string(),
-        "IPC unavailable: the server answered in the format of koshi 0.4.0 or older, which this \
-         koshi cannot talk to; the user who started it runs: koshi restart-servers"
+        "IPC unavailable: the server answered in the format of koshi 0.4.0 or older, which this koshi cannot talk to. The user who started it runs: koshi restart-servers"
     );
     let CliError::PreviousReleaseServer { .. } = submit_error else {
         panic!("expected PreviousReleaseServer, got {submit_error:?}");
@@ -4917,8 +4910,7 @@ fn wait_for_refused_session_restart_names_kill_session_for_a_session_that_wrote_
     assert_eq!(
         detail,
         format!(
-            "{VERSION_REFUSAL_SENTENCE}; it runs a koshi older than {} that cannot restart into \
-             it; end it with: koshi kill-session {session_id}",
+            "{VERSION_REFUSAL_SENTENCE}. It runs a koshi older than {} that cannot restart into it. To recover, end it with: koshi kill-session {session_id}",
             env!("CARGO_PKG_VERSION")
         )
     );
@@ -4978,8 +4970,7 @@ fn wait_for_refused_session_restart_names_the_newer_koshi_a_session_runs_at_once
     assert_eq!(
         detail,
         format!(
-            "{VERSION_REFUSAL_SENTENCE}; it runs koshi 999.0.0 from /opt/koshi/999.0.0/koshi, \
-             which is newer than this koshi {}; use /opt/koshi/999.0.0/koshi for it",
+            "{VERSION_REFUSAL_SENTENCE}. It runs koshi 999.0.0 from /opt/koshi/999.0.0/koshi, which is newer than this koshi {}. Use /opt/koshi/999.0.0/koshi for it.",
             env!("CARGO_PKG_VERSION")
         )
     );
@@ -5014,9 +5005,7 @@ fn wait_for_refused_session_restart_names_the_other_program_file_of_an_older_ses
     assert_eq!(
         detail,
         format!(
-            "{VERSION_REFUSAL_SENTENCE}; it runs koshi 0.0.1 from {}, a program file this koshi \
-             does not replace; use that koshi for it, or end it with: koshi kill-session \
-             {session_id}",
+            "{VERSION_REFUSAL_SENTENCE}. It runs koshi 0.0.1 from {}, a program file this koshi does not replace. Use that koshi for it, or end it with: koshi kill-session {session_id}",
             other_program_path.display()
         )
     );
@@ -5086,9 +5075,7 @@ fn wait_for_refused_session_restart_says_an_older_session_on_this_program_file_t
     assert_eq!(
         detail,
         format!(
-            "{VERSION_REFUSAL_SENTENCE}; it runs koshi 0.0.1 and has not restarted into this \
-             koshi {} yet; it tries again at each command from this koshi, and its log says \
-             what stopped it",
+            "{VERSION_REFUSAL_SENTENCE}. It runs koshi 0.0.1 and has not restarted into this koshi {} yet. It tries again at each command from this koshi, and its log says what stopped it.",
             env!("CARGO_PKG_VERSION")
         )
     );

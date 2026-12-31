@@ -1626,8 +1626,7 @@ fn a_router_refusing_this_builds_protocol_version_that_wrote_no_program_file_nam
     assert_eq!(
         detail,
         format!(
-            "{VERSION_REFUSAL_SENTENCE}; it runs a koshi older than {} that cannot restart into \
-             it; run: koshi restart-servers",
+            "{VERSION_REFUSAL_SENTENCE}. It runs a koshi older than {} that cannot restart into it. To recover, run: koshi restart-servers",
             env!("CARGO_PKG_VERSION")
         )
     );
@@ -1659,8 +1658,7 @@ fn a_newer_router_refusing_this_builds_protocol_version_is_named_at_once() {
     assert_eq!(
         detail,
         format!(
-            "{VERSION_REFUSAL_SENTENCE}; it runs koshi 999.0.0 from /opt/koshi/999.0.0/koshi, \
-             which is newer than this koshi {}; use /opt/koshi/999.0.0/koshi for it",
+            "{VERSION_REFUSAL_SENTENCE}. It runs koshi 999.0.0 from /opt/koshi/999.0.0/koshi, which is newer than this koshi {}. Use /opt/koshi/999.0.0/koshi for it.",
             env!("CARGO_PKG_VERSION")
         )
     );
@@ -1736,8 +1734,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             "0.0.1",
             &other_program_path,
             format!(
-                "it runs koshi 0.0.1 from {}, a program file this koshi does not replace; use \
-                 that koshi for it, or run: koshi restart-servers",
+                "It runs koshi 0.0.1 from {}, a program file this koshi does not replace. Use that koshi for it, or run: koshi restart-servers",
                 other_program_path.display()
             ),
         ),
@@ -1745,7 +1742,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             this_version,
             &other_program_path,
             format!(
-                "it runs koshi {this_version} from {}; use that koshi for it, or run: koshi restart-servers",
+                "It runs koshi {this_version} from {}. Use that koshi for it, or run: koshi restart-servers",
                 other_program_path.display()
             ),
         ),
@@ -1753,7 +1750,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             this_version,
             &missing_program_path,
             format!(
-                "it runs koshi {this_version} from {}, which no longer exists; run: koshi restart-servers",
+                "It runs koshi {this_version} from {}, which no longer exists. To recover, run: koshi restart-servers",
                 missing_program_path.display()
             ),
         ),
@@ -1761,8 +1758,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             this_version,
             &current_program_path,
             format!(
-                "it runs another build of koshi {this_version} from {}, the program file of this \
-                 koshi; run: koshi restart-servers",
+                "It runs another build of koshi {this_version} from {}, the program file of this koshi. To recover, run: koshi restart-servers",
                 current_program_path.display()
             ),
         ),
@@ -1770,8 +1766,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             "999.0.0",
             &other_program_path,
             format!(
-                "it runs koshi 999.0.0 from {path}, which is newer than this koshi \
-                 {this_version}; use {path} for it",
+                "It runs koshi 999.0.0 from {path}, which is newer than this koshi {this_version}. Use {path} for it.",
                 path = other_program_path.display()
             ),
         ),
@@ -1790,7 +1785,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             router_result,
             RouterResult::Error(IpcErrorPayload {
                 code: IpcErrorCode::UnsupportedKind,
-                message: format!("{UNKNOWN_KIND_REFUSAL_SENTENCE}; {expected_hint}"),
+                message: format!("{UNKNOWN_KIND_REFUSAL_SENTENCE}. {expected_hint}"),
             })
         );
         assert!(request_started_at.elapsed() < REFUSED_SERVER_RESTART_START_WAIT_DURATION);
@@ -1813,8 +1808,7 @@ fn a_router_with_no_program_file_and_no_such_request_kind_is_named_with_restart_
         RouterResult::Error(IpcErrorPayload {
             code: IpcErrorCode::UnsupportedKind,
             message: format!(
-                "{UNKNOWN_KIND_REFUSAL_SENTENCE}; it runs a koshi older than {} that cannot \
-                 restart into it; run: koshi restart-servers",
+                "{UNKNOWN_KIND_REFUSAL_SENTENCE}. It runs a koshi older than {} that cannot restart into it. To recover, run: koshi restart-servers",
                 env!("CARGO_PKG_VERSION")
             ),
         })
@@ -1854,14 +1848,12 @@ fn the_step_that_ends_a_router_names_a_command_that_ends_no_session() {
     assert_eq!(
         format_router_end_step(Some(5000)),
         format!(
-            "end the router with: {kill_command}; every session keeps running, and a session or \
-             the next koshi command starts a router"
+            "end the router with: {kill_command}. Every session keeps running, and a session or the next koshi command starts a router."
         )
     );
     assert_eq!(
         format_router_end_step(None),
-        "end the koshi router process; every session keeps running, and a session or the next \
-         koshi command starts a router"
+        "end the koshi router process. Every session keeps running, and a session or the next koshi command starts a router."
     );
 }
 

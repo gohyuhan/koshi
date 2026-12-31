@@ -31,8 +31,7 @@ fn build_book(desired_ports: Vec<PaneListeningPort>) -> AutomaticForwardBook {
 fn build_taken_notice() -> ForwardNotice {
     ForwardNotice {
         severity: NotificationSeverity::Warning,
-        text: "localhost:5173 and the ports koshi tries after it are in use on this machine, so \
-               desk's 5173 (pane …a1b2, vite) is not forwarded; koshi forward -L <free port>:5173"
+        text: "desk's port 5173 (pane …a1b2, vite) is not forwarded. localhost:5173 and the ports after it are in use on this machine. Run `koshi forward -L <free port>:5173`."
             .to_string(),
     }
 }
@@ -41,8 +40,7 @@ fn build_taken_notice() -> ForwardNotice {
 fn build_cap_notice() -> ForwardNotice {
     ForwardNotice {
         severity: NotificationSeverity::Warning,
-        text: "desk listens on more ports than koshi forwards by itself (64); \
-               koshi forward -L <port>"
+        text: "desk listens on more ports than koshi forwards by itself (64). For each other port, run `koshi forward -L <port>`."
             .to_string(),
     }
 }
@@ -397,8 +395,7 @@ fn a_permission_refusal_suggests_a_port_above_1024() {
         ),
         Some(ForwardNotice {
             severity: NotificationSeverity::Warning,
-            text: "this account cannot listen on port 80 or the ports koshi tries after it; \
-                   koshi forward -L <free port>:80"
+            text: "Port 80 is not forwarded. This account cannot listen on it or on the ports after it. Run `koshi forward -L <free port>:80`."
                 .to_string(),
         })
     );
@@ -445,7 +442,7 @@ fn starts_that_failed_on_the_link_start_again_only_on_a_restored_link_or_a_recei
     let mut automatic_forward_book = build_book(both_ports.clone());
     let both_failed_notice = ForwardNotice {
         severity: NotificationSeverity::Warning,
-        text: "desk's ports 5173, 8000 are not forwarded: the forward link dropped".to_string(),
+        text: "desk's ports 5173, 8000 are not forwarded: the forward link dropped.".to_string(),
     };
     automatic_forward_book.plan_reconcile(&[], &[], AutomaticForwardTrigger::ReceivedPorts);
     let first_port = take_start(&mut automatic_forward_book);
@@ -498,7 +495,7 @@ fn one_port_that_failed_on_the_link_is_named_in_the_singular() {
         automatic_forward_book
             .note_starts_failed_on_link(failed_port, "the forward link dropped")
             .map(|forward_notice| forward_notice.text),
-        Some("desk's port 5173 is not forwarded: the forward link dropped".to_string())
+        Some("desk's port 5173 is not forwarded: the forward link dropped.".to_string())
     );
 }
 
@@ -669,8 +666,7 @@ fn an_empty_program_name_leaves_the_program_out_of_each_notice() {
             )
             .map(|forward_notice| forward_notice.text),
         Some(
-            "localhost:5173 and the ports koshi tries after it are in use on this machine, so \
-             desk's 5173 (pane …a1b2) is not forwarded; koshi forward -L <free port>:5173"
+            "desk's port 5173 (pane …a1b2) is not forwarded. localhost:5173 and the ports after it are in use on this machine. Run `koshi forward -L <free port>:5173`."
                 .to_string()
         )
     );
@@ -691,8 +687,7 @@ fn a_failed_port_lock_posts_one_notice_and_starts_again_only_on_a_received_set()
             .note_forward_lock_failed(&build_desired_port(5173), lock_failure_text),
         Some(ForwardNotice {
             severity: NotificationSeverity::Warning,
-            text: "desk's port 5173 is not forwarded: the lock of localhost:5173 could not be \
-                   taken: Permission denied"
+            text: "desk's port 5173 is not forwarded: the lock of localhost:5173 could not be taken: Permission denied."
                 .to_string(),
         })
     );

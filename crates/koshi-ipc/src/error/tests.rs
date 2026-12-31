@@ -275,8 +275,7 @@ fn a_remote_file_from_a_newer_koshi_names_both_formats_and_the_koshi_to_use() {
             readable_format: 3,
         }
         .render_sanitized_message(),
-        "the saved servers file at /home/user/.local/share/koshi/remote/servers is from a newer \
-         koshi: it is in format 4, and this koshi reads format 3; use the newer koshi"
+        "the saved servers file at /home/user/.local/share/koshi/remote/servers is from a newer koshi: it is in format 4, and this koshi reads format 3. Use the newer koshi."
     );
 }
 

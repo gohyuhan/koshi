@@ -170,9 +170,9 @@ impl LoadedAppConfig {
     /// The `config_error` of [`RemoteListenSetting::Invalid`] is cut and
     /// filtered as [`sanitize_reported_text`] states.
     ///
-    /// Example: the line `remote-listen "desk:7654"` gives `Invalid` with
-    /// ``its `remote-listen` line is not valid: `desk:7654` is not an IP address
-    /// and port, such as `192.0.2.20:7654`; fix or delete that line``.
+    /// Example: the line `remote-listen "desk:7654"` gives `Invalid` with ``Its
+    /// `remote-listen` line is not valid: `desk:7654` is not an IP address and
+    /// port, such as `192.0.2.20:7654`. Fix or delete that line.``.
     #[must_use]
     pub fn get_remote_listen_setting(&self) -> RemoteListenSetting {
         let config_error = match &self.app_config_outcome {
@@ -192,8 +192,7 @@ impl LoadedAppConfig {
                     return RemoteListenSetting::Unset;
                 };
                 format!(
-                    "its `remote-listen` line is not valid: {remote_listen_error}; fix or delete \
-                     that line"
+                    "Its `remote-listen` line is not valid: {remote_listen_error}. Fix or delete that line."
                 )
             }
         };
@@ -205,12 +204,11 @@ impl LoadedAppConfig {
 
 /// Read and parse `koshi.kdl` in `config_directory`. A file that is absent
 /// gives [`AppConfigOutcome::Absent`] and no warning. A file that cannot be
-/// read gives [`AppConfigOutcome::Unreadable`] and the warning
-/// `could not read config file <path>: <read error>`. Text that is read is
-/// parsed once and gives what [`build_loaded_app_config`] states. A
-/// `config_directory` of `None`
-/// reads nothing and gives [`AppConfigOutcome::Absent`] and the one warning
-/// `"no config directory found; using built-in defaults"`.
+/// read gives [`AppConfigOutcome::Unreadable`] and the warning `could not read
+/// config file <path>: <read error>`. Text that is read is parsed once and
+/// gives what [`build_loaded_app_config`] states. A `config_directory` of
+/// `None` reads nothing and gives [`AppConfigOutcome::Absent`] and the one
+/// warning `"No config directory found. koshi uses the built-in defaults."`.
 #[must_use]
 pub fn load_app_config_file(config_directory: Option<&Path>) -> LoadedAppConfig {
     load_app_config_file_for_migration(config_directory).0
@@ -230,7 +228,7 @@ pub fn load_app_config_file_for_migration(
             LoadedAppConfig {
                 app_config_outcome: AppConfigOutcome::Absent,
                 config_warnings: vec![
-                    "no config directory found; using built-in defaults".to_string()
+                    "No config directory found. koshi uses the built-in defaults.".to_string(),
                 ],
             },
             None,
@@ -748,7 +746,7 @@ fn read_theme_file(
     // file is opened.
     if !is_plain_file_name(theme_name) {
         config_warnings.push(format!(
-            "theme name `{theme_name}` must be a plain name; using the {DEFAULT_THEME_NAME} theme"
+            "Theme name `{theme_name}` must be a plain name. koshi uses the {DEFAULT_THEME_NAME} theme."
         ));
         return ConfigFileReading::Absent;
     }
@@ -758,7 +756,7 @@ fn read_theme_file(
         Ok(theme_source_text) => theme_source_text,
         Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => {
             config_warnings.push(format!(
-                "theme `{theme_name}` not found at {}; using the {DEFAULT_THEME_NAME} theme",
+                "Theme `{theme_name}` was not found at {}. koshi uses the {DEFAULT_THEME_NAME} theme.",
                 theme_path.display()
             ));
             return ConfigFileReading::Absent;
@@ -1004,7 +1002,7 @@ pub fn resolve_profile_template(loaded_profile: LoadedProfile) -> Option<Profile
         ProfileOutcome::Parsed { profile_template } => Some(profile_template),
         ProfileOutcome::NotPlainName => {
             tracing::warn!(
-                "profile name `{profile_name}` must be a plain name; starting a single shell"
+                "profile name `{profile_name}` must be a plain name. koshi starts a single shell."
             );
             None
         }
@@ -1124,7 +1122,7 @@ pub fn take_config_write_lock(config_directory: &Path) -> Result<Option<fs::File
     wait_for_file_lock(
         &migration_lock_file,
         STORE_LOCK_TIMEOUT_DURATION,
-        "another koshi is changing the config files; try again",
+        "Another koshi is changing the config files. Try again.",
     )
     .map_err(|lock_error| CliError::Config {
         detail: format!("lock {}: {lock_error}", migration_lock_path.display()),
@@ -1145,11 +1143,10 @@ pub fn take_config_write_lock(config_directory: &Path) -> Result<Option<fs::File
 /// name, such as `open-url-schemes`.
 ///
 /// # Errors
-/// [`CliError::Config`] with `create <folder>: <error>`,
-/// `read <path>: <error>`, `<path> is not KDL; add <setting> by hand` when
-/// `edit_config_text` gives `Err(())`, `<path> is invalid: <error>`,
-/// `<path> does not list <setting>`, `write <path>: <error>`, or the lock's
-/// error.
+/// [`CliError::Config`] with `create <folder>: <error>`, `read <path>:
+/// <error>`, `<path> is not KDL. Add <setting> by hand.` when
+/// `edit_config_text` gives `Err(())`, `<path> is invalid: <error>`, `<path>
+/// does not list <setting>`, `write <path>: <error>`, or the lock's error.
 fn update_app_config_file(
     config_directory: &Path,
     setting_name: &str,
@@ -1182,7 +1179,7 @@ fn update_app_config_file(
     };
     let changed_config_text = edit_config_text(&config_text).map_err(|()| CliError::Config {
         detail: format!(
-            "{} is not KDL; add {setting_name} by hand",
+            "{} is not KDL. Add {setting_name} by hand.",
             config_write_path.display()
         ),
     })?;

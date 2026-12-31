@@ -264,7 +264,7 @@ fn migrate_format_four_with_a_shown_recovery_notice_restores_the_session_not_res
             .collect::<Vec<_>>(),
         vec![(
             NotificationSeverity::Error,
-            "the session could not be restored after the restart; a new shell started"
+            "The session could not be restored after the restart. A new shell started."
         )]
     );
 }
@@ -2281,14 +2281,14 @@ fn a_carried_session_reads_back_with_every_tab_pane_client_and_screen() {
         .notification_queue;
     notification_queue.post_core_entry(
         NotificationSeverity::Error,
-        "pane …a1b2 killed by signal 9",
+        "pane …a1b2 killed by signal 9.",
         None,
         NonZeroU32::MIN,
         SystemTime::UNIX_EPOCH,
     );
     notification_queue.post_core_entry(
         NotificationSeverity::Error,
-        "pane …a1b2 killed by signal 9",
+        "pane …a1b2 killed by signal 9.",
         None,
         NonZeroU32::MIN,
         SystemTime::UNIX_EPOCH,
@@ -3567,7 +3567,7 @@ fn a_driven_pane_whose_screen_did_not_read_comes_back_blank_and_posts_a_warning(
         vec![(
             NotificationSeverity::Warning,
             format!(
-                "{}: its screen could not be restored after the restart; its program is still running",
+                "The screen of {} could not be restored after the restart. Its program is still running.",
                 blank_pane_id.format_short_label()
             )
         )]

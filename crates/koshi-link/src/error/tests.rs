@@ -83,8 +83,7 @@ fn list_every_error_class() -> Vec<(CliError, &'static str, i32)> {
                          koshi cannot talk to"
                     .into(),
             },
-            "IPC unavailable: the server answered in the format of koshi 0.4.0 or older, which \
-             this koshi cannot talk to; the user who started it runs: koshi restart-servers",
+            "IPC unavailable: the server answered in the format of koshi 0.4.0 or older, which this koshi cannot talk to. The user who started it runs: koshi restart-servers",
             4,
         ),
         (
@@ -101,8 +100,7 @@ fn list_every_error_class() -> Vec<(CliError, &'static str, i32)> {
             CliError::CommittedRequestUnanswered {
                 detail: "ipc peer disconnected".into(),
             },
-            "IPC unavailable: the session took the request and gave no answer (ipc peer \
-             disconnected); it may still run, so check before you run it again",
+            "IPC unavailable: the session took the request and gave no answer (ipc peer disconnected). It may still run, so check before you run it again.",
             4,
         ),
         (
@@ -117,7 +115,7 @@ fn list_every_error_class() -> Vec<(CliError, &'static str, i32)> {
                 session_name: "ghost".into(),
                 running_session_names: vec!["amber-fox".into(), "blue-owl".into()],
             },
-            "session ghost is not running; running sessions: amber-fox, blue-owl",
+            "session ghost is not running. Running sessions: amber-fox, blue-owl",
             3,
         ),
         (
@@ -125,16 +123,15 @@ fn list_every_error_class() -> Vec<(CliError, &'static str, i32)> {
                 session_name: "ghost".into(),
                 running_session_names: (1..=12).map(|number| format!("s{number}")).collect(),
             },
-            "session ghost is not running; running sessions: s1, s2, s3, s4, s5, s6, s7, s8, \
-             s9, s10 and 2 more",
+            "session ghost is not running. Running sessions: s1, s2, s3, s4, s5, s6, s7, s8, s9, s10 and 2 more",
             3,
         ),
         (CliError::NoSessions, "no koshi session is running", 3),
         (
             CliError::RemoteSessionNotRunning {
-                detail: "desk runs no session ghost; running sessions: amber-fox".into(),
+                detail: "desk runs no session ghost. Running sessions: amber-fox".into(),
             },
-            "desk runs no session ghost; running sessions: amber-fox",
+            "desk runs no session ghost. Running sessions: amber-fox",
             3,
         ),
         (

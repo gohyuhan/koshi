@@ -1542,7 +1542,7 @@ fn every_surface_shows_the_default_keys_of_its_mode() {
         (
             LockMode::NotificationCenter,
             NOTIFICATION_CENTER_FRAME_KEYS,
-            "↑↓ move · Enter open · c clear · ? keys · Esc close",
+            "u undo · ↑↓ move · Enter open · c clear · ? keys · Esc close",
         ),
         (
             LockMode::FloatingPaneTray,
@@ -1583,11 +1583,15 @@ fn a_narrow_border_drops_the_entry_before_the_last_one_first() {
     let keymap_hints = build_default_keymap_hints(LockMode::NotificationCenter);
 
     for (column_count, expected_key_text) in [
-        (51, "↑↓ move · Enter open · c clear · ? keys · Esc close"),
-        (50, "↑↓ move · Enter open · c clear · Esc close"),
-        (41, "↑↓ move · Enter open · Esc close"),
-        (20, "↑↓ move · Esc close"),
-        (18, "Esc close"),
+        (
+            60,
+            "u undo · ↑↓ move · Enter open · c clear · ? keys · Esc close",
+        ),
+        (59, "u undo · ↑↓ move · Enter open · c clear · Esc close"),
+        (50, "u undo · ↑↓ move · Enter open · Esc close"),
+        (40, "u undo · ↑↓ move · Esc close"),
+        (27, "u undo · Esc close"),
+        (17, "Esc close"),
         (8, ""),
         (0, ""),
     ] {

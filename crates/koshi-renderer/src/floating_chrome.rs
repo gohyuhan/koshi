@@ -1,9 +1,10 @@
 //! Where the parts of floating chrome sit inside an outer rect.
 //!
-//! The floating pane tray, the notification center and the keybinding hint
-//! popup draw a one-cell border ring. The top border holds the title and the
-//! close button `✕`, and the bottom border holds the keys. The content fills
-//! the rest:
+//! The floating pane tray, the notification center, the toast, the keybinding
+//! hint popup and the prompt card draw a one-cell border ring. The top border
+//! holds the title, and the close button `✕` on every one but the prompt card.
+//! The bottom border holds the keys, or the answers of a toast's question. The
+//! content fills the rest:
 //!
 //! ```text
 //! ╭ Notifications ─── ✕ ╮   row 0: top border, title and close button
@@ -94,6 +95,10 @@ const SHOW_KEYS_FRAME_KEY: FrameKey = FrameKey {
 /// The keys on the notification center's bottom border.
 pub const NOTIFICATION_CENTER_FRAME_KEYS: &[FrameKey] = &[
     FrameKey {
+        action_names: &["undo-notification-clear"],
+        verb: "undo",
+    },
+    FrameKey {
         action_names: &["select-newer-notification", "select-older-notification"],
         verb: "move",
     },
@@ -182,6 +187,38 @@ pub const SEND_ENTER_QUESTION_FRAME_KEYS: &[FrameKey] = &[
         verb: "cancel",
     },
 ];
+
+/// The columns a control with one blank cell on each side takes, such as
+/// ` ✕ `.
+const FRAME_CONTROL_COLUMN_COUNT: u16 = 3;
+
+/// The click cells of the close control ` ✕ ` on the top border of
+/// `outer_rect`, at least 10 columns wide: its `✕` sits where
+/// [`compute_floating_frame_top`] puts the close button. A `24`-column box at
+/// `(56, 1)` gives `(76, 1)` `3x1`.
+pub(crate) fn compute_frame_close_control_rect(outer_rect: Rect) -> Rect {
+    Rect::from_origin_and_size(
+        Point {
+            column: outer_rect.origin.column + outer_rect.size.column_count
+                - CLOSE_BUTTON_RIGHT_COLUMN_OFFSET
+                - 1,
+            row: outer_rect.origin.row,
+        },
+        Size {
+            column_count: FRAME_CONTROL_COLUMN_COUNT,
+            row_count: 1,
+        },
+    )
+}
+
+/// The click cells of the focus control ` ↗ `, left of the close control
+/// ([`compute_frame_close_control_rect`]). A `24`-column box at `(56, 1)`
+/// gives `(73, 1)` `3x1`.
+pub(crate) fn compute_frame_focus_control_rect(outer_rect: Rect) -> Rect {
+    let mut focus_rect = compute_frame_close_control_rect(outer_rect);
+    focus_rect.origin.column -= FRAME_CONTROL_COLUMN_COUNT;
+    focus_rect
+}
 
 /// The content rect of the frame whose outer rect is `outer_rect`: one cell in
 /// from the border on each side, never below `0` on either axis. Outer

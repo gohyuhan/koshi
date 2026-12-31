@@ -4079,7 +4079,7 @@ fn quit_from_an_external_cli_naming_no_client_among_two_is_ambiguous() {
             command_id,
             reason: RejectReason::TargetAmbiguous,
             help: Some(format!(
-                "several clients are attached; specify the client: {}",
+                "Several clients are attached. Specify the client: {}",
                 attached_client_ids.join(", ")
             )),
         }
@@ -4492,7 +4492,7 @@ fn focus_pane_in_another_tab_with_no_room_there_is_refused_and_changes_nothing()
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some("pane is suppressed; not enough space to show it".to_string()),
+            help: Some("Pane is suppressed. There is not enough space to show it.".to_string()),
         }
     );
     let session = &runtime.session_by_id[&session_id];
@@ -4750,7 +4750,7 @@ fn focus_suppressed_pane_is_rejected_and_mutates_nothing() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some("pane is suppressed; not enough space to show it".to_string()),
+            help: Some("Pane is suppressed. There is not enough space to show it.".to_string()),
         }
     );
     // Nothing moved: focus and MRU are untouched.
@@ -11510,7 +11510,7 @@ fn a_cross_tab_preview_is_stale_once_a_following_client_moves_its_input_away() {
         )),
         Err((
             RejectReason::InvalidState,
-            Some("placement preview is stale; confirm again")
+            Some("Placement preview is stale. Confirm again.")
         ))
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);
@@ -11887,7 +11887,7 @@ fn a_confirmation_that_no_longer_matches_the_session_is_rejected_and_answered() 
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some("placement preview is stale; confirm again".to_string()),
+            help: Some("Placement preview is stale. Confirm again.".to_string()),
         },
         "the second client's `40x10` pane area solves the tab smaller than the preview"
     );
@@ -11906,7 +11906,7 @@ fn a_confirmation_that_no_longer_matches_the_session_is_rejected_and_answered() 
             command_id,
             fired_action: None,
             reject_reason: RejectReason::InvalidState,
-            help: Some("placement preview is stale; confirm again".to_string()),
+            help: Some("Placement preview is stale. Confirm again.".to_string()),
         }]
     );
     assert_eq!(
@@ -12561,7 +12561,7 @@ fn resize_pane_at_the_neighbors_minimum_is_refused_naming_the_pane_and_direction
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{split_pane_id} cannot grow left here; the pane next to it has no room to give"
+                "{split_pane_id} cannot grow left here: the pane next to it has no room to give."
             )),
         }
     );
@@ -12621,7 +12621,7 @@ fn resize_pane_shrink_past_the_panes_own_minimum_stops_there_then_is_refused() {
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{split_pane_id} cannot shrink from the left here; it has no room to give"
+                "{split_pane_id} cannot shrink from the left here: it has no room to give."
             )),
         }
     );
@@ -12670,7 +12670,7 @@ fn resize_pane_at_the_tab_edge_moves_the_opposite_border_to_the_minimum_then_nam
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{split_pane_id} cannot shrink from the left here; it has no room to give"
+                "{split_pane_id} cannot shrink from the left here: it has no room to give."
             )),
         }
     );
@@ -12751,7 +12751,7 @@ fn a_vertical_resize_past_the_minimum_stops_there_and_names_up_and_the_bottom_bo
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{bottom_pane_id} cannot grow up here; the pane next to it has no room to give"
+                "{bottom_pane_id} cannot grow up here: the pane next to it has no room to give."
             )),
         }
     );
@@ -12771,7 +12771,7 @@ fn a_vertical_resize_past_the_minimum_stops_there_and_names_up_and_the_bottom_bo
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{split_pane_id} cannot shrink from the bottom here; it has no room to give"
+                "{split_pane_id} cannot shrink from the bottom here: it has no room to give."
             )),
         }
     );
@@ -12864,14 +12864,14 @@ fn resize_pane_toward_a_suppressed_pane_is_refused_as_held_and_changes_nothing()
             split_pane_id,
             Direction::Left,
             5,
-            format!("{split_pane_id} cannot grow left here; the layout holds this border in place"),
+            format!("{split_pane_id} cannot grow left here: the layout holds this border in place."),
         ),
         (
             root_pane_id,
             Direction::Right,
             -1,
             format!(
-                "{root_pane_id} cannot shrink from the right here; the layout holds this border in place"
+                "{root_pane_id} cannot shrink from the right here: the layout holds this border in place."
             ),
         ),
     ];
@@ -12938,7 +12938,7 @@ fn dispatch_reporting_moved_cells_hands_back_the_cells_the_border_moved() {
     let (command_result, moved_cell_count) =
         runtime.dispatch_reporting_moved_cells(command_envelope, None);
     let expected_help =
-        format!("{split_pane_id} cannot grow left here; the pane next to it has no room to give");
+        format!("{split_pane_id} cannot grow left here: the pane next to it has no room to give.");
     assert_eq!(
         get_command_outcome(&command_result),
         Err((RejectReason::MinimumSize, Some(expected_help.as_str())))
@@ -12978,7 +12978,7 @@ fn a_border_refused_at_the_pane_minimum_writes_no_log_line() {
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{split_pane_id} cannot grow left here; the pane next to it has no room to give"
+                "{split_pane_id} cannot grow left here: the pane next to it has no room to give."
             )),
         }
     );
@@ -14873,14 +14873,14 @@ fn move_tab_to_the_last_slot_moves_it_behind_every_other_tab() {
 #[test]
 fn move_tab_past_the_last_slot_is_refused_and_names_the_session_and_its_indexes() {
     for (tab_count, target_tab_index, expected_help) in [
-        (3, 3, "session `s` has 3 tabs; --index takes 0 to 2"),
-        (3, 99, "session `s` has 3 tabs; --index takes 0 to 2"),
+        (3, 3, "Session `s` has 3 tabs. --index takes 0 to 2."),
+        (3, 99, "Session `s` has 3 tabs. --index takes 0 to 2."),
         (
             3,
             usize::MAX,
-            "session `s` has 3 tabs; --index takes 0 to 2",
+            "Session `s` has 3 tabs. --index takes 0 to 2.",
         ),
-        (1, 1, "session `s` has 1 tab; --index takes 0"),
+        (1, 1, "Session `s` has 1 tab. --index takes 0."),
     ] {
         let (mut runtime, _runtime_event_sender) = build_runtime();
         let client_id = ClientId::new();
@@ -15356,13 +15356,13 @@ fn focus_tab_with_an_unknown_id_is_not_found() {
 #[test]
 fn focus_tab_with_an_index_past_the_last_tab_names_the_session_and_its_indexes() {
     for (tab_count, tab_index, expected_help) in [
-        (3, 3, "session `s` has 3 tabs; --index takes 0 to 2"),
+        (3, 3, "Session `s` has 3 tabs. --index takes 0 to 2."),
         (
             3,
             usize::MAX,
-            "session `s` has 3 tabs; --index takes 0 to 2",
+            "Session `s` has 3 tabs. --index takes 0 to 2.",
         ),
-        (1, 1, "session `s` has 1 tab; --index takes 0"),
+        (1, 1, "Session `s` has 1 tab. --index takes 0."),
         (0, 0, "session `s` has no tab"),
     ] {
         let (mut runtime, _runtime_event_sender) = build_runtime();
@@ -17635,12 +17635,12 @@ fn a_pane_exit_the_session_survives_posts_by_its_outcome_and_never_the_pane_cont
         (
             false,
             UNOBSERVED_EXIT,
-            Some("ended; its exit status was not received"),
+            Some("ended. Its exit status was not received"),
         ),
         (
             true,
             UNOBSERVED_EXIT,
-            Some("ended; its exit status was not received"),
+            Some("ended. Its exit status was not received"),
         ),
     ] {
         let (mut runtime, _runtime_event_sender, session_id, exiting_pane_id) =
@@ -17668,7 +17668,7 @@ fn a_pane_exit_the_session_survives_posts_by_its_outcome_and_never_the_pane_cont
             .map(|outcome_text| {
                 (
                     NotificationSeverity::Error,
-                    format!("{} {outcome_text}", exiting_pane_id.format_short_label()),
+                    format!("{} {outcome_text}.", exiting_pane_id.format_short_label()),
                 )
             })
             .into_iter()
@@ -17707,7 +17707,7 @@ fn a_floating_pane_whose_child_is_killed_posts_one_error() {
         list_session_notifications(&runtime, session_id),
         vec![(
             NotificationSeverity::Error,
-            format!("{} killed by signal 9", htop_pane_id.format_short_label())
+            format!("{} killed by signal 9.", htop_pane_id.format_short_label())
         )]
     );
 }
@@ -22494,7 +22494,7 @@ fn detach_with_several_attached_and_none_named_lists_the_ids_to_choose_from() {
             command_id,
             reason: RejectReason::TargetAmbiguous,
             help: Some(format!(
-                "several clients are attached; specify the client: {}, {}",
+                "Several clients are attached. Specify the client: {}, {}",
                 client_id_strings[0], client_id_strings[1]
             )),
         }
@@ -22978,7 +22978,9 @@ fn a_switch_is_refused_when_the_clients_queue_is_full() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some("the client is too far behind to be moved right now; try again".to_string()),
+            help: Some(
+                "The client is too far behind to be moved right now. Try again.".to_string()
+            ),
         }
     );
 }
@@ -25314,7 +25316,7 @@ fn a_swap_between_a_floating_pane_and_a_tiled_pane_is_refused() {
     } = build_floating_command_fixture();
     let htop_pane_id = create_alice_floating_pane(&mut runtime, alice_client_id);
     let session_records_before = serialize_session_records(&runtime);
-    let expected_help = format!("{htop_pane_id} is floating; a swap exchanges tiled slots");
+    let expected_help = format!("{htop_pane_id} is floating. A swap exchanges tiled slots.");
 
     for (source_pane_id, target_pane_id) in
         [(htop_pane_id, tiled_pane_id), (tiled_pane_id, htop_pane_id)]
@@ -25450,7 +25452,7 @@ fn move_pane_inside_a_floating_pane_the_client_minimized_is_refused_without_chan
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some(format!("{htop_pane_id} is minimized; restore it first")),
+            help: Some(format!("{htop_pane_id} is minimized. Restore it first.")),
         }
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);
@@ -26068,7 +26070,7 @@ fn a_floating_pane_too_narrow_for_its_tree_hands_the_focus_off_and_refuses_the_h
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some("pane is suppressed; not enough space to show it".to_string()),
+            help: Some("Pane is suppressed. There is not enough space to show it.".to_string()),
         }
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);
@@ -26497,7 +26499,7 @@ fn an_inner_border_whose_donor_is_at_its_minimum_refuses_to_move() {
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{htop_pane_id} cannot grow right here; the pane next to it has no room to give"
+                "{htop_pane_id} cannot grow right here: the pane next to it has no room to give."
             )),
         }
     );
@@ -26694,7 +26696,7 @@ fn scrolling_a_floating_pane_needs_it_shown_on_the_client() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some(format!("{htop_pane_id} is minimized; restore it first")),
+            help: Some(format!("{htop_pane_id} is minimized. Restore it first.")),
         }
     );
 
@@ -26708,7 +26710,7 @@ fn scrolling_a_floating_pane_needs_it_shown_on_the_client() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some(format!("{htop_pane_id} is minimized; restore it first")),
+            help: Some(format!("{htop_pane_id} is minimized. Restore it first.")),
         }
     );
 }
@@ -26938,7 +26940,7 @@ fn a_pinned_floating_pane_refuses_its_left_and_top_edges_and_stays_pinned_on_the
                 command_id,
                 reason: RejectReason::InvalidState,
                 help: Some(format!(
-                    "{htop_pane_id} is pinned; unpin it to move its left or top edge"
+                    "{htop_pane_id} is pinned. Unpin it to move its left or top edge."
                 )),
             }
         );
@@ -27287,7 +27289,7 @@ fn a_floating_pane_resize_past_the_minimum_or_the_cap_is_refused() {
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{smallest_pane_id} cannot shrink from the left here; it is at its minimum size"
+                "{smallest_pane_id} cannot shrink from the left here: it is at its minimum size."
             )),
         }
     );
@@ -28290,7 +28292,7 @@ fn a_pane_one_client_pinned_refuses_that_clients_move_and_another_client_still_m
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some(format!("{htop_pane_id} is pinned; unpin it to move it")),
+            help: Some(format!("{htop_pane_id} is pinned. Unpin it to move it.")),
         }
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);
@@ -28345,7 +28347,7 @@ fn moving_or_pinning_a_tiled_pane_is_refused_naming_what_only_a_floating_pane_do
             command_id,
             reason: RejectReason::InvalidState,
             help: Some(format!(
-                "{tiled_pane_id} is tiled; only a floating pane moves this way"
+                "{tiled_pane_id} is tiled. Only a floating pane moves this way."
             )),
         }
     );
@@ -28363,7 +28365,7 @@ fn moving_or_pinning_a_tiled_pane_is_refused_naming_what_only_a_floating_pane_do
                 command_id,
                 reason: RejectReason::InvalidState,
                 help: Some(format!(
-                    "{tiled_pane_id} is tiled; only a floating pane pins"
+                    "{tiled_pane_id} is tiled. Only a floating pane pins."
                 )),
             },
             "is_pinned: {is_pinned}"
@@ -28893,7 +28895,7 @@ fn an_in_session_move_and_pin_act_on_the_pane_they_were_issued_from() {
             command_id,
             reason: RejectReason::InvalidState,
             help: Some(format!(
-                "{tiled_pane_id} is tiled; only a floating pane pins"
+                "{tiled_pane_id} is tiled. Only a floating pane pins."
             )),
         }
     );
@@ -29551,7 +29553,7 @@ fn a_minimize_of_a_pane_the_client_does_not_show_or_a_restore_of_a_shown_pane_ch
             command_id,
             reason: RejectReason::InvalidState,
             help: Some(format!(
-                "{tiled_pane_id} is tiled; only a floating pane minimizes"
+                "{tiled_pane_id} is tiled. Only a floating pane minimizes."
             )),
         }
     );
@@ -29685,7 +29687,7 @@ fn a_minimize_toggle_naming_no_pane_takes_the_focused_floating_pane_and_refuses_
             command_id,
             reason: RejectReason::InvalidState,
             help: Some(format!(
-                "{tiled_pane_id} is tiled; only a floating pane minimizes"
+                "{tiled_pane_id} is tiled. Only a floating pane minimizes."
             )),
         }
     );
@@ -32472,8 +32474,8 @@ fn dock_refusals_name_the_reason_and_change_nothing() {
         htop_pane_id,
         build_dock_beside_pane_target(tab_id, htop_pane_id, Direction::Right),
     );
-    let swap_help = format!("{htop_pane_id} is floating; a swap exchanges tiled slots");
-    let stack_help = format!("{htop_pane_id} is floating; a stack holds tiled panes");
+    let swap_help = format!("{htop_pane_id} is floating. A swap exchanges tiled slots.");
+    let stack_help = format!("{htop_pane_id} is floating. A stack holds tiled panes.");
 
     for (command, expected_outcome) in [
         (
@@ -32520,7 +32522,7 @@ fn dock_refusals_name_the_reason_and_change_nothing() {
         )),
         Err((
             RejectReason::InvalidState,
-            Some("placement preview is stale; confirm again")
+            Some("Placement preview is stale. Confirm again.")
         ))
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);
@@ -33017,8 +33019,8 @@ fn dock_floating_pane_refusals_name_the_reason_and_change_nothing() {
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let session_records_before = serialize_session_records(&runtime);
     let tiled_help = format!("{tiled_pane_id} is not in a floating pane");
-    let swap_help = format!("{htop_pane_id} is floating; a swap exchanges tiled slots");
-    let stack_help = format!("{zsh_pane_id} is floating; a stack holds tiled panes");
+    let swap_help = format!("{htop_pane_id} is floating. A swap exchanges tiled slots.");
+    let stack_help = format!("{zsh_pane_id} is floating. A stack holds tiled panes.");
 
     for (command, expected_outcome) in [
         (
@@ -33768,8 +33770,7 @@ fn a_command_with_a_name_of_two_tabs_is_refused_with_both_tab_ids() {
                 command_id,
                 reason: RejectReason::TargetAmbiguous,
                 help: Some(format!(
-                    "several tabs are named `t` in session `s`: {first_tab_id}, \
-                     {second_tab_id}; use the tab id"
+                    "Several tabs are named `t` in session `s`: {first_tab_id}, {second_tab_id}. Use the tab id."
                 )),
             },
             "{command:?}"

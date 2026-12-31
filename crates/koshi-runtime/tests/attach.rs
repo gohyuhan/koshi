@@ -1442,7 +1442,7 @@ fn a_pane_swap_confirmed_before_another_viewers_new_pane_is_rejected_to_its_view
                 command_id: placement_command_id,
                 fired_action: Some(confirm_action),
                 reject_reason: RejectReason::InvalidState,
-                help: Some("placement preview is stale; confirm again".to_string()),
+                help: Some("Placement preview is stale. Confirm again.".to_string()),
             };
             let (viewer_connection, answer_events) =
                 read_session_frames_until(viewer_connection, move |session_frame| {
@@ -1509,7 +1509,7 @@ fn a_refused_floating_pane_move_from_a_key_binding_is_rejected_to_its_viewer() {
                 fired_action: None,
                 reject_reason: RejectReason::InvalidState,
                 help: Some(format!(
-                    "{tiled_pane_id} is tiled; only a floating pane moves this way"
+                    "{tiled_pane_id} is tiled. Only a floating pane moves this way."
                 )),
             };
             let (viewer_connection, _) =

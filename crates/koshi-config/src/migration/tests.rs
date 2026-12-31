@@ -106,7 +106,7 @@ fn a_file_on_the_current_schema_migrates_without_listing_its_problems() {
 
 #[test]
 fn current_valid_file_stays_byte_for_byte_unchanged() {
-    let config_source_text = "version 2\ncolors { accent \"#ffffff\" }\n";
+    let config_source_text = "version 3\ncolors { accent \"#ffffff\" }\n";
 
     let migrated_config = migrate_config_text(
         ConfigFileKind::Theme,
@@ -115,8 +115,8 @@ fn current_valid_file_stays_byte_for_byte_unchanged() {
     )
     .unwrap();
 
-    assert_eq!(migrated_config.source_schema_version, 2);
-    assert_eq!(migrated_config.target_schema_version, 2);
+    assert_eq!(migrated_config.source_schema_version, 3);
+    assert_eq!(migrated_config.target_schema_version, 3);
     assert_eq!(migrated_config.migrated_config_file, None);
 }
 
@@ -132,25 +132,25 @@ fn production_migration_updates_each_config_file_kind() {
             ConfigFileKind::App,
             Path::new("koshi.kdl"),
             "version 1\n",
-            "version 2\n",
+            "version 3\n",
         ),
         (
             ConfigFileKind::Keybinding,
             Path::new("keybinding.kdl"),
             "version 1\nmode \"normal\" { bind \"<C-y>\" \"core:new-tab\" }\n",
-            "version 2\nmode \"normal\" { bind \"<C-y>\" \"core:new-tab\" }\n",
+            "version 3\nmode \"normal\" { bind \"<C-y>\" \"core:new-tab\" }\n",
         ),
         (
             ConfigFileKind::Theme,
             Path::new("themes/plain.kdl"),
             "version 1\ncolors { accent \"#ffffff\" }\n",
-            "version 2\ncolors { accent \"#ffffff\" }\n",
+            "version 3\ncolors { accent \"#ffffff\" }\n",
         ),
         (
             ConfigFileKind::Profile,
             Path::new("profile/dev.kdl"),
             "version 1\ntab { pane }\n",
-            "version 2\ntab { pane }\n",
+            "version 3\ntab { pane }\n",
         ),
     ];
 
@@ -159,7 +159,7 @@ fn production_migration_updates_each_config_file_kind() {
             migrate_config_text(config_file_kind, config_path, config_source_text).unwrap();
 
         assert_eq!(migrated_config.source_schema_version, 1);
-        assert_eq!(migrated_config.target_schema_version, 2);
+        assert_eq!(migrated_config.target_schema_version, 3);
         assert_eq!(
             migrated_config.migrated_config_file,
             Some(ParsedConfigFile::parse(
@@ -233,7 +233,7 @@ fn schema_one_migration_changes_only_the_version_value() {
         migrated_config.migrated_config_file,
         Some(ParsedConfigFile::parse(
             Path::new("themes/plain.kdl"),
-            "// keep café\nversion 2 // keep this comment\ncolors { accent \"#ffffff\" }\n"
+            "// keep café\nversion 3 // keep this comment\ncolors { accent \"#ffffff\" }\n"
                 .to_string()
         ))
     );
@@ -406,10 +406,10 @@ fn production_migration_keeps_a_field_partial_warning_in_the_migrated_file() {
         migrated_config,
         MigratedConfig {
             source_schema_version: 1,
-            target_schema_version: 2,
+            target_schema_version: 3,
             migrated_config_file: Some(ParsedConfigFile::parse(
                 Path::new("koshi.kdl"),
-                "version 2\npane { min-col 2 }\n".to_string()
+                "version 3\npane { min-col 2 }\n".to_string()
             )),
         }
     );
@@ -681,7 +681,7 @@ fn a_step_landing_on_the_wrong_version_stops_the_chain() {
 #[test]
 fn schema_version_newer_than_supported_is_rejected() {
     let migration_error =
-        migrate_config_text(ConfigFileKind::App, Path::new("koshi.kdl"), "version 3\n")
+        migrate_config_text(ConfigFileKind::App, Path::new("koshi.kdl"), "version 4\n")
             .unwrap_err();
 
     assert_eq!(
@@ -689,7 +689,7 @@ fn schema_version_newer_than_supported_is_rejected() {
         MigrationError::Version {
             config_path: "koshi.kdl".to_string(),
             version_error_detail:
-                "line 1, column 1: config schema version 3 is newer than this koshi supports (2)"
+                "line 1, column 1: config schema version 4 is newer than this koshi supports (3)"
                     .to_string(),
         }
     );
@@ -772,12 +772,12 @@ fn an_empty_file_declares_no_version() {
 #[test]
 fn a_valid_app_file_reports_the_version_it_declares() {
     let validated_config =
-        validate_config(ConfigFileKind::App, Path::new("koshi.kdl"), "version 2\n").unwrap();
+        validate_config(ConfigFileKind::App, Path::new("koshi.kdl"), "version 3\n").unwrap();
 
     assert_eq!(
         validated_config,
         ValidatedConfig {
-            schema_version: 2,
+            schema_version: 3,
             is_current: true,
         }
     );
@@ -788,14 +788,14 @@ fn a_valid_keybinding_file_reports_the_version_it_declares() {
     let validated_config = validate_config(
         ConfigFileKind::Keybinding,
         Path::new("keybinding.kdl"),
-        "version 2\nmode \"normal\" { bind \"<C-y>\" \"core:new-tab\" }\n",
+        "version 3\nmode \"normal\" { bind \"<C-y>\" \"core:new-tab\" }\n",
     )
     .unwrap();
 
     assert_eq!(
         validated_config,
         ValidatedConfig {
-            schema_version: 2,
+            schema_version: 3,
             is_current: true,
         }
     );
@@ -826,14 +826,14 @@ fn a_valid_profile_file_reports_the_version_it_declares() {
     let validated_config = validate_config(
         ConfigFileKind::Profile,
         Path::new("profile/dev.kdl"),
-        "version 2\ntab { pane }\n",
+        "version 3\ntab { pane }\n",
     )
     .unwrap();
 
     assert_eq!(
         validated_config,
         ValidatedConfig {
-            schema_version: 2,
+            schema_version: 3,
             is_current: true,
         }
     );
@@ -880,15 +880,34 @@ fn a_theme_warning_is_a_validation_error() {
 #[test]
 fn validation_names_a_newer_schema_version_against_the_running_schema() {
     let migration_error =
-        validate_config(ConfigFileKind::App, Path::new("koshi.kdl"), "version 3\n").unwrap_err();
+        validate_config(ConfigFileKind::App, Path::new("koshi.kdl"), "version 4\n").unwrap_err();
 
     assert_eq!(
         migration_error,
         MigrationError::Invalid {
             config_path: "koshi.kdl".to_string(),
             validation_error_detail:
-                "line 1, column 1: config schema version 3 is newer than this koshi supports (2)"
+                "line 1, column 1: config schema version 4 is newer than this koshi supports (3)"
                     .to_string(),
         }
+    );
+}
+
+#[test]
+fn schema_two_migration_renames_the_download_refusal_action() {
+    let migrated_config = migrate_config_text(
+        ConfigFileKind::Keybinding,
+        Path::new("keybinding.kdl"),
+        "version 2\nmode \"notification-center\" { bind \"x\" \"core:decline-selected-download\" }\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        migrated_config.migrated_config_file,
+        Some(ParsedConfigFile::parse(
+            Path::new("keybinding.kdl"),
+            "version 3\nmode \"notification-center\" { bind \"x\" \"core:deny-selected-download\" }\n"
+                .to_string()
+        ))
     );
 }

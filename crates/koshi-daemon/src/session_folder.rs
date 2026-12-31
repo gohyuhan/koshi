@@ -53,6 +53,7 @@ use koshi_link::file_service_client::{
     FileServiceConnection, FileServiceDialError, FileServiceStreamWriteError, ListedFolder,
 };
 use koshi_link::remote_client::{prepare_saved_server, SavedServerHandle};
+use koshi_paths::file_lock::LockedFile;
 use koshi_storage::disk_sync::{sync_file, SyncStrength};
 use serde::{Deserialize, Serialize};
 
@@ -484,13 +485,13 @@ impl fmt::Display for SessionFolderError {
             SessionFolderError::EditChanged => {
                 write!(
                     formatter,
-                    "the file was saved again after this question; answer the new question"
+                    "The file was saved again after this question. Answer the new question."
                 )
             }
             SessionFolderError::EditInUse => {
                 write!(
                     formatter,
-                    "an app is still writing the file; close it there and answer again"
+                    "An app is still writing the file. Close it there and answer again."
                 )
             }
             SessionFolderError::EditIncomplete => {
@@ -2301,7 +2302,7 @@ fn run_watch_reader(
 
 /// One session folder: the viewer-side state of one saved server.
 pub struct SessionFolder {
-    state_lease: std::sync::RwLock<Option<StateFolderLease>>,
+    state_lease: std::sync::RwLock<Option<LockedFile>>,
     shared: Arc<SharedSessionFolder>,
 }
 
@@ -2384,7 +2385,7 @@ impl SessionFolder {
             resolve_session_folder_state_path(state_directory, certificate_fingerprint);
         koshi_paths::ensure_private_directory(&resolve_session_folder_states_path(state_directory))
             .map_err(SessionFolderError::StateFolder)?;
-        let lease = StateFolderLease::try_take(&state_folder_path.with_extension("lock"))
+        let lease = take_state_folder_lock(&state_folder_path.with_extension("lock"))
             .map_err(SessionFolderError::StateFolder)?;
         let format_file_path = state_folder_path.join("format");
         match std::fs::read(&format_file_path) {
@@ -4765,36 +4766,21 @@ impl SessionFolder {
     }
 }
 
-/// The exclusive lock on the state folder of one server. Dropping it unlocks the
-/// lock file, also while a program that starts at that moment holds a copy of
-/// the open file.
-struct StateFolderLease {
-    /// The open lock file, locked exclusively.
-    lock_file: std::fs::File,
-}
-
-impl StateFolderLease {
-    /// Take the lock on `lock_file_path`, creating the file when it is missing.
-    ///
-    /// # Errors
-    /// [`io::ErrorKind::WouldBlock`] while another open file holds the lock, and
-    /// the [`io::Error`] of a file that cannot be opened or locked.
-    fn try_take(lock_file_path: &Path) -> io::Result<StateFolderLease> {
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_file_path)?;
-        lock_file.try_lock()?;
-        Ok(StateFolderLease { lock_file })
-    }
-}
-
-impl Drop for StateFolderLease {
-    fn drop(&mut self) {
-        let _ = self.lock_file.unlock();
-    }
+/// Take the lock on the state folder of one server, `lock_file_path`, creating
+/// the file when it is missing.
+///
+/// # Errors
+/// [`io::ErrorKind::WouldBlock`] while another open file holds the lock, and
+/// the [`io::Error`] of a file that cannot be opened or locked.
+fn take_state_folder_lock(lock_file_path: &Path) -> io::Result<LockedFile> {
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_file_path)?;
+    lock_file.try_lock()?;
+    Ok(LockedFile(lock_file))
 }
 
 impl Drop for SessionFolder {
@@ -4806,7 +4792,7 @@ impl Drop for SessionFolder {
 impl SessionFolder {
     fn begin_call(
         &self,
-    ) -> Result<std::sync::RwLockReadGuard<'_, Option<StateFolderLease>>, SessionFolderError> {
+    ) -> Result<std::sync::RwLockReadGuard<'_, Option<LockedFile>>, SessionFolderError> {
         let lease = self
             .state_lease
             .read()

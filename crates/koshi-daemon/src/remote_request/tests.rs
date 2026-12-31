@@ -289,7 +289,7 @@ fn a_one_session_grant_answers_every_request_for_another_session_as_one_that_doe
                 Vec::new(),
                 Err(RemoteRequestFailure {
                     exit_code: CliExitCode::SessionNotFound,
-                    message: "session blue-owl is not running; running sessions: amber-fox"
+                    message: "session blue-owl is not running. Running sessions: amber-fox"
                         .to_string(),
                 })
             )
@@ -482,7 +482,7 @@ fn a_name_of_two_sessions_is_refused_with_both_ids_and_runs_nothing() {
         Err(RemoteRequestFailure {
             exit_code: CliExitCode::RuntimeAction,
             message: format!(
-                "{}\n  several sessions are named `quiet-lake`: {}, {}; use the session id",
+                "{}\n  Several sessions are named `quiet-lake`: {}, {}. Use the session id.",
                 RejectReason::TargetAmbiguous,
                 session_ids[0],
                 session_ids[1]
@@ -530,7 +530,7 @@ fn an_unknown_name_is_refused_with_the_names_of_the_running_sessions() {
                 Vec::new(),
                 Err(RemoteRequestFailure {
                     exit_code: CliExitCode::SessionNotFound,
-                    message: "session ghost is not running; running sessions: amber-fox, blue-owl"
+                    message: "session ghost is not running. Running sessions: amber-fox, blue-owl"
                         .to_string(),
                 })
             ),
@@ -603,8 +603,7 @@ fn a_session_that_ends_during_the_request_says_that_the_command_may_have_run() {
         request_result,
         Err(RemoteRequestFailure {
             exit_code: CliExitCode::IpcUnavailable,
-            message: "IPC unavailable: the session took the request and gave no answer (ipc peer \
-                      disconnected); it may still run, so check before you run it again"
+            message: "IPC unavailable: the session took the request and gave no answer (ipc peer disconnected). It may still run, so check before you run it again."
                 .to_string(),
         })
     );

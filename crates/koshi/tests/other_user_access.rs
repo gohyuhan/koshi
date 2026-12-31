@@ -380,7 +380,7 @@ fn another_local_user_finds_nothing_while_the_switch_is_off() {
     );
     assert_eq!(
         String::from_utf8_lossy(&kill_output.stderr),
-        format!("koshi: session {session_id} is not running\n")
+        format!("koshi: session {session_id} is not running.\n")
     );
 
     assert_eq!(
@@ -429,7 +429,7 @@ fn session_verbs_look_a_session_up_in_the_shared_directory_koshi_kdl_names() {
         assert_eq!(
             String::from_utf8_lossy(&verb_output.stderr),
             format!(
-                "koshi: IPC unavailable: {} could not be read: {link_read_error}\n",
+                "koshi: IPC unavailable: {} could not be read: {link_read_error}.\n",
                 shared_directory_link.display()
             ),
             "koshi {verb_arguments:?}"

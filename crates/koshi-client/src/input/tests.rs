@@ -4301,8 +4301,7 @@ fn a_placement_action_asked_for_in_normal_mode_is_refused_naming_its_modes() {
             &build_action_reference("select-pane-target-left"),
         ),
         RequestedClientActionFit::RunsOnlyIn {
-            refusal_help: "core:select-pane-target-left runs only in pane-placement mode; the \
-                           client is in normal mode"
+            refusal_help: "core:select-pane-target-left runs only in pane-placement mode, and the client is in normal mode."
                 .to_string(),
         }
     );
@@ -4333,8 +4332,7 @@ fn an_action_that_moves_files_is_refused_from_a_request_in_every_mode() {
                 ),
                 RequestedClientActionFit::RunsOnlyFromOwnInput {
                     refusal_help: format!(
-                        "core:{action_name} reads or writes files on this machine; it runs \
-                         only from this terminal's own keys"
+                        "core:{action_name} reads or writes files on this machine. It runs only from this terminal's own keys."
                     ),
                 },
                 "{action_name} in {lock_mode:?}"
@@ -4352,13 +4350,13 @@ fn an_action_that_answers_a_question_is_refused_from_a_request_in_every_mode() {
             "accept-selected-question",
         ),
         (
-            ClientActionKind::DeclineSelectedQuestion,
-            "decline-selected-question",
+            ClientActionKind::DenySelectedQuestion,
+            "deny-selected-question",
         ),
         (ClientActionKind::PastePastedText, "paste-pasted-text"),
         (
-            ClientActionKind::DeclineSelectedDownload,
-            "decline-selected-download",
+            ClientActionKind::DenySelectedDownload,
+            "deny-selected-download",
         ),
         (ClientActionKind::SendEnter, "send-enter"),
         (ClientActionKind::CancelEnter, "cancel-enter"),
@@ -4383,8 +4381,7 @@ fn an_action_that_answers_a_question_is_refused_from_a_request_in_every_mode() {
                 ),
                 RequestedClientActionFit::RunsOnlyFromOwnInput {
                     refusal_help: format!(
-                        "core:{action_name} answers a question for the person at this terminal; \
-                         it runs only from this terminal's own keys"
+                        "core:{action_name} answers a question for the person at this terminal. It runs only from this terminal's own keys."
                     ),
                 },
                 "{action_name} in {lock_mode:?}"
@@ -4463,8 +4460,7 @@ fn a_mode_closing_action_asked_for_under_another_mode_is_refused() {
             &build_action_reference("cancel-pane-placement"),
         ),
         RequestedClientActionFit::RunsOnlyIn {
-            refusal_help: "core:cancel-pane-placement runs only in pane-placement mode; the \
-                           client is in floating-pane-tray mode"
+            refusal_help: "core:cancel-pane-placement runs only in pane-placement mode, and the client is in floating-pane-tray mode."
                 .to_string(),
         }
     );

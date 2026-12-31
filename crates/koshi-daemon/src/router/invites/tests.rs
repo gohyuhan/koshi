@@ -396,8 +396,7 @@ fn a_seventeenth_waiting_invite_is_refused_until_a_cancel() {
     assert_eq!(
         invite_router.create_invite_at(SystemTime::now, started_at),
         build_refused_result(
-            "16 invites wait for a device, and that is the most at once; run `koshi invite \
-             --cancel` to end them all"
+            "16 invites wait for a device, and that is the most at once. Run `koshi invite --cancel` to end them all."
                 .to_string()
         )
     );

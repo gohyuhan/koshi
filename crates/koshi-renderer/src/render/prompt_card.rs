@@ -13,18 +13,16 @@ use crate::prompt_card::{PromptCard, PromptCardKind, PromptCardLayout};
 use crate::snapshot::KeymapHints;
 use crate::theme::Theme;
 
-use super::floating::{clear_overlay_area, draw_frame_keys, write_frame_label};
+use super::floating::{draw_frame_keys, draw_frame_ring, write_frame_label};
 use super::style::{
     compute_focused_border_style, compute_hover_border_style, compute_key_cap_style,
 };
-use super::{
-    draw_pane_border, place_screen_rect, write_text_clipped, write_text_fitted, DrawnRows,
-};
+use super::{place_screen_rect, write_text_clipped, write_text_fitted, DrawnRows};
 
 /// Draw the card `prompt_card` at `card_layout` over every cell drawn
 /// before it, in this order:
 ///
-/// 1. Blanks the box ([`clear_overlay_area`]) and draws its border ring in the
+/// 1. Blanks the box and draws its border ring ([`draw_frame_ring`]) in the
 ///    focused border style, with the card's title on the top border and its
 ///    keys on the bottom border ([`draw_frame_keys`]).
 /// 2. Writes `card_text` in the text cells ([`write_text_fitted`]): whole when
@@ -51,9 +49,8 @@ pub(super) fn draw_prompt_card(
     if !drawn_rows.is_area_drawn(card_area) {
         return;
     }
-    clear_overlay_area(card_area, drawn_rows, screen_buffer);
     let frame_style = compute_focused_border_style(theme);
-    draw_pane_border(
+    draw_frame_ring(
         card_area,
         frame_style,
         theme.border_glyph_set,

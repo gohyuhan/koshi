@@ -322,7 +322,7 @@ fn a_server_the_store_does_not_hold_is_refused_naming_the_listing_command() {
         find_saved_server(&server_store, "desk")
             .expect_err("nothing is saved under desk")
             .to_string(),
-        "invalid arguments: no saved server is named desk; run `koshi remote list`"
+        "invalid arguments: No saved server is named desk. Run `koshi remote list`."
     );
 }
 
@@ -338,8 +338,7 @@ fn a_secret_the_store_does_not_hold_is_refused_without_repeating_it() {
 
         assert_eq!(
             refusal_text,
-            "invalid arguments: no saved server is named by the 64 hex characters given, the \
-             shape of a secret, and a secret is never given here; run `koshi remote list`"
+            "invalid arguments: No saved server is named by the 64 hex characters given, the shape of a secret, and a secret is never given here. Run `koshi remote list`."
         );
         assert!(!refusal_text.contains(&secret_text));
     }
@@ -378,8 +377,7 @@ fn a_word_naming_one_server_and_addressing_another_is_refused_as_ambiguous() {
         find_saved_server(&server_store, "desk:7654")
             .expect_err("two records answer to that word")
             .to_string(),
-        "invalid arguments: more than one saved server answers to desk:7654; \
-         run `koshi remote list` and name the one you mean"
+        "invalid arguments: More than one saved server answers to desk:7654. Run `koshi remote list` and name the one you mean."
     );
 }
 
@@ -638,7 +636,7 @@ fn a_record_that_is_no_longer_saved_is_refused_rather_than_put_back() {
         )
         .expect_err("nothing answers to work now")
         .to_string(),
-        "invalid arguments: no saved server is named work; run `koshi remote list`"
+        "invalid arguments: No saved server is named work. Run `koshi remote list`."
     );
 }
 
@@ -895,7 +893,7 @@ fn a_record_another_koshi_forgot_meanwhile_refuses_the_edit() {
         find_unchanged_saved_server(&ServerStore::new(), "work", &held_saved_server)
             .expect_err("nothing answers to work now")
             .to_string(),
-        "invalid arguments: no saved server is named work; run `koshi remote list`"
+        "invalid arguments: No saved server is named work. Run `koshi remote list`."
     );
 }
 
@@ -937,7 +935,6 @@ fn a_selector_that_answers_for_two_saved_servers_meanwhile_refuses_the_edit() {
         )
         .expect_err("work answers for two records")
         .to_string(),
-        "invalid arguments: more than one saved server answers to work; \
-         run `koshi remote list` and name the one you mean"
+        "invalid arguments: More than one saved server answers to work. Run `koshi remote list` and name the one you mean."
     );
 }

@@ -313,7 +313,7 @@ fn a_client_with_no_subscriber_is_refused_as_not_reading() {
         Ok(build_rejected_answer(
             command_id,
             RejectReason::InvalidState,
-            &format!("client {client_id} is not reading the session; the action did not run"),
+            &format!("Client {client_id} is not reading the session. The action did not run."),
         ))
     );
     assert_eq!(
@@ -343,7 +343,7 @@ fn a_client_whose_queue_is_full_is_refused_as_not_reading() {
         Ok(build_rejected_answer(
             command_id,
             RejectReason::InvalidState,
-            &format!("client {client_id} is not reading the session; the action did not run"),
+            &format!("Client {client_id} is not reading the session. The action did not run."),
         ))
     );
     assert_eq!(
@@ -465,8 +465,7 @@ fn a_request_past_its_deadline_is_answered_for_and_a_late_answer_is_dropped() {
             command_id,
             RejectReason::InvalidState,
             &format!(
-                "client {client_id} did not answer within 5 s; the action runs if that client \
-                 reads the request"
+                "Client {client_id} did not answer within 5 s. The action runs if that client reads the request."
             ),
         ))
     );
@@ -495,8 +494,7 @@ fn every_waiting_request_is_answered_when_the_session_ends() {
             command_id,
             RejectReason::InvalidState,
             &format!(
-                "the session began to stop before client {client_id} answered; the action ran \
-                 if that client read the request"
+                "The session began to stop before client {client_id} answered. The action ran if that client read the request."
             ),
         ))
     );
@@ -519,8 +517,7 @@ fn every_waiting_request_is_answered_when_the_restart_carries_the_session_out() 
             command_id,
             RejectReason::InvalidState,
             &format!(
-                "the session began to restart before client {client_id} answered; the action \
-                 ran if that client read the request"
+                "The session began to restart before client {client_id} answered. The action ran if that client read the request."
             ),
         ))
     );
@@ -542,7 +539,7 @@ fn a_request_after_the_session_told_its_clients_it_restarts_is_refused_with_rest
         response_receiver.try_recv(),
         Ok(IpcResult::Error(IpcErrorPayload {
             code: IpcErrorCode::Restarting,
-            message: "the session is restarting; ask again in a moment".to_string(),
+            message: "The session is restarting. Ask again in a moment.".to_string(),
         }))
     );
     assert!(delivery_receiver.try_recv().is_err(), "no client is asked");
@@ -635,8 +632,7 @@ fn a_dispatch_pass_with_nothing_to_do_wakes_at_the_answer_deadline_and_answers()
             command_id,
             RejectReason::InvalidState,
             &format!(
-                "client {client_id} did not answer within 5 s; the action runs if that client \
-                 reads the request"
+                "Client {client_id} did not answer within 5 s. The action runs if that client reads the request."
             ),
         )
     );

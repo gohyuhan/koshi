@@ -764,8 +764,8 @@ impl WatchedConfigFiles for SessionConfigFiles {
 /// directory.
 ///
 /// # Errors
-/// The text `could not start the config watch: <error>; config changes apply
-/// at the next session start` when the watch thread cannot start.
+/// The text `Could not start the config watch: <error>. Config changes apply at
+/// the next session start.` when the watch thread cannot start.
 fn start_session_config_watch(
     session_start: &SessionStart,
     startup_app_config_reading: ConfigFileReading<PartialKoshiConfig>,
@@ -794,8 +794,7 @@ fn start_session_config_watch(
     .map(Some)
     .map_err(|watch_start_error| {
         format!(
-            "could not start the config watch: {watch_start_error}; config changes apply at the \
-             next session start"
+            "Could not start the config watch: {watch_start_error}. Config changes apply at the next session start."
         )
     })
 }
@@ -2682,8 +2681,7 @@ fn apply_start_details(
             session_id,
             NotificationSeverity::Warning,
             &format!(
-                "the login shell {login_shell} gave no environment within {} seconds, so this \
-                 session has the environment of the router",
+                "The login shell {login_shell} gave no environment within {} seconds. This session has the environment of the router.",
                 LOGIN_ENVIRONMENT_TIME_LIMIT_DURATION.as_secs()
             ),
             None,

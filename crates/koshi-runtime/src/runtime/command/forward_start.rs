@@ -124,7 +124,7 @@ impl Server {
             self.last_typist_client_id_by_pane_id.get(&pane_id).copied()
         else {
             refuse(format!(
-                "no attached terminal typed in pane {pane_id}; a forward goes to the terminal that typed there"
+                "No attached terminal typed in pane {pane_id}. A forward goes to the terminal that typed there."
             ));
             return;
         };
@@ -146,13 +146,13 @@ impl Server {
         }
         if receiving_client_origin == (ClientOrigin::Local { is_same_user: true }) {
             refuse(format!(
-                "pane {pane_id} is already on this machine; its ports need no forward"
+                "Pane {pane_id} is already on this machine. Its ports need no forward."
             ));
             return;
         }
         let Some(subscriber_id) = self.find_subscriber_id_by_client_id(receiving_client_id) else {
             refuse(format!(
-                "client {receiving_client_id} is not reading the session; the forward did not start"
+                "Client {receiving_client_id} is not reading the session. The forward did not start."
             ));
             return;
         };
@@ -167,7 +167,7 @@ impl Server {
             connect_end,
         ) {
             refuse(format!(
-                "client {receiving_client_id} is not reading the session; the forward did not start"
+                "Client {receiving_client_id} is not reading the session. The forward did not start."
             ));
             return;
         }
@@ -188,13 +188,13 @@ impl Server {
         let client_label = self.format_client_label(client_id);
         match block {
             ForwardBlock::OneSessionToken => format!(
-                "{client_label} holds a one-session token; a forward needs a whole-machine grant"
+                "{client_label} holds a one-session token. A forward needs a whole-machine grant."
             ),
             ForwardBlock::OtherAccount => {
                 format!("{client_label} runs as another account on this machine")
             }
             ForwardBlock::RemoteActionsNotAllowed => format!(
-                "{client_label} does not allow this server to act on it; allow-remote-actions"
+                "{client_label} does not allow this server to act on it. To allow it, set `allow-remote-actions` for this server in koshi.kdl on the machine of that terminal."
             ),
         }
     }
@@ -303,8 +303,7 @@ impl Server {
             let client_label = waiting_forward_start.receiving_client_label.clone();
             waiting_forward_start.send_answer(IpcResult::ForwardRefused {
                 message: format!(
-                    "{client_label} left before it answered; the forward stands if that \
-                     terminal read the request, and koshi forward list shows it"
+                    "{client_label} left before it answered. The forward stands if that terminal read the request, and `koshi forward list` shows it."
                 ),
             });
         }
@@ -366,9 +365,7 @@ impl Server {
             let client_label = waiting_forward_start.receiving_client_label.clone();
             waiting_forward_start.send_answer(IpcResult::ForwardRefused {
                 message: format!(
-                    "the session began to {ending_text} before {client_label} answered; the \
-                     forward stands if that terminal read the request, and koshi forward list \
-                     shows it"
+                    "The session began to {ending_text} before {client_label} answered. The forward stands if that terminal read the request, and `koshi forward list` shows it."
                 ),
             });
         }
@@ -394,7 +391,7 @@ impl Server {
             Err(read_error) => {
                 return IpcResult::ForwardRefused {
                     message: format!(
-                        "the process table of this machine did not read ({read_error}); the ports of pane {pane_id} are unknown"
+                        "The ports of pane {pane_id} are unknown. The process table of this machine did not read ({read_error})."
                     ),
                 };
             }

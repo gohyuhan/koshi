@@ -226,6 +226,8 @@ impl Client {
         let resting_center = NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: false,
+            has_cleared_entries: false,
             hidden_per_mille: 0,
         };
         if find_drawn_notification_center_layout(build_center_frame_layout(
@@ -472,13 +474,13 @@ impl Client {
     /// Post a warning, arriving at `created_at`, that the question
     /// `question_text` found no place.
     ///
-    /// Example: `p3 on desk asks to read your clipboard, and koshi could not ask
-    /// you: 255 questions wait in this terminal`.
+    /// Example: `p3 on desk asks to read your clipboard koshi could not ask
+    /// you, because 255 questions wait in this terminal`.
     pub(crate) fn post_unasked_question(&mut self, question_text: &str, created_at: SystemTime) {
         self.post_core_notification(
             NotificationSeverity::Warning,
             &format!(
-                "{question_text}, and koshi could not ask you: {}",
+                "{question_text} koshi could not ask you, because {}.",
                 format_waiting_questions_text()
             ),
             NonZeroU32::MIN,
@@ -553,11 +555,11 @@ impl Client {
         let pane_label = pane_id.format_short_label();
         let text = if variable_name == "SSH_AUTH_SOCK" {
             format!(
-                "{pane_label} on {server_reference} asks to use your ssh agent ({variable_name})"
+                "{pane_label} on {server_reference} asks to use your ssh agent ({variable_name})."
             )
         } else {
             format!(
-                "{pane_label} on {server_reference} asks to use your local socket ({variable_name})"
+                "{pane_label} on {server_reference} asks to use your local socket ({variable_name})."
             )
         };
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
@@ -606,7 +608,7 @@ impl Client {
         created_at: SystemTime,
     ) -> bool {
         let pane_label = pane_id.format_short_label();
-        let text = format!("{pane_label} on {server_reference} asks to read your clipboard");
+        let text = format!("{pane_label} on {server_reference} asks to read your clipboard.");
         let should_show_toasts = self.client_config.notifications.should_show_toasts;
         let is_question_posted = self.notification_history.post_clipboard_read_request_entry(
             &text,
@@ -763,7 +765,7 @@ impl Client {
     }
 
     /// Give `question_answer` to the question the entry `notification_id`
-    /// asks, and remove the entry: `SaveDownload` and `DeclineDownload`
+    /// asks, and remove the entry: `SaveDownload` and `DenyDownload`
     /// queue a download answer ([`answer_download_entry`](Self::answer_download_entry)),
     /// `Open`, `AlwaysOpen` and `DenyOpen` queue an open request answer, and
     /// `AlwaysShareSocket` and `DenyShareSocket` queue a viewer socket
@@ -784,8 +786,8 @@ impl Client {
                 self.answer_download_entry(notification_id, DownloadAnswer::Save);
                 return;
             }
-            QuestionAnswer::DeclineDownload => {
-                self.answer_download_entry(notification_id, DownloadAnswer::Decline);
+            QuestionAnswer::DenyDownload => {
+                self.answer_download_entry(notification_id, DownloadAnswer::Deny);
                 return;
             }
             QuestionAnswer::Open => ViewerOpenAnswer::Open,
@@ -1305,6 +1307,7 @@ impl Client {
             hit_region,
             HitRegion::NotificationCenterClose
                 | HitRegion::NotificationCenterClearAll
+                | HitRegion::NotificationCenterUndoClear
                 | HitRegion::NotificationCenterBody
                 | HitRegion::NotificationCenter
         );
@@ -1313,6 +1316,7 @@ impl Client {
                 match hit_region {
                     HitRegion::NotificationCenterClose => self.close_notification_center(),
                     HitRegion::NotificationCenterClearAll => self.clear_notifications(),
+                    HitRegion::NotificationCenterUndoClear => self.undo_notification_clear(),
                     HitRegion::NotificationCenterBody => {
                         return Some(self.handle_notification_card_press(mouse_input, mouse_frame));
                     }

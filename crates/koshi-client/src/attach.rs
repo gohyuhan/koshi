@@ -3090,7 +3090,7 @@ impl Uplink {
         }
     }
 
-    /// Note that the attachment's link to the session ended, and apply it to
+    /// Note that the attachment's link to The session ended, and apply it to
     /// the forward worker, the paste upload and the pane downloads. An input
     /// that waits for the answer to the question before an Enter is dropped, as
     /// `[Cancel]` drops it. Input typed from here on is held for the next link
@@ -3584,8 +3584,8 @@ impl Uplink {
     ///   with the table's refusal, such as `action core:frob is not
     ///   registered`;
     /// - an action that builds a session command:
-    ///   [`RejectReason::InvalidState`] `core:new-tab builds a session
-    ///   command; a viewer runs only viewer-local actions`;
+    ///   [`RejectReason::InvalidState`] `core:new-tab builds a session command.
+    ///   A viewer runs only viewer-local actions.`;
     /// - an action that reads or writes files on this machine, or answers a
     ///   question ([`Client::resolve_requested_client_action_fit`]):
     ///   [`RejectReason::Unauthorized`] with the fit's sentence;
@@ -3604,8 +3604,7 @@ impl Uplink {
                 return Some(ClientActionRefusal {
                     reject_reason: RejectReason::InvalidState,
                     help: format!(
-                        "{action_reference} builds a session command; a viewer runs only \
-                         viewer-local actions"
+                        "{action_reference} builds a session command. A viewer runs only viewer-local actions."
                     ),
                 })
             }
@@ -4394,8 +4393,8 @@ fn build_no_local_session_error(startable_server_labels: &[String]) -> CliError 
         .collect();
     CliError::RemoteSessionNotRunning {
         detail: format!(
-            "{}; to start one on a saved server, run {}",
-            CliError::NoSessions,
+            "{} To start one on a saved server, run {}.",
+            koshi_core::notification::end_sentence(&CliError::NoSessions.to_string()),
             start_commands.join(" or ")
         ),
     }
@@ -8528,8 +8527,7 @@ fn parse_session_selection(
         })
         .ok_or_else(|| CliError::InvalidArgs {
             detail: format!(
-                "`{trimmed_session_selection}` is not one of the listed sessions; \
-                 expected a number 1 to {row_count}"
+                "`{trimmed_session_selection}` is not one of the listed sessions. Expected a number 1 to {row_count}."
             ),
         })
 }
@@ -10533,8 +10531,8 @@ fn classify_session_event(
 /// with, and `client_executable_watch` finds another program file at its path,
 /// `koshi join --remote <addresses> <session id>` runs from that path instead.
 /// A cause that says the session does not run
-/// ([`CliError::RemoteSessionNotRunning`]) prints `the session ended while the
-/// link was down`, then the cause, and exits zero.
+/// ([`CliError::RemoteSessionNotRunning`]) prints `The session ended while the
+/// link was down.`, then the cause, and exits zero.
 ///
 /// A viewer that pressed the quit keybinding with no link prints `left session
 /// <session id> while reconnecting`, then `the session continues without you`,
@@ -10547,11 +10545,11 @@ fn report_attachment_ending(
 ) -> Result<Option<(SessionId, Option<u32>)>, CliError> {
     match ending {
         AttachmentEnding::Detached => {
-            println!("detached from session {session_id}");
+            println!("Detached from session {session_id}.");
             Ok(None)
         }
         AttachmentEnding::SessionEnded => {
-            println!("the session ended");
+            println!("The session ended.");
             Ok(None)
         }
         AttachmentEnding::SwitchSession {
@@ -10560,13 +10558,13 @@ fn report_attachment_ending(
         } => Ok(Some((next_session_id, owner_user_id))),
         AttachmentEnding::ConnectionDied => Err(CliError::Runtime {
             detail: format!(
-                "the session ended unexpectedly\n  {}",
+                "The session ended unexpectedly.\n  {}",
                 build_reattach_instructions(home, session_id)
             ),
         }),
         AttachmentEnding::Restarting => Err(CliError::Runtime {
             detail: format!(
-                "the session restarted and this client could not reconnect to it\n  {}",
+                "The session restarted, and this client could not reconnect to it.\n  {}",
                 build_reattach_instructions(home, session_id)
             ),
         }),
@@ -10598,20 +10596,20 @@ fn report_attachment_ending(
         },
         AttachmentEnding::RefusedAfterRestart(refusal) => Err(CliError::Runtime {
             detail: format!(
-                "the session restarted and refused this client: {refusal}\n  {}",
+                "The session restarted and refused this client: {refusal}.\n  {}",
                 build_reattach_instructions(home, session_id)
             ),
         }),
         AttachmentEnding::LinkLost(cause) => match *cause {
             CliError::RemoteSessionNotRunning { detail } => {
-                println!("the session ended while the link was down\n  {detail}");
+                println!("The session ended while the link was down.\n  {detail}");
                 Ok(None)
             }
             cause => Err(build_link_lost_error(home, session_id, &cause)),
         },
         AttachmentEnding::LeftWhileReconnecting => {
             println!(
-                "left session {session_id} while reconnecting\n  the session continues without you\n  {}",
+                "Left session {session_id} while reconnecting.\n  The session continues without you.\n  {}",
                 build_reattach_instructions(home, session_id)
             );
             Ok(None)
@@ -10631,7 +10629,7 @@ fn report_attachment_ending(
 fn build_link_lost_error(home: &Home, session_id: SessionId, cause: &CliError) -> CliError {
     CliError::Runtime {
         detail: format!(
-            "{cause}\n  the session continues without you\n  {}",
+            "{cause}\n  The session continues without you.\n  {}",
             build_reattach_instructions(home, session_id)
         ),
     }
@@ -10642,8 +10640,8 @@ fn build_link_lost_error(home: &Home, session_id: SessionId, cause: &CliError) -
 /// names. `relaunch_reason` is the clause that says what happened, such as
 /// `the session restarted into another koshi build`.
 ///
-/// Prints `koshi: <relaunch reason>; attaching to session <session id> again
-/// with <path>` on stderr first. On Unix the command
+/// Prints `koshi: <relaunch reason>. koshi attaches to session <session id>
+/// again with <path>.` on stderr first. On Unix the command
 /// replaces this process's image and keeps its process id. On Windows the
 /// command runs as a child in this console, and this process exits with the
 /// child's exit code once the child ends, or with 1 when the child reports no
@@ -10664,7 +10662,7 @@ fn attach_again_from_client_executable(
         None => String::from("this client could not read the path it was started from"),
         Some(client_executable_path) => {
             eprintln!(
-                "koshi: {relaunch_reason}; attaching to session {session_id} again with {}",
+                "koshi: {relaunch_reason}. koshi attaches to session {session_id} again with {}.",
                 client_executable_path.display()
             );
             let start_error =
@@ -10678,7 +10676,7 @@ fn attach_again_from_client_executable(
     Err(CliError::Runtime {
         detail: format!(
             "{relaunch_reason}, and this client could not reconnect to the session: \
-             {start_failure_reason}\n  {}",
+             {start_failure_reason}.\n  {}",
             build_reattach_instructions(home, session_id)
         ),
     })
@@ -10802,24 +10800,23 @@ fn run_attach_command(
 /// With no single saved server at its addresses, the way back names the next
 /// step for each [`SavedServerAtAddressError`]:
 ///
-/// - `NotSaved`: ``run `koshi remote list` to find the name that server is
-///   saved under now, then reattach with `koshi join --remote <server>
-///   <session id>`; if it is not saved, run `koshi invite` on that machine,
-///   then `koshi join --invite` on this one``.
-/// - `SavedMoreThanOnce`: ``run `koshi remote list` to see the saved servers
-///   at <addresses>, keep one of them, then reattach with
-///   `koshi join --remote <first address> <session id>` ``.
-/// - `StoreUnreadable`: ``once the saved servers can be read, run `koshi
-///   join --remote <first address>` to see that server's sessions; …``, the
-///   two commands a saved server gets, naming the first address.
-/// - `StoreFromNewerKoshi`: ``with the newer koshi, run `koshi join --remote
+/// - `NotSaved`: ``Run `koshi remote list` to find the name that server is
+///   saved under now, then reattach with `koshi join --remote <server> <session
+///   id>`. If it is not saved, run `koshi invite` on that machine, then `koshi
+///   join --invite` on this one.``.
+/// - `SavedMoreThanOnce`: ``Run `koshi remote list` to see the saved servers at
+///   <addresses>, keep one of them, then reattach with `koshi join --remote
+///   <first address> <session id>`. ``.
+/// - `StoreUnreadable`: ``Once the saved servers can be read: run `koshi join
+///   --remote <first address>` to see that server's sessions; …``, the two
+///   commands a saved server gets, naming the first address.
+/// - `StoreFromNewerKoshi`: ``With the newer koshi: run `koshi join --remote
 ///   <first address>` to see that server's sessions; …``, the same two
 ///   commands.
 fn build_reattach_instructions(home: &Home, session_id: SessionId) -> String {
     match home {
         Home::Local { owner_user_id, .. } => format!(
-            "run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi join {}`",
+            "Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join {}`.",
             format_session_target(session_id, *owner_user_id)
         ),
         Home::Remote {
@@ -10833,21 +10830,17 @@ fn build_reattach_instructions(home: &Home, session_id: SessionId) -> String {
                     session_id,
                 ),
                 Err(SavedServerAtAddressError::NotSaved { .. }) => format!(
-                    "run `koshi remote list` to find the name that server is saved under now, \
-                     then reattach with `koshi join --remote <server> {session_id}`; if it is \
-                     not saved, run `koshi invite` on that machine, then `koshi join --invite` on this one"
+                    "Run `koshi remote list` to find the name that server is saved under now, then reattach with `koshi join --remote <server> {session_id}`. If it is not saved, run `koshi invite` on that machine, then `koshi join --invite` on this one."
                 ),
                 Err(SavedServerAtAddressError::SavedMoreThanOnce { .. }) => format!(
-                    "run `koshi remote list` to see the saved servers at {known_addresses}, keep \
-                     one of them, then reattach with `koshi join --remote {first_address} \
-                     {session_id}`"
+                    "Run `koshi remote list` to see the saved servers at {known_addresses}, keep one of them, then reattach with `koshi join --remote {first_address} {session_id}`."
                 ),
                 Err(SavedServerAtAddressError::StoreUnreadable { .. }) => format!(
-                    "once the saved servers can be read, {}",
+                    "Once the saved servers can be read: {}",
                     format_remote_reattach_commands(first_address, session_id)
                 ),
                 Err(SavedServerAtAddressError::StoreFromNewerKoshi { .. }) => format!(
-                    "with the newer koshi, {}",
+                    "With the newer koshi: {}",
                     format_remote_reattach_commands(first_address, session_id)
                 ),
             }
@@ -10859,13 +10852,11 @@ fn build_reattach_instructions(home: &Home, session_id: SessionId) -> String {
 /// names: the one that shows that server's sessions, and the one that joins
 /// the session.
 ///
-/// Example — `lab` gives ``run `koshi join --remote lab` to see that
-/// server's sessions; if session <session id> is among them, reattach with
-/// `koshi join --remote lab <session id>` ``.
+/// Example — `lab` gives ``Run `koshi join --remote lab` to see that server's
+/// sessions. If session <session id> is among them, reattach with `koshi join
+/// --remote lab <session id>`. ``.
 fn format_remote_reattach_commands(server_label: &str, session_id: SessionId) -> String {
     format!(
-        "run `koshi join --remote {server_label}` to see that server's sessions; \
-         if session {session_id} is among them, reattach with \
-         `koshi join --remote {server_label} {session_id}`"
+        "Run `koshi join --remote {server_label}` to see that server's sessions. If session {session_id} is among them, reattach with `koshi join --remote {server_label} {session_id}`."
     )
 }

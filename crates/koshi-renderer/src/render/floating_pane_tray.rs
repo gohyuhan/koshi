@@ -30,8 +30,46 @@ const NEW_FLOATING_PANE_TILE_TEXT: &str = "+ new";
 /// The tray's title while the hovered or selected tile has no name.
 const TRAY_TITLE_TEXT: &str = "Floating panes";
 
+/// The tray's name in a top border too narrow for [`TRAY_TITLE_TEXT`] and the
+/// tile's name.
+const TRAY_SHORT_TITLE_TEXT: &str = "Panes";
+
 /// The mark before the name of the selected tile.
 pub(super) const SELECTED_MARK_TEXT: &str = "▌";
+
+/// The tray's title in `column_count` cells: `Floating panes · htop` for the
+/// tile `tile_index` of a floating pane with the name `htop`, and
+/// `Floating panes` for a tile with no name. Cells too few for the whole text
+/// give `Panes · htop`, and then cut the pane's name.
+fn format_tray_title(
+    render_snapshot: &RenderSnapshot,
+    tile_index: usize,
+    column_count: u16,
+) -> String {
+    let find_pane_label = |label_column_count: u16| {
+        render_snapshot
+            .session_snapshot
+            .floating_panes
+            .get(tile_index)
+            .map(|floating_pane| {
+                format_floating_pane_label(render_snapshot, floating_pane, label_column_count)
+            })
+            .filter(|pane_label| !pane_label.is_empty())
+    };
+    let Some(whole_pane_label) = find_pane_label(u16::MAX) else {
+        return TRAY_TITLE_TEXT.to_owned();
+    };
+    let whole_title_text = format!("{TRAY_TITLE_TEXT} · {whole_pane_label}");
+    if get_text_width(&whole_title_text) <= column_count {
+        return whole_title_text;
+    }
+    let short_title_head = format!("{TRAY_SHORT_TITLE_TEXT} · ");
+    let label_column_count = column_count.saturating_sub(get_text_width(&short_title_head));
+    match find_pane_label(label_column_count) {
+        Some(pane_label) => format!("{short_title_head}{pane_label}"),
+        None => TRAY_SHORT_TITLE_TEXT.to_owned(),
+    }
+}
 
 /// Draw the open tray `tray_layout` over every cell drawn before it, in this
 /// order:
@@ -122,19 +160,12 @@ pub(super) fn draw_floating_pane_tray(
             .hovered_tile_index
             .unwrap_or(floating_pane_tray.selected_tile_index);
         if let Some(tile_title_rect) = tray_layout.tile_title_rect {
-            let pane_label = session_snapshot
-                .floating_panes
-                .get(header_tile_index)
-                .map(|floating_pane| {
-                    format_floating_pane_label(
-                        render_snapshot,
-                        floating_pane,
-                        tile_title_rect.size.column_count,
-                    )
-                })
-                .filter(|pane_label| !pane_label.is_empty())
-                .unwrap_or_else(|| TRAY_TITLE_TEXT.to_owned());
-            write_frame_label(screen_buffer, tile_title_rect, &pane_label, tray_style);
+            let title_text = format_tray_title(
+                render_snapshot,
+                header_tile_index,
+                tile_title_rect.size.column_count,
+            );
+            write_frame_label(screen_buffer, tile_title_rect, &title_text, tray_style);
         }
         if let (Some(toggle_minimize_all_rect), Some(label_text)) = (
             tray_layout.toggle_minimize_all_rect,

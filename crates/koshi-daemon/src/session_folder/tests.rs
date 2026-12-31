@@ -1729,7 +1729,7 @@ fn a_closed_folder_opens_again_while_a_copy_of_its_lock_file_stays_open() {
         .unwrap()
         .as_ref()
         .expect("the open folder holds its lease")
-        .lock_file
+        .0
         .try_clone()
         .expect("the lock file copies");
 

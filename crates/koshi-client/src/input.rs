@@ -87,16 +87,16 @@ pub(crate) enum RequestedClientActionFit {
     /// the viewer refuses it from every request.
     RunsOnlyFromOwnInput {
         /// The sentence the refusal carries, such as
-        /// `core:upload-clipboard-image reads or writes files on this machine;
-        /// it runs only from this terminal's own keys`.
+        /// `core:upload-clipboard-image reads or writes files on this machine.
+        /// It runs only from this terminal's own keys.`.
         refusal_help: String,
     },
     /// The action does not apply in the mode that owns the viewer's keyboard,
     /// and the viewer refuses it.
     RunsOnlyIn {
         /// The sentence the refusal carries, such as
-        /// `core:select-pane-target-left runs only in pane-placement mode; the
-        /// client is in normal mode`.
+        /// `core:select-pane-target-left runs only in pane-placement mode, and
+        /// the client is in normal mode.`.
         refusal_help: String,
     },
 }
@@ -176,9 +176,9 @@ pub(crate) fn resolve_requested_client_action_modes(
         | ClientActionKind::DismissSelectedNotification
         | ClientActionKind::OpenSelectedNotification
         | ClientActionKind::SaveSelectedDownload
-        | ClientActionKind::DeclineSelectedDownload
+        | ClientActionKind::DenySelectedDownload
         | ClientActionKind::AcceptSelectedQuestion
-        | ClientActionKind::DeclineSelectedQuestion => RunsIn(&[LockMode::NotificationCenter]),
+        | ClientActionKind::DenySelectedQuestion => RunsIn(&[LockMode::NotificationCenter]),
         ClientActionKind::CloseNotificationCenter => Ends(LockMode::NotificationCenter),
         ClientActionKind::ToggleKeybindingHintPopup => RunsIn(&LockMode::ALL),
         ClientActionKind::ScrollKeybindingHintPopup(_) => RunsIn(&[LockMode::KeybindingHintPopup]),
@@ -447,12 +447,12 @@ impl Client {
     ///
     /// - an action that reads or writes files on this machine
     ///   ([`OwnInputReason::MovesFiles`]) is refused in every mode:
-    ///   `core:upload-clipboard-image reads or writes files on this machine; it
-    ///   runs only from this terminal's own keys`;
+    ///   `core:upload-clipboard-image reads or writes files on this machine. It
+    ///   runs only from this terminal's own keys.`;
     /// - an action that answers a question of any kind
     ///   ([`OwnInputReason::AnswersQuestion`]) is refused in every mode:
-    ///   `core:accept-selected-question answers a question for the person at this
-    ///   terminal; it runs only from this terminal's own keys`;
+    ///   `core:accept-selected-question answers a question for the person at
+    ///   this terminal. It runs only from this terminal's own keys.`;
     /// - an action that runs in listed modes runs when one of them owns the
     ///   keyboard: the mode that owns it with the keybinding hint popup
     ///   closed for an action that is no popup action
@@ -464,9 +464,9 @@ impl Client {
     ///   ([`apply_client_action`](Self::apply_client_action));
     /// - an action that ends one mode runs while that mode owns the keyboard,
     ///   and has its result already while the mode is off;
-    /// - every other case is refused with the modes the action runs in, such
-    ///   as `core:select-pane-target-left runs only in pane-placement mode;
-    ///   the client is in normal mode`.
+    /// - every other case is refused with the modes the action runs in, such as
+    ///   `core:select-pane-target-left runs only in pane-placement mode, and
+    ///   the client is in normal mode.`.
     #[must_use]
     pub(crate) fn resolve_requested_client_action_fit(
         &self,
@@ -482,7 +482,7 @@ impl Client {
             };
             return RequestedClientActionFit::RunsOnlyFromOwnInput {
                 refusal_help: format!(
-                    "{action_reference} {reason_text}; it runs only from this terminal's own keys"
+                    "{action_reference} {reason_text}. It runs only from this terminal's own keys."
                 ),
             };
         }
@@ -510,7 +510,7 @@ impl Client {
             .collect();
         RequestedClientActionFit::RunsOnlyIn {
             refusal_help: format!(
-                "{action_reference} runs only in {} mode; the client is in {} mode",
+                "{action_reference} runs only in {} mode, and the client is in {} mode.",
                 mode_names.join(" or "),
                 action_input_mode.get_keymap_name()
             ),
@@ -696,9 +696,9 @@ impl Client {
                 | ClientActionKind::DismissSelectedNotification
                 | ClientActionKind::OpenSelectedNotification
                 | ClientActionKind::SaveSelectedDownload
-                | ClientActionKind::DeclineSelectedDownload
+                | ClientActionKind::DenySelectedDownload
                 | ClientActionKind::AcceptSelectedQuestion
-                | ClientActionKind::DeclineSelectedQuestion
+                | ClientActionKind::DenySelectedQuestion
         );
         let is_keybinding_hint_popup_action = client_action_kind.is_keybinding_hint_popup_action();
         let is_floating_pane_tray_open = self.floating_pane_tray.is_some();
@@ -817,15 +817,15 @@ impl Client {
                 self.answer_selected_download(DownloadAnswer::Save, mouse_frame);
                 PlacementInputAction::Consumed
             }
-            ClientActionKind::DeclineSelectedDownload => {
-                self.answer_selected_download(DownloadAnswer::Decline, mouse_frame);
+            ClientActionKind::DenySelectedDownload => {
+                self.answer_selected_download(DownloadAnswer::Deny, mouse_frame);
                 PlacementInputAction::Consumed
             }
             ClientActionKind::AcceptSelectedQuestion => {
                 self.answer_selected_question(true, mouse_frame);
                 PlacementInputAction::Consumed
             }
-            ClientActionKind::DeclineSelectedQuestion => {
+            ClientActionKind::DenySelectedQuestion => {
                 self.answer_selected_question(false, mouse_frame);
                 PlacementInputAction::Consumed
             }

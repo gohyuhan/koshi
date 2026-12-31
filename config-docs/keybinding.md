@@ -136,7 +136,7 @@ chord and removes no key.
 
 ```kdl
 // keybinding.kdl — the complete default keymap.
-version 2
+version 3
 
 chord-timeout-ms 500
 which-key-delay-ms 300
@@ -264,9 +264,9 @@ mode "notification-center" {
     bind "?" "core:toggle-keybinding-hint-popup"
     bind "x" "core:dismiss-selected-notification"
     bind "<CR>" "core:open-selected-notification"
-    bind "<Del>" "core:decline-selected-download"
+    bind "<Del>" "core:deny-selected-download"
     bind "y" "core:accept-selected-question"
-    bind "n" "core:decline-selected-question"
+    bind "n" "core:deny-selected-question"
     bind "c" "core:clear-notifications"
     bind "u" "core:undo-notification-clear"
     bind "<Esc>" "core:close-notification-center"
@@ -586,10 +586,11 @@ order the floating panes were created, then the `+ new` tile:
   in each row. A terminal too short for every row shows the rows up to the
   selected tile's row, and the bottom border shows the tile's place, such as
   `7/9`.
-- The tray's top border shows the full title of the tile under the pointer,
-  else of the selected tile. A title too long for its cells ends in `…`. While
-  that tile has no title, such as the `+ new` tile, the border reads
-  `Floating panes`. Right of the title, the border reads `minimize all` while
+- The tray's top border reads `Floating panes`, then ` · ` and the full title
+  of the tile under the pointer, else of the selected tile: `Floating panes ·
+  htop`. A border too narrow for that reads `Panes · htop`. A title too long
+  for the cells that are left ends in `…`. While that tile has no title, such
+  as the `+ new` tile, the border reads `Floating panes`. Right of the title, the border reads `minimize all` while
   this client shows a floating pane, and `restore all` while it shows none,
   then the close button `✕`. With no floating pane in the session, and in a
   tray of one slot per row, the border has no label.
@@ -721,20 +722,25 @@ way when it closes. With `reduced-motion #true`, it opens and closes in one
 frame.
 
 The center's top border holds the title `Notifications` and the close button
-`✕`, and its last row holds `Clear all`. Its bottom border shows the keys,
-such as `↑↓ move · Esc close`, and the place of the selected card among the
-cards, such as `2/14`. A narrow center drops whole entries, and keeps
-`Esc close` longest. Between the border and `Clear all`, the center lists one
-card per notification, newest first. A card shows a header above the text:
-`[Koshi] Error` above `pane …a1b2 killed by signal 9`. Only koshi's own
-notifications show `[Koshi]`. A notification from a program in a pane shows
-the pane's name and folder, with every `[` and `]` removed, then ` · ` and the
-level: `cargo test · Warning` above `build · failed — exit 101 after 2m 14s`. A
-notification that repeats shows the count in its header: `[Koshi] Warning ×3`.
-Each card holds a dismiss button `✕` on its top border. A card about a pane also
-holds `↗` left of `✕` while the session holds that pane, and `pane closed` after
-the pane closes. When this client held more notifications than it keeps, the
-text under the last card reads `3 older notifications were dropped`.
+`✕`. Its last row holds `Clear all` while a clear removes a card, `Undo clear`
+while there is a clear to undo, and `Clear all · Undo clear` while both apply.
+The row is blank in a center with nothing to clear and nothing to undo. Its
+bottom border shows the keys, such as `↑↓ move · Esc close`, and the place of
+the selected card among the cards, such as `2/14`. An entry shows only while
+its key does something: `u undo` while there is a clear to undo, `move` with 2
+cards or more, `Enter open` with a card, and `c clear` while a clear removes a
+card. A narrow center drops whole entries, and keeps `Esc close` longest. Above
+that last row, the center lists one card per notification, newest first. A card
+shows a header above the text: `[Koshi] Error` above `pane …a1b2 killed by
+signal 9.`. Only koshi's own notifications show `[Koshi]`. A notification from
+a program in a pane shows the pane's name and folder, with every square bracket,
+plain or full-width, removed, then ` · ` and the level: `cargo test · Warning` above `build · failed
+— exit 101 after 2m 14s`. A notification that repeats shows the count in its
+header: `[Koshi] Warning ×3`. Each card holds a dismiss button `✕` on its top
+border. A card about a pane also holds `↗` left of `✕` while the session holds
+that pane, and `pane closed` after the pane closes. When this client held more
+notifications than it keeps, the text under the last card reads `3 older
+notifications were dropped`.
 
 The center opens with the newest card that asks a question selected and in
 view. When no card asks one, it opens with the newest card selected. The
@@ -758,8 +764,8 @@ and the center consumes every key it does not bind. No key reaches a pane.
   card is selected, or the next newer card when no older card is left.
 - A card that asks a question holds its answers in its top border and has no
   `✕`. `y` (`core:accept-selected-question`) gives the first answer, such as
-  `Allow`, `Open` or `Save`. `n` (`core:decline-selected-question`) gives the
-  last answer, such as `Deny` or `Decline`. On a question about an edit that
+  `Allow`, `Open` or `Save`. `n` (`core:deny-selected-question`) gives the
+  last answer, such as `Deny`. On a question about an edit that
   waits for a server, neither key loses a file: only a click gives `Discard`,
   `Overwrite desk` or `Send the deletion`. A click on an answer gives
   that answer. Only an answer removes the card: `x` does nothing on it. `y` and
@@ -784,15 +790,13 @@ and the center consumes every key it does not bind. No key reaches a pane.
   selected download offer stands above `Let desk act on this machine?`. The
   first `y` saves the download, and a second `y` answers nothing.
 - A card that asks about a download, `desk sends report.pdf (2.1 MB) to
-  /home/user/Downloads`, names the folder the files save to. With no
-  download folder known, it reads `desk sends report.pdf (2.1 MB), and no
-  download folder is known: set download-folder in koshi.kdl`. Its answers
-  are `Save` and `Decline`.
+  /home/user/Downloads`, names the folder the files save to. With no download
+  folder known, it reads `desk sends report.pdf (2.1 MB). No download folder is
+  known. Set download-folder in koshi.kdl.`. Its answers are `Save` and `Deny`.
   `y` and a click on `Save` save the files to this client's download folder.
-  Delete (`core:decline-selected-download`), `n` and a click on `Decline`
-  decline them. Delete on any other card does nothing. Enter never answers a
-  question. To answer with a key of your own, bind
-  `core:save-selected-download`.
+  Delete (`core:deny-selected-download`), `n` and a click on `Deny` deny them.
+  Delete on any other card does nothing. Enter never answers a question. To
+  answer with a key of your own, bind `core:save-selected-download`.
 - A card that asks whether a server may act on this machine, `Let desk act
   on this machine? It can open links and files, forward its ports, and ask for
   your clipboard and ssh agent. Change it later in koshi.kdl.`, has the answers `Allow` and `Deny`. It shows at the first join
@@ -810,7 +814,8 @@ and the center consumes every key it does not bind. No key reaches a pane.
   notification that arrives after the clear stays in the center.
 - `u` (`core:undo-notification-clear`) puts back the notifications that the
   last clear removed, in their places, with the ones that arrived after the
-  clear. The hint bar shows `u` only while there is a clear to undo. A second
+  clear. A click on `Undo clear` does the same. The hint bar shows `u` only while
+  there is a clear to undo. A second
   clear replaces the first. After the center closes, `u` puts back nothing.
   A clear and its undo change the list of this client only.
 - A click outside the center closes it. The same click then acts as it does
@@ -846,7 +851,7 @@ when the tray is open. The click does nothing while pane placement, the move
 chooser or floating pane move mode is on, while a placement waits for the
 session's answer, and while the link to the session is lost. A click on ` ↗ ` that lands this client's input on a waiting pane
 ends the wait, as any other click does. A toast that asks a question shows
-its answers left of ` ✕ `, such as ` Save` and ` Decline` for a download. A
+its answers on its bottom border, such as ` Save` and ` Deny` for a download. A
 click on an answer gives it and removes the notification. A click on ` ✕ `
 hides the toast, and the question stays in the center. A click anywhere else
 on a toast opens the center with that toast's notification selected. A click
@@ -854,17 +859,18 @@ on the toast that counts notifications opens the center as `<A-n>` does. The
 toast takes no key, so a key typed for the pane never answers it. A question
 stays in the center until it is answered, its sender stops, or `koshi.kdl` answers it. The center holds 256 notifications, and a full
 center removes its oldest notification that asks no question. At most 255 of
-them ask a question. While 255 questions wait, a new download is declined with
+them ask a question. While 255 questions wait, a new download is denied with
 `255 questions wait in this terminal`. A new request that asks is refused, and
 a notification names it.
 Opening the center removes every toast. A notification that arrives while the
 center is open shows no toast.
 
-The toast is as wide as the center, and shows at most 2 rows of text under
-its header, or at most 12 rows for a question. A pane area too short for
+The toast is as wide as the center. Its top border holds the header, such as
+`[Koshi] Error ×2`, and the close button. It shows at most 2 rows of text, or
+at most 12 rows for a question. A pane area too short for
 every row keeps the rows that fit, and the last row then ends in `…`. The toast's time stops while the pane area has
-no room for a box 10 columns wide that holds the toast's border, its header
-and the first row of its text: 4 rows tall. It also stops after a terminal
+no room for a box 10 columns wide that holds the toast's borders and the first
+row of its text: 3 rows tall. It also stops after a terminal
 resize, until a frame of the new size shows. The `notifications`
 block of `koshi.kdl` sets the corner and the time in place, and turns toasts
 off.
@@ -1000,7 +1006,7 @@ this machine:
 - `<A-v>` (`core:upload-clipboard-image`) in normal and locked mode. With an
   own session on this machine, it posts the warning
   `core:upload-clipboard-image uploads only to a session that another machine
-  or another account runs`.
+  or another account runs.`.
 
 A drag and drop from the file manager also uploads, in a terminal that
 speaks the kitty drag-and-drop protocol (`OSC 72`). koshi accepts drops only
@@ -1013,10 +1019,10 @@ and koshi never fetches the URL. koshi refuses these drops:
 - A drop while the keybinding hint popup is open. The drop closes the popup.
 - A drop while another local mode owns the keyboard, such as pane placement
   mode.
-- A drop of more than 1 MiB of names or text. It posts the warning
-  `The drop holds more than 1 MiB of names or text; nothing was pasted. Drop fewer files`.
-- A drop that the terminal cannot hand over. It posts the warning
-  `Your terminal could not hand over the drop: <error>`.
+- A drop of more than 1 MiB of names or text. It posts the warning `Nothing was
+  pasted. The drop holds more than 1 MiB of names or text. Drop fewer files.`.
+- A drop that the terminal cannot hand over. It posts the warning `Your
+  terminal could not hand over the drop: <error>`.
 
 A paste that is not a list of paths goes to the pane at once. A list of paths
 that names a missing path goes to the pane as text. If koshi cannot tell
@@ -1067,7 +1073,8 @@ stop, and the upload fails `remote-link-timeout-ms` after the last one.
 When the upload ends, the card closes, and one notification reports the
 result:
 
-- `Uploaded shot.png (2.1 MB) to desk: /home/user/.local/state/koshi/uploads/20261127T100000Z-3f9a0c1d/shot.png`.
+- `Uploaded shot.png (2.1 MB) to desk as
+  `/home/user/.local/state/koshi/uploads/20261127T100000Z-3f9a0c1d/shot.png`.
   koshi pastes the new paths into the pane that the paste went to.
 - `Uploaded shot.png, but your view changed, so nothing was pasted: <path>`.
   The pane that the paste went to moved under another client's action.
@@ -1081,16 +1088,16 @@ result:
 While a card shows, a key that its keymap binds acts on the card. Every other
 key resolves in the base mode, and koshi holds it. The keys, the bindings and
 the pastes that you type after the paste go to the session after the pasted
-paths, in the order you typed them. A stop, a failure, or an upload whose
-paths are not pasted drops them, and the notification counts them: `Stopped
-uploading shot.png. Nothing was pasted, and the 4 keys typed after the paste
-were dropped.`, or `Uploaded shot.png, but your view changed, so nothing was
-pasted, and the 4 keys typed after the paste were dropped: <path>`. `<C-q>` (`core:quit`) and
-`<A-/>` are not held. A paste typed during an upload starts its own upload
-after the first one ends. Mouse events other than a left click on a button do
-nothing while a card shows, and every mouse event does nothing while koshi
-reads the paste before the card shows, so your input stays in the pane that
-the paste went to.
+paths, in the order you typed them. A stop, a failure, or an upload whose paths
+are not pasted drops them, and the notification counts them: `Stopped uploading
+shot.png. Nothing was pasted, and the 4 keys typed after the paste were
+dropped.`, or `Nothing was pasted, and the 4 keys typed after the paste were
+dropped. Uploaded shot.png, but your view changed. The path is `<path>`.`.
+`<C-q>` (`core:quit`) and `<A-/>` are not held. A paste typed during an upload
+starts its own upload after the first one ends. Mouse events other than a left
+click on a button do nothing while a card shows, and every mouse event does
+nothing while koshi reads the paste before the card shows, so your input stays
+in the pane that the paste went to.
 
 The card belongs to this client only. While it shows, the session hears only
 that this client keeps its keys in koshi.

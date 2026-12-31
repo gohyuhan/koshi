@@ -818,7 +818,7 @@ fn a_restart_keeps_every_pane_its_child_its_screen_and_its_scrollback() {
     #[cfg(unix)]
     assert_eq!(
         std::fs::read_to_string(&app_config_path).expect("read migrated config"),
-        "version 2\n"
+        "version 3\n"
     );
     let _restarted_process = RunningProcess {
         process_id: restarted_endpoint.process_id,
@@ -2698,7 +2698,7 @@ fn a_resume_file_whose_header_does_not_read_comes_back_as_one_fresh_shell_and_po
         notifications,
         vec![(
             NotificationSeverity::Error,
-            "the session could not be restored after the restart; a new shell started"
+            "The session could not be restored after the restart. A new shell started."
         )]
     );
     assert!(

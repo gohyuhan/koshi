@@ -659,6 +659,11 @@ pub struct NotificationCenter {
     /// The entry whose card the center's keys act on, drawn with the hover
     /// border. `None` while no card is selected.
     pub selected_notification_id: Option<NotificationId>,
+    /// Whether a clear removes anything: the center lists an entry that asks
+    /// no question, or counts a dropped one.
+    pub has_clearable_entries: bool,
+    /// Whether `core:undo-notification-clear` has a clear to undo.
+    pub has_cleared_entries: bool,
     /// How much of the center's width lies past the pane area's right edge,
     /// in thousandths: `0` in place, `1000` fully past the edge, and `500`
     /// half past it.

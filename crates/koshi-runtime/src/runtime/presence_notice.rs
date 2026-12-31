@@ -117,7 +117,7 @@ pub(crate) fn format_presence_notice(client: &Client, presence_change: PresenceC
         (PresenceChange::Disconnected, _) => "disconnected",
     };
     format!(
-        "{} ({}) {change_words}",
+        "{} ({}) {change_words}.",
         client.get_label(),
         compute_client_number(client.get_color_index())
     )

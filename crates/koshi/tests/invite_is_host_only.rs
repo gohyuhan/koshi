@@ -82,10 +82,7 @@ fn a_remote_flag_after_an_invite_is_refused_before_anything_is_asked() {
         );
         assert_eq!(
             stderr.trim_end(),
-            "koshi: invalid arguments: --remote works with `join`, the `list-*` commands, \
-             `inspect`, `detach`, `kill-session`, `server-version`, `download`, `upload`, \
-             `forward`, the action verbs, and alone to start a session, such as `koshi --remote \
-             <server>`",
+            "koshi: invalid arguments: --remote works with `join`, the `list-*` commands, `inspect`, `detach`, `kill-session`, `server-version`, `download`, `upload`, `forward`, the action verbs, and alone to start a session, such as `koshi --remote <server>`.",
             "the refusal names what to type instead"
         );
         assert!(
@@ -145,7 +142,7 @@ fn an_invite_outside_every_pane_passes_the_gate_and_an_invite_in_a_pane_meets_it
     );
     assert_eq!(
         stderr.trim_end(),
-        "koshi: session ghost-session is not running",
+        "koshi: session ghost-session is not running.",
         "the session lookup answers, and no refusal does"
     );
     assert!(

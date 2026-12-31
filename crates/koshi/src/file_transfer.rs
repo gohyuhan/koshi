@@ -81,7 +81,7 @@ const REDIAL_WINDOW_DURATION: Duration = Duration::from_secs(120);
 /// # Errors
 /// [`CliError::InvalidArgs`] outside a pane and for a path that is no file
 /// or folder, or not UTF-8. [`CliError::Runtime`] for a refusal, a decline
-/// (`alice (laptop) declined report.pdf`), a failure, and a terminal that
+/// (`alice (laptop) denied report.pdf`), a failure, and a terminal that
 /// left. What [`open_download_offer`] gives.
 pub fn run_pane_download(
     in_session_context: Option<&InSessionContext>,
@@ -183,7 +183,7 @@ pub fn run_pane_download(
                 DownloadOfferUpdate::Declined => {
                     progress_line.clear();
                     return Err(CliError::Runtime {
-                        detail: format!("{receiving_client_label} declined {download_subject}"),
+                        detail: format!("{receiving_client_label} denied {download_subject}"),
                     });
                 }
                 DownloadOfferUpdate::Failed { transfer_failure } => {
@@ -560,12 +560,11 @@ fn wait_after_dial_failure(
 /// attempt ended with `attempt_error`, then wait until that dial is due.
 ///
 /// While `transfer_redial` is `None`, and after an attempt that moved bytes
-/// (`has_moved_bytes`), a new [`TransferRedial`] starts at the end: its
-/// dial is due 1 second later. Every other end widens the pause of
-/// `transfer_redial` ([`RedialSchedule::schedule_next_dial`]): 2 seconds,
-/// 4, 8, then 8, inside 120 seconds of its start. Standard error
-/// gets `koshi download: the connection to the session ended; dialing
-/// again`.
+/// (`has_moved_bytes`), a new [`TransferRedial`] starts at the end: its dial is
+/// due 1 second later. Every other end widens the pause of `transfer_redial`
+/// ([`RedialSchedule::schedule_next_dial`]): 2 seconds, 4, 8, then 8, inside
+/// 120 seconds of its start. Standard error gets `koshi download: the
+/// connection to The session ended; dialing again`.
 ///
 /// # Errors
 /// `attempt_error`, with no wait, when the widened pause would end 120

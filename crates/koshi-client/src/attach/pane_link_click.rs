@@ -236,7 +236,7 @@ pub(super) fn post_clicked_failure(client: &mut Client, failure_text: &str) {
 /// Post the line that the clicked path `path_text` names nothing on
 /// `server_reference`, or on this machine for `None`.
 ///
-/// Example: `no file or folder src/gone.rs on desk`.
+/// Example: `No file or folder sr.c/gone.rs on desk`.
 pub(super) fn post_missing_path(
     client: &mut Client,
     path_text: &str,
@@ -247,7 +247,7 @@ pub(super) fn post_missing_path(
         .unwrap_or_default();
     client.post_core_notification(
         NotificationSeverity::Info,
-        &sanitize_reported_text(&format!("no file or folder {path_text}{machine_words}")),
+        &sanitize_reported_text(&format!("No file or folder {path_text}{machine_words}.")),
         NonZeroU32::MIN,
         SystemTime::now(),
     );
@@ -258,12 +258,12 @@ pub(super) fn post_missing_path(
 ///
 /// | Refusal | Text |
 /// |---|---|
-/// | `WrongTargetKind`, on a Windows viewer | `this Windows machine shows no folder of desk; koshi download /home/user/report.pdf in the pane brings a copy` |
-/// | `SessionFolderUnavailable` | `could not open main.rs: the folder of desk is not available; koshi folder desk on this machine says why` |
-/// | `MissingOpener` | `could not open main.rs: this machine has no xdg-open` |
-/// | `InvalidUrl` | `could not open file://box/a: koshi opens no such address` |
-/// | `ForwardUnavailable` | `could not open http://localhost:5173: its port is not forwarded` |
-/// | any other | `could not open main.rs: no app on this machine opened it` |
+/// | `WrongTargetKind`, on a Windows viewer | `This Windows machine shows no folder of desk. For a copy, run `koshi download /home/user/report.pdf` in the pane.` |
+/// | `SessionFolderUnavailable` | `Could not open main.rs: the folder of desk is not available. To see why, run `koshi folder desk` on this machine.` |
+/// | `MissingOpener` | `Could not open main.rs: this machine has no xdg-open.` |
+/// | `InvalidUrl` | `Could not open file://box/a: koshi opens no such address.` |
+/// | `ForwardUnavailable` | `Could not open http://localhost:5173: its port is not forwarded.` |
+/// | any other | `Could not open main.rs: no app on this machine opened it.` |
 pub(super) fn format_clicked_failure_text(
     clicked_target: &ClickedTarget,
     server_reference: Option<&str>,
@@ -290,24 +290,22 @@ pub(super) fn format_clicked_failure_text(
                 },
             );
             format!(
-                "this Windows machine shows no folder of {server_name}; koshi download \
-                 {session_path} in the pane brings a copy"
+                "This Windows machine shows no folder of {server_name}. For a copy, run `koshi download {session_path}` in the pane."
             )
         }
         ViewerOpenRefusal::SessionFolderUnavailable => format!(
-            "could not open {target_name}: the folder of {server_name} is not available; koshi \
-             folder {server_name} on this machine says why"
+            "Could not open {target_name}: the folder of {server_name} is not available. To see why, run `koshi folder {server_name}` on this machine."
         ),
         ViewerOpenRefusal::MissingOpener => {
-            format!("could not open {target_name}: this machine has no xdg-open")
+            format!("Could not open {target_name}: this machine has no xdg-open.")
         }
         ViewerOpenRefusal::InvalidUrl => {
-            format!("could not open {target_name}: koshi opens no such address")
+            format!("Could not open {target_name}: koshi opens no such address.")
         }
         ViewerOpenRefusal::ForwardUnavailable => {
-            format!("could not open {target_name}: its port is not forwarded")
+            format!("Could not open {target_name}: its port is not forwarded.")
         }
-        _ => format!("could not open {target_name}: no app on this machine opened it"),
+        _ => format!("Could not open {target_name}: no app on this machine opened it."),
     };
     sanitize_reported_text(&failure_text)
 }

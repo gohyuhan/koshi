@@ -454,7 +454,7 @@ impl SessionFolderService {
                 Arc::clone(&mounted_folder_record.mounted_folder.session_folder)
             })
             .ok_or_else(|| {
-                format!("the session folder of {server_reference} is closed; attach again")
+                format!("The session folder of {server_reference} is closed. Attach again.")
             })
     }
 

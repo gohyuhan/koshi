@@ -193,7 +193,7 @@ fn the_table_pins_every_surface_by_name_and_numbers() {
             ("remote certificate file format", 1, 2, Some(2)),
             ("remote access record format", 1, 2, Some(2)),
             ("resume file format", 1, 7, Some(6)),
-            ("config schema", 1, 2, Some(2)),
+            ("config schema", 1, 3, Some(2)),
             ("endpoint file format", 1, 2, Some(2)),
             ("program file format", 1, 1, Some(1)),
             ("router resume file format", 1, 1, None),

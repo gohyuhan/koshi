@@ -125,25 +125,24 @@ const STORE_LOCK_POLL_INTERVAL_DURATION: Duration = Duration::from_millis(20);
 /// The error detail of a saved-server store lock that another koshi still held
 /// at the deadline.
 const SAVED_SERVER_STORE_HELD_DETAIL: &str =
-    "another koshi is changing the saved servers; try again";
+    "Another koshi is changing the saved servers. Try again.";
 
 /// The sentence that refuses to dial the saved server `saved_server_label`
 /// names, which holds no certificate fingerprint.
 ///
-/// Example — `desk` gives ``desk holds no certificate fingerprint, so it is
-/// not dialled; run `koshi invite` on that machine, then `koshi join --invite`
-/// on this one``.
+/// Example — `desk` gives ``desk holds no certificate fingerprint, so it is not
+/// dialled. Run `koshi invite` on that machine, then `koshi join --invite` on
+/// this one.``.
 fn format_missing_fingerprint_refusal(saved_server_label: &str) -> String {
     format!(
-        "{saved_server_label} holds no certificate fingerprint, so it is not dialled; run \
-         `koshi invite` on that machine, then `koshi join --invite` on this one"
+        "{saved_server_label} holds no certificate fingerprint, so it is not dialled. Run `koshi invite` on that machine, then `koshi join --invite` on this one."
     )
 }
 
 /// [`CliError::InvalidArgs`] for the saved server `saved_server_label` names,
 /// which holds no certificate fingerprint: ``desk holds no certificate
-/// fingerprint, so it is not dialled; run `koshi invite` on that machine, then
-/// `koshi join --invite` on this one``.
+/// fingerprint, so it is not dialled. Run `koshi invite` on that machine, then
+/// `koshi join --invite` on this one.``.
 #[must_use]
 pub fn build_missing_fingerprint_error(saved_server_label: &str) -> CliError {
     CliError::InvalidArgs {
@@ -584,8 +583,8 @@ pub(crate) fn wait_for_file_lock(
 ///
 /// # Errors
 /// [`CliError::IpcUnavailable`] carrying the detail [`acquire_store_lock`]
-/// reports; a lock still held at the deadline reads
-/// `another koshi is changing the saved servers; try again`.
+/// reports; a lock still held at the deadline reads `Another koshi is changing
+/// the saved servers. Try again.`.
 fn acquire_saved_server_store_lock(
     private_data_directory: &Path,
     lock_wait_duration: Duration,
@@ -667,8 +666,8 @@ pub enum SavedServerAtAddressError {
     /// The saved-server store could not be read.
     #[error("the saved servers could not be read: {store_error_detail}")]
     StoreUnreadable {
-        /// What reading the store reported, such as `another koshi is
-        /// changing the saved servers; try again`.
+        /// What reading the store reported, such as `Another koshi is changing
+        /// the saved servers. Try again.`.
         store_error_detail: String,
     },
     /// A newer koshi wrote the saved-server store, in a format this build does
@@ -892,22 +891,20 @@ impl SavedServerHandle {
 /// characters once its surrounding whitespace is trimmed, the shape of a
 /// secret, is not repeated.
 ///
-/// Example — `work` gives ``no saved server is named work; run `koshi remote
-/// list` ``, and `192.0.2.20:7654` gives ``192.0.2.20:7654 is not saved; run
-/// `koshi invite` on that machine, then `koshi join --invite` on this one``.
+/// Example — `work` gives ``No saved server is named work. Run `koshi remote
+/// list`. ``, and `192.0.2.20:7654` gives ``192.0.2.20:7654 is not saved. Run
+/// `koshi invite` on that machine, then `koshi join --invite` on this one.``.
 #[must_use]
 pub fn build_saved_server_not_found_error(server_reference: &str) -> CliError {
     let detail = if is_server_address(server_reference) {
         format!(
-            "{server_reference} is not saved; run `koshi invite` on that machine, then `koshi join \
-             --invite` on this one"
+            "{server_reference} is not saved. Run `koshi invite` on that machine, then `koshi join --invite` on this one."
         )
     } else if is_secret_shaped(server_reference) {
-        "no saved server is named by the 64 hex characters given, the shape of a secret, and a \
-         secret is never given here; run `koshi remote list`"
+        "No saved server is named by the 64 hex characters given, the shape of a secret, and a secret is never given here. Run `koshi remote list`."
             .to_string()
     } else {
-        format!("no saved server is named {server_reference}; run `koshi remote list`")
+        format!("No saved server is named {server_reference}. Run `koshi remote list`.")
     };
     CliError::InvalidArgs { detail }
 }
@@ -917,8 +914,8 @@ pub fn build_saved_server_not_found_error(server_reference: &str) -> CliError {
 /// hex characters once its surrounding whitespace is trimmed, the shape of a
 /// secret, is not repeated.
 ///
-/// Example — `192.0.2.20:7654` gives ``more than one saved server answers to
-/// 192.0.2.20:7654; run `koshi remote list` and name the one you mean``.
+/// Example — `192.0.2.20:7654` gives ``More than one saved server answers to
+/// 192.0.2.20:7654. Run `koshi remote list` and name the one you mean.``.
 #[must_use]
 pub fn build_ambiguous_saved_server_error(server_reference: &str) -> CliError {
     let server_words = if is_secret_shaped(server_reference) {
@@ -928,8 +925,7 @@ pub fn build_ambiguous_saved_server_error(server_reference: &str) -> CliError {
     };
     CliError::InvalidArgs {
         detail: format!(
-            "more than one saved server answers to {server_words}; run `koshi remote list` and \
-             name the one you mean"
+            "More than one saved server answers to {server_words}. Run `koshi remote list` and name the one you mean."
         ),
     }
 }
@@ -1184,7 +1180,7 @@ fn read_hidden_terminal_line(input_reader: &mut impl Read) -> io::Result<String>
 fn build_prompt_error(io_error: io::Error) -> CliError {
     if io_error.kind() == io::ErrorKind::Interrupted {
         return CliError::Runtime {
-            detail: "stopped; nothing was saved".to_string(),
+            detail: "Stopped. Nothing was saved.".to_string(),
         };
     }
     CliError::InvalidArgs {
@@ -1871,16 +1867,15 @@ pub fn open_remote_transfer(
 /// frame first, then as an [`IncomingResponse`].
 ///
 /// Example — a `Refused` frame carrying [`ROUTER_RESTARTING_MESSAGE`] is
-/// [`DialError::Restarting`]. One carrying
-/// [`SESSION_NOT_ANSWERING_MESSAGE`] from `desk` for the selector
-/// `quiet-lake` is [`DialError::Refused`] reading `session quiet-lake did not
-/// answer on desk`, and one carrying `<sentence>` reads `desk did not open
-/// session quiet-lake: <sentence>`. A `SessionNotReached` gives the error
-/// [`build_no_session_error`] states. An answer from a koshi 0.4.0 session
-/// `quiet-lake` is [`DialError::Refused`] reading `session quiet-lake answered
-/// in the format of koshi 0.4.0 or older, which this koshi cannot talk to; on
-/// the machine that serves it, the user who started it runs: koshi
-/// restart-servers`.
+/// [`DialError::Restarting`]. One carrying [`SESSION_NOT_ANSWERING_MESSAGE`]
+/// from `desk` for the selector `quiet-lake` is [`DialError::Refused`] reading
+/// `session quiet-lake did not answer on desk`, and one carrying `<sentence>`
+/// reads `desk did not open session quiet-lake: <sentence>`. A
+/// `SessionNotReached` gives the error [`build_no_session_error`] states. An
+/// answer from a koshi 0.4.0 Session `quiet-lake` is [`DialError::Refused`]
+/// reading `session quiet-lake answered in the format of koshi 0.4.0 or older,
+/// which this koshi cannot talk to. On the machine that serves it, the user who
+/// started it runs: koshi restart-servers`.
 ///
 /// # Errors
 /// [`DialError::Unreachable`] when the frame could not be read at all, and for
@@ -2163,16 +2158,16 @@ fn build_session_not_reached_error(
 ///
 /// For `desk` and `Some("work")`, checked in this order:
 ///
-/// 1. One session gave no answer: `cannot tell whether desk runs session work: 1
-///    session there did not answer; try again in a moment`.
-/// 2. Other sessions run: `desk runs no session work; running sessions:
+/// 1. One session gave no answer: `Cannot tell whether desk runs session work:
+///    1 session there did not answer. Try again in a moment.`.
+/// 2. Other sessions run: `desk runs no session work. Running sessions:
 ///    amber-fox, blue-owl`, with at most 10 names. A secret that reaches every
-///    session adds ``; `koshi --remote desk` starts a new one``.
+///    session adds ``. `koshi --remote desk` starts a new one.``.
 /// 3. The secret reaches every session: ``desk runs no session work, and no
 ///    other session; `koshi --remote desk` starts one``.
-/// 4. The secret reaches one session: ``desk runs no session work; this machine
-///    can open one session there, and it ended; for new access, run `koshi
-///    invite` on desk, then `koshi join --invite` here``.
+/// 4. The secret reaches one session: ``desk runs no session work. This machine
+///    can open one session there, and it ended. For new access, run `koshi
+///    invite` on desk, then `koshi join --invite` here.``.
 ///
 /// With `None`, the name and `, and no other session` are left out: ``desk runs
 /// no session; `koshi --remote desk` starts one``.
@@ -2197,8 +2192,7 @@ pub fn build_no_session_error(
         };
         return CliError::Runtime {
             detail: format!(
-                "cannot tell whether {server_label} runs {sought_session}: {unanswered_sessions} \
-                 there did not answer; try again in a moment"
+                "Cannot tell whether {server_label} runs {sought_session}: {unanswered_sessions} there did not answer. Try again in a moment."
             ),
         };
     }
@@ -2218,12 +2212,12 @@ pub fn build_no_session_error(
     );
     let detail = if !running_session_names.is_empty() {
         let start_step = if remote_session_listing.has_whole_machine_grant {
-            format!("; {start_command} starts a new one")
+            format!(". {start_command} starts a new one.")
         } else {
             String::new()
         };
         format!(
-            "{missing_session}; running sessions: {}{start_step}",
+            "{missing_session}. Running sessions: {}{start_step}",
             format_running_session_names(&running_session_names)
         )
     } else if remote_session_listing.has_whole_machine_grant {
@@ -2231,11 +2225,10 @@ pub fn build_no_session_error(
             Some(_) => ", and no other session",
             None => "",
         };
-        format!("{missing_session}{no_other_session}; {start_command} starts one")
+        format!("{missing_session}{no_other_session}. {start_command} starts one.")
     } else {
         format!(
-            "{missing_session}; this machine can open one session there, and it ended; for new \
-             access, run `koshi invite` on {server_label}, then `koshi join --invite` here"
+            "{missing_session}. This machine can open one session there, and it ended. For new access, run `koshi invite` on {server_label}, then `koshi join --invite` here."
         )
     };
     CliError::RemoteSessionNotRunning { detail }
@@ -2271,9 +2264,7 @@ fn parse_forwarded_hello_answer(
         Ok(incoming_response) => Ok(incoming_response),
         Err(IpcError::PreviousReleaseAnswer) => Err(DialError::Refused(CliError::Runtime {
             detail: format!(
-                "session {} answered in the format of koshi 0.4.0 or older, which this koshi \
-                 cannot talk to; on the machine that serves it, the user who started it runs: \
-                 koshi restart-servers",
+                "Session {} answered in the format of koshi 0.4.0 or older, which this koshi cannot talk to. On the machine that serves it, the user who started it runs: koshi restart-servers",
                 format_session_selector_name(session_selector)
             ),
         })),
@@ -2724,21 +2715,21 @@ pub struct SavedServerSessions {
 ///
 /// At most 16 saved servers are asked, all at once. When the store holds more,
 /// one line on standard error names the count, and the rest add no row:
-/// ``koshi: asking the first 16 of <count> saved servers; name one with
-/// `--remote <server>` to reach the rest``.
+/// ``koshi: asking the first 16 of <count> saved servers. To reach the rest,
+/// name one with `--remote <server>`.``.
 ///
 /// A server with sessions that gave it no answer prints the line
 /// [`format_unanswered_session_note`] gives, after `koshi: `.
 ///
 /// Every other asked server prints one line on standard error and adds no row:
 ///
-/// - a dial or listing that failed before the deadline: `koshi: <server>:
-///   <the failure as a dial to it prints it>; its sessions are not listed`;
-/// - no answer before the deadline: `koshi: <server> did not answer; its
-///   sessions are not listed`;
+/// - a dial or listing that failed before the deadline: `koshi: <server>: <the
+///   failure as a dial to it prints it>. Its sessions are not listed.`;
+/// - no answer before the deadline: `koshi: <server> did not answer. Its
+///   sessions are not listed.`;
 /// - no fingerprint: ``koshi: <server> holds no certificate fingerprint, so it
-///   is not dialled; run `koshi invite` on that machine, then `koshi join
-///   --invite` on this one``.
+///   is not dialled. Run `koshi invite` on that machine, then `koshi join
+///   --invite` on this one.``.
 #[must_use]
 pub fn list_saved_server_session_rows() -> SavedServerSessions {
     let mut saved_server_sessions = SavedServerSessions::default();
@@ -2770,10 +2761,10 @@ pub fn list_saved_server_session_rows() -> SavedServerSessions {
                 server_label,
                 failure_message,
             } => {
-                eprintln!("koshi: {server_label}: {failure_message}; its sessions are not listed");
+                eprintln!("koshi: {server_label}: {failure_message}. Its sessions are not listed.");
             }
             Reach::Unanswered { server_label } => {
-                eprintln!("koshi: {server_label} did not answer; its sessions are not listed");
+                eprintln!("koshi: {server_label} did not answer. Its sessions are not listed.");
             }
             Reach::Unchecked { server_label } => eprintln!(
                 "koshi: {}",
@@ -2818,8 +2809,7 @@ fn reach_all_saved_servers(reach_timeout: Duration) -> Vec<Reach> {
     let saved_server_count = saved_server_store.saved_servers.len();
     if saved_server_count > MAX_CONCURRENT_REACH_COUNT {
         eprintln!(
-            "koshi: asking the first {MAX_CONCURRENT_REACH_COUNT} of {saved_server_count} saved servers; \
-             name one with `--remote <server>` to reach the rest"
+            "koshi: asking the first {MAX_CONCURRENT_REACH_COUNT} of {saved_server_count} saved servers. To reach the rest, name one with `--remote <server>`."
         );
     }
 

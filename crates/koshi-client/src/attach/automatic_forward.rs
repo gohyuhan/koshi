@@ -331,8 +331,7 @@ impl AutomaticForwardBook {
         Some(ForwardNotice {
             severity: NotificationSeverity::Warning,
             text: format!(
-                "{} listens on more ports than koshi forwards by itself \
-                 ({MAX_AUTOMATIC_FORWARD_COUNT}); koshi forward -L <port>",
+                "{} listens on more ports than koshi forwards by itself ({MAX_AUTOMATIC_FORWARD_COUNT}). For each other port, run `koshi forward -L <port>`.",
                 self.server_label
             ),
         })
@@ -389,14 +388,12 @@ impl AutomaticForwardBook {
         }
         let text = match refusal {
             ForwardRegisterRefusal::ListenPortTaken { .. } => format!(
-                "localhost:{port} and the ports koshi tries after it are in use on this machine, \
-                 so {}'s {port} ({}) is not forwarded; koshi forward -L <free port>:{port}",
+                "{}'s port {port} ({}) is not forwarded. localhost:{port} and the ports after it are in use on this machine. Run `koshi forward -L <free port>:{port}`.",
                 self.server_label,
                 format_pane_program_label(refused_port.pane_id, &refused_port.program_name),
             ),
             ForwardRegisterRefusal::ListenPermissionDenied { .. } => format!(
-                "this account cannot listen on port {port} or the ports koshi tries after it; \
-                 koshi forward -L <free port>:{port}"
+                "Port {port} is not forwarded. This account cannot listen on it or on the ports after it. Run `koshi forward -L <free port>:{port}`."
             ),
             other_refusal => format_forward_register_refusal(
                 other_refusal,
@@ -411,11 +408,11 @@ impl AutomaticForwardBook {
         })
     }
 
-    /// Note that the lock of `refused_port`'s loopback port could not be
-    /// taken, with `failure_text`: the port is marked refused. Returns the
-    /// notice when the port is not marked refused yet, and `None` when it
-    /// is. Example: `desk's port 5173 is not forwarded: the lock of
-    /// localhost:5173 could not be taken: Permission denied (os error 13)`.
+    /// Note that the lock of `refused_port`'s loopback port could not be taken,
+    /// with `failure_text`: the port is marked refused. Returns the notice when
+    /// the port is not marked refused yet, and `None` when it is. Example:
+    /// `desk's port 5173 is not forwarded: the lock of localhost:5173 could
+    /// not be taken: Permission denied (os error 13)`.
     pub(super) fn note_forward_lock_failed(
         &mut self,
         refused_port: &PaneListeningPort,
@@ -429,7 +426,7 @@ impl AutomaticForwardBook {
         Some(ForwardNotice {
             severity: NotificationSeverity::Warning,
             text: format!(
-                "{}'s port {port} is not forwarded: {failure_text}",
+                "{}'s port {port} is not forwarded: {failure_text}.",
                 self.server_label
             ),
         })
@@ -442,12 +439,12 @@ impl AutomaticForwardBook {
         self.ended_ports.insert(port);
     }
 
-    /// Note that the start of `failed_port` failed on the link: it and
-    /// every port still queued for the start walk are marked link-failed,
-    /// and the queue empties. Returns the notice that names them with
-    /// `failure_text` when at least one of them was not marked link-failed
-    /// yet, and `None` when every one was. Example: `desk's ports 5173,
-    /// 8000 are not forwarded: the forward link dropped`.
+    /// Note that the start of `failed_port` failed on the link: it and every
+    /// port still queued for the start walk are marked link-failed, and the
+    /// queue empties. Returns the notice that names them with `failure_text`
+    /// when at least one of them was not marked link-failed yet, and `None`
+    /// when every one was. Example: `desk's ports 5173, 8000 are not forwarded:
+    /// the forward link dropped`.
     pub(super) fn note_starts_failed_on_link(
         &mut self,
         failed_port: PaneListeningPort,
@@ -471,12 +468,12 @@ impl AutomaticForwardBook {
             .join(", ");
         let text = if failed_ports.len() == 1 {
             format!(
-                "{}'s port {port_list_text} is not forwarded: {failure_text}",
+                "{}'s port {port_list_text} is not forwarded: {failure_text}.",
                 self.server_label
             )
         } else {
             format!(
-                "{}'s ports {port_list_text} are not forwarded: {failure_text}",
+                "{}'s ports {port_list_text} are not forwarded: {failure_text}.",
                 self.server_label
             )
         };

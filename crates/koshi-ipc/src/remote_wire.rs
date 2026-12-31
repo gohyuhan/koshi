@@ -250,7 +250,7 @@ pub const SESSION_NOT_ANSWERING_MESSAGE: &str = "the session did not answer";
 ///
 /// Example — a caller speaking 2 to 2 against a build speaking 4 to 4 reads
 /// `"this server speaks remote protocol versions 4 to 4 and your koshi speaks
-/// 2 to 2; install the same koshi version on both machines"`.
+/// 2 to 2. Install the same koshi version on both machines."`.
 #[must_use]
 pub fn format_version_refusal(
     caller_minimum_remote_version: u32,
@@ -259,7 +259,7 @@ pub fn format_version_refusal(
     format!(
         "this server speaks remote protocol versions {MIN_REMOTE_PROTOCOL_VERSION} to \
          {REMOTE_PROTOCOL_VERSION} and your koshi speaks {caller_minimum_remote_version} to \
-         {caller_maximum_remote_version}; install the same koshi version on both machines"
+         {caller_maximum_remote_version}. Install the same koshi version on both machines."
     )
 }
 

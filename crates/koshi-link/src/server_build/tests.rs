@@ -168,8 +168,7 @@ fn format_refusal_hint_names_a_newer_koshi_and_offers_no_end() {
     assert_eq!(
         refusing_server_build.format_refusal_hint(TEST_END_INSTRUCTION),
         format!(
-            "it runs koshi 9.9.9 from /opt/koshi, which is newer than this koshi \
-             {CURRENT_BUILD_VERSION}; use /opt/koshi for it"
+            "It runs koshi 9.9.9 from /opt/koshi, which is newer than this koshi {CURRENT_BUILD_VERSION}. Use /opt/koshi for it."
         )
     );
 }
@@ -184,9 +183,7 @@ fn format_refusal_hint_says_an_older_server_on_this_program_file_tries_again() {
     assert_eq!(
         refusing_server_build.format_refusal_hint(TEST_END_INSTRUCTION),
         format!(
-            "it runs koshi 0.0.1 and has not restarted into this koshi {CURRENT_BUILD_VERSION} \
-             yet; it tries again at each command from this koshi, and its log says what stopped \
-             it"
+            "It runs koshi 0.0.1 and has not restarted into this koshi {CURRENT_BUILD_VERSION} yet. It tries again at each command from this koshi, and its log says what stopped it."
         )
     );
 }
@@ -203,8 +200,7 @@ fn format_refusal_hint_offers_the_end_for_an_older_server_on_another_program_fil
 
     assert_eq!(
         refusing_server_build.format_refusal_hint(TEST_END_INSTRUCTION),
-        "it runs koshi 0.0.1 from /home/user/.cargo/bin/koshi, a program file this koshi does \
-         not replace; use that koshi for it, or end it with: koshi kill-session session-test"
+        "It runs koshi 0.0.1 from /home/user/.cargo/bin/koshi, a program file this koshi does not replace. Use that koshi for it, or end it with: koshi kill-session session-test"
     );
 }
 
@@ -226,7 +222,7 @@ fn format_refusal_hint_offers_the_end_for_a_server_whose_program_file_is_gone() 
         assert_eq!(
             refusing_server_build.format_refusal_hint(TEST_END_INSTRUCTION),
             format!(
-                "it runs koshi 0.0.1 from {}, which no longer exists; {TEST_END_INSTRUCTION}",
+                "It runs koshi 0.0.1 from {}, which no longer exists. To recover, {TEST_END_INSTRUCTION}",
                 missing_program_path.display()
             )
         );
@@ -245,9 +241,7 @@ fn format_refusal_hint_says_a_server_on_a_program_file_it_cannot_compare_tries_a
     assert_eq!(
         refusing_server_build.format_refusal_hint(TEST_END_INSTRUCTION),
         format!(
-            "it runs koshi 0.0.1 from {} and has not restarted into this koshi \
-             {CURRENT_BUILD_VERSION} yet; it tries again at each command from this koshi, and its \
-             log says what stopped it",
+            "It runs koshi 0.0.1 from {} and has not restarted into this koshi {CURRENT_BUILD_VERSION} yet. It tries again at each command from this koshi, and its log says what stopped it.",
             program_path.display()
         )
     );
@@ -272,18 +266,14 @@ fn format_refusal_hint_offers_the_end_for_an_unordered_unrecorded_or_unreadable_
                 .format_refusal_hint(TEST_END_INSTRUCTION),
         ],
         [
-            "it runs koshi dev from /opt/koshi; use that koshi for it, or end it with: koshi \
-             kill-session session-test"
+            "It runs koshi dev from /opt/koshi. Use that koshi for it, or end it with: koshi kill-session session-test"
                 .to_string(),
-            "it runs another build of koshi dev from /opt/koshi, the program file of this koshi; \
-             end it with: koshi kill-session session-test"
+            "It runs another build of koshi dev from /opt/koshi, the program file of this koshi. To recover, end it with: koshi kill-session session-test"
                 .to_string(),
             format!(
-                "it runs a koshi older than {CURRENT_BUILD_VERSION} that cannot restart into it; \
-                 {TEST_END_INSTRUCTION}"
+                "It runs a koshi older than {CURRENT_BUILD_VERSION} that cannot restart into it. To recover, {TEST_END_INSTRUCTION}"
             ),
-            "koshi cannot tell which koshi it runs (program file x is unreadable: junk); end it \
-             with: koshi kill-session session-test"
+            "koshi cannot tell which koshi it runs (program file x is unreadable: junk). To recover, end it with: koshi kill-session session-test"
                 .to_string(),
         ]
     );
@@ -300,8 +290,7 @@ fn format_refusal_hint_strips_control_characters_from_the_recorded_path() {
     assert_eq!(
         refusing_server_build.format_refusal_hint(TEST_END_INSTRUCTION),
         format!(
-            "it runs koshi 9.9.9[2J from /opt/]0;titlekoshi, which is newer than this koshi \
-             {CURRENT_BUILD_VERSION}; use /opt/]0;titlekoshi for it"
+            "It runs koshi 9.9.9[2J from /opt/]0;titlekoshi, which is newer than this koshi {CURRENT_BUILD_VERSION}. Use /opt/]0;titlekoshi for it."
         )
     );
 }

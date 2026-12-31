@@ -132,8 +132,7 @@ fn a_sole_answering_session_is_not_the_default_while_another_is_unasked() {
         .expect_err("census incomplete");
     assert!(
         matches!(&selection_error, CliError::IpcUnavailable { detail }
-            if detail == "cannot tell which session to target; name one with \
-                          --session <name-or-id> (1 running session did not answer)"),
+            if detail == "Cannot tell which session to target. Name one with --session <name-or-id> (1 running session did not answer)"),
         "got {selection_error:?}"
     );
 }
@@ -149,8 +148,7 @@ fn no_answer_at_all_is_not_reported_as_no_sessions() {
     .expect_err("census empty");
     assert!(
         matches!(&selection_error, CliError::IpcUnavailable { detail }
-            if detail == "cannot tell which session to target; name one with \
-                          --session <name-or-id> (1 running session did not answer)"),
+            if detail == "Cannot tell which session to target. Name one with --session <name-or-id> (1 running session did not answer)"),
         "got {selection_error:?}"
     );
 }
@@ -342,7 +340,7 @@ fn unknown_session_name_is_not_running() {
     );
     assert_eq!(
         selection_error.to_string(),
-        "session blue-owl is not running; running sessions: amber-fox"
+        "session blue-owl is not running. Running sessions: amber-fox"
     );
 }
 
@@ -369,9 +367,7 @@ fn duplicate_session_name_is_ambiguous() {
     );
     assert_eq!(
         read_rejection_help(&selection_error),
-        "several sessions are named `amber-fox`: \
-         session-019bb2ba-0000-7000-8000-000000000001, \
-         session-019bb2ba-0000-7000-8000-000000000002; use the session id"
+        "Several sessions are named `amber-fox`: session-019bb2ba-0000-7000-8000-000000000001, session-019bb2ba-0000-7000-8000-000000000002. Use the session id."
     );
 }
 
@@ -396,7 +392,7 @@ fn session_id_not_advertised_is_not_running() {
     .expect_err("not running");
     assert_eq!(
         selection_error.to_string(),
-        format!("session {missing_session_id} is not running; running sessions: amber-fox")
+        format!("session {missing_session_id} is not running. Running sessions: amber-fox")
     );
 }
 
@@ -637,10 +633,7 @@ fn tab_name_owned_by_two_sessions_is_ambiguous() {
     );
     assert_eq!(
         read_rejection_help(&selection_error),
-        "several tabs are named `logs`: \
-         tab-019bb2ba-0001-7000-8000-000000000001 in session `amber-fox`, \
-         tab-019bb2ba-0001-7000-8000-000000000002 in session `blue-owl`; \
-         use the tab id or --session"
+        "Several tabs are named `logs`: tab-019bb2ba-0001-7000-8000-000000000001 in session `amber-fox`, tab-019bb2ba-0001-7000-8000-000000000002 in session `blue-owl`. Use the tab id or --session."
     );
 }
 
@@ -679,10 +672,7 @@ fn two_tabs_of_one_session_sharing_a_name_are_ambiguous() {
     );
     assert_eq!(
         read_rejection_help(&tab_resolution_error),
-        "several tabs are named `logs` in session `amber-fox`: \
-         tab-019bb2ba-0002-7000-8000-000000000001, \
-         tab-019bb2ba-0002-7000-8000-000000000002; \
-         use the tab id"
+        "Several tabs are named `logs` in session `amber-fox`: tab-019bb2ba-0002-7000-8000-000000000001, tab-019bb2ba-0002-7000-8000-000000000002. Use the tab id."
     );
 }
 
@@ -709,10 +699,7 @@ fn inspecting_a_duplicated_tab_name_in_one_session_lists_its_ids() {
     );
     assert_eq!(
         read_rejection_help(&tab_resolution_error),
-        "several tabs are named `logs` in session `amber-fox`: \
-         tab-019bb2ba-0004-7000-8000-000000000001, \
-         tab-019bb2ba-0004-7000-8000-000000000002; \
-         use the tab id"
+        "Several tabs are named `logs` in session `amber-fox`: tab-019bb2ba-0004-7000-8000-000000000001, tab-019bb2ba-0004-7000-8000-000000000002. Use the tab id."
     );
 }
 
@@ -755,11 +742,7 @@ fn duplicate_tabs_spanning_sessions_still_offer_the_session_flag() {
     );
     assert_eq!(
         read_rejection_help(&selection_error),
-        "several tabs are named `logs`: \
-         tab-019bb2ba-0003-7000-8000-000000000001 in session `amber-fox`, \
-         tab-019bb2ba-0003-7000-8000-000000000002 in session `amber-fox`, \
-         tab-019bb2ba-0003-7000-8000-000000000003 in session `blue-owl`; \
-         use the tab id or --session"
+        "Several tabs are named `logs`: tab-019bb2ba-0003-7000-8000-000000000001 in session `amber-fox`, tab-019bb2ba-0003-7000-8000-000000000002 in session `amber-fox`, tab-019bb2ba-0003-7000-8000-000000000003 in session `blue-owl`. Use the tab id or --session."
     );
 }
 
@@ -832,9 +815,7 @@ fn duplicate_tab_name_in_the_session_is_ambiguous() {
     );
     assert_eq!(
         read_rejection_help(&tab_resolution_error),
-        "several tabs are named `logs` in session `amber-fox`: \
-         tab-019bb2ba-0003-7000-8000-000000000001, \
-         tab-019bb2ba-0003-7000-8000-000000000002; use the tab id"
+        "Several tabs are named `logs` in session `amber-fox`: tab-019bb2ba-0003-7000-8000-000000000001, tab-019bb2ba-0003-7000-8000-000000000002. Use the tab id."
     );
 }
 
@@ -1009,7 +990,7 @@ fn an_unknown_name_uses_the_session_not_found_exit_code() {
     );
     assert_eq!(
         session_resolution_error.to_string(),
-        "session missing is not running; running sessions: quiet-lake"
+        "session missing is not running. Running sessions: quiet-lake"
     );
 }
 
@@ -1047,7 +1028,7 @@ fn duplicate_names_list_every_session_id() {
     assert_eq!(
         help,
         Some(format!(
-            "several sessions are named `quiet-lake`: {first_session_id}, {second_session_id}; use the session id"
+            "Several sessions are named `quiet-lake`: {first_session_id}, {second_session_id}. Use the session id."
         ))
     );
 }
@@ -1069,7 +1050,7 @@ fn several_sessions_need_a_name() {
     assert_eq!(reason, RejectReason::TargetAmbiguous);
     assert_eq!(
         help,
-        Some("several sessions are running; name one: koshi kill-session <name>".to_string())
+        Some("Several sessions are running. Name one: koshi kill-session <name>".to_string())
     );
 }
 
@@ -1103,8 +1084,7 @@ fn an_incomplete_census_cannot_apply_the_count_rule() {
     };
     assert_eq!(
         detail,
-        "cannot tell which session is meant; name one: koshi kill-session <name> \
-         (1 running session did not answer)"
+        "Cannot tell which session is meant. Name one: koshi kill-session <name> (1 running session did not answer)"
     );
 }
 
@@ -1310,7 +1290,7 @@ fn a_census_narrows_to_the_session_a_name_or_an_id_matches_and_keeps_its_owner()
     assert_eq!(
         missing_session_error.to_string(),
         format!(
-            "session {missing_session_id} is not running; running sessions: amber-fox, blue-owl"
+            "session {missing_session_id} is not running. Running sessions: amber-fox, blue-owl"
         )
     );
 

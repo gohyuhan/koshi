@@ -363,17 +363,17 @@ pub enum ClientActionKind {
     /// Save the download offer the notification center's selected card
     /// asks about. Does nothing on a card about anything else.
     SaveSelectedDownload,
-    /// Decline the download offer the notification center's selected card
+    /// Deny the download offer the notification center's selected card
     /// asks about. Does nothing on a card about anything else.
-    DeclineSelectedDownload,
+    DenySelectedDownload,
     /// Give the first answer of the question the notification center's
     /// selected card asks, such as `Allow` or `Save`. Does nothing on a card
     /// that asks nothing.
     AcceptSelectedQuestion,
     /// Give the last answer of the question the notification center's
-    /// selected card asks, such as `Deny` or `Decline`. Does nothing on a
+    /// selected card asks, such as `Deny` or `Deny`. Does nothing on a
     /// card that asks nothing.
-    DeclineSelectedQuestion,
+    DenySelectedQuestion,
     /// Open the keybinding hint popup, which then holds the viewer's keys,
     /// when it is closed, and close it when it is open.
     ToggleKeybindingHintPopup,
@@ -424,9 +424,9 @@ impl ClientActionKind {
                 Some(OwnInputReason::MovesFiles)
             }
             Self::PastePastedText
-            | Self::DeclineSelectedDownload
+            | Self::DenySelectedDownload
             | Self::AcceptSelectedQuestion
-            | Self::DeclineSelectedQuestion
+            | Self::DenySelectedQuestion
             | Self::SendEnter
             | Self::CancelEnter => Some(OwnInputReason::AnswersQuestion),
             Self::BeginPanePlacement
@@ -1107,12 +1107,12 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             CoreClient(ClientActionKind::SaveSelectedDownload),
         ),
         build_core_action_seed(
-            "decline-selected-download",
-            "Decline Selected Download",
-            "Decline the download offer the selected notification card asks about",
+            "deny-selected-download",
+            "Deny Selected Download",
+            "Deny the download offer the selected notification card asks about",
             Client,
             vec![ClientTarget],
-            CoreClient(ClientActionKind::DeclineSelectedDownload),
+            CoreClient(ClientActionKind::DenySelectedDownload),
         ),
         build_core_action_seed(
             "accept-selected-question",
@@ -1123,12 +1123,12 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             CoreClient(ClientActionKind::AcceptSelectedQuestion),
         ),
         build_core_action_seed(
-            "decline-selected-question",
-            "Decline Selected Question",
+            "deny-selected-question",
+            "Deny Selected Question",
             "Give the last answer of the question the selected notification card asks, such as Deny",
             Client,
             vec![ClientTarget],
-            CoreClient(ClientActionKind::DeclineSelectedQuestion),
+            CoreClient(ClientActionKind::DenySelectedQuestion),
         ),
         build_core_action_seed(
             "upload-pasted-files",

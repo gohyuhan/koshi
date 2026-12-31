@@ -559,11 +559,11 @@ impl Server {
     ///
     /// 1. A driven pane that a session holds and the body carries a state for comes back with
     ///    that screen.
-    /// 2. A driven pane that a session holds and the body carries no state for comes back with a
-    ///    blank screen showing [`SCREEN_NOT_RESTORED_NOTICE_BYTES`]. Its child keeps running, and
-    ///    that session posts the `Warning` notification
-    ///    `pane …a1b2: its screen could not be restored after the restart; its program is still
-    ///    running`.
+    /// 2. A driven pane that a session holds and the body carries no state for
+    ///    comes back with a blank screen showing [`SCREEN_NOT_RThe screen of
+    ///    ESTORED_NOTICE_BYTES`]. Its child keeps running, and that session
+    ///    posts the `Warning` notification `pane …a1b2 could not be restored
+    ///    after the restart. Its program is still running.`.
     /// 3. A driven pane that no session holds has its child ended with [`KillPolicy::Tree`] and
     ///    is not recorded.
     /// 4. A pane a session holds that the backend does not drive is closed with
@@ -685,7 +685,7 @@ impl Server {
                     session_id,
                     NotificationSeverity::Warning,
                     &format!(
-                        "{}: its screen could not be restored after the restart; its program is still running",
+                        "The screen of {} could not be restored after the restart. Its program is still running.",
                         pane_id.format_short_label()
                     ),
                     None,
@@ -1428,7 +1428,7 @@ impl Server {
     /// answer.
     /// Does nothing when this process holds no session `session_id`.
     ///
-    /// Example: posting `pane …a1b2 killed by signal 9` as an `Error` gives
+    /// Example: posting `pane …a1b2 killed by signal 9.` as an `Error` gives
     /// each attached client one `NotificationPosted` carrying that entry.
     pub fn post_session_notification(
         &mut self,
@@ -1631,9 +1631,9 @@ impl Server {
     }
 
     /// Tell every attached client that this session ended, and return once
-    /// every one of them holds that frame. Each client then says the session
-    /// ended. Every viewer action request that waits for an answer is
-    /// answered first
+    /// every one of them holds that frame. Each client then says The session
+    /// ended. Every viewer action request that waits for an answer is answered
+    /// first
     /// ([`answer_client_actions_at_session_ending`](Self::answer_client_actions_at_session_ending)).
     ///
     /// [`Event::Quit`] is the stream's last frame for the clients that receive

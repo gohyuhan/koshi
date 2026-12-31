@@ -294,14 +294,34 @@ pub(super) fn draw_floating_pane(
     );
 }
 
+/// Blank the box `outer_area` and the glyph that reaches into it from the left
+/// ([`clear_overlay_area`]), then draw its border ring in `chrome_style`, over
+/// the rows `drawn_rows` draws. This is the ring of the notification center,
+/// the toast, the floating pane tray, the keybinding hint popup and the prompt
+/// card.
+pub(super) fn draw_frame_ring(
+    outer_area: RatatuiRect,
+    chrome_style: Style,
+    border_glyph_set: BorderGlyphSet,
+    drawn_rows: DrawnRows<'_>,
+    screen_buffer: &mut Buffer,
+) {
+    clear_overlay_area(outer_area, drawn_rows, screen_buffer);
+    draw_pane_border(
+        outer_area,
+        chrome_style,
+        border_glyph_set,
+        drawn_rows,
+        screen_buffer,
+    );
+}
+
 /// Draw the frame of the box `outer_area` over every cell drawn before it, in
 /// `chrome_style`, and return where its top border parts sit
 /// ([`compute_floating_frame_top`]). In this order:
 ///
-/// 1. Blanks the box and the glyph that reaches into it from the left
-///    ([`clear_overlay_area`]).
-/// 2. Draws the border ring.
-/// 3. Draws the close button `✕` on the top border, one blank cell on each
+/// 1. Blanks the box and draws its border ring ([`draw_frame_ring`]).
+/// 2. Draws the close button `✕` on the top border, one blank cell on each
 ///    side of it.
 ///
 /// The component writes its title into the returned title cells
@@ -318,8 +338,7 @@ pub(super) fn draw_floating_frame(
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
 ) -> FloatingFrameTop {
-    clear_overlay_area(outer_area, drawn_rows, screen_buffer);
-    draw_pane_border(
+    draw_frame_ring(
         outer_area,
         chrome_style,
         border_glyph_set,

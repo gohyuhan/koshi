@@ -38,7 +38,7 @@ mod tests;
 
 /// The way in with a code, as the end of a refusal.
 const CODE_STEP_TEXT: &str =
-    "run `koshi invite` on that machine, then `koshi join --invite` on this one";
+    "run `koshi invite` on that machine, then `koshi join --invite` on this one.";
 
 /// What a word that names no saved server leads to in the tailnet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,13 +169,12 @@ fn find_server_in_status(
                 }
                 TailscaleDeviceLookupError::NotFound => CliError::InvalidArgs {
                     detail: format!(
-                    "no saved server and no Tailscale device is named {reported_reference}; run \
-                     `koshi remote list` or `tailscale status`"
+                    "No saved server and no Tailscale device is named {reported_reference}. Run `koshi remote list` or `tailscale status`."
                 ),
                 },
                 TailscaleDeviceLookupError::ThisMachine => CliError::InvalidArgs {
                     detail: format!(
-                    "{reported_reference} is this machine; run `koshi join` to open its sessions"
+                    "{reported_reference} is this machine. Run `koshi join` to open its sessions."
                 ),
                 },
                 TailscaleDeviceLookupError::NeedsWholeName { devices } => {
@@ -498,9 +497,7 @@ fn format_collect_refusal(
     } = tailscale_server;
     match collect_refusal {
         CollectRefusal::NoInvite => format!(
-            "{server_label} has no invite for {this_device_name}; run `koshi invite --tailscale \
-             {this_device_name}` on {server_label}, then `koshi join --remote {join_arguments}` \
-             here"
+            "{server_label} has no invite for {this_device_name}. Run `koshi invite --tailscale {this_device_name}` on {server_label}, then `koshi join --remote {join_arguments}` here."
         ),
         CollectRefusal::InviteUsed => format!(
             "{this_device_name} used its invite already. To join again, run `koshi invite \
@@ -517,8 +514,7 @@ fn format_collect_refusal(
              instead, {CODE_STEP_TEXT}"
         ),
         CollectRefusal::CodeNotMade => format!(
-            "{server_label} could not make the code: its koshi restarts, or could not save it. The \
-             invite still waits; run `koshi join --remote {join_arguments}` again"
+            "{server_label} could not make the code: its koshi restarts, or could not save it. The invite still waits. Run `koshi join --remote {join_arguments}` again."
         ),
     }
 }

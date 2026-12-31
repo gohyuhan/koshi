@@ -115,7 +115,7 @@ fn the_open_tray_draws_its_top_border_its_slots_and_each_tiles_number_and_title(
     assert_eq!(
         tray_rows,
         [
-            "╭ htop ──────────────────────────────────────────── minimize all  ✕ ╮",
+            "╭ Floating panes · htop ─────────────────────────── minimize all  ✕ ╮",
             "│ ╭ 1 ─────╮ ╭ 2 ─────╮ ╭────────╮ ╭────────╮ ╭────────╮ ╭────────╮ │",
             "│ │▌htop   │ │ logs   │ │ + new  │ │        │ │        │ │        │ │",
             "│ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ │",
@@ -199,7 +199,7 @@ fn a_title_too_long_for_its_cells_ends_in_an_ellipsis_and_every_tile_keeps_its_n
     assert_eq!(
         tray_rows,
         [
-            "╭ abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv…  restore all  ✕ ╮",
+            "╭ Panes · abcdefghijklmnopqrstuvwxyzabcdefghijklmn…  restore all  ✕ ╮",
             "│ ╭ 1 ─────╮ ╭ 2 ─────╮ ╭ 3 ─────╮ ╭ 4 ─────╮ ╭ 5 ─────╮ ╭ 6 ─────╮ │",
             "│ │▌abcdef…│ │ nginx  │ │ a日 本 … │ │ postgr…│ │ logserv│ │        │ │",
             "│ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ │",
@@ -307,8 +307,8 @@ fn the_selected_ring_moves_with_the_selected_tile() {
         get_style_color_and_modifier(compute_hover_border_style(&theme))
     );
     assert_eq!(
-        format_rendered_cells(&render_buffer, 1, 5..15),
-        "╭ logs ───"
+        format_rendered_cells(&render_buffer, 1, 5..28),
+        "╭ Floating panes · logs"
     );
 }
 
@@ -323,8 +323,8 @@ fn the_top_border_names_the_tile_under_the_pointer_before_the_selected_tile() {
     let render_buffer = render_tray_frame(&build_htop_and_logs_render_snapshot(), viewer_chrome);
 
     assert_eq!(
-        format_rendered_cells(&render_buffer, 1, 5..15),
-        "╭ logs ───"
+        format_rendered_cells(&render_buffer, 1, 5..28),
+        "╭ Floating panes · logs"
     );
 }
 

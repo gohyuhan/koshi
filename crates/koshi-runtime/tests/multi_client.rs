@@ -1689,7 +1689,7 @@ fn a_remote_person_who_joins_drops_dials_again_and_leaves_is_announced_once_for_
                 (
                     NotificationSource::Core,
                     NotificationSeverity::Info,
-                    "bob (2) joined remotely",
+                    "bob (2) joined remotely.",
                     Some(NotificationSubject::Client(bob_attachment.client_id)),
                     1,
                 ),
@@ -1704,7 +1704,7 @@ fn a_remote_person_who_joins_drops_dials_again_and_leaves_is_announced_once_for_
                 (
                     NotificationSource::Core,
                     NotificationSeverity::Info,
-                    "bob (2) disconnected",
+                    "bob (2) disconnected.",
                     Some(NotificationSubject::Client(bob_attachment.client_id)),
                     1,
                 ),
@@ -1728,7 +1728,7 @@ fn a_remote_person_who_joins_drops_dials_again_and_leaves_is_announced_once_for_
                 (
                     NotificationSource::Core,
                     NotificationSeverity::Info,
-                    "bob (2) reconnected",
+                    "bob (2) reconnected.",
                     Some(NotificationSubject::Client(
                         redialed_bob_attachment.client_id
                     )),
@@ -1747,7 +1747,7 @@ fn a_remote_person_who_joins_drops_dials_again_and_leaves_is_announced_once_for_
                 (
                     NotificationSource::Core,
                     NotificationSeverity::Info,
-                    "bob (2) left",
+                    "bob (2) left.",
                     Some(NotificationSubject::Client(
                         redialed_bob_attachment.client_id
                     )),
@@ -1781,7 +1781,7 @@ fn a_second_terminal_of_the_host_account_beside_a_remote_person_posts_no_notice(
             let bob_client_id =
                 attach_test_client(&mut bob_connection, 2, SMALL_VIEWPORT_SIZE).client_id;
             let (alice_connection, joined_notice) = read_next_posted_notice(alice_connection);
-            assert_eq!(joined_notice.text, "bob (2) joined remotely");
+            assert_eq!(joined_notice.text, "bob (2) joined remotely.");
 
             let mut caller_connection = open_session_connection(&runtime_directory, session_id);
             let mut second_alice_connection =
@@ -1800,7 +1800,7 @@ fn a_second_terminal_of_the_host_account_beside_a_remote_person_posts_no_notice(
                 (
                     NotificationSource::Core,
                     NotificationSeverity::Info,
-                    "bob (2) left",
+                    "bob (2) left.",
                     Some(NotificationSubject::Client(bob_client_id)),
                     1,
                 ),
@@ -1842,14 +1842,14 @@ fn the_host_accounts_terminals_are_host_and_host_2_and_two_grants_named_bob_are_
             let first_host_connection = host_connections.remove(0);
             let (first_host_connection, first_bob_notice) =
                 read_next_posted_notice(first_host_connection);
-            assert_eq!(first_bob_notice.text, "bob (3) joined remotely");
+            assert_eq!(first_bob_notice.text, "bob (3) joined remotely.");
 
             let mut second_bob_connection =
                 open_remote_session_connection(&runtime_directory, session_id, "bob");
             attach_test_client(&mut second_bob_connection, 2, SMALL_VIEWPORT_SIZE);
             let (first_host_connection, second_bob_notice) =
                 read_next_posted_notice(first_host_connection);
-            assert_eq!(second_bob_notice.text, "bob-2 (4) joined remotely");
+            assert_eq!(second_bob_notice.text, "bob-2 (4) joined remotely.");
             let first_host_connection =
                 read_until_earlier_requests_handled_with_no_notice(first_host_connection, 4);
 

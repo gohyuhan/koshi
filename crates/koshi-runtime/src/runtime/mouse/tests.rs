@@ -3634,7 +3634,7 @@ fn a_refused_floating_pane_move_is_rejected_ahead_of_an_empty_answer() {
                 command_id,
                 fired_action: None,
                 reject_reason: RejectReason::InvalidState,
-                help: Some(format!("{htop_pane_id} is pinned; unpin it to move it")),
+                help: Some(format!("{htop_pane_id} is pinned. Unpin it to move it.")),
             },
             Delivery::MouseAnswer {
                 request_id: 6,
@@ -3697,7 +3697,7 @@ fn a_refused_command_a_mouse_round_carries_is_rejected_to_that_client_ahead_of_t
     assert_eq!(*reject_reason, RejectReason::InvalidState);
     assert_eq!(
         *help,
-        Some(format!("{htop_pane_id} is pinned; unpin it to move it"))
+        Some(format!("{htop_pane_id} is pinned. Unpin it to move it."))
     );
     assert_eq!(
         *mouse_answer,

@@ -1335,6 +1335,8 @@ fn the_notification_button_is_reversed_only_while_the_lock_mode_is_notification_
     tabline_test_frame.viewer_chrome.notification_center = Some(NotificationCenter {
         scroll_row_offset: 0,
         selected_notification_id: None,
+        has_clearable_entries: true,
+        has_cleared_entries: false,
         hidden_per_mille: 500,
     });
     let sliding_out_render_buffer = render_tabline(&tabline_test_frame, tabline_column_count);

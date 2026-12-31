@@ -490,7 +490,7 @@ fn restart_servers_leaves_a_session_of_koshi_0_2_0_running_without_a_yes() {
         format!(
             "{}koshi: {session_id} keeps running koshi 0.2.0, and so do its panes; run koshi \
              restart-servers again to end it\nkoshi: not every running koshi server now runs \
-             koshi {BUILD_VERSION}; see the lines above\n",
+             koshi {BUILD_VERSION}; see the lines above.\n",
             format_end_question(&[session_id])
         )
     );

@@ -333,7 +333,7 @@ impl ForwardWorker {
             self.send_report(ForwardWorkerReport::Notice(ForwardNotice {
                 severity: NotificationSeverity::Info,
                 text: format!(
-                    "the forwards of {} ended: allow-remote-actions is off",
+                    "The forwards of {} ended, because allow-remote-actions is off.",
                     self.automatic_forward_book.get_server_label()
                 ),
             }));

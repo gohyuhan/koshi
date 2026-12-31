@@ -30,6 +30,7 @@ use koshi_config::conflict::KeymapVerdict;
 use koshi_config::layer::PartialKoshiConfig;
 use koshi_core::command::{CliExitCode, Command, CommandResult, DetachArgs};
 use koshi_core::command_target::{DetachTarget, SessionRequest, TabReference};
+use koshi_core::notification::end_sentence;
 use koshi_daemon::login_environment;
 use koshi_daemon::pty_supervisor;
 use koshi_daemon::router;
@@ -77,7 +78,7 @@ fn main() -> ExitCode {
     let cli_exit_code = match run_cli_invocation(&cli) {
         Ok(()) => CliExitCode::Success,
         Err(cli_error) => {
-            eprintln!("koshi: {cli_error}");
+            eprintln!("koshi: {}", end_sentence(&cli_error.to_string()));
             CliExitCode::from(&cli_error)
         }
     };

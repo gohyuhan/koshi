@@ -511,13 +511,14 @@ pub const RESUME_FORMAT: Surface = Surface {
 
 /// The config schema: the shape of the files under the config directory.
 ///
-/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. `koshi serve-session` and
-/// `koshi serve-router` migrate version 1 files to version 2 before they read
-/// config.
+/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. Format 3 renames the
+/// action `core:decline-selected-download` to `core:deny-selected-download`.
+/// `koshi serve-session` and `koshi serve-router` migrate older files to
+/// version 3 before they read config.
 pub const CONFIG_SCHEMA: Surface = Surface {
     surface_name: "config schema",
     minimum_version: 1,
-    maximum_version: 2,
+    maximum_version: 3,
     released_version: Some(2),
 };
 

@@ -197,7 +197,7 @@ fn a_terminal_without_consent_is_refused_before_any_delivery() {
         response_receiver.try_recv(),
         Ok(IpcResult::ForwardRefused {
             message: format!(
-                "{client_label} does not allow this server to act on it; allow-remote-actions"
+                "{client_label} does not allow this server to act on it. To allow it, set `allow-remote-actions` for this server in koshi.kdl on the machine of that terminal."
             ),
         })
     );
@@ -218,7 +218,7 @@ fn a_one_session_terminal_is_refused_before_any_delivery() {
         response_receiver.try_recv(),
         Ok(IpcResult::ForwardRefused {
             message: format!(
-                "{client_label} holds a one-session token; a forward needs a whole-machine grant"
+                "{client_label} holds a one-session token. A forward needs a whole-machine grant."
             ),
         })
     );
@@ -257,7 +257,7 @@ fn a_host_account_terminal_answers_already_here() {
         response_receiver.try_recv(),
         Ok(IpcResult::ForwardRefused {
             message: format!(
-                "pane {pane_id} is already on this machine; its ports need no forward"
+                "Pane {pane_id} is already on this machine. Its ports need no forward."
             ),
         })
     );
@@ -308,8 +308,7 @@ fn a_departed_terminal_answers_the_caller() {
         response_receiver.try_recv(),
         Ok(IpcResult::ForwardRefused {
             message: format!(
-                "{client_label} left before it answered; the forward stands if that terminal \
-                 read the request, and koshi forward list shows it"
+                "{client_label} left before it answered. The forward stands if that terminal read the request, and `koshi forward list` shows it."
             ),
         })
     );
@@ -365,8 +364,7 @@ fn a_session_restart_answers_every_waiting_start() {
         response_receiver.try_recv(),
         Ok(IpcResult::ForwardRefused {
             message: format!(
-                "the session began to restart before {client_label} answered; the forward \
-                 stands if that terminal read the request, and koshi forward list shows it"
+                "The session began to restart before {client_label} answered. The forward stands if that terminal read the request, and `koshi forward list` shows it."
             ),
         })
     );
@@ -390,8 +388,7 @@ fn a_pane_no_terminal_typed_in_refuses_before_any_delivery() {
         response_receiver.try_recv(),
         Ok(IpcResult::ForwardRefused {
             message: format!(
-                "no attached terminal typed in pane {pane_id}; a forward goes to the terminal \
-                 that typed there"
+                "No attached terminal typed in pane {pane_id}. A forward goes to the terminal that typed there."
             ),
         })
     );

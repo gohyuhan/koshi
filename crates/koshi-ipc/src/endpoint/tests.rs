@@ -376,8 +376,7 @@ fn the_file_a_koshi_0_1_0_window_writes_is_that_windows_endpoint_file() {
     assert_eq!(
         load_error.to_string(),
         format!(
-            "endpoint file {} is unreadable: a koshi 0.1.0 window wrote it, and this koshi \
-             cannot talk to that window; the window ends when its terminal closes",
+            "endpoint file {} is unreadable: a koshi 0.1.0 window wrote it, and this koshi cannot talk to that window. The window ends when its terminal closes.",
             endpoint_file_path.display()
         )
     );

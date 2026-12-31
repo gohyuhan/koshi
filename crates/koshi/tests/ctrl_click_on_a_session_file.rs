@@ -32,7 +32,7 @@ use common::{
 const CLICKED_FILE_WARNING_START: &str = if cfg!(windows) {
     "this Windows"
 } else {
-    "could not open"
+    "Could not open"
 };
 
 /// The rows of the client's screen, from the top.

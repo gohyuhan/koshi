@@ -107,7 +107,7 @@ impl TestFollow {
             if is_accepting {
                 ClientActionKind::AcceptSelectedQuestion
             } else {
-                ClientActionKind::DeclineSelectedQuestion
+                ClientActionKind::DenySelectedQuestion
             },
             None,
         );
@@ -269,13 +269,12 @@ fn each_state_of_a_waiting_edit_posts_its_own_question() {
         (
             WaitingEditState::NeedsChoice,
             WaitingEditQuestion::SendEdit,
-            "report.pdf has an edit that desk does not have. Send it, discard it, or show it first",
+            "report.pdf has an edit that desk does not have. Send it, discard it, or show it first.",
         ),
         (
             WaitingEditState::DeletionNeedsChoice,
             WaitingEditQuestion::SendDeletion,
-            "report.pdf is deleted on this machine, and desk still has it. Keep the file, or \
-             send the deletion",
+            "report.pdf is deleted on this machine, and desk still has it. Keep the file, or send the deletion.",
         ),
         (
             build_changed_state(),
@@ -283,13 +282,12 @@ fn each_state_of_a_waiting_edit_posts_its_own_question() {
                 server_reference: "desk".to_string(),
                 copy_file_name: "report (laptop).pdf".to_string(),
             },
-            "desk's report.pdf changed since you opened it. Yours can be saved as report \
-             (laptop).pdf, or replace it",
+            "desk's report.pdf changed since you opened it. Yours can be saved as report (laptop).pdf, or replace it.",
         ),
         (
             WaitingEditState::GoneFromServer,
             WaitingEditQuestion::RestoreDeletedFile,
-            "desk's report.pdf is gone. Yours can create it again, or be kept on this machine",
+            "desk's report.pdf is gone. Yours can create it again, or be kept on this machine.",
         ),
         (
             WaitingEditState::Refused {
@@ -297,8 +295,7 @@ fn each_state_of_a_waiting_edit_posts_its_own_question() {
                 can_send_again: true,
             },
             WaitingEditQuestion::SendEdit,
-            "desk could not save report.pdf: no space left on device. Your edit waits in the \
-             session folder's outbox. Send it again, discard it, or show it first",
+            "desk could not save report.pdf: no space left on device. Your edit waits in the session folder's outbox. Send it again, discard it, or show it first.",
         ),
         (
             WaitingEditState::Refused {
@@ -306,16 +303,14 @@ fn each_state_of_a_waiting_edit_posts_its_own_question() {
                 can_send_again: false,
             },
             WaitingEditQuestion::KeepRefusedEdit,
-            "desk could not save report.pdf: the path is a folder. Your edit waits in the session \
-             folder's outbox. Keep it on this machine, discard it, or show it first",
+            "desk could not save report.pdf: the path is a folder. Your edit waits in the session folder's outbox. Keep it on this machine, discard it, or show it first.",
         ),
         (
             WaitingEditState::Unreadable {
                 reason_text: "its record is damaged".to_string(),
             },
             WaitingEditQuestion::KeepUnreadableEdit,
-            "the edit of report.pdf that waits for desk does not read: its record is damaged. \
-             Keep it in the session folder's outbox, or discard it",
+            "The edit of report.pdf that waits for desk does not read: its record is damaged. Keep it in the session folder's outbox, or discard it.",
         ),
     ] {
         let mut test_follow = TestFollow::build();
@@ -347,8 +342,7 @@ fn an_edit_with_no_path_that_reads_is_named_a_file() {
         list_posted_entries(&test_follow.client),
         vec![(
             NotificationSeverity::Info,
-            "the edit of a file that waits for desk does not read: its record is damaged. Keep it \
-             in the session folder's outbox, or discard it"
+            "The edit of a file that waits for desk does not read: its record is damaged. Keep it in the session folder's outbox, or discard it."
                 .to_string()
         )]
     );
@@ -470,7 +464,7 @@ fn an_answer_given_before_a_newer_save_arrives_names_the_revision_the_person_saw
         .open_notification_center(true);
     test_follow
         .client
-        .apply_client_action(ClientActionKind::DeclineSelectedQuestion, None);
+        .apply_client_action(ClientActionKind::DenySelectedQuestion, None);
 
     test_follow.take_change(build_edit_change(WaitingEdit {
         edit_revision: 2,
@@ -562,7 +556,7 @@ fn a_lost_server_posts_one_notice_and_a_waiting_edit_takes_its_place() {
     test_follow.take_change(unreachable_change.clone());
     let unreachable_entry = (
         NotificationSeverity::Info,
-        "desk is not reachable; the files you read before still open in /home/user/koshi/desk"
+        "desk is not reachable. The files you read before still open in `/home/user/koshi/desk`."
             .to_string(),
     );
     assert_eq!(
@@ -582,7 +576,7 @@ fn a_lost_server_posts_one_notice_and_a_waiting_edit_takes_its_place() {
         list_posted_entries(&test_follow.client),
         vec![(
             NotificationSeverity::Info,
-            "report.pdf: an edit waits for desk".to_string()
+            "An edit of report.pdf waits for desk.".to_string()
         )]
     );
 }
@@ -614,13 +608,13 @@ fn edits_that_wait_and_then_reach_the_server_show_in_one_entry() {
     for (waiting_edits, expected_text) in [
         (
             vec![build_test_edit(7, WaitingEditState::WaitingToSend)],
-            "report.pdf: an edit waits for desk",
+            "An edit of report.pdf waits for desk.",
         ),
         (
             (7..=9)
                 .map(|entry_number| build_test_edit(entry_number, WaitingEditState::WaitingToSend))
                 .collect(),
-            "3 edits wait for desk",
+            "3 edits wait for desk.",
         ),
     ] {
         test_follow.take_change(SessionFolderChange {
@@ -631,11 +625,11 @@ fn edits_that_wait_and_then_reach_the_server_show_in_one_entry() {
     }
 
     for (file_name, expected_text) in [
-        ("a.txt", "a.txt → desk · saved"),
-        ("a.txt", "a.txt → desk · saved"),
-        ("b.txt", "2 files → desk · saved"),
-        ("a.txt", "2 files → desk · saved"),
-        ("c.txt", "3 files → desk · saved"),
+        ("a.txt", "a.txt → desk · saved."),
+        ("a.txt", "a.txt → desk · saved."),
+        ("b.txt", "2 files → desk · saved."),
+        ("a.txt", "2 files → desk · saved."),
+        ("c.txt", "3 files → desk · saved."),
     ] {
         test_follow.take_change(SessionFolderChange {
             folder_event: Some(SessionFolderEvent::EditSaved {
@@ -702,14 +696,14 @@ fn a_save_more_than_ten_seconds_after_the_last_one_starts_a_new_burst() {
     assert!(!save_burst.note_save(&build_path("b.txt"), second_saved_at));
     assert_eq!(
         save_burst.format_text(&build_path("b.txt"), "desk"),
-        "2 files → desk · saved"
+        "2 files → desk · saved."
     );
 
     let late_saved_at = second_saved_at + SAVE_BURST_GAP_DURATION + Duration::from_millis(1);
     assert!(save_burst.note_save(&build_path("c.txt"), late_saved_at));
     assert_eq!(
         save_burst.format_text(&build_path("c.txt"), "desk"),
-        "c.txt → desk · saved"
+        "c.txt → desk · saved."
     );
 }
 
@@ -720,8 +714,8 @@ fn a_burst_counts_a_thousand_files_at_most() {
     for file_number in 1..=1001 {
         save_burst.note_save(&[format!("{file_number}.txt")], saved_at);
         let expected_text = match file_number {
-            999 => "999 files → desk · saved",
-            1000 | 1001 => "1000+ files → desk · saved",
+            999 => "999 files → desk · saved.",
+            1000 | 1001 => "1000+ files → desk · saved.",
             _ => continue,
         };
         assert_eq!(
@@ -746,7 +740,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             SessionFolderEvent::EditSaved {
                 path_names: vec!["docs".to_string(), "report.pdf".to_string()],
             },
-            (NotificationSeverity::Info, "report.pdf → desk · saved"),
+            (NotificationSeverity::Info, "report.pdf → desk · saved."),
         ),
         (
             SessionFolderEvent::DeletionRefused {
@@ -755,7 +749,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk kept report.pdf, which you deleted: it changed there",
+                "desk kept report.pdf, which you deleted: it changed there.",
             ),
         ),
         (
@@ -768,7 +762,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk's /home/user/proj holds 1 name that this machine cannot show: a\\b",
+                "desk's /home/user/proj holds 1 name that this machine cannot show: a\\b.",
             ),
         ),
         (
@@ -781,8 +775,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk's /home/user/proj holds 5 names that this machine cannot show: a\\b, c\\d, \
-                 e\\f and 2 more",
+                "desk's /home/user/proj holds 5 names that this machine cannot show: a\\b, c\\d, e\\f and 2 more.",
             ),
         ),
         (
@@ -791,7 +784,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk no longer accepts this terminal; its files no longer show here",
+                "desk no longer accepts this terminal. Its files no longer show here.",
             ),
         ),
         (
@@ -800,8 +793,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk no longer accepts this terminal; your edit waits in the session folder's \
-                 outbox",
+                "desk no longer accepts this terminal. Your edit waits in the session folder's outbox.",
             ),
         ),
         (
@@ -810,8 +802,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk no longer accepts this terminal; your 3 edits wait in the session folder's \
-                 outbox",
+                "desk no longer accepts this terminal. Your 3 edits wait in the session folder's outbox.",
             ),
         ),
     ] {
@@ -939,7 +930,7 @@ fn an_edit_kept_on_this_machine_goes_to_the_download_folder_and_its_path_shows()
             list_posted_entries(&test_follow.client),
             vec![(
                 NotificationSeverity::Info,
-                "report.pdf is kept at /home/user/received/report.pdf".to_string()
+                "report.pdf is kept at `/home/user/received/report.pdf`.".to_string()
             )]
         );
     }
@@ -992,7 +983,7 @@ fn shown_details_and_a_failed_answer_bring_the_question_back() {
             })),
             (
                 NotificationSeverity::Info,
-                "docs/report.pdf: 4 B with your edit; changed: 1 B from byte 2",
+                "docs/report.pdf: 4 B with your edit. Changed: 1 B from byte 2",
             ),
         ),
         (
@@ -1074,20 +1065,19 @@ fn the_details_of_an_edit_name_its_length_and_its_first_changed_parts() {
     for (shown_edit, expected_text) in [
         (
             build_shown_edit(0, 0),
-            "docs/report.pdf: 2.4 MB with your edit; only the length changed",
+            "docs/report.pdf: 2.4 MB with your edit. Only the length changed.",
         ),
         (
             build_shown_edit(2, 2),
-            "docs/report.pdf: 2.4 MB with your edit; changed: 512 B from byte 0, 512 B from byte \
-             4096",
+            "docs/report.pdf: 2.4 MB with your edit. Changed: 512 B from byte 0, 512 B from byte 4096.",
         ),
         (
             build_shown_edit(1, 2),
-            "docs/report.pdf: 2.4 MB with your edit; changed: 512 B from byte 0, and 1 more part",
+            "docs/report.pdf: 2.4 MB with your edit. Changed: 512 B from byte 0, and 1 more part.",
         ),
         (
             build_shown_edit(1, 4),
-            "docs/report.pdf: 2.4 MB with your edit; changed: 512 B from byte 0, and 3 more parts",
+            "docs/report.pdf: 2.4 MB with your edit. Changed: 512 B from byte 0, and 3 more parts.",
         ),
     ] {
         assert_eq!(format_shown_edit_text(&shown_edit), expected_text);
@@ -1351,8 +1341,7 @@ fn a_folder_with_stored_edits_that_did_not_open_posts_a_warning() {
         list_posted_entries(&test_follow.client),
         vec![(
             NotificationSeverity::Warning,
-            "desk does not have all your edits, and its folder did not open: desk is not \
-             reachable. They wait in the session folder's outbox"
+            "desk does not have all your edits, and its folder did not open: desk is not reachable. They wait in the session folder's outbox."
                 .to_string()
         )]
     );
@@ -1399,8 +1388,7 @@ fn a_question_that_finds_no_place_is_asked_once_a_place_is_free() {
     assert_eq!(
         list_warning_texts(&test_follow.client),
         [
-            "report.pdf has an edit that desk does not have. Send it, discard it, or show it \
-             first, and koshi could not ask you: 255 questions wait in this terminal"
+            "report.pdf has an edit that desk does not have. Send it, discard it, or show it first. koshi could not ask you, because 255 questions wait in this terminal."
         ]
     );
 
@@ -1516,8 +1504,7 @@ fn an_edit_whose_file_moved_is_asked_about_under_its_new_name() {
         list_posted_entries(&test_follow.client),
         vec![(
             NotificationSeverity::Info,
-            "summary.pdf has an edit that desk does not have. Send it, discard it, or show it \
-             first"
+            "summary.pdf has an edit that desk does not have. Send it, discard it, or show it first."
                 .to_string()
         )]
     );

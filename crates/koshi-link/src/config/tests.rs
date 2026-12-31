@@ -59,7 +59,7 @@ fn a_leading_or_embedded_dot_name_stays_plain() {
     assert!(is_plain_file_name(".hidden"));
     assert!(is_plain_file_name("a..b"));
     assert!(is_plain_file_name("..config"));
-    assert!(is_plain_file_name("config.."));
+    assert!(is_plain_file_name("config."));
 }
 
 #[test]
@@ -227,14 +227,14 @@ fn an_app_file_with_an_unsupported_version_is_refused_with_a_warning() {
                 config_error: ConfigError::Validation {
                     problem_messages: vec![
                         "line 1, column 1: config schema version 999 is newer than this koshi \
-                         supports (2)"
+                         supports (3)"
                             .to_string()
                     ],
                 },
             },
             config_warnings: vec![format!(
                 "koshi.kdl not applied ({}): line 1, column 1: config schema version 999 is newer \
-                 than this koshi supports (2)",
+                 than this koshi supports (3)",
                 config_file_path.display()
             )],
         }
@@ -245,22 +245,22 @@ fn an_app_file_with_an_unsupported_version_is_refused_with_a_warning() {
 fn an_app_file_from_a_newer_koshi_is_refused_naming_only_its_version() {
     let test_directory = tempfile::tempdir().expect("temp dir");
     let config_file_path = test_directory.path().join("koshi.kdl");
-    fs::write(&config_file_path, "version 3\nfrobnicate #true\n").expect("write");
+    fs::write(&config_file_path, "version 4\nfrobnicate #true\n").expect("write");
     assert_eq!(
         load_app_config_at(&config_file_path).0,
         LoadedAppConfig {
             app_config_outcome: AppConfigOutcome::Refused {
                 config_error: ConfigError::Validation {
                     problem_messages: vec![
-                        "line 1, column 1: config schema version 3 is newer than this koshi \
-                         supports (2)"
+                        "line 1, column 1: config schema version 4 is newer than this koshi \
+                         supports (3)"
                             .to_string()
                     ],
                 },
             },
             config_warnings: vec![format!(
-                "koshi.kdl not applied ({}): line 1, column 1: config schema version 3 is newer \
-                 than this koshi supports (2)",
+                "koshi.kdl not applied ({}): line 1, column 1: config schema version 4 is newer \
+                 than this koshi supports (3)",
                 config_file_path.display()
             )],
         }
@@ -470,7 +470,7 @@ fn a_theme_with_no_file_falls_back_to_the_default_with_a_warning() {
     assert_eq!(
         config_warnings,
         vec![format!(
-            "theme `missing` not found at {}; using the default theme",
+            "Theme `missing` was not found at {}. koshi uses the default theme.",
             test_directory
                 .path()
                 .join("themes")
@@ -495,7 +495,10 @@ fn a_path_traversing_theme_name_is_rejected_before_any_file_is_read() {
     );
     assert_eq!(
         config_warnings,
-        vec!["theme name `../../secret` must be a plain name; using the default theme".to_string()]
+        vec![
+            "Theme name `../../secret` must be a plain name. koshi uses the default theme."
+                .to_string()
+        ]
     );
 }
 
@@ -510,7 +513,7 @@ fn an_empty_theme_name_is_rejected_before_any_file_is_read() {
     );
     assert_eq!(
         config_warnings,
-        vec!["theme name `` must be a plain name; using the default theme".to_string()]
+        vec!["Theme name `` must be a plain name. koshi uses the default theme.".to_string()]
     );
 }
 
@@ -560,7 +563,7 @@ fn a_theme_file_with_an_unsupported_version_falls_back_to_the_default_with_a_war
         config_warnings,
         vec![format!(
             "theme `midnight` not applied ({}): line 1, column 1: config schema version 999 is \
-             newer than this koshi supports (2)",
+             newer than this koshi supports (3)",
             theme_file_path.display()
         )]
     );
@@ -657,7 +660,7 @@ fn a_theme_missing_from_an_existing_themes_directory_is_reported_as_not_found() 
     assert_eq!(
         config_warnings,
         vec![format!(
-            "theme `midnight` not found at {}; using the default theme",
+            "Theme `midnight` was not found at {}. koshi uses the default theme.",
             test_directory
                 .path()
                 .join("themes")
@@ -1209,7 +1212,9 @@ fn no_config_directory_reads_no_file_and_keeps_every_default() {
     assert_eq!(
         viewer_config_reading,
         ViewerConfigReading {
-            config_warnings: vec!["no config directory found; using built-in defaults".to_string()],
+            config_warnings: vec![
+                "No config directory found. koshi uses the built-in defaults.".to_string()
+            ],
             ..ViewerConfigReading::default()
         }
     );
@@ -1264,7 +1269,7 @@ fn a_profile_name_that_is_no_plain_name_gives_no_template_and_logs_why() {
             "level": "WARN",
             "target": "koshi_link::config",
             "fields": {
-                "message": "profile name `../secret` must be a plain name; starting a single shell",
+                "message": "profile name `../secret` must be a plain name. koshi starts a single shell.",
             },
         })]
     );
@@ -2001,7 +2006,7 @@ fn adding_a_scheme_to_a_file_that_is_not_kdl_changes_nothing() {
         add_error.to_string(),
         CliError::Config {
             detail: format!(
-                "{} is not KDL; add open-url-schemes by hand",
+                "{} is not KDL. Add open-url-schemes by hand.",
                 config_path.display()
             ),
         }
@@ -2134,7 +2139,7 @@ fn adding_a_share_socket_refuses_a_bad_variable_and_bad_kdl() {
         add_error.to_string(),
         CliError::Config {
             detail: format!(
-                "{} is not KDL; add share-sockets by hand",
+                "{} is not KDL. Add share-sockets by hand.",
                 config_path.display()
             )
         }
@@ -2351,7 +2356,7 @@ fn saving_a_remote_action_answer_writes_a_missing_folder_and_escapes_the_name() 
         assert_eq!(
             fs::read_to_string(config_directory.join(APP_CONFIG_FILE_NAME))
                 .expect("the file reads"),
-            "version 2\n\nremote-server \"de\\\"s\\\\k\" {\n    allow-remote-actions #true\n    \
+            "version 3\n\nremote-server \"de\\\"s\\\\k\" {\n    allow-remote-actions #true\n    \
              auto-forward-ports #true\n}\n",
             "save {save_count}"
         );
@@ -2371,7 +2376,7 @@ fn saving_a_remote_action_answer_to_a_file_that_is_not_kdl_changes_nothing() {
         save_error.to_string(),
         CliError::Config {
             detail: format!(
-                "{} is not KDL; add allow-remote-actions by hand",
+                "{} is not KDL. Add allow-remote-actions by hand.",
                 config_path.display()
             ),
         }
@@ -2527,16 +2532,14 @@ fn a_remote_listen_setting_separates_no_line_an_address_and_what_is_not_valid() 
             "version 2\nremote-listen \"desk:7654\"\nremote-listen \"127.0.0.1:7654\"\n",
             RemoteListenSetting::Invalid {
                 config_error:
-                    "its `remote-listen` line is not valid: `desk:7654` is not an IP \
-                               address and port, such as `192.0.2.20:7654`; fix or delete that line"
+                    "Its `remote-listen` line is not valid: `desk:7654` is not an IP address and port, such as `192.0.2.20:7654`. Fix or delete that line."
                         .to_string(),
             },
         ),
         (
             "version 2\nremote-listen \"127.0.0.1:7654\" {}\n",
             RemoteListenSetting::Invalid {
-                config_error: "its `remote-listen` line is not valid: takes no children; fix or \
-                               delete that line"
+                config_error: "Its `remote-listen` line is not valid: takes no children. Fix or delete that line."
                     .to_string(),
             },
         ),
@@ -2739,7 +2742,7 @@ fn saving_a_remote_listen_address_in_a_file_that_is_not_kdl_changes_nothing() {
     assert_eq!(
         save_error.to_string(),
         format!(
-            "config failed: {} is not KDL; add remote-listen by hand",
+            "config failed: {} is not KDL. Add remote-listen by hand.",
             config_path.display()
         )
     );
@@ -2793,7 +2796,7 @@ fn the_error_of_a_setting_that_is_not_valid_is_cut_to_the_reported_text_limit() 
     for (config_text, expected_error_start) in [
         (
             format!("version 2\nremote-listen \"{long_value}\"\n"),
-            "its `remote-listen` line is not valid: `aaaa",
+            "Its `remote-listen` line is not valid: `aaaa",
         ),
         (
             format!(

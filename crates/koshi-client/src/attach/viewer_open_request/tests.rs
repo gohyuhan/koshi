@@ -608,7 +608,7 @@ fn always_with_no_config_folder_opens_and_reports_the_trust_failure() {
             build_question_entry("pane …a1b2 asks to open zoommtg://join?id=1", 7, true),
             (
                 NotificationSeverity::Warning,
-                "open-url-schemes was not saved: this machine has no config folder".to_string(),
+                "open-url-schemes was not saved: this machine has no config folder.".to_string(),
                 None
             )
         ]
@@ -1167,7 +1167,7 @@ fn a_clicked_file_needs_no_permission_and_its_failure_comes_back_as_text() {
 
     assert_eq!(
         test_viewer_open.receive_clicked_failure(),
-        Some("could not open main.rs: this machine has no xdg-open".to_string())
+        Some("Could not open main.rs: this machine has no xdg-open.".to_string())
     );
     assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
     assert_eq!(test_viewer_open.list_entries(), Vec::new());
@@ -1185,10 +1185,9 @@ fn a_clicked_file_that_no_worker_takes_posts_why_at_once() {
     test_viewer_open.click(&build_remote_home(), build_clicked_file("main.rs", true));
 
     let expected_text = if cfg!(windows) {
-        "this Windows machine shows no folder of laptop.local:7654; koshi download \
-         /home/user/main.rs in the pane brings a copy"
+        "This Windows machine shows no folder of laptop.local:7654. For a copy, run `koshi download /home/user/main.rs` in the pane."
     } else {
-        "could not open main.rs: no app on this machine opened it"
+        "Could not open main.rs: no app on this machine opened it."
     };
     assert_eq!(
         test_viewer_open.list_entries(),
@@ -1241,7 +1240,7 @@ fn a_clicked_file_with_a_hidden_name_asks_and_only_open_opens_it() {
     test_viewer_open.answer_clicked(ViewerOpenAnswer::Open);
     assert_eq!(
         test_viewer_open.receive_clicked_failure(),
-        Some("could not open run.sh: this machine has no xdg-open".to_string())
+        Some("Could not open run.sh: this machine has no xdg-open.".to_string())
     );
 }
 

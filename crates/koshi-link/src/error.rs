@@ -50,7 +50,7 @@ pub enum CliError {
     ConnectionTokenRefused { detail: String },
     /// The server was started by koshi 0.1.0 to 0.4.0, which reads no frame
     /// this build writes. `detail` is the sentence the read failure gave.
-    #[error("IPC unavailable: {detail}; the user who started it runs: koshi restart-servers")]
+    #[error("IPC unavailable: {detail}. The user who started it runs: koshi restart-servers")]
     PreviousReleaseServer { detail: String },
     /// This koshi is older than what it has to work with: the server on
     /// another machine speaks newer remote protocol versions only, or a newer
@@ -86,8 +86,7 @@ pub enum CliError {
     /// time. `detail` names that failure. The request may run, or may have
     /// run.
     #[error(
-        "IPC unavailable: the session took the request and gave no answer ({detail}); \
-         it may still run, so check before you run it again"
+        "IPC unavailable: the session took the request and gave no answer ({detail}). It may still run, so check before you run it again."
     )]
     CommittedRequestUnanswered { detail: String },
     /// The named (or in-session) session is not running: nothing advertises
@@ -97,10 +96,10 @@ pub enum CliError {
     /// No running session has the name or the id a command names, and other
     /// sessions run.
     ///
-    /// Example: `session ghost is not running; running sessions: amber-fox,
+    /// Example: `session ghost is not running. Running sessions: amber-fox,
     /// blue-owl`.
     #[error(
-        "session {session_name} is not running; running sessions: {}",
+        "session {session_name} is not running. Running sessions: {}",
         format_running_session_names(.running_session_names)
     )]
     UnknownSession {
@@ -140,8 +139,7 @@ pub enum CliError {
     /// time, after the request left and before its answer came. The request may
     /// have run.
     #[error(
-        "IPC unavailable: {server_label} gave no answer ({detail}); the command may have run \
-         there, so check before you run it again"
+        "IPC unavailable: {server_label} gave no answer ({detail}). The command may have run there, so check before you run it again."
     )]
     RemoteRequestUnanswered {
         /// The saved name of the server, else its first address.
@@ -152,9 +150,7 @@ pub enum CliError {
     /// The link to the server was lost after a request to start a session left
     /// it, and the server did not answer again. The server may run the session.
     #[error(
-        "IPC unavailable: the link was lost after the request to start a session left, so \
-         {server_label} can have started it ({detail}); `koshi join --remote {join_arguments}` \
-         opens it"
+        "IPC unavailable: the link was lost after the request to start a session left, so {server_label} can have started it ({detail}). `koshi join --remote {join_arguments}` opens it."
     )]
     RemoteStartUnanswered {
         /// The saved name of the server, else its first address.

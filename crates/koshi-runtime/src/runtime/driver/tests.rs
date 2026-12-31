@@ -1694,7 +1694,7 @@ fn a_refused_key_binding_command_goes_back_to_the_pressing_client_alone_with_its
             ),
             reject_reason: RejectReason::InvalidState,
             help: Some(format!(
-                "{pane_id} is tiled; only a floating pane moves this way"
+                "{pane_id} is tiled. Only a floating pane moves this way."
             )),
         }]
     );

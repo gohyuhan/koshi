@@ -160,8 +160,7 @@ pub(super) fn create_invite(
     let Some(invite_secret) = token_store.add_invite(invite_request, current_time, expires_at)
     else {
         return build_refused_result(format!(
-            "{MAX_WAITING_INVITE_COUNT} invites wait for a device, and that is the most at once; \
-             run `koshi invite --cancel` to end them all"
+            "{MAX_WAITING_INVITE_COUNT} invites wait for a device, and that is the most at once. Run `koshi invite --cancel` to end them all."
         ));
     };
     if let Err(token_store_write_error) = token_store.write_token_store_to_path(token_store_path) {

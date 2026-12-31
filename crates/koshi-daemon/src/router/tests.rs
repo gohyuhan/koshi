@@ -624,8 +624,7 @@ fn the_startup_keeps_the_endpoint_file_of_an_open_koshi_0_1_0_window_and_names_t
     assert_eq!(
         find_unanswered_session_reason(&router_sessions, window_session_id),
         Some(format!(
-            "endpoint file {} is unreadable: a koshi 0.1.0 window wrote it, and this koshi \
-             cannot talk to that window; the window ends when its terminal closes",
+            "endpoint file {} is unreadable: a koshi 0.1.0 window wrote it, and this koshi cannot talk to that window. The window ends when its terminal closes.",
             window_endpoint_path.display()
         ))
     );
@@ -2581,8 +2580,7 @@ fn a_lookup_by_a_name_several_other_users_sessions_carry_asks_for_the_session_id
     assert_eq!(
         lookup_result,
         build_expected_refusal(&format!(
-            "2 sessions other local users started carry this name: {lower_session_id}, \
-             {higher_session_id}; attach by session id"
+            "2 sessions other local users started carry this name: {lower_session_id}, {higher_session_id}. Attach by session id."
         ))
     );
     assert_eq!(router_sessions.session_registry, session_registry);
@@ -3067,8 +3065,7 @@ fn a_lookup_by_name_while_sessions_do_not_answer_counts_them() {
     assert_eq!(
         lookup_quiet_lake(&mut router_sessions),
         build_expected_refusal(
-            "no session named `S-quiet-lake` answered; 1 running session did not answer, so \
-             its name is unknown"
+            "No session named `S-quiet-lake` answered. 1 running session did not answer, so its name is unknown."
         )
     );
 
@@ -3083,8 +3080,7 @@ fn a_lookup_by_name_while_sessions_do_not_answer_counts_them() {
     assert_eq!(
         lookup_quiet_lake(&mut router_sessions),
         build_expected_refusal(
-            "no session named `S-quiet-lake` answered; 2 running sessions did not answer, so \
-             their names are unknown"
+            "No session named `S-quiet-lake` answered. 2 running sessions did not answer, so their names are unknown."
         )
     );
     assert_eq!(router_sessions.session_registry, SessionRegistry::new());
@@ -4686,8 +4682,7 @@ fn a_listing_that_could_not_read_a_path_asks_no_other_users_session() {
     assert_eq!(
         find_unanswered_session_reason(&router_sessions, duplicated_foreign_session_id),
         Some(format!(
-            "session {duplicated_foreign_session_id} is advertised 2 times in the shared \
-             directory, by user ids 1001, 1002; koshi reaches none of them"
+            "Session {duplicated_foreign_session_id} is advertised 2 times in the shared directory, by user ids 1001, 1002. koshi reaches none of them"
         ))
     );
 }
@@ -4757,7 +4752,7 @@ fn an_other_users_session_found_past_the_description_limit_is_not_asked() {
     assert_eq!(
         find_unanswered_session_reason(&router_sessions, unasked_foreign_session_id),
         Some(
-            "16 sessions other local users started are already being asked; run the command again"
+            "16 sessions other local users started are already being asked. Run the command again."
                 .to_string()
         )
     );
@@ -5533,9 +5528,7 @@ fn a_ready_report_from_another_build_kills_the_session_server_and_refuses_the_cr
     assert_eq!(
         response_receiver.try_recv(),
         Ok(build_expected_refusal(&format!(
-            "the koshi binary on disk speaks control-plane protocol version {} and this running \
-             router speaks {ROUTER_PROTOCOL_VERSION}, so they are different builds; run: koshi \
-             restart-servers",
+            "The koshi binary on disk speaks control-plane protocol version {} and this running router speaks {ROUTER_PROTOCOL_VERSION}, so they are different builds. Run: koshi restart-servers",
             ROUTER_PROTOCOL_VERSION + 1
         )))
     );
@@ -7473,9 +7466,7 @@ fn a_session_server_from_another_build_is_refused_naming_both_versions() {
     assert_eq!(
         refusal,
         format!(
-            "the koshi binary on disk speaks control-plane protocol version {} and this running \
-             router speaks {ROUTER_PROTOCOL_VERSION}, so they are different builds; run: koshi \
-             restart-servers",
+            "The koshi binary on disk speaks control-plane protocol version {} and this running router speaks {ROUTER_PROTOCOL_VERSION}, so they are different builds. Run: koshi restart-servers",
             ROUTER_PROTOCOL_VERSION + 1
         )
     );
@@ -8308,7 +8299,7 @@ fn a_caller_speaking_no_remote_protocol_version_this_build_has_is_told_both_rang
         format!(
             "this server speaks remote protocol versions {MIN_REMOTE_PROTOCOL_VERSION} to \
              {REMOTE_PROTOCOL_VERSION} and your koshi speaks {offered_remote_protocol_version} to \
-             {}; install the same koshi version on both machines",
+             {}. Install the same koshi version on both machines.",
             offered_remote_protocol_version + 1
         )
     );
@@ -9206,7 +9197,7 @@ fn an_address_that_does_not_open_leaves_the_open_listener_where_it_was() {
         .expect("read the held address");
 
     let absent_refusal =
-        "192.0.2.1 is not an address of this machine now; turn on the network that has it";
+        "192.0.2.1 is not an address of this machine now. Turn on the network that has it.";
     let occupied_error = TcpListener::bind(occupied_address).expect_err("the bind is refused");
     for (refused_address, expected_refusal) in [
         (
@@ -9499,7 +9490,7 @@ fn a_setting_that_is_not_valid_opens_nothing_and_moves_nothing() {
         ("version 2\npane {\n", "it is not valid: "),
         (
             "version 2\nremote-listen \"desk:7654\"\n",
-            "its `remote-listen` line is not valid: ",
+            "Its `remote-listen` line is not valid: ",
         ),
     ] {
         let mut scene = OpenRequestScene::with_no_port_open();
@@ -10593,8 +10584,7 @@ fn the_description_scan_records_an_id_two_sockets_advertise_without_asking_eithe
     assert_eq!(
         find_unanswered_session_reason(&router_sessions, duplicated_session_id),
         Some(format!(
-            "session {duplicated_session_id} is advertised 2 times in the shared directory, by \
-             user ids 1001, 1002; koshi reaches none of them"
+            "Session {duplicated_session_id} is advertised 2 times in the shared directory, by user ids 1001, 1002. koshi reaches none of them"
         ))
     );
 }
@@ -10764,8 +10754,7 @@ fn a_name_no_listed_session_carries_counts_the_unlisted_sessions_as_unanswered()
     assert_eq!(
         lookup_answer,
         build_expected_refusal(
-            "no session named `S-quiet-lake` answered; 3 running sessions did not answer, so \
-             their names are unknown"
+            "No session named `S-quiet-lake` answered. 3 running sessions did not answer, so their names are unknown."
         )
     );
 }
@@ -10936,8 +10925,7 @@ fn a_lookup_by_an_id_two_folders_advertise_is_refused_naming_their_owner() {
     assert_eq!(
         lookup_answer,
         build_expected_refusal(&format!(
-            "session {duplicated_session_id} is advertised 2 times in the shared directory, by \
-             user id {own_user_id}; koshi reaches none of them"
+            "Session {duplicated_session_id} is advertised 2 times in the shared directory, by user id {own_user_id}. koshi reaches none of them"
         ))
     );
 }
@@ -11007,7 +10995,7 @@ fn a_lookup_the_list_already_answers_reads_no_folder_of_the_shared_directory() {
 fn a_description_refused_while_the_session_restarts_records_it_as_restarting() {
     let description_failure_reasons = [
         build_description_failure_reason(CliError::SessionRestarting {
-            detail: "the session is restarting; ask again in a moment".to_string(),
+            detail: "The session is restarting. Ask again in a moment.".to_string(),
         }),
         build_description_failure_reason(CliError::SessionAnswerTimedOut),
         build_description_failure_reason(CliError::IpcUnavailable {
@@ -14028,8 +14016,7 @@ fn a_start_sent_again_is_refused_while_a_session_does_not_answer() {
     assert_eq!(
         start_answers.try_recv(),
         Ok(Ok(Err(SessionStartRefusal::NotStarted {
-            reason: "a session on this machine does not answer, so koshi cannot tell whether it \
-                     is the one this request started; try again in a moment"
+            reason: "A session on this machine does not answer, so koshi cannot tell whether it is the one this request started. Try again in a moment."
                 .to_string(),
         })))
     );

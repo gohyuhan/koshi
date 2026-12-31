@@ -1481,8 +1481,7 @@ fn a_session_refusing_this_builds_protocol_version_is_reported_incompatible_with
         vec![(
             session_id,
             SessionOutcome::Incompatible(format!(
-                "{VERSION_REFUSAL_SENTENCE}; it runs a koshi older than {APP_VERSION} that cannot \
-                 restart into it; end it with: koshi kill-session {session_id}"
+                "{VERSION_REFUSAL_SENTENCE}. It runs a koshi older than {APP_VERSION} that cannot restart into it. To recover, end it with: koshi kill-session {session_id}"
             ))
         )]
     );
@@ -1814,9 +1813,7 @@ fn a_session_refusing_this_builds_protocol_version_on_an_older_installed_version
         vec![(
             session_id,
             SessionOutcome::Incompatible(format!(
-                "{VERSION_REFUSAL_SENTENCE}; it runs koshi 0.0.1 from {}, a program file this \
-                 koshi does not replace; use that koshi for it, or end it with: koshi \
-                 kill-session {session_id}",
+                "{VERSION_REFUSAL_SENTENCE}. It runs koshi 0.0.1 from {}, a program file this koshi does not replace. Use that koshi for it, or end it with: koshi kill-session {session_id}",
                 other_program_path.display()
             ))
         )]
@@ -2507,6 +2504,8 @@ fn the_install_lock_of_koshi_exe_is_koshi_lock_beside_it_and_is_held_until_its_f
         .expect("the install lock is taken");
     let other_lock_file = open_lock_file(&test_directory.path().join("koshi.lock"))
         .expect("open koshi.lock beside koshi.exe");
+    // A program that starts while the lock is held takes such a copy.
+    let _copied_lock_file = install_lock_file.0.try_clone().expect("copy the open file");
 
     assert!(matches!(
         other_lock_file.try_lock(),

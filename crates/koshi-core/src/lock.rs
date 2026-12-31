@@ -85,8 +85,8 @@ pub enum LockMode {
     ///   selected card's entry, and does nothing on a card that asks a
     ///   question. `core:accept-selected-question` gives the first answer of
     ///   the question the selected card asks, and
-    ///   `core:decline-selected-question` its last answer.
-    ///   `core:save-selected-download` and `core:decline-selected-download`
+    ///   `core:deny-selected-question` its last answer.
+    ///   `core:save-selected-download` and `core:deny-selected-download`
     ///   answer the download offer the selected card asks about. Each answer
     ///   removes the card's entry; on a card that does not ask, these four
     ///   do nothing. `core:clear-notifications` removes every entry but the

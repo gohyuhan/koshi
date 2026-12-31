@@ -106,6 +106,7 @@
 //! connection it admitted: a revoked or replaced secret ends its connections
 //! at once.
 
+use koshi_core::notification::end_sentence;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
@@ -296,7 +297,7 @@ const GRANT_END_NOT_REPRESENTABLE_MESSAGE: &str =
 /// The error detail of a token store lock that another koshi still held at
 /// the deadline.
 const TOKEN_STORE_HELD_DETAIL: &str =
-    "another koshi is changing the remote access tokens; try again";
+    "Another koshi is changing the remote access tokens. Try again.";
 
 /// The Win32 `CREATE_NO_WINDOW` creation flag: the started process gets a
 /// console with no window on screen.
@@ -776,7 +777,7 @@ enum UnansweredSessionReason {
     /// Asking the session failed while something listens at its address, such
     /// as a refused Hello or a protocol version outside this build's range.
     DescriptionFailed {
-        /// The failure asking the session ended in.
+        /// The failure asking The session ended. in.
         description_error: CliError,
     },
     /// The session's endpoint file exists and cannot be read, such as one a
@@ -829,8 +830,7 @@ impl fmt::Display for UnansweredSessionReason {
             ),
             UnansweredSessionReason::TooManyOtherUserDescriptions => write!(
                 formatter,
-                "{MAX_OTHER_USER_DESCRIPTIONS_IN_FLIGHT} sessions other local users started are \
-                 already being asked; run the command again"
+                "{MAX_OTHER_USER_DESCRIPTIONS_IN_FLIGHT} sessions other local users started are already being asked. Run the command again."
             ),
             UnansweredSessionReason::AdvertisedMoreThanOnce { duplicated_session } => {
                 write!(formatter, "{duplicated_session}")
@@ -5019,8 +5019,7 @@ fn advance_remote_starts(
             answer_start_waiters(
                 preparing_start.start_waiters,
                 Ok(Err(SessionStartRefusal::NotStarted {
-                    reason: "a session on this machine does not answer, so koshi cannot tell \
-                             whether it is the one this request started; try again in a moment"
+                    reason: "A session on this machine does not answer, so koshi cannot tell whether it is the one this request started. Try again in a moment."
                         .to_string(),
                 })),
             );
@@ -5556,12 +5555,12 @@ fn move_open_port(
     }
 }
 
-/// Why the port did not open on `requested_address`, with no closing period:
+/// Why the port did not open on `requested_address`:
 /// [`RemotePortClosedReason::format_with_address`], and the step for an address
 /// that the machine does not have.
 ///
-/// Example: `192.0.2.20 is not an address of this machine now; turn on the
-/// network that has it`.
+/// Example: `192.0.2.20 is not an address of this machine now. Turn on the
+/// network that has it.`.
 fn format_port_refusal(
     requested_address: SocketAddr,
     closed_reason: &RemotePortClosedReason,
@@ -5569,7 +5568,7 @@ fn format_port_refusal(
     let refusal_reason = closed_reason.format_with_address(requested_address);
     match closed_reason {
         RemotePortClosedReason::AddressAbsent => {
-            format!("{refusal_reason}; turn on the network that has it")
+            format!("{refusal_reason}. Turn on the network that has it.")
         }
         RemotePortClosedReason::AddressNotNamed | RemotePortClosedReason::OpenFailed { .. } => {
             refusal_reason
@@ -5603,7 +5602,7 @@ fn bind_default_remote_listener(
 struct RemoteListenerMoveFailure {
     /// The text of [`format_port_refusal`] for the requested address. When the
     /// listener that closed could not open again, the failure of that bind
-    /// follows after `; `.
+    /// follows as its own sentence.
     open_refusal: String,
     /// The port after the move: [`RemotePortState::Open`] on the address it
     /// had, or [`RemotePortState::Closed`] on the requested address when the
@@ -5664,7 +5663,8 @@ fn move_remote_listener(
             },
             Err(reopen_error) => RemoteListenerMoveFailure {
                 open_refusal: format!(
-                    "{open_refusal}; {}",
+                    "{} {}",
+                    end_sentence(&open_refusal),
                     build_closed_reason(&reopen_error).format_with_address(previous_address)
                 ),
                 port_after_move: RemotePortState::Closed {
@@ -5757,7 +5757,7 @@ fn remove_ended_records(token_store: &mut TokenStore, current_time: SystemTime) 
 /// The returned file holds the lock until it drops.
 ///
 /// # Errors
-/// `another koshi is changing the remote access tokens; try again` for a lock
+/// `Another koshi is changing the remote access tokens. Try again.` for a lock
 /// still held at the deadline, else the path and the operating system error
 /// that [`acquire_store_lock`] reports.
 fn acquire_token_store_lock(token_store_path: &Path) -> Result<File, String> {
@@ -6580,8 +6580,8 @@ fn find_description_wait_end(
 ///   ``no session named `quiet-lake` answered, and the names of some sessions
 ///   are unknown (<the clause [`format_lookup_gaps`] gives>)``.
 /// - A [`SessionSelector::SessionName`] while [`count_unanswered_sessions`]
-///   counts `N`: ``no session named `quiet-lake` answered; N running sessions
-///   did not answer, so their names are unknown``. One session reads ``1
+///   counts `N`: ``No session named `quiet-lake` answered. N running sessions
+///   did not answer, so their names are unknown.``. One session reads ``1
 ///   running session did not answer, so its name is unknown``.
 /// - Anything else: [`build_session_not_found_result`].
 fn build_unlisted_session_result(
@@ -6620,12 +6620,10 @@ fn build_unlisted_session_result(
             match unanswered_session_count {
                 0 => build_session_not_found_result(session_selector),
                 1 => build_refused_result(format!(
-                    "no session named `{session_name}` answered; 1 running session did not \
-                     answer, so its name is unknown"
+                    "No session named `{session_name}` answered. 1 running session did not answer, so its name is unknown."
                 )),
                 unanswered_session_count => build_refused_result(format!(
-                    "no session named `{session_name}` answered; {unanswered_session_count} \
-                     running sessions did not answer, so their names are unknown"
+                    "No session named `{session_name}` answered. {unanswered_session_count} running sessions did not answer, so their names are unknown."
                 )),
             }
         }
@@ -7950,9 +7948,7 @@ fn validate_session_server_ready(
     };
     if ready_report.protocol_version != ROUTER_PROTOCOL_VERSION {
         return Err(format!(
-            "the koshi binary on disk speaks control-plane protocol version {} and this running \
-             router speaks {ROUTER_PROTOCOL_VERSION}, so they are different builds; run: koshi \
-             restart-servers",
+            "The koshi binary on disk speaks control-plane protocol version {} and this running router speaks {ROUTER_PROTOCOL_VERSION}, so they are different builds. Run: koshi restart-servers",
             ready_report.protocol_version
         ));
     }
@@ -8137,10 +8133,10 @@ fn build_session_not_found_result(session_selector: &SessionSelector) -> RouterR
     })
 }
 
-/// A refusal for a name that several sessions other local users started
-/// carry, through [`build_refused_result`]. The message lists their ids in
-/// the order given: `2 sessions other local users started carry this name:
-/// session-<uuid>, session-<uuid>; attach by session id`.
+/// A refusal for a name that several sessions other local users started carry,
+/// through [`build_refused_result`]. The message lists their ids in the order
+/// given: `2 sessions other local users started carry this name:
+/// session-<uuid>, session-<uuid>. Attach by session id.`.
 fn build_ambiguous_name_result(session_ids: &[SessionId]) -> RouterResult {
     let session_id_list = session_ids
         .iter()
@@ -8148,8 +8144,7 @@ fn build_ambiguous_name_result(session_ids: &[SessionId]) -> RouterResult {
         .collect::<Vec<String>>()
         .join(", ");
     build_refused_result(format!(
-        "{} sessions other local users started carry this name: {session_id_list}; attach by \
-         session id",
+        "{} sessions other local users started carry this name: {session_id_list}. Attach by session id.",
         session_ids.len()
     ))
 }

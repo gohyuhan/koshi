@@ -265,7 +265,7 @@ fn decode_mountinfo_path(mount_point_field: &str) -> Vec<u8> {
 
 /// What a machine that [`has_mount_tool`] answers `false` for lacks, and the
 /// step that brings it.
-pub const MISSING_MOUNT_TOOL_TEXT: &str = "it has no fusermount3; install fuse3";
+pub const MISSING_MOUNT_TOOL_TEXT: &str = "it has no fusermount3. Install fuse3.";
 
 /// Whether `fusermount3` can be found on the program-search path.
 pub fn has_mount_tool() -> bool {

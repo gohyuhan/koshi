@@ -386,11 +386,10 @@ fn submit_kill_session(
 /// nothing through the operating system.
 ///
 /// # Errors
-/// The `KillSession` failure. While a process with the endpoint file's process id
-/// runs, the failure is [`CliError::Runtime`], for example
-/// `IPC unavailable: the session did not answer in time; koshi cannot confirm
-/// that process 5000 is session-…, and leaves it running. If it is, end it
-/// with: kill 5000`.
+/// The `KillSession` failure. While a process with the endpoint file's process
+/// id runs, the failure is [`CliError::Runtime`], for example `IPC unavailable:
+/// the session did not answer in time. koshi cannot confirm that process 5000
+/// is session-…, and leaves it running. If it is, end it with: kill 5000`.
 fn end_unconfirmed_session(
     runtime_directory: &Path,
     endpoint_file: &EndpointFile,
@@ -407,7 +406,7 @@ fn end_unconfirmed_session(
     }
     Err(CliError::Runtime {
         detail: format!(
-            "{kill_session_failure}; koshi cannot confirm that process {process_id} is {session_id}, and leaves it running. If it is, end it with: {kill_command}",
+            "{kill_session_failure}. koshi cannot confirm that process {process_id} is {session_id}, and leaves it running. If it is, end it with: {kill_command}",
             kill_session_failure = format_kill_session_failure(&kill_session_error),
             process_id = endpoint_file.process_id,
             kill_command = format_process_kill_command(endpoint_file.process_id),

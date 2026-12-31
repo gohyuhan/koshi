@@ -1187,7 +1187,7 @@ impl StagedCommit<'_> {
             self.hold_target();
             return CommitFailure::Refused(FileServiceRefusal::IoError {
                 error_detail: format!(
-                    "the old bytes could not be put back ({restore_error}); a restore is pending"
+                    "The old bytes could not be put back ({restore_error}). A restore is pending."
                 ),
             });
         }

@@ -884,8 +884,7 @@ fn router_fails_when_a_listening_router_did_not_answer_and_names_the_command_end
             verdict: Verdict::Fail,
             reason: "a router is listening and did not answer".to_string(),
             help: Some(format!(
-                "{expected_router_ending_step}; every session keeps running, and a session or the next koshi \
-                 command starts a router"
+                "{expected_router_ending_step}. Every session keeps running, and a session or the next koshi command starts a router."
             )),
             detail: Some("connection refused".to_string()),
         }
@@ -907,8 +906,7 @@ fn router_fails_when_a_listening_router_did_not_answer_and_its_process_id_is_unk
             verdict: Verdict::Fail,
             reason: "a router is listening and did not answer".to_string(),
             help: Some(
-                "end the koshi router process; every session keeps running, and a session or the next koshi \
-                 command starts a router"
+                "end the koshi router process. Every session keeps running, and a session or the next koshi command starts a router."
                     .to_string()
             ),
             detail: Some("connection refused".to_string()),

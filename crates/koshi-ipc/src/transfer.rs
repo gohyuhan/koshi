@@ -806,7 +806,7 @@ pub enum DownloadRefusal {
     /// pasted text, and a key binding that writes to the pane count as
     /// typing. A mouse report or a scroll does not count.
     #[error(
-        "{client_label} {receive_block} and cannot receive files; name a terminal with --client"
+        "{client_label} {receive_block} and cannot receive files. Name a terminal with --client."
     )]
     LastTypistCannotReceive {
         /// The label of the terminal that typed last.
@@ -825,14 +825,14 @@ pub enum DownloadRefusal {
     NoClientCanReceive,
     /// More than one attached terminal can receive files, and none typed in
     /// the pane.
-    #[error("several terminals can receive files: {}; name one with --client", client_labels.join(", "))]
+    #[error("Several terminals can receive files: {}. Name one with --client.", client_labels.join(", "))]
     SeveralClientsCanReceive {
         /// The labels of the terminals that can receive, in attach order.
         client_labels: Vec<String>,
     },
     /// The receiving client has no remote attachment record, no subscriber,
     /// or a subscriber whose receiver is gone, so the offer cannot reach it.
-    #[error("client {client_id} is not reading the session; nothing was sent")]
+    #[error("Client {client_id} is not reading the session. Nothing was sent.")]
     ClientNotReading {
         /// The receiving client's id.
         client_id: String,
@@ -979,7 +979,7 @@ pub enum TransferFailure {
         needed_byte_count: u64,
     },
     /// The `download-folder` of the receiving terminal does not exist.
-    #[error("download-folder {folder_path} does not exist; create it or change download-folder")]
+    #[error("download-folder {folder_path} does not exist. Create it or change download-folder.")]
     DownloadFolderMissing {
         /// The folder, filtered by
         /// [`sanitize_reported_text`](koshi_core::text::sanitize_reported_text).
@@ -987,7 +987,7 @@ pub enum TransferFailure {
     },
     /// The receiving terminal sets no `download-folder`, and its OS names no
     /// download folder.
-    #[error("this machine names no download folder; set download-folder in the file-transfer block of koshi.kdl")]
+    #[error("This machine names no download folder. Set download-folder in the file-transfer block of koshi.kdl.")]
     NoDownloadFolder,
     /// The receiving terminal could not open or keep a transfer connection to
     /// the session.

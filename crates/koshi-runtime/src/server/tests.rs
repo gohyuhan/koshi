@@ -872,7 +872,7 @@ fn a_session_post_to_a_subscriber_whose_receiver_is_gone_loses_its_recorded_clie
     server.post_session_notification(
         session_id,
         NotificationSeverity::Error,
-        "pane …a1b2 killed by signal 9",
+        "pane …a1b2 killed by signal 9.",
         None,
         None,
     );
@@ -4979,7 +4979,7 @@ fn a_session_post_reaches_every_attached_client_once_and_stays_in_the_session_qu
     let control_flow = server.handle_runtime_event(RuntimeEvent::PostSessionNotification {
         session_id,
         severity: NotificationSeverity::Error,
-        text: "pane …a1b2 killed by signal 9".to_string(),
+        text: "pane …a1b2 killed by signal 9.".to_string(),
     });
     assert_eq!(control_flow, ControlFlow::Continue(()));
 
@@ -4995,7 +4995,7 @@ fn a_session_post_reaches_every_attached_client_once_and_stays_in_the_session_qu
     );
     assert_eq!(posted_entry.notification_id.sequence, 0);
     assert_eq!(posted_entry.severity, NotificationSeverity::Error);
-    assert_eq!(posted_entry.text, "pane …a1b2 killed by signal 9");
+    assert_eq!(posted_entry.text, "pane …a1b2 killed by signal 9.");
     assert_eq!(notification_queue.get_revision(), 1);
     let expected_deliveries = vec![Delivery::NotificationPosted {
         revision: 1,
@@ -5030,7 +5030,7 @@ fn a_killed_pane_the_session_survives_posts_one_error_to_each_attached_client() 
     let exit_events = server.handle_child_exit(split_pane_id, ExitStatus::Signaled(9));
     server.publish_events(&exit_events);
 
-    let expected_text = format!("{} killed by signal 9", split_pane_id.format_short_label());
+    let expected_text = format!("{} killed by signal 9.", split_pane_id.format_short_label());
     for delivery_receiver in [first_delivery_receiver, second_delivery_receiver] {
         let posted_texts: Vec<String> = delivery_receiver
             .try_iter()
@@ -5189,7 +5189,7 @@ fn a_remote_attach_posts_joined_remotely_to_every_client_once_the_joiner_reads_i
     );
 
     receive_attach_answer(&mut server, bob_attachment.client_id);
-    let joined_notice = build_notice("bob (2) joined remotely", bob_attachment.client_id);
+    let joined_notice = build_notice("bob (2) joined remotely.", bob_attachment.client_id);
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![joined_notice.clone()]
@@ -5274,7 +5274,7 @@ fn an_attach_from_another_account_posts_joined_from_another_account_on_this_mach
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![build_notice(
-            &format!("{other_account_label} (2) joined from another account on this machine"),
+            &format!("{other_account_label} (2) joined from another account on this machine."),
             other_account_attachment.client_id
         )]
     );
@@ -5303,9 +5303,9 @@ fn the_host_account_posts_for_its_last_and_first_terminal_while_another_person_i
     assert_eq!(
         take_posted_notices(&bob_attachment.deliveries),
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("host (1) left", first_host_client_id),
-            build_notice("host (1) joined", returning_host_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("host (1) left.", first_host_client_id),
+            build_notice("host (1) joined.", returning_host_attachment.client_id),
         ]
     );
 }
@@ -5363,14 +5363,14 @@ fn a_leaving_that_does_not_attach_again_posts_left_and_a_connection_that_may_pos
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![
-            build_notice("bob (2) left", bob_attachment.client_id),
-            build_notice("carol (3) disconnected", carol_attachment.client_id),
+            build_notice("bob (2) left.", bob_attachment.client_id),
+            build_notice("carol (3) disconnected.", carol_attachment.client_id),
         ]
     );
     assert_eq!(take_posted_notices(&bob_attachment.deliveries), Vec::new());
     assert_eq!(
         take_posted_notices(&carol_attachment.deliveries),
-        vec![build_notice("bob (2) left", bob_attachment.client_id)]
+        vec![build_notice("bob (2) left.", bob_attachment.client_id)]
     );
 }
 
@@ -5398,7 +5398,7 @@ fn a_connection_on_this_machine_that_ends_with_no_leaving_posts_disconnected() {
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![build_notice(
-            &format!("{other_account_label} (2) disconnected"),
+            &format!("{other_account_label} (2) disconnected."),
             other_account_attachment.client_id
         )]
     );
@@ -5439,7 +5439,7 @@ fn a_detach_command_posts_left_once_and_the_connection_end_after_it_posts_nothin
 
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
-        vec![build_notice("bob (2) left", bob_attachment.client_id)]
+        vec![build_notice("bob (2) left.", bob_attachment.client_id)]
     );
 }
 
@@ -5482,8 +5482,8 @@ fn detach_all_posts_left_for_each_client_in_client_id_order() {
     ));
 
     let mut left_notices = [
-        (bob_attachment.client_id, "bob (2) left"),
-        (carol_attachment.client_id, "carol (3) left"),
+        (bob_attachment.client_id, "bob (2) left."),
+        (carol_attachment.client_id, "carol (3) left."),
     ];
     left_notices.sort_by_key(|(left_client_id, _)| *left_client_id);
     let expected_notices: Vec<(String, Option<NotificationSubject>)> = left_notices
@@ -5528,15 +5528,15 @@ fn a_dropped_link_posts_disconnected_and_its_redial_posts_reconnected_under_the_
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("bob (2) disconnected", bob_attachment.client_id),
-            build_notice("bob (2) reconnected", returning_bob_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("bob (2) disconnected.", bob_attachment.client_id),
+            build_notice("bob (2) reconnected.", returning_bob_attachment.client_id),
         ]
     );
     assert_eq!(
         take_posted_notices(&returning_bob_attachment.deliveries),
         vec![build_notice(
-            "bob (2) reconnected",
+            "bob (2) reconnected.",
             returning_bob_attachment.client_id
         )]
     );
@@ -5563,7 +5563,7 @@ fn a_link_that_drops_and_comes_back_again_and_again_holds_one_entry_in_the_sessi
         now,
     );
     let mut expected_posted_notices = vec![build_notice(
-        "bob (2) joined remotely",
+        "bob (2) joined remotely.",
         bob_attachment.client_id,
     )];
 
@@ -5579,9 +5579,9 @@ fn a_link_that_drops_and_comes_back_again_and_again_holds_one_entry_in_the_sessi
             Some("bob"),
             now,
         );
-        expected_posted_notices.push(build_notice("bob (2) disconnected", dropped_client_id));
+        expected_posted_notices.push(build_notice("bob (2) disconnected.", dropped_client_id));
         expected_posted_notices.push(build_notice(
-            "bob (2) reconnected",
+            "bob (2) reconnected.",
             bob_attachment.client_id,
         ));
     }
@@ -5595,7 +5595,7 @@ fn a_link_that_drops_and_comes_back_again_and_again_holds_one_entry_in_the_sessi
         list_queued_notices(notification_queue),
         vec![
             expected_posted_notices[0].clone(),
-            build_notice("bob (2) reconnected", bob_attachment.client_id),
+            build_notice("bob (2) reconnected.", bob_attachment.client_id),
         ]
     );
     assert_eq!(
@@ -5636,15 +5636,15 @@ fn a_redial_before_the_drop_is_read_posts_disconnected_then_reconnected() {
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("bob (2) disconnected", bob_attachment.client_id),
-            build_notice("bob (2) reconnected", returning_bob_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("bob (2) disconnected.", bob_attachment.client_id),
+            build_notice("bob (2) reconnected.", returning_bob_attachment.client_id),
         ]
     );
     assert_eq!(
         take_posted_notices(&bob_attachment.deliveries),
         vec![build_notice(
-            "bob (2) joined remotely",
+            "bob (2) joined remotely.",
             bob_attachment.client_id
         )]
     );
@@ -5764,8 +5764,8 @@ fn a_resume_claim_and_a_token_takeover_of_a_record_awaiting_its_reattach_post_no
     assert_eq!(
         presence_notices_before,
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("carol (3) joined remotely", carol_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("carol (3) joined remotely.", carol_attachment.client_id),
         ]
     );
 
@@ -5824,8 +5824,8 @@ fn the_grace_window_closing_posts_disconnected_for_each_unclaimed_client_host_ac
     assert_eq!(
         take_posted_notices(&claimed_dave_attachment.deliveries),
         vec![
-            build_notice("host (1) disconnected", host_client_id),
-            build_notice("bob (2) disconnected", bob_attachment.client_id),
+            build_notice("host (1) disconnected.", host_client_id),
+            build_notice("bob (2) disconnected.", bob_attachment.client_id),
         ]
     );
 }
@@ -5868,11 +5868,11 @@ fn the_grace_window_closing_posts_disconnected_for_a_host_terminal_whose_only_ot
     );
     let mut expected_notices = notices_before;
     expected_notices.push(build_notice(
-        &format!("{host_label} ({host_number}) disconnected"),
+        &format!("{host_label} ({host_number}) disconnected."),
         host_attachment.client_id,
     ));
     expected_notices.push(build_notice(
-        "bob (2) disconnected",
+        "bob (2) disconnected.",
         bob_attachment.client_id,
     ));
     let session = resumed_server.get_sole_session().expect("the session");
@@ -5937,9 +5937,9 @@ fn a_redial_whose_answer_is_lost_posts_nothing_and_the_next_redial_with_the_same
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("bob (2) disconnected", bob_attachment.client_id),
-            build_notice("bob (2) reconnected", redial_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("bob (2) disconnected.", bob_attachment.client_id),
+            build_notice("bob (2) reconnected.", redial_attachment.client_id),
         ]
     );
     assert_eq!(
@@ -5991,9 +5991,9 @@ fn a_second_redial_with_the_same_token_replaces_a_redial_whose_answer_is_lost_wi
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("bob (2) disconnected", bob_attachment.client_id),
-            build_notice("bob (2) reconnected", redial_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("bob (2) disconnected.", bob_attachment.client_id),
+            build_notice("bob (2) reconnected.", redial_attachment.client_id),
         ]
     );
     assert_eq!(
@@ -6038,7 +6038,7 @@ fn a_restart_claim_whose_answer_is_lost_comes_back_with_the_token_it_presented()
     assert_eq!(
         list_queued_notices_after(&resumed_server, queued_notice_count),
         vec![build_notice(
-            "bob (2) reconnected",
+            "bob (2) reconnected.",
             redial_attachment.client_id
         )]
     );
@@ -6103,7 +6103,7 @@ fn a_late_detach_of_a_restart_claim_whose_answer_is_lost_leaves_the_next_dial_at
     assert_eq!(
         list_queued_notices_after(&resumed_server, queued_notice_count),
         vec![build_notice(
-            "bob (2) reconnected",
+            "bob (2) reconnected.",
             redial_attachment.client_id
         )]
     );
@@ -6150,7 +6150,7 @@ fn a_token_takeover_of_a_record_whose_arrival_never_posted_posts_that_arrival_on
     assert_eq!(
         list_queued_notices_after(&resumed_server, queued_notice_count),
         vec![build_notice(
-            "bob (2) joined remotely",
+            "bob (2) joined remotely.",
             takeover_attachment.client_id
         )]
     );
@@ -6186,7 +6186,7 @@ fn the_grace_window_closing_posts_nothing_for_a_client_whose_arrival_never_poste
 
     assert_eq!(
         take_posted_notices(&claimed_dave_attachment.deliveries),
-        vec![build_notice("host (1) disconnected", host_client_id)]
+        vec![build_notice("host (1) disconnected.", host_client_id)]
     );
 }
 
@@ -6244,9 +6244,9 @@ fn a_redial_whose_reply_was_never_written_files_its_view_under_the_token_it_pres
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("bob (2) disconnected", bob_attachment.client_id),
-            build_notice("bob (2) reconnected", redial_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("bob (2) disconnected.", bob_attachment.client_id),
+            build_notice("bob (2) reconnected.", redial_attachment.client_id),
         ]
     );
 }
@@ -6303,7 +6303,7 @@ fn an_owner_terminal_whose_reclaim_answer_is_lost_keeps_the_owner_present_until_
     assert_eq!(
         take_posted_notices(&claimed_carol_attachment.deliveries),
         vec![build_notice(
-            &format!("{second_host_label} ({second_host_number}) disconnected"),
+            &format!("{second_host_label} ({second_host_number}) disconnected."),
             second_host_attachment.client_id
         )]
     );
@@ -6367,7 +6367,7 @@ fn an_owner_terminal_still_on_its_way_back_after_an_update_keeps_the_owner_prese
     assert_eq!(
         take_posted_notices(&claimed_carol_attachment.deliveries),
         vec![build_notice(
-            &format!("{second_host_label} ({second_host_number}) left"),
+            &format!("{second_host_label} ({second_host_number}) left."),
             second_host_attachment.client_id
         )]
     );
@@ -6403,7 +6403,7 @@ fn the_grace_window_closing_posts_one_owner_departure_for_two_unclaimed_owner_te
     assert_eq!(
         take_posted_notices(&claimed_carol_attachment.deliveries),
         vec![build_notice(
-            &format!("{last_owner_label} ({last_owner_number}) disconnected"),
+            &format!("{last_owner_label} ({last_owner_number}) disconnected."),
             last_owner_client_id
         )]
     );

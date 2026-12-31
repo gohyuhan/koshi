@@ -97,7 +97,7 @@ fn service_commands_migrate_released_config_before_starting_on_every_platform() 
 
         assert_eq!(
             fs::read_to_string(app_config_path).expect("read migrated config"),
-            "version 2\n"
+            "version 3\n"
         );
     }
 }
@@ -114,7 +114,7 @@ fn service_commands_migrate_a_released_config_with_an_unknown_key_on_every_platf
 
         assert_eq!(
             fs::read_to_string(app_config_path).expect("read migrated config"),
-            "version 2\nmade-up-key \"x\"\n"
+            "version 3\nmade-up-key \"x\"\n"
         );
     }
 }
@@ -124,7 +124,7 @@ fn service_commands_accept_a_current_config_with_an_unknown_key_on_every_platfor
     for cli_arguments in build_service_command_arguments(SessionId::new()) {
         let test_directory = TempDir::new().expect("create test directory");
         let config_directory = test_directory.path().join("config");
-        let app_config_path = write_app_config(&config_directory, "version 2\nmade-up-key \"x\"\n");
+        let app_config_path = write_app_config(&config_directory, "version 3\nmade-up-key \"x\"\n");
         block_migration_lock(&config_directory);
 
         run_config_migration_step(cli_arguments, &config_directory)
@@ -132,7 +132,7 @@ fn service_commands_accept_a_current_config_with_an_unknown_key_on_every_platfor
 
         assert_eq!(
             fs::read_to_string(app_config_path).expect("read unchanged config"),
-            "version 2\nmade-up-key \"x\"\n"
+            "version 3\nmade-up-key \"x\"\n"
         );
     }
 }
@@ -191,7 +191,7 @@ fn service_commands_accept_current_config_without_a_migration_lock_on_every_plat
     for cli_arguments in build_service_command_arguments(SessionId::new()) {
         let test_directory = TempDir::new().expect("create test directory");
         let config_directory = test_directory.path().join("config");
-        let app_config_path = write_app_config(&config_directory, "version 2\n");
+        let app_config_path = write_app_config(&config_directory, "version 3\n");
         block_migration_lock(&config_directory);
 
         run_config_migration_step(cli_arguments, &config_directory)
@@ -199,7 +199,7 @@ fn service_commands_accept_current_config_without_a_migration_lock_on_every_plat
 
         assert_eq!(
             fs::read_to_string(app_config_path).expect("read unchanged config"),
-            "version 2\n"
+            "version 3\n"
         );
     }
 }
@@ -261,7 +261,7 @@ fn service_commands_start_on_the_layer_of_a_current_koshi_kdl_on_every_platform(
         let test_directory = TempDir::new().expect("create test directory");
         let config_directory = test_directory.path().join("config");
         let app_config_path =
-            write_app_config(&config_directory, "version 2\nallow-beta-features #true\n");
+            write_app_config(&config_directory, "version 3\nallow-beta-features #true\n");
         block_migration_lock(&config_directory);
 
         let app_config_layer = run_config_migration_step(cli_arguments, &config_directory)
@@ -271,7 +271,7 @@ fn service_commands_start_on_the_layer_of_a_current_koshi_kdl_on_every_platform(
             app_config_layer,
             Some(parse_app_layer(
                 &app_config_path,
-                "version 2\nallow-beta-features #true\n"
+                "version 3\nallow-beta-features #true\n"
             ))
         );
     }
@@ -292,12 +292,12 @@ fn service_commands_start_on_the_layer_of_the_migrated_koshi_kdl_on_every_platfo
             app_config_layer,
             Some(parse_app_layer(
                 &app_config_path,
-                "version 2\nallow-beta-features #true\n"
+                "version 3\nallow-beta-features #true\n"
             ))
         );
         assert_eq!(
             fs::read_to_string(app_config_path).expect("read migrated config"),
-            "version 2\nallow-beta-features #true\n"
+            "version 3\nallow-beta-features #true\n"
         );
     }
 }
@@ -308,7 +308,7 @@ fn a_service_command_whose_migration_fails_starts_on_koshi_kdl_as_it_is_on_every
         let test_directory = TempDir::new().expect("create test directory");
         let config_directory = test_directory.path().join("config");
         let app_config_path =
-            write_app_config(&config_directory, "version 2\nallow-beta-features #true\n");
+            write_app_config(&config_directory, "version 3\nallow-beta-features #true\n");
         let keybinding_config_path = config_directory.join("keybinding.kdl");
         fs::write(&keybinding_config_path, "version 1\nnormal {").expect("write keybinding config");
         let parsed_cli = Cli::try_parse_from(cli_arguments).expect("parse command");
@@ -323,7 +323,7 @@ fn a_service_command_whose_migration_fails_starts_on_koshi_kdl_as_it_is_on_every
             loaded_app_config.into_app_config_layer(),
             Some(parse_app_layer(
                 &app_config_path,
-                "version 2\nallow-beta-features #true\n"
+                "version 3\nallow-beta-features #true\n"
             ))
         );
         assert_eq!(
@@ -445,7 +445,7 @@ fn a_session_server_whose_config_migration_fails_writes_the_failure_to_its_log()
     let config_directory = resolve_config_directory_under_home(test_directory.path());
     write_app_config(
         &config_directory,
-        "version 2\nlogging {\n    enabled #true\n    level \"warning\"\n}\n",
+        "version 3\nlogging {\n    enabled #true\n    level \"warning\"\n}\n",
     );
     let keybinding_config_path = config_directory.join("keybinding.kdl");
     fs::write(&keybinding_config_path, "version 1\nnormal {").expect("write keybinding config");
@@ -504,7 +504,7 @@ fn a_router_whose_config_migration_fails_writes_the_failure_to_its_log() {
     let config_directory = resolve_config_directory_under_home(test_directory.path());
     write_app_config(
         &config_directory,
-        "version 2\nlogging {\n    enabled #true\n    level \"warning\"\n}\n",
+        "version 3\nlogging {\n    enabled #true\n    level \"warning\"\n}\n",
     );
     let keybinding_config_path = config_directory.join("keybinding.kdl");
     fs::write(&keybinding_config_path, "version 1\nnormal {").expect("write keybinding config");

@@ -57,10 +57,10 @@ fn a_remote_client_gets_each_notice_with_its_label_and_number() {
     assert_eq!(
         notices,
         vec![
-            Some("bob (2) joined remotely".to_string()),
-            Some("bob (2) reconnected".to_string()),
-            Some("bob (2) left".to_string()),
-            Some("bob (2) disconnected".to_string()),
+            Some("bob (2) joined remotely.".to_string()),
+            Some("bob (2) reconnected.".to_string()),
+            Some("bob (2) left.".to_string()),
+            Some("bob (2) disconnected.".to_string()),
         ]
     );
 }
@@ -90,7 +90,7 @@ fn the_host_accounts_replaced_text_is_formatted_whatever_clients_are_present() {
 
     assert_eq!(
         format_presence_notice(&host, PresenceChange::Disconnected),
-        "host (1) disconnected"
+        "host (1) disconnected."
     );
     assert_eq!(
         build_presence_notice(&host, [], PresenceChange::Disconnected),
@@ -104,11 +104,11 @@ fn another_account_joins_from_another_account_on_this_machine_with_nobody_presen
 
     assert_eq!(
         build_presence_notice(&otter, [], PresenceChange::Joined),
-        Some("C-swift-otter (3) joined from another account on this machine".to_string())
+        Some("C-swift-otter (3) joined from another account on this machine.".to_string())
     );
     assert_eq!(
         build_presence_notice(&otter, [], PresenceChange::Left),
-        Some("C-swift-otter (3) left".to_string())
+        Some("C-swift-otter (3) left.".to_string())
     );
 }
 
@@ -126,16 +126,16 @@ fn a_host_terminal_gets_a_notice_only_as_the_only_host_terminal_beside_another_p
     let otter = build_client(OTHER_ACCOUNT, "C-swift-otter", 2);
 
     let cases: [(&str, Vec<&Client>, Option<&str>); 6] = [
-        ("bob present", vec![&bob], Some("host (1) joined")),
+        ("bob present", vec![&bob], Some("host (1) joined.")),
         (
             "another account present",
             vec![&otter],
-            Some("host (1) joined"),
+            Some("host (1) joined."),
         ),
         (
             "itself and bob present",
             vec![&host, &bob],
-            Some("host (1) joined"),
+            Some("host (1) joined."),
         ),
         (
             "bob and a second host terminal present",
@@ -154,11 +154,11 @@ fn a_host_terminal_gets_a_notice_only_as_the_only_host_terminal_beside_another_p
     }
     assert_eq!(
         build_presence_notice(&host, [&bob], PresenceChange::Left),
-        Some("host (1) left".to_string())
+        Some("host (1) left.".to_string())
     );
     assert_eq!(
         build_presence_notice(&host, [&bob], PresenceChange::Disconnected),
-        Some("host (1) disconnected".to_string())
+        Some("host (1) disconnected.".to_string())
     );
 }
 
@@ -176,11 +176,11 @@ fn a_remote_or_other_account_notice_ignores_who_is_present() {
 
     assert_eq!(
         build_presence_notice(&bob, [&host], PresenceChange::Left),
-        Some("bob (2) left".to_string())
+        Some("bob (2) left.".to_string())
     );
     assert_eq!(
         build_presence_notice(&otter, [&host, &bob], PresenceChange::Disconnected),
-        Some("C-swift-otter (3) disconnected".to_string())
+        Some("C-swift-otter (3) disconnected.".to_string())
     );
 }
 
@@ -216,7 +216,7 @@ fn a_host_terminal_counts_no_present_client_whose_arrival_never_posted() {
             [&bob, &unannounced_second_host],
             PresenceChange::Left
         ),
-        Some("host (1) left".to_string()),
+        Some("host (1) left.".to_string()),
         "the second host terminal never arrived"
     );
 }

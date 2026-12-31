@@ -279,7 +279,7 @@ fn the_keys_of_the_open_center_fire_its_actions() {
             KeyOutcome::Fire(build_core_fired_action("clear-notifications")),
             KeyOutcome::Fire(build_core_fired_action("dismiss-selected-notification")),
             KeyOutcome::Fire(build_core_fired_action("accept-selected-question")),
-            KeyOutcome::Fire(build_core_fired_action("decline-selected-question")),
+            KeyOutcome::Fire(build_core_fired_action("deny-selected-question")),
             KeyOutcome::Fire(build_core_fired_action("select-newer-notification")),
             KeyOutcome::Fire(build_core_fired_action("select-older-notification")),
             KeyOutcome::Fire(build_core_fired_action("toggle-notification-center")),
@@ -661,6 +661,21 @@ fn a_left_press_on_clear_all_clears_and_keeps_the_center_open() {
     assert_eq!(clear_answer, Some(Vec::new()));
     assert!(client.notification_history.is_notification_center_open());
     assert_eq!(list_merged_entry_texts(&client), Vec::<String>::new());
+}
+
+#[test]
+fn a_left_press_on_undo_clear_puts_the_cleared_entries_back() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 2);
+    open_center(&mut client, &mouse_frame);
+    client.handle_notification_center_mouse(build_left_mouse_press(CLEAR_ALL_CELL), &mouse_frame);
+
+    let undo_answer = client
+        .handle_notification_center_mouse(build_left_mouse_press(CLEAR_ALL_CELL), &mouse_frame);
+
+    assert_eq!(undo_answer, Some(Vec::new()));
+    assert!(client.notification_history.is_notification_center_open());
+    assert_eq!(list_merged_entry_texts(&client), vec!["entry 0", "entry 1"]);
 }
 
 #[test]
@@ -1209,7 +1224,7 @@ fn the_toast_takes_the_text_rows_of_its_preview_at_the_panel_width() {
 
     client.post_core_notification(
         NotificationSeverity::Error,
-        "pane …a1b2 killed by signal 9 while it wrote to a full disk",
+        "pane …a1b2 killed by signal 9 while it wrote to a full disk.",
         NonZeroU32::MIN,
         SystemTime::UNIX_EPOCH,
     );
@@ -1557,7 +1572,7 @@ fn two_viewers_of_one_session_keep_their_own_toast_setting_and_clear_state() {
     let posted_entry = session_queue
         .post_core_entry(
             NotificationSeverity::Error,
-            "pane …a1b2 killed by signal 9",
+            "pane …a1b2 killed by signal 9.",
             None,
             NonZeroU32::MIN,
             SystemTime::UNIX_EPOCH,
@@ -1582,7 +1597,7 @@ fn two_viewers_of_one_session_keep_their_own_toast_setting_and_clear_state() {
     );
     assert_eq!(
         list_merged_entry_texts(&quiet_client),
-        vec!["pane …a1b2 killed by signal 9"]
+        vec!["pane …a1b2 killed by signal 9."]
     );
     assert_eq!(
         list_merged_entry_texts(&toasting_client),
@@ -1833,12 +1848,12 @@ fn build_download_offer_center_client() -> (Client, TransferId, TransferId) {
     let first_download_id = TransferId::from_bytes([1; 32]);
     let second_download_id = TransferId::from_bytes([2; 32]);
     assert!(client.post_download_offer_notification(
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
         first_download_id,
         SystemTime::UNIX_EPOCH,
     ));
     assert!(client.post_download_offer_notification(
-        "desk sends b.pdf (1.5 kB) to your Downloads folder",
+        "desk sends b.pdf (1.5 kB) to your Downloads folder.",
         second_download_id,
         SystemTime::UNIX_EPOCH,
     ));
@@ -1868,7 +1883,7 @@ fn two_download_offers_with_the_same_text_stay_two_entries() {
     let mut client = build_test_client();
     for download_id_byte in [1, 2] {
         assert!(client.post_download_offer_notification(
-            "desk sends a.pdf (1.5 kB) to your Downloads folder",
+            "desk sends a.pdf (1.5 kB) to your Downloads folder.",
             TransferId::from_bytes([download_id_byte; 32]),
             SystemTime::UNIX_EPOCH,
         ));
@@ -1888,7 +1903,7 @@ fn enter_on_a_selected_download_offer_queues_save_and_removes_its_entry() {
     let (mut client, first_download_id, second_download_id) = build_download_offer_center_client();
     select_entry_with_text(
         &mut client,
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
     );
 
     client.answer_selected_download(DownloadAnswer::Save, None);
@@ -1909,7 +1924,7 @@ fn an_answer_key_on_an_entry_that_is_no_download_offer_changes_nothing() {
     let (mut client, first_download_id, second_download_id) = build_download_offer_center_client();
     select_entry_with_text(&mut client, "pane closed");
 
-    client.answer_selected_download(DownloadAnswer::Decline, None);
+    client.answer_selected_download(DownloadAnswer::Deny, None);
 
     assert_eq!(client.take_download_answers(), Vec::new());
     assert_eq!(
@@ -1923,7 +1938,7 @@ fn dismissing_a_selected_download_offer_keeps_it_and_answers_nothing() {
     let (mut client, first_download_id, second_download_id) = build_download_offer_center_client();
     select_entry_with_text(
         &mut client,
-        "desk sends b.pdf (1.5 kB) to your Downloads folder",
+        "desk sends b.pdf (1.5 kB) to your Downloads folder.",
     );
 
     client.dismiss_selected_notification(None);
@@ -1945,8 +1960,8 @@ fn clear_all_keeps_every_download_offer_and_answers_nothing() {
     assert_eq!(
         list_test_entry_texts(&client),
         vec![
-            "desk sends a.pdf (1.5 kB) to your Downloads folder".to_string(),
-            "desk sends b.pdf (1.5 kB) to your Downloads folder".to_string(),
+            "desk sends a.pdf (1.5 kB) to your Downloads folder.".to_string(),
+            "desk sends b.pdf (1.5 kB) to your Downloads folder.".to_string(),
         ]
     );
     assert_eq!(
@@ -1959,7 +1974,7 @@ fn clear_all_keeps_every_download_offer_and_answers_nothing() {
 fn a_full_history_evicts_its_oldest_entry_that_asks_about_no_download() {
     let mut client = build_test_client();
     assert!(client.post_download_offer_notification(
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
         TransferId::from_bytes([1; 32]),
         SystemTime::UNIX_EPOCH,
     ));
@@ -1977,7 +1992,7 @@ fn a_full_history_evicts_its_oldest_entry_that_asks_about_no_download() {
     assert_eq!(entry_texts.len(), 256);
     assert_eq!(
         entry_texts[0],
-        "desk sends a.pdf (1.5 kB) to your Downloads folder"
+        "desk sends a.pdf (1.5 kB) to your Downloads folder."
     );
     assert_eq!(entry_texts[1], "notice 1");
 }
@@ -1987,7 +2002,7 @@ fn a_full_history_evicts_its_oldest_entry_that_asks_about_no_download() {
 pub(crate) fn fill_with_questions(client: &mut Client) {
     for download_id_byte in 0..=254 {
         assert!(client.post_download_offer_notification(
-            "desk sends a.pdf (1.5 kB) to your Downloads folder",
+            "desk sends a.pdf (1.5 kB) to your Downloads folder.",
             TransferId::from_bytes([download_id_byte; 32]),
             SystemTime::UNIX_EPOCH,
         ));
@@ -2001,7 +2016,7 @@ fn a_history_full_of_questions_takes_no_other_question_and_every_notice() {
     let now = SystemTime::UNIX_EPOCH;
 
     assert!(!client.post_download_offer_notification(
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
         TransferId::from_bytes([255; 32]),
         now,
     ));
@@ -2066,11 +2081,11 @@ fn a_question_of_a_session_that_finds_no_place_says_so() {
                     now,
                 )
             },
-            format!("{pane_label} on desk asks to use your ssh agent (SSH_AUTH_SOCK)"),
+            format!("{pane_label} on desk asks to use your ssh agent (SSH_AUTH_SOCK)."),
         ),
         (
             &|client| client.post_clipboard_read_request_notification(pane_id, "desk", 1, now),
-            format!("{pane_label} on desk asks to read your clipboard"),
+            format!("{pane_label} on desk asks to read your clipboard."),
         ),
     ];
     for (post_question, question_text) in post_questions {
@@ -2088,7 +2103,7 @@ fn a_question_of_a_session_that_finds_no_place_says_so() {
         assert_eq!(
             newest_entry.text,
             format!(
-                "{question_text}, and koshi could not ask you: 255 questions wait in this terminal"
+                "{question_text} koshi could not ask you, because 255 questions wait in this terminal."
             )
         );
     }
@@ -2107,7 +2122,7 @@ fn list_test_entry_texts(client: &Client) -> Vec<String> {
 fn a_shown_download_offer_toast_draws_the_download_answer_controls() {
     let mut client = build_test_client();
     assert!(client.post_download_offer_notification(
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
         TransferId::from_bytes([1; 32]),
         SystemTime::UNIX_EPOCH,
     ));
@@ -2127,7 +2142,7 @@ fn a_shown_download_offer_toast_draws_the_download_answer_controls() {
 fn build_download_offer_toast_client() -> (Client, MouseFrame, Instant) {
     let (mut client, mouse_frame) = build_sliding_center_client();
     assert!(client.post_download_offer_notification(
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
         TransferId::from_bytes([1; 32]),
         SystemTime::UNIX_EPOCH,
     ));
@@ -2184,7 +2199,7 @@ fn a_left_press_on_the_toast_decline_control_queues_decline_and_removes_the_offe
     let decline_cell = find_region_cell(
         &painted_mouse_frame,
         HitRegion::NotificationToastQuestionAnswer {
-            question_answer: QuestionAnswer::DeclineDownload,
+            question_answer: QuestionAnswer::DenyDownload,
         },
     );
 
@@ -2196,7 +2211,7 @@ fn a_left_press_on_the_toast_decline_control_queues_decline_and_removes_the_offe
     assert_eq!(press_answer, Some(Vec::new()));
     assert_eq!(
         client.take_download_answers(),
-        vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Decline)]
+        vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Deny)]
     );
     assert_eq!(list_test_download_offer_ids(&client), Vec::new());
 }
@@ -2405,7 +2420,7 @@ fn take_queued_test_answers(client: &mut Client) -> QueuedTestAnswers {
 /// Post the download offer `[1; 32]`.
 fn post_test_download_offer(client: &mut Client) {
     assert!(client.post_download_offer_notification(
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
         TransferId::from_bytes([1; 32]),
         SystemTime::UNIX_EPOCH,
     ));
@@ -2473,7 +2488,7 @@ fn list_test_questions() -> Vec<TestQuestion> {
                 ..QueuedTestAnswers::default()
             },
             declined_answers: QueuedTestAnswers {
-                download_answers: vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Decline)],
+                download_answers: vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Deny)],
                 ..QueuedTestAnswers::default()
             },
         },
@@ -2543,7 +2558,7 @@ fn accepting_and_declining_answer_a_selected_question_of_every_kind_and_remove_i
     {
         for (client_action_kind, expected_answers) in [
             (ClientActionKind::AcceptSelectedQuestion, accepted_answers),
-            (ClientActionKind::DeclineSelectedQuestion, declined_answers),
+            (ClientActionKind::DenySelectedQuestion, declined_answers),
         ] {
             let (mut client, mouse_frame) = build_center_client();
             post_question(&mut client);
@@ -2578,9 +2593,9 @@ fn a_withdrawn_question_of_every_kind_leaves_the_next_question_unselected_and_un
         (withdrawn_question.withdraw_question)(&mut client);
         for client_action_kind in [
             ClientActionKind::AcceptSelectedQuestion,
-            ClientActionKind::DeclineSelectedQuestion,
+            ClientActionKind::DenySelectedQuestion,
             ClientActionKind::SaveSelectedDownload,
-            ClientActionKind::DeclineSelectedDownload,
+            ClientActionKind::DenySelectedDownload,
             ClientActionKind::DismissSelectedNotification,
         ] {
             client.apply_client_action(client_action_kind, Some(&mouse_frame));
@@ -2614,15 +2629,9 @@ fn an_answer_key_pressed_twice_answers_one_question_and_leaves_the_next_unselect
             ClientActionKind::AcceptSelectedQuestion,
             DownloadAnswer::Save,
         ),
-        (
-            ClientActionKind::DeclineSelectedQuestion,
-            DownloadAnswer::Decline,
-        ),
+        (ClientActionKind::DenySelectedQuestion, DownloadAnswer::Deny),
         (ClientActionKind::SaveSelectedDownload, DownloadAnswer::Save),
-        (
-            ClientActionKind::DeclineSelectedDownload,
-            DownloadAnswer::Decline,
-        ),
+        (ClientActionKind::DenySelectedDownload, DownloadAnswer::Deny),
     ] {
         let (mut client, mouse_frame) = build_center_client();
         post_test_remote_action_request(&mut client);
@@ -2666,10 +2675,7 @@ fn the_center_closes_after_its_last_question_is_answered_and_its_plain_cards_sta
     assert!(client.notification_history.is_notification_center_open());
 
     select_entry_with_text(&mut client, REMOTE_ACTION_QUESTION_TEXT);
-    client.apply_client_action(
-        ClientActionKind::DeclineSelectedQuestion,
-        Some(&mouse_frame),
-    );
+    client.apply_client_action(ClientActionKind::DenySelectedQuestion, Some(&mouse_frame));
 
     assert!(!client.notification_history.is_notification_center_open());
     assert_eq!(list_merged_entry_texts(&client), vec!["entry 0"]);
@@ -2679,7 +2685,7 @@ fn the_center_closes_after_its_last_question_is_answered_and_its_plain_cards_sta
 fn accepting_and_declining_do_nothing_on_a_plain_card_and_on_a_closed_center() {
     for client_action_kind in [
         ClientActionKind::AcceptSelectedQuestion,
-        ClientActionKind::DeclineSelectedQuestion,
+        ClientActionKind::DenySelectedQuestion,
     ] {
         let (mut client, mouse_frame) = build_center_client();
         post_test_remote_action_request(&mut client);
@@ -3066,7 +3072,7 @@ fn a_question_that_arrives_while_the_center_is_open_takes_no_key_already_on_its_
         post_test_remote_action_request(&mut client);
         for client_action_kind in [
             ClientActionKind::AcceptSelectedQuestion,
-            ClientActionKind::DeclineSelectedQuestion,
+            ClientActionKind::DenySelectedQuestion,
             ClientActionKind::OpenSelectedNotification,
         ] {
             client.apply_client_action(client_action_kind, Some(&mouse_frame));
@@ -3135,4 +3141,84 @@ fn opening_a_question_card_or_a_card_about_no_pane_answers_nothing_and_keeps_the
     assert!(client
         .get_notification_history()
         .is_notification_center_open());
+}
+
+#[test]
+fn a_question_that_arrives_while_the_tray_is_open_leaves_the_tray_the_keyboard() {
+    let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
+    let mut client = build_client_viewing(&mouse_frame);
+    client.apply_client_action(ClientActionKind::ToggleFloatingPaneTray, Some(&mouse_frame));
+    let open_floating_pane_tray = client.floating_pane_tray;
+
+    post_test_remote_action_request(&mut client);
+    client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
+
+    assert_eq!(client.floating_pane_tray, open_floating_pane_tray);
+    assert_eq!(client.get_active_input_mode(), LockMode::FloatingPaneTray);
+    assert_eq!(get_center(&client), None);
+    assert_eq!(client.take_remote_action_answer(), None);
+    assert_eq!(
+        list_merged_entry_texts(&client),
+        vec![REMOTE_ACTION_QUESTION_TEXT]
+    );
+}
+
+#[test]
+fn a_question_that_arrives_while_the_popup_is_open_leaves_the_popup_the_keyboard() {
+    let (mut client, mouse_frame) = build_center_client();
+    client.apply_client_action(
+        ClientActionKind::ToggleKeybindingHintPopup,
+        Some(&mouse_frame),
+    );
+
+    post_test_remote_action_request(&mut client);
+
+    assert_eq!(
+        client.get_active_input_mode(),
+        LockMode::KeybindingHintPopup
+    );
+    assert_eq!(get_center(&client), None);
+    assert_eq!(client.take_remote_action_answer(), None);
+}
+
+#[test]
+fn a_resize_that_leaves_no_room_keeps_the_question_of_the_open_center() {
+    let (mut client, mouse_frame) = build_question_center_client();
+    let narrow_viewport_size = Size {
+        column_count: 9,
+        row_count: 24,
+    };
+    let narrow_render_snapshot = build_render_snapshot_from_mouse_frame(&resize_mouse_frame(
+        &mouse_frame,
+        narrow_viewport_size,
+    ));
+
+    client.update_notification_center(
+        &narrow_render_snapshot,
+        &CommittedRegions::build_core(narrow_viewport_size, 0),
+    );
+    let center_on_the_narrow_frame = get_center(&client);
+    open_center(&mut client, &mouse_frame);
+
+    assert_eq!(center_on_the_narrow_frame, None);
+    assert_eq!(
+        find_selected_text(&client),
+        Some(REMOTE_ACTION_QUESTION_TEXT.to_string())
+    );
+    assert_eq!(client.take_remote_action_answer(), None);
+}
+
+#[test]
+fn an_answer_on_one_terminal_leaves_the_same_question_on_another() {
+    let (mut first_client, mouse_frame) = build_question_center_client();
+    let (mut second_client, _) = build_question_center_client();
+
+    first_client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
+
+    assert_eq!(first_client.take_remote_action_answer(), Some(true));
+    assert_eq!(second_client.take_remote_action_answer(), None);
+    assert_eq!(
+        list_merged_entry_texts(&second_client),
+        vec!["entry 0", REMOTE_ACTION_QUESTION_TEXT]
+    );
 }

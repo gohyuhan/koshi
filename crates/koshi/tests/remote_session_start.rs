@@ -156,7 +156,7 @@ fn read_started_session_id(start_output: &KoshiRunOutput) -> String {
 fn build_failed_output(error_text: &str, cli_exit_code: CliExitCode) -> KoshiRunOutput {
     KoshiRunOutput {
         standard_output: String::new(),
-        standard_error: format!("koshi: {error_text}\n"),
+        standard_error: format!("koshi: {error_text}.\n"),
         exit_code: Some(cli_exit_code.get_exit_code()),
     }
 }
@@ -550,7 +550,7 @@ fn a_start_with_no_answer_from_a_server_that_stays_away_says_it_can_have_started
         )
     );
     assert_eq!(
-        start_output.standard_error.rsplit("); ").next(),
-        Some("`koshi join --remote desk` opens it\n")
+        start_output.standard_error.rsplit("). ").next(),
+        Some("`koshi join --remote desk` opens it.\n")
     );
 }

@@ -706,29 +706,27 @@ fn each_refusal_of_a_clicked_target_has_its_own_text() {
     for (refusal, expected_text) in [
         (
             ViewerOpenRefusal::WrongTargetKind,
-            "this Windows machine shows no folder of desk; koshi download /home/user/main.rs in \
-             the pane brings a copy",
+            "This Windows machine shows no folder of desk. For a copy, run `koshi download /home/user/main.rs` in the pane.",
         ),
         (
             ViewerOpenRefusal::SessionFolderUnavailable,
-            "could not open main.rs: the folder of desk is not available; koshi folder desk on \
-             this machine says why",
+            "Could not open main.rs: the folder of desk is not available. To see why, run `koshi folder desk` on this machine.",
         ),
         (
             ViewerOpenRefusal::MissingOpener,
-            "could not open main.rs: this machine has no xdg-open",
+            "Could not open main.rs: this machine has no xdg-open.",
         ),
         (
             ViewerOpenRefusal::InvalidUrl,
-            "could not open main.rs: koshi opens no such address",
+            "Could not open main.rs: koshi opens no such address.",
         ),
         (
             ViewerOpenRefusal::ForwardUnavailable,
-            "could not open main.rs: its port is not forwarded",
+            "Could not open main.rs: its port is not forwarded.",
         ),
         (
             ViewerOpenRefusal::OpenFailed,
-            "could not open main.rs: no app on this machine opened it",
+            "Could not open main.rs: no app on this machine opened it.",
         ),
     ] {
         assert_eq!(
@@ -756,7 +754,7 @@ fn a_failure_text_holds_no_control_character_and_quotes_a_path_for_its_machine()
             None,
             &ViewerOpenRefusal::OpenFailed
         ),
-        "could not open [31mred.txt: no app on this machine opened it"
+        "Could not open [31mred.txt: no app on this machine opened it."
     );
     for (session_path, expected_word) in [
         ("/home/user/my notes.md", "/home/user/my\\ notes.md"),
@@ -769,8 +767,7 @@ fn a_failure_text_holds_no_control_character_and_quotes_a_path_for_its_machine()
                 &ViewerOpenRefusal::WrongTargetKind
             ),
             format!(
-                "this Windows machine shows no folder of desk; koshi download {expected_word} \
-                 in the pane brings a copy"
+                "This Windows machine shows no folder of desk. For a copy, run `koshi download {expected_word}` in the pane."
             )
         );
     }
@@ -1004,8 +1001,7 @@ fn a_click_on_a_file_opens_it_here_and_the_program_gets_no_part_of_the_click() {
         assert_eq!(
             warning_texts,
             vec![
-                "this Windows machine shows no folder of desk; koshi download \
-                 /home/user/main.rs in the pane brings a copy"
+                "This Windows machine shows no folder of desk. For a copy, run `koshi download /home/user/main.rs` in the pane."
             ]
         );
     } else {
@@ -1254,8 +1250,8 @@ fn a_missing_path_posts_one_line_only_while_the_program_takes_no_mouse() {
     assert_eq!(
         entry_texts,
         vec![
-            "no file or folder src/gone.rs on desk",
-            "no file or folder a.rs"
+            "No file or folder src/gone.rs on desk.",
+            "No file or folder a.rs."
         ]
     );
 }

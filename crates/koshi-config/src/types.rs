@@ -1242,7 +1242,7 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
         ),
         (
             parse_default_key_sequence("<Del>"),
-            build_bound_action("decline-selected-download"),
+            build_bound_action("deny-selected-download"),
         ),
         (
             parse_default_key_sequence("y"),
@@ -1250,7 +1250,7 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
         ),
         (
             parse_default_key_sequence("n"),
-            build_bound_action("decline-selected-question"),
+            build_bound_action("deny-selected-question"),
         ),
         (
             parse_default_key_sequence("c"),

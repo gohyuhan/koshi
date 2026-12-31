@@ -560,6 +560,7 @@ impl Client {
                 | HitRegion::NotificationButton
                 | HitRegion::NotificationCenterClose
                 | HitRegion::NotificationCenterClearAll
+                | HitRegion::NotificationCenterUndoClear
                 | HitRegion::NotificationCenterBody
                 | HitRegion::NotificationCenter
                 | HitRegion::NotificationToastClose
@@ -1445,6 +1446,7 @@ impl Client {
             | HitRegion::FloatingPaneTray
             | HitRegion::NotificationCenterClose
             | HitRegion::NotificationCenterClearAll
+            | HitRegion::NotificationCenterUndoClear
             | HitRegion::NotificationCenterBody
             | HitRegion::NotificationCenter
             | HitRegion::NotificationToastClose

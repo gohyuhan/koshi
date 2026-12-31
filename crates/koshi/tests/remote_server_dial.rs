@@ -47,12 +47,11 @@ fn a_server_that_is_not_saved_is_refused_by_every_command_but_join_with_the_way_
         for (server_reference, expected_stderr) in [
             (
                 "192.0.2.20:7654",
-                "koshi: invalid arguments: 192.0.2.20:7654 is not saved; run `koshi invite` on that \
-                 machine, then `koshi join --invite` on this one\n",
+                "koshi: invalid arguments: 192.0.2.20:7654 is not saved. Run `koshi invite` on that machine, then `koshi join --invite` on this one.\n",
             ),
             (
                 "work",
-                "koshi: invalid arguments: no saved server is named work; run `koshi remote list`\n",
+                "koshi: invalid arguments: No saved server is named work. Run `koshi remote list`.\n",
             ),
         ] {
             let home_directory = build_short_test_directory();
@@ -111,7 +110,7 @@ fn an_action_verb_reaches_a_saved_server_by_its_address() {
 
     assert_eq!(
         String::from_utf8_lossy(&verb_output.stderr),
-        "koshi: work: no koshi session is running\n"
+        "koshi: work: no koshi session is running.\n"
     );
     assert_eq!(String::from_utf8_lossy(&verb_output.stdout), "");
     assert_eq!(
@@ -147,7 +146,7 @@ fn a_forward_command_to_an_older_server_names_the_update_on_that_server() {
         String::from_utf8_lossy(&forward_output.stderr),
         format!(
             "koshi: the koshi on {server_address} cannot read this request: it runs an older \
-             release than this koshi {}. update koshi on {server_address}\n",
+             release than this koshi {}. update koshi on {server_address}.\n",
             env!("CARGO_PKG_VERSION")
         )
     );
@@ -165,9 +164,7 @@ fn a_secret_where_a_saved_server_goes_is_refused_before_any_dial_and_not_printed
     // own.
     let saved_server_address = "127.0.0.1:1".to_string();
     let saved_certificate_fingerprint = "0".repeat(64);
-    let secret_shaped_server_stderr = "koshi: invalid arguments: no saved server is named by \
-                                       the 64 hex characters given, the shape of a secret, and \
-                                       a secret is never given here; run `koshi remote list`\n";
+    let secret_shaped_server_stderr = "koshi: invalid arguments: No saved server is named by the 64 hex characters given, the shape of a secret, and a secret is never given here. Run `koshi remote list`.\n";
     let refused_argument_cases: [(Vec<&str>, &str); 4] = [
         (
             vec!["join", "--remote", &secret_text],
@@ -236,7 +233,7 @@ fn a_session_in_this_machines_shared_directory_is_refused_with_the_remote_flag()
             vec!["join", "--remote", "some-other-box", &owned_session_text],
             format!(
                 "koshi: invalid arguments: --remote takes a session id or name, not \
-                 `{owned_session_text}`, which names a folder of this machine's shared directory\n"
+                 `{owned_session_text}`, which names a folder of this machine's shared directory.\n"
             ),
         ),
         (
@@ -249,13 +246,13 @@ fn a_session_in_this_machines_shared_directory_is_refused_with_the_remote_flag()
             ],
             format!(
                 "koshi: invalid arguments: --remote takes a session id or name, not \
-                 `{owned_session_text}`, which names a folder of this machine's shared directory\n"
+                 `{owned_session_text}`, which names a folder of this machine's shared directory.\n"
             ),
         ),
         (
             vec!["join", "--remote", "some-other-box", "1001/quiet-lake"],
             "koshi: invalid arguments: expected `<user id>/session-<uuid>`, such as \
-             `1001/session-<uuid>`\n"
+             `1001/session-<uuid>`.\n"
                 .to_string(),
         ),
     ];
@@ -311,7 +308,7 @@ fn a_saved_server_with_no_name_and_another_certificate_is_named_by_its_address()
              expected one: expected sha256:{saved_certificate_fingerprint}, presented \
              sha256:{presented_certificate_fingerprint}. the secret was not sent. if that machine \
              was installed again, run `koshi remote forget {server_address}` here and `koshi \
-             invite` there, then `koshi join --invite` here\n"
+             invite` there, then `koshi join --invite` here.\n"
         )
     );
     assert_eq!(String::from_utf8_lossy(&join_output.stdout), "");
@@ -350,7 +347,7 @@ fn a_saved_server_that_refuses_its_secret_names_the_commands_that_let_this_machi
             "koshi: the server {server_address} did not admit the connection: the token \
              expired, was revoked, or was never granted on that machine. `koshi invite --list` on that \
              machine shows when each grant expires or was revoked. to get access again, run \
-             `koshi invite` there, then `koshi join --invite` on this machine\n"
+             `koshi invite` there, then `koshi join --invite` on this machine.\n"
         )
     );
     assert_eq!(String::from_utf8_lossy(&listing_output.stdout), "");
@@ -414,7 +411,7 @@ fn a_session_picked_from_a_bare_join_is_dialled_with_the_secret_its_server_holds
 
     assert_eq!(
         String::from_utf8_lossy(&join_output.stderr),
-        format!("koshi: work did not open session {session_id}: that session is not granted\n")
+        format!("koshi: work did not open session {session_id}: that session is not granted.\n")
     );
     assert_eq!(
         String::from_utf8_lossy(&join_output.stdout),
@@ -522,7 +519,7 @@ fn a_command_whose_answer_was_lost_is_not_sent_again_and_says_that_it_may_have_r
     assert!(
         command_output
             .standard_error
-            .ends_with("); the command may have run there, so check before you run it again\n"),
+            .ends_with("). The command may have run there, so check before you run it again.\n"),
         "{}",
         command_output.standard_error
     );

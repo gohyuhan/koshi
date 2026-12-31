@@ -50,6 +50,8 @@ use koshi_ipc::endpoint::{resolve_update_lock_path, EndpointFile, ServerProgramF
 use koshi_ipc::error::IpcError;
 use koshi_ipc::protocol::ProcessImageId;
 use koshi_ipc::router::{resolve_router_endpoint_path, resolve_router_program_file_path};
+#[cfg(any(windows, test))]
+use koshi_paths::file_lock::LockedFile;
 use koshi_runtime::executable_watch::read_installed_version;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -1997,6 +1999,7 @@ fn delete_stale_backups_beside(executable_path: &Path) {
     if install_lock_file.try_lock().is_err() {
         return;
     }
+    let _install_lock = LockedFile(install_lock_file);
     for backup_executable_path in backup_executable_paths {
         let _ = fs::remove_file(backup_executable_path);
     }
@@ -2018,14 +2021,14 @@ fn compute_install_lock_path(executable_path: &Path) -> PathBuf {
 /// take its exclusive lock. While another process holds the lock, such as
 /// `install.ps1` or another `koshi update`, prints `koshi: waiting while
 /// another koshi install holds <path>` on standard error, then waits until
-/// the lock is free. Hands back the open file, which holds the lock until it
-/// is dropped.
+/// the lock is free. Hands back the locked file, which unlocks when it is
+/// dropped.
 ///
 /// # Errors
 /// `the install lock <path> could not be taken: <failure>` when the lock file
 /// cannot be opened or locked.
 #[cfg(any(windows, test))]
-fn take_install_lock(executable_path: &Path) -> Result<fs::File, String> {
+fn take_install_lock(executable_path: &Path) -> Result<LockedFile, String> {
     let install_lock_path = compute_install_lock_path(executable_path);
     let format_install_lock_error = |lock_error: io::Error| {
         format!(
@@ -2050,7 +2053,7 @@ fn take_install_lock(executable_path: &Path) -> Result<fs::File, String> {
             return Err(format_install_lock_error(lock_error));
         }
     }
-    Ok(install_lock_file)
+    Ok(LockedFile(install_lock_file))
 }
 
 /// The backup path number `backup_index` of the program file at

@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 
 pub mod download_mark;
+pub mod file_lock;
 pub mod name_lock;
 
 /// The environment variable naming [`resolve_runtime_directory`]. Its value is used only

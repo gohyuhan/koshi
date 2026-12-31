@@ -135,6 +135,11 @@ const CONFIG_SCHEMAS: &[ConfigSchema] = &[
     ConfigSchema {
         schema_version: 2,
         list_schema_problems,
+        migrate_to_next_schema: Some(migrate_schema_two_to_three),
+    },
+    ConfigSchema {
+        schema_version: 3,
+        list_schema_problems,
         migrate_to_next_schema: None,
     },
 ];
@@ -542,6 +547,32 @@ fn migrate_schema_one_to_two(
     config_source_text: &str,
     config_document: &KdlDocument,
 ) -> Result<String, MigrationError> {
+    replace_schema_version(config_path, config_source_text, config_document, "2")
+}
+
+/// `config_source_text` as version 3: the version number, and every quoted
+/// `"core:decline-selected-download"` as `"core:deny-selected-download"`.
+fn migrate_schema_two_to_three(
+    config_path: &Path,
+    config_source_text: &str,
+    config_document: &KdlDocument,
+) -> Result<String, MigrationError> {
+    let migrated_source =
+        replace_schema_version(config_path, config_source_text, config_document, "3")?;
+    Ok(migrated_source.replace(
+        "\"core:decline-selected-download\"",
+        "\"core:deny-selected-download\"",
+    ))
+}
+
+/// `config_source_text` with `schema_version_text` in the place of the number
+/// its `version` node declares. `config_document` is parsed from that text.
+fn replace_schema_version(
+    config_path: &Path,
+    config_source_text: &str,
+    config_document: &KdlDocument,
+    schema_version_text: &str,
+) -> Result<String, MigrationError> {
     let version_node = config_document
         .nodes()
         .iter()
@@ -567,7 +598,7 @@ fn migrate_schema_one_to_two(
     let version_end = version_start + version_span.len();
     let mut migrated_source = String::with_capacity(config_source_text.len() + 1);
     migrated_source.push_str(&config_source_text[..version_start]);
-    migrated_source.push('2');
+    migrated_source.push_str(schema_version_text);
     migrated_source.push_str(&config_source_text[version_end..]);
     Ok(migrated_source)
 }

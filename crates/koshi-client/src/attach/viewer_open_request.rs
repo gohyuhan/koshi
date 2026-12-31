@@ -978,14 +978,13 @@ fn move_loopback_url_port(
     }
 }
 
-/// Post `trust_failure_detail` on `client` as a `Warning`
-/// `open-url-schemes was not saved: <detail>`, when the worker could not add
-/// a trusted scheme.
+/// Post `trust_failure_detail` on `client` as a `Warning` `open-url-schemes was
+/// not saved: <detail>`, when the worker could not add a trusted scheme.
 pub(super) fn post_trust_failure(client: &mut Client, trust_failure_detail: Option<&str>) {
     if let Some(trust_failure_detail) = trust_failure_detail {
         client.post_core_notification(
             NotificationSeverity::Warning,
-            &format!("open-url-schemes was not saved: {trust_failure_detail}"),
+            &format!("open-url-schemes was not saved: {trust_failure_detail}."),
             NonZeroU32::MIN,
             SystemTime::now(),
         );

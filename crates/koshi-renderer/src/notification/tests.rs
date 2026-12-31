@@ -13,6 +13,7 @@ use koshi_core::notification::{
     NotificationEpoch, NotificationId, NotificationQueueOwner, NotificationSubject,
 };
 
+use crate::floating_chrome::{compute_frame_close_control_rect, compute_frame_focus_control_rect};
 use crate::floating_pane_tray::tests::build_tray_test_render_snapshot;
 use crate::snapshot::{
     CommittedRegions, NotificationCenter, NotificationToast, RenderSnapshot, ViewerChrome,
@@ -43,6 +44,8 @@ fn build_sliding_center_viewer_chrome(hidden_per_mille: u16) -> ViewerChrome {
         notification_center: Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille,
         }),
         ..ViewerChrome::default()
@@ -186,7 +189,7 @@ fn build_test_download_notification_entry(sequence: u64, id_byte: u8) -> Notific
         ..build_test_notification_entry(
             sequence,
             NotificationSeverity::Info,
-            "desk sends report.pdf (2.1 MB) to your Downloads folder",
+            "desk sends report.pdf (2.1 MB) to your Downloads folder.",
             1,
         )
     }
@@ -221,7 +224,8 @@ fn an_open_center_on_an_80_by_24_viewport_rests_on_the_right_24_columns_of_the_p
             drawn_rect: build_test_rect(56, 1, 24, 22),
             title_rect: Some(build_test_row_rect(58, 1, 17)),
             body_rect: build_test_rect(57, 2, 22, 19),
-            clear_all_rect: build_test_row_rect(63, 21, 9),
+            clear_all_rect: Some(build_test_row_rect(63, 21, 9)),
+            undo_clear_rect: None,
         })
     );
 }
@@ -360,7 +364,8 @@ fn a_10_column_center_cuts_its_clear_all_label_to_the_content_columns() {
             drawn_rect: build_test_rect(0, 1, 10, 6),
             title_rect: Some(build_test_row_rect(2, 1, 3)),
             body_rect: build_test_rect(1, 2, 8, 3),
-            clear_all_rect: build_test_row_rect(1, 5, 8),
+            clear_all_rect: Some(build_test_row_rect(1, 5, 8)),
+            undo_clear_rect: None,
         })
     );
 }
@@ -371,12 +376,12 @@ fn a_toast_in_place_sits_in_each_corner_of_the_pane_area() {
     let corner_cases = [
         (ToastPosition::TopRight, 56, 1),
         (ToastPosition::TopLeft, 0, 1),
-        (ToastPosition::BottomRight, 56, 18),
-        (ToastPosition::BottomLeft, 0, 18),
+        (ToastPosition::BottomRight, 56, 19),
+        (ToastPosition::BottomLeft, 0, 19),
     ];
 
     for (toast_position, toast_column, toast_row) in corner_cases {
-        let toast_rect = build_test_rect(toast_column, toast_row, 24, 5);
+        let toast_rect = build_test_rect(toast_column, toast_row, 24, 4);
         assert_eq!(
             find_test_toast_layout(
                 &render_snapshot,
@@ -388,7 +393,7 @@ fn a_toast_in_place_sits_in_each_corner_of_the_pane_area() {
                 toast_rect,
                 drawn_rect: toast_rect,
                 first_drawn_box_column: 0,
-                close_rect: Some(build_test_row_rect(toast_column + 19, toast_row, 3)),
+                close_rect: Some(build_test_row_rect(toast_column + 20, toast_row, 3)),
             }),
             "{toast_position:?}"
         );
@@ -407,8 +412,8 @@ fn a_half_hidden_right_toast_draws_its_left_columns_and_no_close_control() {
         Some(NotificationToastLayout {
             focus_pane_rect: None,
             question_answer_rects: [None; MAX_QUESTION_ANSWER_COUNT],
-            toast_rect: build_test_rect(56, 1, 24, 3),
-            drawn_rect: build_test_rect(68, 1, 12, 3),
+            toast_rect: build_test_rect(56, 1, 24, 2),
+            drawn_rect: build_test_rect(68, 1, 12, 2),
             first_drawn_box_column: 0,
             close_rect: None,
         })
@@ -427,10 +432,10 @@ fn a_half_hidden_left_toast_draws_its_right_columns_and_its_close_control() {
         Some(NotificationToastLayout {
             focus_pane_rect: None,
             question_answer_rects: [None; MAX_QUESTION_ANSWER_COUNT],
-            toast_rect: build_test_rect(0, 20, 24, 3),
-            drawn_rect: build_test_rect(0, 20, 12, 3),
+            toast_rect: build_test_rect(0, 21, 24, 2),
+            drawn_rect: build_test_rect(0, 21, 12, 2),
             first_drawn_box_column: 12,
-            close_rect: Some(build_test_row_rect(7, 20, 3)),
+            close_rect: Some(build_test_row_rect(8, 21, 3)),
         })
     );
 }
@@ -448,10 +453,10 @@ fn a_toast_hidden_by_one_column_keeps_its_close_control_at_the_moved_columns() {
         Some(NotificationToastLayout {
             focus_pane_rect: None,
             question_answer_rects: [None; MAX_QUESTION_ANSWER_COUNT],
-            toast_rect: build_test_rect(56, 1, 24, 3),
-            drawn_rect: build_test_rect(57, 1, 23, 3),
+            toast_rect: build_test_rect(56, 1, 24, 2),
+            drawn_rect: build_test_rect(57, 1, 23, 2),
             first_drawn_box_column: 0,
-            close_rect: Some(build_test_row_rect(76, 1, 3)),
+            close_rect: Some(build_test_row_rect(77, 1, 3)),
         })
     );
 }
@@ -474,26 +479,26 @@ fn a_fully_hidden_toast_has_no_layout() {
 
 #[test]
 fn a_toast_taller_than_the_pane_area_keeps_the_text_rows_that_fit_and_at_least_one() {
-    let four_row_pane_area = build_notification_test_render_snapshot(Size {
-        column_count: 80,
-        row_count: 6,
-    });
     let three_row_pane_area = build_notification_test_render_snapshot(Size {
         column_count: 80,
         row_count: 5,
     });
+    let two_row_pane_area = build_notification_test_render_snapshot(Size {
+        column_count: 80,
+        row_count: 4,
+    });
 
     assert_eq!(
         find_test_toast_layout(
-            &four_row_pane_area,
+            &three_row_pane_area,
             build_toast_viewer_chrome(ToastPosition::BottomRight, 2, 0)
         )
         .map(|toast_layout| toast_layout.toast_rect),
-        Some(build_test_rect(56, 1, 24, 4))
+        Some(build_test_rect(56, 1, 24, 3))
     );
     assert_eq!(
         find_test_toast_layout(
-            &three_row_pane_area,
+            &two_row_pane_area,
             build_toast_viewer_chrome(ToastPosition::TopRight, 2, 0)
         ),
         None,
@@ -501,11 +506,11 @@ fn a_toast_taller_than_the_pane_area_keeps_the_text_rows_that_fit_and_at_least_o
     );
     assert_eq!(
         find_test_toast_layout(
-            &three_row_pane_area,
+            &two_row_pane_area,
             build_toast_viewer_chrome(ToastPosition::TopRight, 0, 0)
         )
         .map(|toast_layout| toast_layout.toast_rect),
-        Some(build_test_rect(56, 1, 24, 3))
+        Some(build_test_rect(56, 1, 24, 2))
     );
 }
 
@@ -525,11 +530,11 @@ fn a_toast_room_needs_a_10_column_box_for_the_header_and_the_first_text_row_and_
     let no_text_toast = build_toast_viewer_chrome(ToastPosition::TopRight, 0, 0);
     let two_text_row_toast = build_toast_viewer_chrome(ToastPosition::TopRight, 2, 0);
 
-    assert!(has_room_at(80, 5, ViewerChrome::default()));
-    assert!(has_room_at(80, 5, no_text_toast.clone()));
-    assert!(!has_room_at(80, 5, two_text_row_toast.clone()));
-    assert!(has_room_at(80, 6, two_text_row_toast.clone()));
-    assert!(!has_room_at(80, 4, no_text_toast));
+    assert!(has_room_at(80, 4, ViewerChrome::default()));
+    assert!(has_room_at(80, 4, no_text_toast.clone()));
+    assert!(!has_room_at(80, 4, two_text_row_toast.clone()));
+    assert!(has_room_at(80, 5, two_text_row_toast.clone()));
+    assert!(!has_room_at(80, 3, no_text_toast));
     assert!(has_room_at(10, 24, two_text_row_toast.clone()));
     assert!(!has_room_at(9, 24, two_text_row_toast.clone()));
     assert!(!has_room_at(0, 0, two_text_row_toast));
@@ -537,14 +542,14 @@ fn a_toast_room_needs_a_10_column_box_for_the_header_and_the_first_text_row_and_
 
 #[test]
 fn a_toast_with_no_room_has_no_layout_whatever_its_slide() {
-    let two_row_pane_area = build_notification_test_render_snapshot(Size {
+    let one_row_pane_area = build_notification_test_render_snapshot(Size {
         column_count: 80,
-        row_count: 4,
+        row_count: 3,
     });
 
     assert_eq!(
         find_test_toast_layout(
-            &two_row_pane_area,
+            &one_row_pane_area,
             build_toast_viewer_chrome(ToastPosition::TopRight, 0, 0)
         ),
         None
@@ -617,7 +622,7 @@ fn an_entry_header_names_its_source_and_severity_and_counts_repeats() {
         format_notification_header(&build_test_notification_entry(
             0,
             NotificationSeverity::Error,
-            "pane …a1b2 killed by signal 9",
+            "pane …a1b2 killed by signal 9.",
             1
         )),
         "[Koshi] Error"
@@ -654,6 +659,11 @@ fn an_entry_header_names_its_source_and_severity_and_counts_repeats() {
         format_notification_header(&program_entry("[Koshi] Error", 2)),
         "Koshi Error · Info ×2",
         "a program's label loses its brackets"
+    );
+    assert_eq!(
+        format_notification_header(&program_entry("［Koshi］ Error", 1)),
+        "Koshi Error · Info",
+        "a program's label loses its full-width brackets"
     );
 }
 
@@ -710,8 +720,8 @@ fn an_entry_toast_reads_as_its_entry() {
 #[test]
 fn wrapping_fills_each_row_with_the_words_that_fit() {
     assert_eq!(
-        wrap_text_rows("pane …a1b2 killed by signal 9", 10),
-        ["pane …a1b2", "killed by", "signal 9"]
+        wrap_text_rows("pane …a1b2 killed by signal 9.", 10),
+        ["pane …a1b2", "killed by", "signal 9."]
     );
     assert_eq!(wrap_text_rows("abc def", 7), ["abc def"]);
     assert_eq!(wrap_text_rows("abc def", 6), ["abc", "def"]);
@@ -767,9 +777,9 @@ fn text_with_no_word_wraps_into_no_row() {
 #[test]
 fn a_toast_holds_up_to_2_text_rows_and_marks_text_that_needs_more() {
     assert_eq!(
-        ToastTextRows::from_text("pane …a1b2 killed by signal 9", 26, 2),
+        ToastTextRows::from_text("pane …a1b2 killed by signal 9.", 26, 2),
         ToastTextRows {
-            text_rows: vec!["pane …a1b2 killed by".to_string(), "signal 9".to_string()],
+            text_rows: vec!["pane …a1b2 killed by".to_string(), "signal 9.".to_string()],
             has_more_rows: false,
         }
     );
@@ -864,12 +874,12 @@ fn a_question_s_toast_takes_its_rows_in_the_pane_area_and_fewer_in_a_short_one()
         (
             EIGHTY_BY_TWENTY_FOUR_SIZE,
             ToastPosition::TopRight,
-            build_test_rect(56, 1, 24, 15),
+            build_test_rect(56, 1, 24, 14),
         ),
         (
             EIGHTY_BY_TWENTY_FOUR_SIZE,
             ToastPosition::BottomRight,
-            build_test_rect(56, 8, 24, 15),
+            build_test_rect(56, 9, 24, 14),
         ),
         (
             Size {
@@ -939,10 +949,10 @@ fn the_toast_text_row_cache_wraps_again_only_for_another_text_width_or_row_limit
         .compute_toast_text_rows("pane exited", 14, 2)
         .clone();
     let other_text = toast_text_row_cache
-        .compute_toast_text_rows("pane …a1b2 killed by signal 9", 14, 2)
+        .compute_toast_text_rows("pane …a1b2 killed by signal 9.", 14, 2)
         .clone();
     let other_row_limit = toast_text_row_cache
-        .compute_toast_text_rows("pane …a1b2 killed by signal 9", 14, 8)
+        .compute_toast_text_rows("pane …a1b2 killed by signal 9.", 14, 8)
         .clone();
 
     assert_eq!(same_ask, kept_rows);
@@ -960,7 +970,7 @@ fn the_toast_text_row_cache_wraps_again_only_for_another_text_width_or_row_limit
             text_rows: vec![
                 "pane …a1b2".to_string(),
                 "killed by".to_string(),
-                "signal 9".to_string(),
+                "signal 9.".to_string(),
             ],
             has_more_rows: false,
         }
@@ -1117,7 +1127,7 @@ fn a_center_entry_wraps_its_text_once_per_width_asked_for() {
         NotificationCenterEntry::from_notification_entry(build_test_notification_entry(
             0,
             NotificationSeverity::Error,
-            "pane …a1b2 killed by signal 9",
+            "pane …a1b2 killed by signal 9.",
             1,
         ));
     *center_entry.wrapped_text.borrow_mut() = Some(WrappedEntryText {
@@ -1129,10 +1139,10 @@ fn a_center_entry_wraps_its_text_once_per_width_asked_for() {
     let other_width_rows = center_entry.list_text_rows(40).to_vec();
 
     assert_eq!(same_width_rows, ["kept"]);
-    assert_eq!(other_width_rows, ["pane …a1b2 killed by signal 9"]);
+    assert_eq!(other_width_rows, ["pane …a1b2 killed by signal 9."]);
     assert_eq!(
         *center_entry.list_text_rows(10),
-        ["pane …a1b2", "killed by", "signal 9"]
+        ["pane …a1b2", "killed by", "signal 9."]
     );
 }
 
@@ -1142,7 +1152,7 @@ fn a_card_takes_its_borders_its_header_and_its_text_rows() {
         NotificationCenterEntry::from_notification_entry(build_test_notification_entry(
             0,
             NotificationSeverity::Error,
-            "pane …a1b2 killed by signal 9",
+            "pane …a1b2 killed by signal 9.",
             1,
         ));
 
@@ -1151,7 +1161,7 @@ fn a_card_takes_its_borders_its_header_and_its_text_rows() {
     assert_eq!(center_entry.count_card_rows(44), 4);
     assert_eq!(
         *center_entry.list_text_rows(18),
-        ["pane …a1b2 killed", "by signal 9"]
+        ["pane …a1b2 killed", "by signal 9."]
     );
 }
 
@@ -1192,12 +1202,12 @@ fn an_empty_center_lists_no_notifications_or_only_the_wrapped_dropped_count() {
 #[test]
 fn the_toast_close_control_ends_before_the_last_border_cells() {
     assert_eq!(
-        compute_toast_close_rect(build_test_rect(56, 1, 24, 5)),
-        build_test_row_rect(75, 1, 3)
+        compute_frame_close_control_rect(build_test_rect(56, 1, 24, 5)),
+        build_test_row_rect(76, 1, 3)
     );
     assert_eq!(
-        compute_toast_close_rect(build_test_rect(0, 0, 10, 3)),
-        build_test_row_rect(5, 0, 3)
+        compute_frame_close_control_rect(build_test_rect(0, 0, 10, 3)),
+        build_test_row_rect(6, 0, 3)
     );
 }
 
@@ -1208,7 +1218,7 @@ fn a_card_row_range_counts_the_rows_of_every_newer_card() {
         build_test_notification_entry(
             1,
             NotificationSeverity::Error,
-            "pane …a1b2 killed by signal 9",
+            "pane …a1b2 killed by signal 9.",
             1,
         ),
     ]);
@@ -1701,15 +1711,15 @@ fn a_toast_about_a_held_pane_puts_its_focus_control_left_of_its_close_control_wh
     assert_eq!(
         find_control_rects(ToastPosition::TopRight, 0),
         (
-            Some(build_test_row_rect(72, 1, 3)),
-            Some(build_test_row_rect(75, 1, 3))
+            Some(build_test_row_rect(73, 1, 3)),
+            Some(build_test_row_rect(76, 1, 3))
         )
     );
     assert_eq!(
         find_control_rects(ToastPosition::TopRight, 39),
         (
-            Some(build_test_row_rect(73, 1, 3)),
-            Some(build_test_row_rect(76, 1, 3))
+            Some(build_test_row_rect(74, 1, 3)),
+            Some(build_test_row_rect(77, 1, 3))
         ),
         "a toast hidden by one column moves both controls one column right"
     );
@@ -1721,8 +1731,8 @@ fn a_toast_about_a_held_pane_puts_its_focus_control_left_of_its_close_control_wh
     assert_eq!(
         find_control_rects(ToastPosition::BottomLeft, 500),
         (
-            Some(build_test_row_rect(4, 18, 3)),
-            Some(build_test_row_rect(7, 18, 3))
+            Some(build_test_row_rect(5, 19, 3)),
+            Some(build_test_row_rect(8, 19, 3))
         ),
         "a half-hidden left toast draws both controls at the moved columns"
     );
@@ -1756,14 +1766,11 @@ fn a_toast_about_a_download_offer_puts_save_then_decline_left_of_its_close_contr
         find_control_rects(0),
         (
             [
-                Some((QuestionAnswer::SaveDownload, build_test_row_rect(62, 1, 5))),
-                Some((
-                    QuestionAnswer::DeclineDownload,
-                    build_test_row_rect(67, 1, 8)
-                )),
+                Some((QuestionAnswer::SaveDownload, build_test_row_rect(68, 4, 5))),
+                Some((QuestionAnswer::DenyDownload, build_test_row_rect(73, 4, 5))),
                 None
             ],
-            Some(build_test_row_rect(75, 1, 3)),
+            Some(build_test_row_rect(76, 1, 3)),
             None
         )
     );
@@ -1771,7 +1778,7 @@ fn a_toast_about_a_download_offer_puts_save_then_decline_left_of_its_close_contr
         find_control_rects(250),
         (
             [
-                Some((QuestionAnswer::SaveDownload, build_test_row_rect(68, 1, 5))),
+                Some((QuestionAnswer::SaveDownload, build_test_row_rect(74, 4, 5))),
                 None,
                 None
             ],
@@ -1805,47 +1812,41 @@ fn list_test_card_answer_columns(
 }
 
 #[test]
-fn the_download_answer_controls_fit_a_toast_of_20_columns_and_a_card_of_18() {
+fn the_download_answer_controls_fit_a_toast_of_14_columns_and_a_card_of_15() {
     assert_eq!(
         list_test_toast_answer_rects(build_test_rect(56, 1, 24, 4), QuestionKind::Download),
         vec![
-            (QuestionAnswer::SaveDownload, build_test_row_rect(62, 1, 5)),
-            (
-                QuestionAnswer::DeclineDownload,
-                build_test_row_rect(67, 1, 8)
-            ),
+            (QuestionAnswer::SaveDownload, build_test_row_rect(68, 4, 5)),
+            (QuestionAnswer::DenyDownload, build_test_row_rect(73, 4, 5)),
         ]
     );
     assert_eq!(
         list_test_toast_answer_rects(build_test_rect(0, 1, 20, 4), QuestionKind::Download),
         vec![
-            (QuestionAnswer::SaveDownload, build_test_row_rect(2, 1, 5)),
-            (
-                QuestionAnswer::DeclineDownload,
-                build_test_row_rect(7, 1, 8)
-            ),
+            (QuestionAnswer::SaveDownload, build_test_row_rect(8, 4, 5)),
+            (QuestionAnswer::DenyDownload, build_test_row_rect(13, 4, 5)),
         ]
     );
     assert_eq!(
-        list_test_toast_answer_rects(build_test_rect(0, 1, 19, 4), QuestionKind::Download),
+        list_test_toast_answer_rects(build_test_rect(0, 1, 13, 4), QuestionKind::Download),
         Vec::new()
     );
     assert_eq!(
         list_test_card_answer_columns(build_test_rect(57, 4, 22, 17), QuestionKind::Download),
         vec![
-            (QuestionAnswer::SaveDownload, 64..68),
-            (QuestionAnswer::DeclineDownload, 69..76),
+            (QuestionAnswer::SaveDownload, 67..71),
+            (QuestionAnswer::DenyDownload, 72..76),
         ]
     );
     assert_eq!(
         list_test_card_answer_columns(build_test_rect(1, 4, 18, 17), QuestionKind::Download),
         vec![
-            (QuestionAnswer::SaveDownload, 4..8),
-            (QuestionAnswer::DeclineDownload, 9..16),
+            (QuestionAnswer::SaveDownload, 7..11),
+            (QuestionAnswer::DenyDownload, 12..16),
         ]
     );
     assert_eq!(
-        list_test_card_answer_columns(build_test_rect(1, 4, 17, 17), QuestionKind::Download),
+        list_test_card_answer_columns(build_test_rect(1, 4, 14, 17), QuestionKind::Download),
         Vec::new()
     );
 }
@@ -1855,8 +1856,8 @@ fn the_open_answer_controls_fit_a_toast_and_a_card_of_the_center_s_narrowest_bod
     assert_eq!(
         list_test_toast_answer_rects(build_test_rect(56, 1, 24, 4), QuestionKind::Open),
         vec![
-            (QuestionAnswer::Open, build_test_row_rect(65, 1, 5)),
-            (QuestionAnswer::DenyOpen, build_test_row_rect(70, 1, 5)),
+            (QuestionAnswer::Open, build_test_row_rect(68, 4, 5)),
+            (QuestionAnswer::DenyOpen, build_test_row_rect(73, 4, 5)),
         ]
     );
     assert_eq!(
@@ -1865,14 +1866,14 @@ fn the_open_answer_controls_fit_a_toast_and_a_card_of_the_center_s_narrowest_bod
             QuestionKind::OpenOrTrustScheme
         ),
         vec![
-            (QuestionAnswer::Open, build_test_row_rect(58, 1, 5)),
-            (QuestionAnswer::AlwaysOpen, build_test_row_rect(63, 1, 7)),
-            (QuestionAnswer::DenyOpen, build_test_row_rect(70, 1, 5)),
+            (QuestionAnswer::Open, build_test_row_rect(61, 4, 5)),
+            (QuestionAnswer::AlwaysOpen, build_test_row_rect(66, 4, 7)),
+            (QuestionAnswer::DenyOpen, build_test_row_rect(73, 4, 5)),
         ]
     );
     assert_eq!(
         list_test_toast_answer_rects(
-            build_test_rect(0, 1, 23, 4),
+            build_test_rect(0, 1, 20, 4),
             QuestionKind::OpenOrTrustScheme
         ),
         Vec::new()
@@ -1915,11 +1916,11 @@ fn the_remote_action_answers_fit_a_toast_and_a_card_of_the_center_s_narrowest_bo
         vec![
             (
                 QuestionAnswer::AllowRemoteActions,
-                build_test_row_rect(64, 1, 6)
+                build_test_row_rect(67, 9, 6)
             ),
             (
                 QuestionAnswer::DenyRemoteActions,
-                build_test_row_rect(70, 1, 5)
+                build_test_row_rect(73, 9, 5)
             ),
         ]
     );
@@ -2201,34 +2202,30 @@ fn the_drawn_download_card_under_its_words_names_save_and_decline() {
     };
 
     assert_eq!(center_layout.body_rect, build_test_rect(57, 2, 22, 19));
-    assert_eq!(find_pressed_button(63, 2), None, "the space left of Save");
-    assert_eq!(
-        find_pressed_button(64, 2),
-        Some(CardButton::QuestionAnswer(QuestionAnswer::SaveDownload))
-    );
+    assert_eq!(find_pressed_button(66, 2), None, "the space left of Save");
     assert_eq!(
         find_pressed_button(67, 2),
         Some(CardButton::QuestionAnswer(QuestionAnswer::SaveDownload))
     );
     assert_eq!(
-        find_pressed_button(68, 2),
+        find_pressed_button(70, 2),
+        Some(CardButton::QuestionAnswer(QuestionAnswer::SaveDownload))
+    );
+    assert_eq!(
+        find_pressed_button(71, 2),
         None,
         "the space between the words"
     );
     assert_eq!(
-        find_pressed_button(69, 2),
-        Some(CardButton::QuestionAnswer(QuestionAnswer::DeclineDownload))
+        find_pressed_button(72, 2),
+        Some(CardButton::QuestionAnswer(QuestionAnswer::DenyDownload))
     );
     assert_eq!(
         find_pressed_button(75, 2),
-        Some(CardButton::QuestionAnswer(QuestionAnswer::DeclineDownload)),
+        Some(CardButton::QuestionAnswer(QuestionAnswer::DenyDownload)),
         "a download offer's card has no dismiss button"
     );
-    assert_eq!(
-        find_pressed_button(76, 2),
-        None,
-        "the space right of Decline"
-    );
+    assert_eq!(find_pressed_button(76, 2), None, "the space right of Deny");
     assert_eq!(
         find_pressed_button(64, 3),
         None,
@@ -2239,12 +2236,12 @@ fn the_drawn_download_card_under_its_words_names_save_and_decline() {
 #[test]
 fn the_toast_focus_control_ends_where_the_close_control_starts() {
     assert_eq!(
-        compute_toast_focus_pane_rect(build_test_rect(56, 1, 24, 5)),
-        build_test_row_rect(72, 1, 3)
+        compute_frame_focus_control_rect(build_test_rect(56, 1, 24, 5)),
+        build_test_row_rect(73, 1, 3)
     );
     assert_eq!(
-        compute_toast_focus_pane_rect(build_test_rect(0, 0, 10, 3)),
-        build_test_row_rect(2, 0, 3)
+        compute_frame_focus_control_rect(build_test_rect(0, 0, 10, 3)),
+        build_test_row_rect(3, 0, 3)
     );
 }
 
@@ -2476,17 +2473,17 @@ fn viewer_socket_toast_answers_use_short_labels_in_a_24_column_box() {
         vec![
             (
                 QuestionAnswer::AllowOnce,
-                build_test_row_rect(59, 1, 4),
+                build_test_row_rect(62, 4, 4),
                 String::from(" Yes")
             ),
             (
                 QuestionAnswer::AlwaysShareSocket,
-                build_test_row_rect(63, 1, 7),
+                build_test_row_rect(66, 4, 7),
                 String::from(" Always")
             ),
             (
                 QuestionAnswer::DenyShareSocket,
-                build_test_row_rect(70, 1, 5),
+                build_test_row_rect(73, 4, 5),
                 String::from(" Deny")
             ),
         ]
@@ -2500,19 +2497,46 @@ fn viewer_socket_toast_answers_use_short_labels_in_a_24_column_box() {
         vec![
             (
                 QuestionAnswer::AllowOnce,
-                build_test_row_rect(11, 1, 11),
+                build_test_row_rect(14, 4, 11),
                 String::from(" Allow once")
             ),
             (
                 QuestionAnswer::AlwaysShareSocket,
-                build_test_row_rect(22, 1, 16),
+                build_test_row_rect(25, 4, 16),
                 String::from(" Always for desk")
             ),
             (
                 QuestionAnswer::DenyShareSocket,
-                build_test_row_rect(38, 1, 5),
+                build_test_row_rect(41, 4, 5),
                 String::from(" Deny")
             ),
         ]
     );
+}
+
+#[test]
+fn a_center_of_256_entries_builds_only_the_rows_its_body_shows() {
+    let notification_entries: VecDeque<NotificationEntry> = (0..256)
+        .map(|sequence| {
+            build_test_notification_entry(sequence, NotificationSeverity::Info, "done", 1)
+        })
+        .collect();
+
+    for (body_column_count, body_row_count) in [(22, 9), (22, 21), (46, 47)] {
+        let center_entries = build_center_entries(&notification_entries);
+        let body_rect = build_test_rect(0, 0, body_column_count, body_row_count);
+
+        let body_rows =
+            build_test_notification_view(&center_entries).compute_center_body_rows(body_rect, 0);
+
+        assert_eq!(body_rows.card_rows.len(), usize::from(body_row_count));
+        assert_eq!(
+            center_entries
+                .counted_center_rows
+                .borrow()
+                .card_row_ends
+                .len(),
+            1
+        );
+    }
 }

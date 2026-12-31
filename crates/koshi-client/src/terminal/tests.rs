@@ -2123,7 +2123,7 @@ fn each_warning_of_the_viewers_config_load_posts_one_warning_to_that_viewer() {
     let (_server, client_id, _pane_id) = build_test_server_with_pane();
     let config_warnings = [
         "koshi.kdl: line 3, column 1: unknown key `frobnicate`".to_owned(),
-        "no config directory found; using built-in defaults".to_owned(),
+        "No config directory found. koshi uses the built-in defaults.".to_owned(),
     ];
 
     let client = build_launch_client_with_config(
@@ -2146,7 +2146,7 @@ fn each_warning_of_the_viewers_config_load_posts_one_warning_to_that_viewer() {
             (
                 client_owner,
                 NotificationSeverity::Warning,
-                "no config directory found; using built-in defaults".to_owned()
+                "No config directory found. koshi uses the built-in defaults.".to_owned()
             ),
         ]
     );
@@ -2171,9 +2171,7 @@ fn a_keymap_with_a_fatal_finding_posts_one_warning_naming_that_finding() {
         vec![(
             NotificationQueueOwner::Client(client_id),
             NotificationSeverity::Warning,
-            "keybinding.kdl was not applied: locked mode has no binding from `<C-l>` to \
-             `core:unlock`; the unlock escape would be unreachable; `koshi keys conflicts` lists \
-             every finding"
+            "keybinding.kdl was not applied: locked mode has no binding from `<C-l>` to `core:unlock`; the unlock escape would be unreachable. To see every finding, run `koshi keys conflicts`."
                 .to_owned()
         )]
     );

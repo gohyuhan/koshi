@@ -2786,7 +2786,7 @@ mod admission_answers {
             vec![RemoteServerFrame::Refused {
                 message:
                     "this server speaks remote protocol versions 4 to 4 and your koshi speaks \
-                          1 to 1; install the same koshi version on both machines"
+                          1 to 1. Install the same koshi version on both machines."
                         .to_string(),
                 remote_protocol_version: None,
                 server_remote_protocol_versions: Some((

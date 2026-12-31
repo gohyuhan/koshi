@@ -808,20 +808,19 @@ fn several_sessions_and_no_session_flag_name_the_verbs_own_flags() {
     for (verb_arguments, expected_help) in [
         (
             &["lock"][..],
-            "several sessions are running; name one with --client <client-id>",
+            "Several sessions are running. Name one with --client <client-id>",
         ),
         (
             &["actions", "run", "toggle-notification-center"][..],
-            "several sessions are running; name one with --client <client-id>",
+            "Several sessions are running. Name one with --client <client-id>",
         ),
         (
             &["close-pane"][..],
-            "several sessions are running; name one with --pane <pane-id>",
+            "Several sessions are running. Name one with --pane <pane-id>",
         ),
         (
             &["new-tab"][..],
-            "several sessions are running; name one with --session <name-or-id> or --client \
-             <client-id>",
+            "Several sessions are running. Name one with --session <name-or-id> or --client <client-id>",
         ),
     ] {
         let command =

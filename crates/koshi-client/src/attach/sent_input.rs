@@ -410,7 +410,7 @@ impl Uplink {
         if let Some(lost_counts) = lost_input.format_counts() {
             client.post_core_notification(
                 NotificationSeverity::Warning,
-                &format!("{lost_counts} did not reach {}", self.get_session_place()),
+                &format!("{lost_counts} did not reach {}.", self.get_session_place()),
                 NonZeroU32::MIN,
                 SystemTime::now(),
             );

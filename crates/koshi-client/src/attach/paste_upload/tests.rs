@@ -323,7 +323,7 @@ fn a_drop_asks_when_ask_before_upload_is_on_and_counts_on_the_question_card() {
         find_card(&client),
         Some((
             PromptCardKind::FileUploadQuestion,
-            "Upload a.png and 1 more (counting; uploads when counted) to desk?".to_string()
+            "Upload a.png and 1 more (counting, uploads when counted) to desk?".to_string()
         ))
     );
 }
@@ -640,7 +640,7 @@ fn a_finished_upload_pastes_the_remote_paths_under_the_paste_count_then_the_hold
     assert_eq!(
         list_notice_texts(&client),
         vec![
-            "Uploaded a.png and 1 more (2.0 kB) to desk: /srv/up/20261127T100000Z-3f9a0c1d"
+            "Uploaded a.png and 1 more (2.0 kB) to desk as `/srv/up/20261127T100000Z-3f9a0c1d`."
                 .to_string()
         ]
     );
@@ -702,9 +702,7 @@ fn a_finish_after_the_view_changed_pastes_nothing_drops_the_hold_and_puts_back_t
     assert_eq!(
         list_notice_texts(&client),
         vec![
-            "Uploaded clipboard-20261127T100000Z.png, but your view changed, so nothing was \
-             pasted, and the 2 keys typed after the paste were dropped: \
-             /srv/up/x/clipboard-20261127T100000Z.png"
+            "Nothing was pastedclipboard-20261127T100000Z.png. Uploaded , and the 2 keys typed after the paste were dropped, but your view changed. The path is `/srv/up/x/clipboard-20261127T100000Z.png`."
                 .to_string()
         ]
     );
@@ -943,7 +941,7 @@ fn an_upload_across_a_cut_goes_on_and_keeps_the_input_it_held_for_30_seconds() {
         let (notice_texts, held_request_kinds) = if is_input_kept {
             (Vec::new(), vec![build_keyboard_request_kind("rm")])
         } else {
-            (vec!["2 keys did not reach desk".to_string()], Vec::new())
+            (vec!["2 keys did not reach desk.".to_string()], Vec::new())
         };
         assert_eq!(list_notice_texts(&client), notice_texts, "{case}");
         assert_eq!(
@@ -978,7 +976,7 @@ fn an_upload_across_a_cut_goes_on_and_keeps_the_input_it_held_for_30_seconds() {
 fn a_sleep_of_more_than_30_seconds_with_the_link_up_loses_the_input_an_upload_held() {
     for (sleep_ms, expected_notice_texts) in [
         (30_000, Vec::new()),
-        (30_001, vec!["2 keys did not reach desk".to_string()]),
+        (30_001, vec!["2 keys did not reach desk.".to_string()]),
     ] {
         let mut client = build_test_client();
         let mut test_paste_upload = build_upload_that_holds_keys(&mut client);
@@ -1282,7 +1280,7 @@ fn the_image_action_with_no_image_posts_a_notice_and_pastes_nothing() {
     );
     assert_eq!(
         list_notice_texts(&client),
-        vec!["The clipboard holds no image. Copy an image, then try again".to_string()]
+        vec!["The clipboard holds no image. Copy an image, then try again.".to_string()]
     );
 }
 
@@ -1303,8 +1301,7 @@ fn the_image_action_with_no_upload_destination_posts_a_warning() {
     assert_eq!(
         list_notice_texts(&client),
         vec![
-            "core:upload-clipboard-image uploads only to a session that another machine or \
-             another account runs"
+            "core:upload-clipboard-image uploads only to a session that another machine or another account runs."
                 .to_string()
         ]
     );
@@ -1427,8 +1424,7 @@ fn the_hold_past_its_cap_drops_everything_and_warns_once() {
     assert_eq!(
         list_notice_texts(&client),
         vec![
-            "More was typed during the upload than koshi holds; everything typed after the \
-             paste is dropped."
+            "Everything typed after the paste was dropped. More was typed during the upload than koshi holds."
                 .to_string()
         ]
     );
@@ -1739,9 +1735,7 @@ fn a_finish_with_a_windows_path_a_shell_expands_pastes_nothing_and_drops_the_hol
     assert_eq!(
         list_notice_texts(&client),
         vec![
-            "Uploaded 50%off.png, but a path holds characters a Windows shell expands, so \
-             nothing was pasted, and the 1 key typed after the paste was dropped: \
-             C:\\up\\x\\50%off.png"
+            "Nothing was pasted50%off.png. Uploaded , and the 1 key typed after the paste was dropped, but a path holds characters a Windows shell expands. The path is `C:\\up\\x\\50%off.png`."
                 .to_string()
         ]
     );

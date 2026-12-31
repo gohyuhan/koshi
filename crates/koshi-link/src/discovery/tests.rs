@@ -638,7 +638,7 @@ fn a_session_no_answering_session_matched_is_reported_with_the_names_of_the_runn
         discovery
             .build_missing_session_error("amber-fox")
             .to_string(),
-        "session amber-fox is not running; running sessions: blue-owl, quiet-lake"
+        "session amber-fox is not running. Running sessions: blue-owl, quiet-lake"
     );
     assert_eq!(
         build_complete_discovery(Vec::new())
@@ -1421,7 +1421,7 @@ fn a_sweep_keeps_an_endpoint_file_rewritten_since_the_session_was_asked() {
     };
     assert_eq!(
         detail,
-        format!("session {session_id} is restarting; ask again in a moment")
+        format!("session {session_id} is restarting. Ask again in a moment.")
     );
     assert!(
         endpoint_path.exists(),

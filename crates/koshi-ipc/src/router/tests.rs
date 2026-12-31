@@ -1309,8 +1309,7 @@ fn an_older_caller_with_an_unknown_kind_is_told_which_koshi_to_use() {
         IpcErrorPayload {
             code: IpcErrorCode::RequestFailed,
             message: format!(
-                "this router has no request kind named EnableRemote; it runs koshi {} from {}, \
-                 which is newer than the koshi that asked; use that koshi for it",
+                "this router has no request kind named EnableRemote. It runs koshi {} from {}, which is newer than the koshi that asked. Use that koshi for it.",
                 env!("CARGO_PKG_VERSION"),
                 program_path.display()
             ),

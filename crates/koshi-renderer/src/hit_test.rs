@@ -167,6 +167,9 @@ pub enum HitRegion {
     /// The label `Clear all` on the last content row of the viewer's
     /// notification center; clicking it clears the center.
     NotificationCenterClearAll,
+    /// The label `Undo clear` on the last content row of the viewer's
+    /// notification center; clicking it puts back what the last clear removed.
+    NotificationCenterUndoClear,
     /// A cell of the body of the viewer's notification center, where its
     /// cards sit ([`find_notification_card_at`](crate::notification::find_notification_card_at)
     /// names the card).
@@ -609,9 +612,18 @@ fn classify_notification_center_region(
     ) {
         FloatingFramePart::CloseButton => HitRegion::NotificationCenterClose,
         FloatingFramePart::Content
-            if center_layout.clear_all_rect.is_point_inside(resting_point) =>
+            if center_layout
+                .clear_all_rect
+                .is_some_and(|label_rect| label_rect.is_point_inside(resting_point)) =>
         {
             HitRegion::NotificationCenterClearAll
+        }
+        FloatingFramePart::Content
+            if center_layout
+                .undo_clear_rect
+                .is_some_and(|label_rect| label_rect.is_point_inside(resting_point)) =>
+        {
+            HitRegion::NotificationCenterUndoClear
         }
         FloatingFramePart::Content if center_layout.body_rect.is_point_inside(resting_point) => {
             HitRegion::NotificationCenterBody

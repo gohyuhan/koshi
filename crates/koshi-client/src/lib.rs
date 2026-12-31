@@ -63,6 +63,7 @@ use koshi_core::event::{HeldCommandRejection, RejectReason};
 use koshi_core::geometry::Direction;
 use koshi_core::key::PendingKeySequence;
 use koshi_core::lock::LockMode;
+use koshi_core::notification::end_sentence;
 use koshi_core::notification::{NotificationSeverity, MAX_QUEUED_NOTIFICATION_COUNT};
 use koshi_core::registry::ActionRegistry;
 use koshi_core::{
@@ -117,7 +118,7 @@ pub(crate) const RECONNECTED_TAG_DURATION: Duration = Duration::from_secs(2);
 /// paste request the session dropped: each one typed against a frame older
 /// than the last move of the viewer's input pane by others.
 pub(crate) const DROPPED_INPUT_NOTIFICATION_TEXT: &str =
-    "Keys not sent: your view changed as you typed. Type them again";
+    "Keys not sent: your view changed as you typed. Type them again.";
 
 /// The viewer-owned state for one placement interaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,8 +406,8 @@ pub(crate) enum FileUploadAction {
 pub(crate) enum DownloadAnswer {
     /// Save the offer's files to this machine's download folder.
     Save,
-    /// Decline the offer.
-    Decline,
+    /// Deny the offer.
+    Deny,
 }
 
 /// How this viewer answers an open request's question.
@@ -1778,13 +1779,12 @@ impl Client {
     /// `repeat_count` rises by `rejection_count`
     /// ([`post_core_notification`](Self::post_core_notification)).
     ///
-    /// Example: `core:confirm-pane-placement` with the hint `placement
-    /// preview is stale; confirm again` posts `core:confirm-pane-placement:
-    /// placement preview is stale; confirm again`, `core:resize-pane-left`
-    /// with no hint and [`RejectReason::MinimumSize`] posts
-    /// `core:resize-pane-left: below minimum size`, and a mouse command with
-    /// no hint and [`RejectReason::TargetGone`] posts `target no longer
-    /// exists`.
+    /// Example: `core:confirm-pane-placement` with the hint `Placement preview
+    /// is stale. Confirm again.` posts `core:confirm-pane-placement: Placement
+    /// preview is stale. Confirm again.`, `core:resize-pane-left` with no hint
+    /// and [`RejectReason::MinimumSize`] posts `core:resize-pane-left: below
+    /// minimum size`, and a mouse command with no hint and
+    /// [`RejectReason::TargetGone`] posts `target no longer exists`.
     pub(crate) fn post_command_rejection(
         &mut self,
         fired_action: Option<&ActionReference>,
@@ -1803,7 +1803,7 @@ impl Client {
         };
         self.post_core_notification(
             NotificationSeverity::Warning,
-            &rejection_text,
+            &end_sentence(&rejection_text),
             rejection_count,
             created_at,
         );

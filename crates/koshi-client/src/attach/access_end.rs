@@ -134,21 +134,21 @@ fn compute_time_until(later_uptime: MachineUptime, current_uptime: MachineUptime
 /// The text of the card.
 ///
 /// Example: `desk`, a grant for the whole machine and 2 hours 24 minutes give
-/// ``access to desk ends in 2h 24m. after that, a lost link does not come back.
-/// to keep access, run `koshi invite` on desk, then `koshi join --invite` here.
-/// `koshi invite --expires never` gives access with no end``.
+/// ``Access to desk ends in 2h 24m. After that, a lost link does not come back.
+/// To keep access, run `koshi invite` on desk, then `koshi join --invite`
+/// here. `koshi invite --expires never` gives access with no end``.
 fn format_access_end_warning(
     server_label: &str,
     granted_session_name: Option<&str>,
     time_left_duration: Duration,
 ) -> String {
     let access_end_text = if time_left_duration.is_zero() {
-        format!("access to {server_label} ended. a lost link does not come back")
+        format!("Access to {server_label} ended. A lost link does not come back")
     } else {
         let left_second_count =
             u64::try_from(time_left_duration.as_millis().div_ceil(1_000)).unwrap_or(u64::MAX);
         format!(
-            "access to {server_label} ends in {}. after that, a lost link does not come back",
+            "Access to {server_label} ends in {}. After that, a lost link does not come back",
             format_time_left(left_second_count)
         )
     };
@@ -162,5 +162,5 @@ fn format_access_end_warning(
              invite --expires never` gives access with no end"
         ),
     };
-    format!("{access_end_text}. to keep access, {invite_steps_text}")
+    format!("{access_end_text}. To keep access, {invite_steps_text}.")
 }

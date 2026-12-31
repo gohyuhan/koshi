@@ -20,11 +20,11 @@ const MINIMUM_WINDOWS_ERROR_STATUS: u32 = 0xC000_0000;
 /// holds a spawn specification) rather than the default shell.
 ///
 /// The first rule that matches decides:
-/// 1. [`UNOBSERVED_EXIT`]: `pane …a1b2 ended; its exit status was not
-///    received`.
+/// 1. [`UNOBSERVED_EXIT`]: `pane …a1b2 ended. Its exit status was not
+///    received.`.
 /// 2. An exit code at or above [`MINIMUM_WINDOWS_ERROR_STATUS`] as an
 ///    unsigned 32-bit number: `pane …a1b2 exited 0xC0000005`.
-/// 3. A signal: `pane …a1b2 killed by signal 9`.
+/// 3. A signal: `pane …a1b2 killed by signal 9.`.
 /// 4. A non-zero exit code of a command pane: `pane …a1b2 exited 101`.
 /// 5. Any other exit, such as exit code `0`, or exit code `1` of a shell
 ///    pane: `None`.
@@ -36,19 +36,19 @@ fn format_pane_exit_notice(
     let pane_label = pane_id.format_short_label();
     match exit_status {
         UNOBSERVED_EXIT => Some(format!(
-            "{pane_label} ended; its exit status was not received"
+            "{pane_label} ended. Its exit status was not received."
         )),
         ExitStatus::ExitCode(exit_code)
             if exit_code.cast_unsigned() >= MINIMUM_WINDOWS_ERROR_STATUS =>
         {
             Some(format!(
-                "{pane_label} exited 0x{:08X}",
+                "{pane_label} exited 0x{:08X}.",
                 exit_code.cast_unsigned()
             ))
         }
-        ExitStatus::Signaled(signal) => Some(format!("{pane_label} killed by signal {signal}")),
+        ExitStatus::Signaled(signal) => Some(format!("{pane_label} killed by signal {signal}.")),
         ExitStatus::ExitCode(exit_code) if exit_code != 0 && is_command_pane => {
-            Some(format!("{pane_label} exited {exit_code}"))
+            Some(format!("{pane_label} exited {exit_code}."))
         }
         ExitStatus::ExitCode(_) => None,
     }
@@ -854,10 +854,10 @@ impl Server {
     ///
     /// When the removal leaves the session running, the exit posts the text
     /// `format_pane_exit_notice` gives as one `Error` to the session's
-    /// notification queue ([`Self::post_session_notification`]), such as
-    /// `pane …a1b2 killed by signal 9`. An exit that quits the session posts
-    /// nothing, and neither does an exit for a pane no session holds, such as
-    /// a pane a command already closed.
+    /// notification queue ([`Self::post_session_notification`]), such as `pane
+    /// …a1b2 killed by signal 9.`. An exit that quits the session posts
+    /// nothing, and neither does an exit for a pane no session holds, such as a
+    /// pane a command already closed.
     pub fn handle_child_exit(&mut self, pane_id: PaneId, exit_status: ExitStatus) -> Vec<Event> {
         // Exactly one of `exit_code` and `signal` is `Some`.
         let pane_exit = match exit_status {
@@ -2189,11 +2189,11 @@ impl Server {
         Ok(self.commit_events(command_id, Vec::new()))
     }
 
-    /// Refuse a confirmed placement whose destination tab, as the acting
-    /// client draws it once the placement put `source_pane_id` in
+    /// Refuse a confirmed placement whose destination tab, as the acting client
+    /// draws it once the placement put `source_pane_id` in
     /// `placed_layout_tree`, differs from `expected_placed_tab_layout`:
-    /// [`RejectReason::InvalidState`] `placement preview is stale; confirm
-    /// again`. The drawn tab is [`solve_placed_tab`] of `placed_layout_tree`
+    /// [`RejectReason::InvalidState`] `Placement preview is stale. Confirm
+    /// again.`. The drawn tab is [`solve_placed_tab`] of `placed_layout_tree`
     /// at `destination_tab_size`, with the acting client's focus history in
     /// `destination_tab_id` and the session's pane sizing. `None` checks
     /// nothing.
@@ -2225,7 +2225,7 @@ impl Server {
         if placed_tab_layout != *expected_placed_tab_layout {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
-                "placement preview is stale; confirm again",
+                "Placement preview is stale. Confirm again.",
             ));
         }
         Ok(())
@@ -2262,14 +2262,13 @@ impl Server {
     ///   [`RejectReason::InvalidState`] `<pane> has no left or right border to
     ///   move`, or `top or bottom` for `Up` and `Down`;
     /// - a border whose donor holds no cell above its minimum size, at that
-    ///   size or suppressed for lack of room, is
-    ///   [`RejectReason::MinimumSize`], unlogged: `<pane> cannot grow left
-    ///   here; the pane next to it has no room to give` on a grow, `<pane>
-    ///   cannot shrink from the left here; it has no room to give` on a
-    ///   shrink;
+    ///   size or suppressed for lack of room, is [`RejectReason::MinimumSize`],
+    ///   unlogged: `<pane> cannot grow left here: the pane next to it has no
+    ///   room to give` on a grow, `<pane> cannot shrink from the left here: it
+    ///   has no room to give` on a shrink;
     /// - a border the layout holds in place is [`RejectReason::InvalidState`],
-    ///   unlogged: `<pane> cannot grow left here; the layout holds this border
-    ///   in place`, or `<pane> cannot shrink from the left here; the layout
+    ///   unlogged: `<pane> cannot grow left here: the layout holds this border
+    ///   in place`, or `<pane> cannot shrink from the left here: the layout
     ///   holds this border in place`.
     ///
     /// A grow names the direction (`left`, `right`, `up`, `down`), a shrink
@@ -2320,12 +2319,11 @@ impl Server {
         }
     }
 
-    /// The hint for a border of `pane_id` that cannot move one cell:
-    /// `<pane> cannot grow <direction> here; <cause>` when `is_pane_growing`,
-    /// else `<pane> cannot shrink from the <side> here; <cause>`. `Left`
-    /// growing with `the pane next to it has no room to give` gives
-    /// `pane-… cannot grow left here; the pane next to it has no room to
-    /// give`.
+    /// The hint for a border of `pane_id` that cannot move one cell: `<pane>
+    /// cannot grow <direction> here: <cause>` when `is_pane_growing`, else
+    /// `<pane> cannot shrink from the <side> here: <cause>`. `Left` growing
+    /// with `the pane next to it has no room to give` gives `pane-… cannot grow
+    /// left here: the pane next to it has no room to give`.
     pub(super) fn format_unmovable_border_help(
         pane_id: PaneId,
         direction: Direction,
@@ -2334,7 +2332,7 @@ impl Server {
     ) -> String {
         if !is_pane_growing {
             let side_name = format_side_name(direction);
-            return format!("{pane_id} cannot shrink from the {side_name} here; {cause}");
+            return format!("{pane_id} cannot shrink from the {side_name} here: {cause}.");
         }
         let direction_name = match direction {
             Direction::Left => "left",
@@ -2342,7 +2340,7 @@ impl Server {
             Direction::Up => "up",
             Direction::Down => "down",
         };
-        format!("{pane_id} cannot grow {direction_name} here; {cause}")
+        format!("{pane_id} cannot grow {direction_name} here: {cause}.")
     }
 
     /// Handle [`Command::FocusPane`]: move the target client's focus to the
@@ -2353,16 +2351,15 @@ impl Server {
     /// ([`apply_tiled_pane_focus`]). A tiled pane in another tab first
     /// switches the client to that tab, in the same command.
     ///
-    /// A tiled pane must have room in the solve of the client's layout mode:
-    /// in the client's active tab, the tab's own solve
+    /// A tiled pane must have room in the solve of the client's layout mode: in
+    /// the client's active tab, the tab's own solve
     /// ([`Session::compute_layout_mode_solve`]); in another tab, the solve at
     /// the tab size the tab takes once the client arrives
     /// ([`compute_tab_size_after_clients_move`], [`solve_layout_with_mode`]).
-    /// One suppressed for lack of space is [`RejectReason::InvalidState`]
-    /// `pane is suppressed; not enough space to show it`. A tab that would
+    /// One suppressed for lack of space is [`RejectReason::InvalidState`] `Pane
+    /// is suppressed. There is not enough space to show it.`. A tab that would
     /// have no tab size, with no attached client contributing a pane area, is
-    /// [`RejectReason::InvalidState`] `pane's tab is not viewed by any
-    /// client`.
+    /// [`RejectReason::InvalidState`] `pane's tab is not viewed by any client`.
     ///
     /// A stack member collapsed to its header in the client's own view of the
     /// tab ([`LayoutNode::is_pane_collapsed`] with its focus history) is a valid
@@ -2454,7 +2451,7 @@ impl Server {
         if is_pane_suppressed {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
-                "pane is suppressed; not enough space to show it",
+                "Pane is suppressed. There is not enough space to show it.",
             ));
         }
 
@@ -2536,8 +2533,9 @@ impl Server {
     /// client's input ([`apply_floating_pane_focus`]).
     ///
     /// - A pane suppressed for lack of space in the client's view, with its
-    ///   zoom moved onto the pane, is [`RejectReason::InvalidState`] `pane is
-    ///   suppressed; not enough space to show it`, and nothing changes.
+    ///   zoom moved onto the pane, is [`RejectReason::InvalidState`] `Pane is
+    ///   suppressed. There is not enough space to show it.`, and nothing
+    ///   changes.
     /// - A stack member collapsed to its header in the client's tiled view
     ///   ([`LayoutNode::is_pane_collapsed`] with its focus history inside the
     ///   floating pane) opens in that view.
@@ -2599,7 +2597,7 @@ impl Server {
         if is_pane_suppressed {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
-                "pane is suppressed; not enough space to show it",
+                "Pane is suppressed. There is not enough space to show it.",
             ));
         }
         let is_stack_member_opened = view_layout_mode == LayoutMode::Tiled

@@ -325,8 +325,8 @@ that can be bound. `koshi actions run <ACTION>` runs one from a shell.
 
 ## Configuration
 
-Koshi uses four optional KDL files. Each file declares `version 2`. A
-`version 1` file migrates to version 2 when koshi reads it.
+Koshi uses four optional KDL files. Each file declares `version 3`. A
+`version 1` or `version 2` file migrates to version 3 when koshi reads it.
 
 | File | Contents |
 |---|---|

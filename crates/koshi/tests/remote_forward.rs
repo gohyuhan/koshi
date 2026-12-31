@@ -1753,7 +1753,7 @@ fn a_forward_run_in_a_pane_names_the_terminal_whose_port_is_taken() {
     start_forward_from_pane(&mut attach_client, taken_port, 5173);
 
     let refusal_text =
-        format!("viewerdidnotstarttheforward:localhost:{taken_port}isinuseonthatmachine;");
+        format!("viewerdidnotstarttheforward:localhost:{taken_port}isinuseonthatmachine");
     let refusal_deadline = Instant::now() + Duration::from_secs(20);
     while !read_printed_text(&attach_client.output_bytes).contains(&refusal_text) {
         assert!(

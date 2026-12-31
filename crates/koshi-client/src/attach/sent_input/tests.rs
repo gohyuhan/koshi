@@ -204,7 +204,7 @@ fn a_session_with_no_record_of_the_viewer_gets_nothing_and_the_viewer_says_so() 
     assert_eq!(list_sent_requests(&request_receiver), Vec::new());
     assert_eq!(
         list_posted_texts(&client),
-        vec!["3 keys did not reach desk".to_string()]
+        vec!["3 keys did not reach desk.".to_string()]
     );
 }
 
@@ -253,7 +253,7 @@ fn the_age_of_the_oldest_input_decides_for_the_whole_list() {
                 assert_eq!(sent_requests, Vec::new(), "{oldest_typed_at:?}");
                 assert_eq!(
                     list_posted_texts(&client),
-                    vec![format!("{input_count} keys did not reach work")]
+                    vec![format!("{input_count} keys did not reach work.")]
                 );
             }
         }
@@ -269,12 +269,12 @@ fn the_1025th_input_drops_the_whole_list() {
         (
             MAX_HELD_INPUT_COUNT,
             false,
-            vec!["1025 keys did not reach work".to_string()],
+            vec!["1025 keys did not reach work.".to_string()],
         ),
         (
             MAX_HELD_INPUT_COUNT + 1,
             true,
-            vec!["1025 keys did not reach work".to_string()],
+            vec!["1025 keys did not reach work.".to_string()],
         ),
     ] {
         let mut client = build_test_client();
@@ -378,7 +378,7 @@ fn a_refusal_drops_what_the_session_did_not_take_and_answers_it_once() {
     assert_eq!(client.get_pending_lock_command_id(), None);
     assert_eq!(
         list_posted_texts(&client),
-        vec!["2 keys did not reach desk".to_string()]
+        vec!["2 keys did not reach desk.".to_string()]
     );
     assert!(uplink.line_check.is_on);
 }
@@ -460,7 +460,7 @@ fn a_lost_binding_counts_as_a_key_and_starts_no_check_of_the_line() {
 
     assert_eq!(
         list_posted_texts(&client),
-        vec!["1 key did not reach work".to_string()]
+        vec!["1 key did not reach work.".to_string()]
     );
     assert!(!uplink.line_check.is_on);
 }

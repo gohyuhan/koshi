@@ -2368,6 +2368,8 @@ fn an_open_notification_center_hits_its_close_button_its_clear_all_label_and_its
         notification_center: Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille: 0,
         }),
         notification_button: NotificationButton {
@@ -2448,6 +2450,8 @@ fn a_sliding_notification_center_hits_the_cells_it_draws_as_the_cells_of_the_cen
         notification_center: Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille: 500,
         }),
         ..ViewerChrome::default()
@@ -2497,6 +2501,8 @@ fn an_open_tray_hits_over_a_notification_center_that_slides_out() {
         notification_center: Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille: 500,
         }),
         ..build_open_tray_viewer_chrome(0)
@@ -2551,10 +2557,10 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
         .build_painted_frame_layout(build_toast_viewer_chrome(0), &committed_regions);
 
     for (screen_point, expected_hit_region) in [
-        (build_screen_point(75, 1), HitRegion::NotificationToastClose),
-        (build_screen_point(77, 1), HitRegion::NotificationToastClose),
-        (build_screen_point(74, 1), HitRegion::NotificationToast),
-        (build_screen_point(60, 3), HitRegion::NotificationToast),
+        (build_screen_point(76, 1), HitRegion::NotificationToastClose),
+        (build_screen_point(78, 1), HitRegion::NotificationToastClose),
+        (build_screen_point(75, 1), HitRegion::NotificationToast),
+        (build_screen_point(60, 2), HitRegion::NotificationToast),
         (
             build_screen_point(10, 10),
             HitRegion::PaneContent {
@@ -2583,15 +2589,15 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
     );
     for (screen_point, expected_hit_region) in [
         (
-            build_screen_point(72, 1),
+            build_screen_point(73, 1),
             HitRegion::NotificationToastFocusPane,
         ),
         (
-            build_screen_point(74, 1),
+            build_screen_point(75, 1),
             HitRegion::NotificationToastFocusPane,
         ),
-        (build_screen_point(75, 1), HitRegion::NotificationToastClose),
-        (build_screen_point(71, 1), HitRegion::NotificationToast),
+        (build_screen_point(76, 1), HitRegion::NotificationToastClose),
+        (build_screen_point(72, 1), HitRegion::NotificationToast),
     ] {
         assert_eq!(
             resolve_hit_region(focus_toast_frame_layout.clone(), screen_point),
@@ -2616,31 +2622,31 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
     );
     for (screen_point, expected_hit_region) in [
         (
-            build_screen_point(62, 1),
+            build_screen_point(68, 4),
             HitRegion::NotificationToastQuestionAnswer {
                 question_answer: QuestionAnswer::SaveDownload,
             },
         ),
         (
-            build_screen_point(66, 1),
+            build_screen_point(72, 4),
             HitRegion::NotificationToastQuestionAnswer {
                 question_answer: QuestionAnswer::SaveDownload,
             },
         ),
         (
-            build_screen_point(67, 1),
+            build_screen_point(73, 4),
             HitRegion::NotificationToastQuestionAnswer {
-                question_answer: QuestionAnswer::DeclineDownload,
+                question_answer: QuestionAnswer::DenyDownload,
             },
         ),
         (
-            build_screen_point(74, 1),
+            build_screen_point(77, 4),
             HitRegion::NotificationToastQuestionAnswer {
-                question_answer: QuestionAnswer::DeclineDownload,
+                question_answer: QuestionAnswer::DenyDownload,
             },
         ),
-        (build_screen_point(75, 1), HitRegion::NotificationToastClose),
-        (build_screen_point(61, 1), HitRegion::NotificationToast),
+        (build_screen_point(76, 1), HitRegion::NotificationToastClose),
+        (build_screen_point(67, 4), HitRegion::NotificationToast),
     ] {
         assert_eq!(
             resolve_hit_region(download_toast_frame_layout.clone(), screen_point),
@@ -2661,6 +2667,8 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
         notification_center: Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille: 0,
         }),
         ..build_toast_viewer_chrome(0)

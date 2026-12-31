@@ -82,12 +82,11 @@ pub enum InviteAddress {
 pub enum InviteCodeError {
     /// The text is not a code, a part of it is missing, or a character of it
     /// changed.
-    #[error("this is not a whole koshi invite code; copy it again")]
+    #[error("This is not a whole koshi invite code. Copy it again.")]
     NotWhole,
     /// The code has another format number than this build reads.
     #[error(
-        "this code has format {found_format}, and this koshi reads format {}; install the same \
-         koshi version on both machines",
+        "This code has format {found_format}, and this koshi reads format {}. Install the same koshi version on both machines.",
         INVITE_CODE_FORMAT.maximum_version
     )]
     OtherFormat {

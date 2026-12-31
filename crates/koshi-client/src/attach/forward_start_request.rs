@@ -64,7 +64,7 @@ const SSH_AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The sentence the second question adds for a socket whose probe is
 /// [`SshAgentProbeAnswer::Unknown`].
-const SSH_AGENT_UNKNOWN_TEXT: &str = "koshi could not tell whether this is an ssh agent";
+const SSH_AGENT_UNKNOWN_TEXT: &str = "koshi could not tell whether this is an ssh agent.";
 
 /// What one socket or pipe of this machine answered to
 /// [`probe_ssh_agent`].
@@ -259,13 +259,13 @@ impl ForwardStartRequests {
     ) {
         let forward_start_request_id = held.requested_forward.forward_start_request_id;
         let mut question_text = format!(
-            "{} on {} {}",
+            "{} on {} {}.",
             held.requested_forward.pane_id.format_short_label(),
             held.server_reference,
             held.request_text
         );
         if held.is_agent_unknown_told {
-            question_text = format!("{question_text}. {SSH_AGENT_UNKNOWN_TEXT}");
+            question_text = format!("{question_text} {SSH_AGENT_UNKNOWN_TEXT}");
         }
         if !client.post_forward_start_request_notification(
             &question_text,
@@ -567,8 +567,7 @@ fn list_real_path_names(
         .map_err(|read_error| format_unreadable_path_refusal(socket_path, &read_error))?;
     if real_path.starts_with(session_folders_directory) {
         return Err(format!(
-            "{socket_path} is in a session folder; a forward connects only to a socket that a \
-             program on the machine of that terminal made"
+            "{socket_path} is in a session folder. A forward connects only to a socket that a program on the machine of that terminal made."
         ));
     }
     let Some(real_path) = real_path.to_str() else {
@@ -842,8 +841,8 @@ fn find_ssh_agent_refusal(
 /// `server_reference`.
 fn format_ssh_agent_refusal(server_reference: &str) -> String {
     format!(
-        "a forward never connects to the ssh agent; run koshi forward ssh-agent --remote \
-         {server_reference} on the machine of that terminal to share it"
+        "A forward never connects to the ssh agent. To share it, run `koshi forward ssh-agent \
+         --remote {server_reference}` on the machine of that terminal."
     )
 }
 

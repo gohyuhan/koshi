@@ -134,7 +134,7 @@ fn starts_that_fail_on_the_link_post_one_notice_while_they_stay_failed() {
     let failed_notice = ForwardWorkerReport::Notice(ForwardNotice {
         severity: koshi_core::notification::NotificationSeverity::Warning,
         text: format!(
-            "desk's ports 5173, 8000 are not forwarded: {}",
+            "desk's ports 5173, 8000 are not forwarded: {}.",
             read_unreachable_start_failure_text()
         ),
     });
@@ -181,8 +181,7 @@ fn a_terminal_with_no_ticket_marks_each_start_link_failed() {
         take_waiting_reports(&incoming_receiver),
         vec![ForwardWorkerReport::Notice(ForwardNotice {
             severity: koshi_core::notification::NotificationSeverity::Warning,
-            text: "desk's port 5173 is not forwarded: the terminal holds no ticket to carry a \
-                   forward"
+            text: "desk's port 5173 is not forwarded: the terminal holds no ticket to carry a forward."
                 .to_string(),
         })]
     );
@@ -407,8 +406,7 @@ fn end_all_answers_after_every_earlier_job_and_ends_the_thread() {
         take_waiting_reports(&incoming_receiver),
         vec![ForwardWorkerReport::Notice(ForwardNotice {
             severity: koshi_core::notification::NotificationSeverity::Warning,
-            text: "desk's port 5173 is not forwarded: the terminal holds no ticket to carry a \
-                   forward"
+            text: "desk's port 5173 is not forwarded: the terminal holds no ticket to carry a forward."
                 .to_string(),
         })],
         "the earlier job's notice went out before the end-all answer"
@@ -511,7 +509,7 @@ fn a_transport_failure_dials_again_by_itself_while_the_attach_link_stands() {
         *forward_worker_report,
         ForwardWorkerReport::Notice(ForwardNotice {
             severity: koshi_core::notification::NotificationSeverity::Warning,
-            text: format!("desk's port 5173 is not forwarded: {closing_listener_failure_text}"),
+            text: format!("desk's port 5173 is not forwarded: {closing_listener_failure_text}."),
         })
     );
     assert_eq!(accepted_count.load(Ordering::SeqCst), 2);
@@ -588,7 +586,7 @@ fn a_locked_port_gives_way_to_the_next_port() {
         vec![ForwardWorkerReport::Notice(ForwardNotice {
             severity: koshi_core::notification::NotificationSeverity::Warning,
             text: format!(
-                "desk's port 5173 is not forwarded: {}",
+                "desk's port 5173 is not forwarded: {}.",
                 read_unreachable_start_failure_text()
             ),
         })],
@@ -622,9 +620,7 @@ fn a_port_whose_every_candidate_is_locked_is_refused_as_taken() {
         take_waiting_reports(&incoming_receiver),
         vec![ForwardWorkerReport::Notice(ForwardNotice {
             severity: koshi_core::notification::NotificationSeverity::Warning,
-            text: "localhost:5173 and the ports koshi tries after it are in use on this \
-                   machine, so desk's 5173 (pane …a1b2, vite) is not forwarded; koshi forward -L \
-                   <free port>:5173"
+            text: "desk's port 5173 (pane …a1b2, vite) is not forwarded. localhost:5173 and the ports after it are in use on this machine. Run `koshi forward -L <free port>:5173`."
                 .to_string(),
         })]
     );
@@ -654,8 +650,7 @@ fn a_port_lock_that_cannot_be_taken_posts_one_notice_with_the_system_sentence() 
         vec![ForwardWorkerReport::Notice(ForwardNotice {
             severity: koshi_core::notification::NotificationSeverity::Warning,
             text: format!(
-                "desk's port 5173 is not forwarded: the lock of localhost:5173 could not be \
-                 taken: {lock_error}"
+                "desk's port 5173 is not forwarded: the lock of localhost:5173 could not be taken: {lock_error}."
             ),
         })]
     );

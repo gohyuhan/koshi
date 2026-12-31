@@ -659,8 +659,7 @@ fn a_router_that_refuses_the_request_itself_is_an_error_with_its_sentence() {
     };
     assert_eq!(
         detail,
-        "this router has no request kind named OpenConfiguredRemotePort; it runs koshi 0.7.0 \
-         from /opt/koshi; use that koshi for it"
+        "this router has no request kind named OpenConfiguredRemotePort; it runs koshi 0.7.0 from /opt/koshi; use that koshi for it"
     );
 }
 
@@ -1814,8 +1813,7 @@ fn a_session_scope_reads_no_session_of_another_user() {
         assert_eq!(
             detail,
             format!(
-                "{own_user_id}/{session_id} names a session of yours; name it by its id alone: \
-                 `{session_id}`"
+                "{own_user_id}/{session_id} names a session of yours. Name it by its id alone: `{session_id}`"
             )
         );
     }

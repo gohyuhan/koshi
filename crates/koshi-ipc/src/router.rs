@@ -716,10 +716,10 @@ impl RouterHandshake {
     /// A caller whose highest version is below [`ROUTER_PROTOCOL_VERSION`] runs
     /// an older koshi. An open gate answers it
     /// [`RequestFailed`](crate::protocol::IpcErrorCode::RequestFailed), and the
-    /// sentence also names the koshi this router runs. Example: `this router has
-    /// no request kind named EnableRemote; it runs koshi 0.8.0 from
-    /// /usr/local/bin/koshi, which is newer than the koshi that asked; use that
-    /// koshi for it`.
+    /// sentence also names the koshi this router runs. Example: `this router
+    /// has no request kind named EnableRemote. It runs koshi 0.8.0 from
+    /// /usr/local/bin/koshi, which is newer than the koshi that asked. Use that
+    /// koshi for it.`.
     #[must_use]
     pub fn build_unknown_request_kind_error(&self, request_kind_name: &str) -> IpcErrorPayload {
         let unknown_kind_refusal = self.0.build_unknown_request_kind_error(request_kind_name);
@@ -736,8 +736,7 @@ impl RouterHandshake {
         IpcErrorPayload {
             code: IpcErrorCode::RequestFailed,
             message: format!(
-                "{}; it runs koshi {}{program_location}, which is newer than the koshi that \
-                 asked; use that koshi for it",
+                "{}. It runs koshi {}{program_location}, which is newer than the koshi that asked. Use that koshi for it.",
                 unknown_kind_refusal.message,
                 env!("CARGO_PKG_VERSION")
             ),

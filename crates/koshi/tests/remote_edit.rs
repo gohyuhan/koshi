@@ -350,8 +350,7 @@ fn remote_edit_of_a_server_with_no_fingerprint_asks_nothing_and_names_the_way_ba
     assert_eq!(String::from_utf8_lossy(&edit_output.stdout), "");
     assert_eq!(
         String::from_utf8_lossy(&edit_output.stderr),
-        "koshi: invalid arguments: work holds no certificate fingerprint, so it is not dialled; \
-         run `koshi invite` on that machine, then `koshi join --invite` on this one\n"
+        "koshi: invalid arguments: work holds no certificate fingerprint, so it is not dialled. Run `koshi invite` on that machine, then `koshi join --invite` on this one.\n"
     );
     assert_eq!(
         edit_output.status.code(),

@@ -1952,7 +1952,7 @@ fn each_rebuild_posts_the_config_warnings_of_the_koshi_kdl_it_reads_again() {
         list_session_notifications(&first_rebuilt_server, session_start.session_id),
         vec![(
             NotificationSeverity::Warning,
-            "no config directory found; using built-in defaults".to_owned(),
+            "No config directory found. koshi uses the built-in defaults.".to_owned(),
             1
         )]
     );
@@ -1976,7 +1976,7 @@ fn each_rebuild_posts_the_config_warnings_of_the_koshi_kdl_it_reads_again() {
         list_session_notifications(&second_rebuilt_server, session_start.session_id),
         vec![(
             NotificationSeverity::Warning,
-            "no config directory found; using built-in defaults".to_owned(),
+            "No config directory found. koshi uses the built-in defaults.".to_owned(),
             2
         )]
     );
@@ -2102,6 +2102,7 @@ fn a_bound_socket_lies_in_the_shared_directory_the_passed_koshi_kdl_layer_names(
 #[cfg(unix)]
 #[test]
 fn a_swap_whose_new_image_never_starts_hands_the_session_back_on_a_rebound_socket() {
+    let _sigpipe_disposition_guard = lock_sigpipe_disposition();
     // The whole swap, run over a path with nothing at it: starting the new
     // image is the step that fails. The session comes back in this process with
     // the tabs and panes it had, serving on a socket, and the resume file is
@@ -2184,6 +2185,7 @@ fn a_swap_whose_new_image_never_starts_hands_the_session_back_on_a_rebound_socke
 #[cfg(unix)]
 #[test]
 fn a_swap_that_holds_no_session_to_carry_keeps_serving_under_a_fresh_token() {
+    let _sigpipe_disposition_guard = lock_sigpipe_disposition();
     // The server holds no session, so nothing is carried. The session keeps
     // its socket and advertises a fresh token: a client the swap told waits
     // for one.
@@ -2429,6 +2431,7 @@ fn a_restart_on_the_bound_socket_runs_the_restart_check_and_reaches_no_dispatche
 #[cfg(unix)]
 #[test]
 fn a_swap_waits_the_whole_answer_window_for_a_request_held_by_its_prepare() {
+    let _sigpipe_disposition_guard = lock_sigpipe_disposition();
     // The prepared request is never committed: it stays unanswered, and the
     // swap waits `UNANSWERED_REQUESTS_WAIT_DURATION` for it.
     let runtime_directory_fixture = build_short_runtime_directory();
@@ -2459,6 +2462,7 @@ fn a_swap_waits_the_whole_answer_window_for_a_request_held_by_its_prepare() {
 #[cfg(unix)]
 #[test]
 fn a_commit_that_reaches_a_swap_after_its_last_pass_is_refused_as_restarting() {
+    let _sigpipe_disposition_guard = lock_sigpipe_disposition();
     // Each probe connection asks for an overview. While an inbox pass still
     // answers, the server holds no session: the probe's connection ends with
     // no answer, and the next probe connects again. The first refusal shows
@@ -2526,6 +2530,7 @@ fn a_commit_that_reaches_a_swap_after_its_last_pass_is_refused_as_restarting() {
 #[cfg(unix)]
 #[test]
 fn a_line_a_client_sends_after_reading_the_restart_frame_reaches_its_pane_before_the_swap_ends() {
+    let _sigpipe_disposition_guard = lock_sigpipe_disposition();
     // The client attaches over the control socket. Once it reads the restart
     // frame, it sends a carriage return for the session's pane and then
     // `Leaving`. The new image is a path with nothing at it: the swap comes
@@ -2691,6 +2696,7 @@ fn a_swap_whose_state_cannot_be_written_waits_for_the_kill_of_a_pane_closed_earl
 /// closed pane's child was killed once with [`KillPolicy::Force`].
 #[cfg(unix)]
 fn assert_swap_waits_for_the_held_kill_of_a_closed_pane(session_start: SessionStart) {
+    let _sigpipe_disposition_guard = lock_sigpipe_disposition();
     let (mut server, fake_pty_backend, runtime_event_sender) = build_test_server();
     let kill_barrier = Arc::new(std::sync::Barrier::new(2));
     fake_pty_backend.hold_kills_at(kill_barrier.clone());
@@ -2778,6 +2784,7 @@ fn assert_swap_waits_for_the_held_kill_of_a_closed_pane(session_start: SessionSt
 #[cfg(unix)]
 #[test]
 fn a_swap_that_can_write_neither_its_state_nor_a_fresh_token_ends_every_pane() {
+    let _sigpipe_disposition_guard = lock_sigpipe_disposition();
     // A directory stands at the resume file path and at the endpoint file
     // path. The resume file cannot be written, the session keeps its socket,
     // and the endpoint file cannot advertise the fresh token. The swap returns
@@ -2840,6 +2847,7 @@ fn a_swap_that_can_write_neither_its_state_nor_a_fresh_token_ends_every_pane() {
 #[cfg(unix)]
 #[test]
 fn a_swap_that_can_neither_start_nor_bind_its_socket_again_ends_every_pane() {
+    let _sigpipe_disposition_guard = lock_sigpipe_disposition();
     // The new image is a path with nothing at it, and a directory stands at
     // the endpoint file path. The swap withdraws the socket, cannot start the
     // new image, and cannot advertise the socket it binds again. The swap
@@ -3904,7 +3912,7 @@ fn a_body_that_does_not_read_brings_each_carried_pane_back_in_a_tab_of_its_own()
         list_session_notifications(&session_server, session_start.session_id),
         vec![(
             NotificationSeverity::Warning,
-            "the layout could not be restored after the restart; each pane now has its own tab"
+            "The layout could not be restored after the restart. Each pane now has its own tab."
                 .to_owned(),
             1
         )]
@@ -3949,7 +3957,7 @@ fn a_carried_state_that_brings_no_pane_back_comes_back_as_one_fresh_shell_showin
         list_session_notifications(&session_server, session_start.session_id),
         vec![(
             NotificationSeverity::Error,
-            "the session could not be restored after the restart; a new shell started".to_owned(),
+            "The session could not be restored after the restart. A new shell started.".to_owned(),
             1
         )]
     );
@@ -3960,7 +3968,7 @@ fn a_carried_state_that_brings_no_pane_back_comes_back_as_one_fresh_shell_showin
     session_server.kill_all_panes();
     assert_eq!(
         screen_text,
-        "[koshi] The session could not be restored after the restart. This is a new shell; the previous panes are unavailable."
+        "[koshi] The session could not be restored after the restart. This is a new shell. The previous panes are unavailable."
     );
 }
 
@@ -4422,8 +4430,7 @@ fn start_details_give_the_session_its_start_and_name_a_login_shell_that_gave_no_
         list_session_notifications(&session_server, session_id),
         [(
             NotificationSeverity::Warning,
-            "the login shell /bin/zsh gave no environment within 5 seconds, so this session has \
-             the environment of the router"
+            "The login shell /bin/zsh gave no environment within 5 seconds. This session has the environment of the router."
                 .to_string(),
             1
         )]

@@ -1727,8 +1727,7 @@ pub(crate) fn post_config_findings(
             viewer_client.post_core_notification(
                 NotificationSeverity::Warning,
                 &format!(
-                    "keybinding.kdl was not applied: {fatal_diagnostic}; `koshi keys conflicts` \
-                     lists every finding"
+                    "keybinding.kdl was not applied: {fatal_diagnostic}. To see every finding, run `koshi keys conflicts`."
                 ),
                 NonZeroU32::MIN,
                 created_at,

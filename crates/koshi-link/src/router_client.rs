@@ -29,6 +29,7 @@
 //! connection token, and reports back when the last connect finds no router
 //! running.
 
+use koshi_core::notification::end_sentence;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -211,7 +212,7 @@ fn wait_for_refusing_router(
 }
 
 /// `exchange_result` of the router `router_endpoint` names. A refusal the
-/// router gives for its build has `; ` and the hint
+/// router gives for its build ends as a sentence, then has the hint
 /// [`RefusingServerBuild::format_refusal_hint`] gives for the router's program
 /// file after it. Every other result passes through unchanged.
 ///
@@ -222,7 +223,7 @@ fn wait_for_refusing_router(
 /// Example: a router on `0.7.0` from `/opt/koshi/koshi` that refuses a request
 /// of a `0.8.0` koshi in another place gives `this router has no request kind
 /// named ListForwards; it runs koshi 0.7.0 from /opt/koshi/koshi, a program
-/// file this koshi does not replace; use that koshi for it, or run: koshi
+/// file this koshi does not replace. Use that koshi for it, or run: koshi
 /// restart-servers`.
 fn name_refusing_router_build(
     runtime_directory: &Path,
@@ -236,7 +237,8 @@ fn name_refusing_router_build(
             let router_build = resolve_router_build(runtime_directory, router_endpoint);
             Err(CliError::ProtocolVersionRefused {
                 detail: format!(
-                    "{refusal_detail}; {}",
+                    "{} {}",
+                    end_sentence(&refusal_detail),
                     router_build.format_refusal_hint(RESTART_SERVERS_STEP)
                 ),
             })
@@ -246,8 +248,8 @@ fn name_refusing_router_build(
             Ok(RouterResult::Error(IpcErrorPayload {
                 code: refusal.code,
                 message: format!(
-                    "{}; {}",
-                    refusal.message,
+                    "{} {}",
+                    end_sentence(&refusal.message),
                     router_build.format_refusal_hint(RESTART_SERVERS_STEP)
                 ),
             }))
@@ -269,9 +271,10 @@ fn resolve_router_build(
 }
 
 /// The step that ends the router process `router_process_id`: `end the router
-/// with: kill 5000; every session keeps running, and a session or the next
-/// koshi command starts a router`. The command is the one [`format_router_kill_command`]
-/// gives. `None` reads `end the koshi router process` in its place.
+/// with: kill 5000. Every session keeps running, and a session or the next
+/// koshi command starts a router.`. The command is the one
+/// [`format_router_kill_command`] gives. `None` reads `end the koshi router
+/// process` in its place.
 #[must_use]
 pub fn format_router_end_step(router_process_id: Option<u32>) -> String {
     let router_ending = match router_process_id {
@@ -282,8 +285,7 @@ pub fn format_router_end_step(router_process_id: Option<u32>) -> String {
         None => "end the koshi router process".to_string(),
     };
     format!(
-        "{router_ending}; every session keeps running, and a session or the next koshi command \
-         starts a router"
+        "{router_ending}. Every session keeps running, and a session or the next koshi command starts a router."
     )
 }
 

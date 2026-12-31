@@ -8,7 +8,7 @@ use super::*;
 fn a_machine_without_a_mount_tool_reads_what_it_lacks() {
     #[cfg(target_os = "linux")]
     let expected_message =
-        "this machine cannot show the folder of desk: it has no fusermount3; install fuse3";
+        "this machine cannot show the folder of desk: it has no fusermount3. Install fuse3.";
     #[cfg(target_os = "macos")]
     let expected_message = "this machine cannot show the folder of desk: it has no /sbin/mount_nfs";
     assert_eq!(missing_mount_tool_message("desk"), expected_message);

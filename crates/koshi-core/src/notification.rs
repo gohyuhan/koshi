@@ -6,9 +6,9 @@
 //! client attached to it shows. The queue assigns each entry its
 //! [`NotificationId`], its [`NotificationSource`] and its `created_at`; the
 //! caller supplies its [`NotificationSeverity`], its text and its
-//! [`NotificationSubject`], if any. Example: the session posts
-//! `pane …a1b2 killed by signal 9` as an `Error`, and every attached client
-//! shows `[Koshi] pane …a1b2 killed by signal 9`.
+//! [`NotificationSubject`], if any. Example: the session posts `pane …a1b2
+//! killed by signal 9.` as an `Error`, and every attached client shows `[Koshi]
+//! pane …a1b2 killed by signal 9.`.
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
@@ -52,7 +52,7 @@ pub enum NotificationSource {
     /// Koshi itself. A client shows the entry under the label `[Koshi]`.
     Core,
     /// A program in a pane, through an attention raise of that pane. A client
-    /// shows the entry under `pane_label` with every `[` and `]` removed.
+    /// shows the entry under `pane_label` with every `[`, `]`, `［` and `］` removed.
     Program {
         /// The pane's border title, or `pane …a1b2` when the title is
         /// missing or empty, at most [`MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT`]
@@ -521,6 +521,18 @@ impl NotificationQueue {
             None => Ok(()),
         }
     }
+}
+
+/// `message_text` as it ends on screen: with a `.` after it, unless it ends in
+/// `.`, `?`, `!` or `…`, or in a line break. Example: `no tab here` gives
+/// `no tab here.`, and `Open a.png?` stays.
+#[must_use]
+pub fn end_sentence(message_text: &str) -> String {
+    let mut ended_text = message_text.to_string();
+    if !message_text.is_empty() && !message_text.ends_with(['.', '?', '!', '…', '\n']) {
+        ended_text.push('.');
+    }
+    ended_text
 }
 
 #[cfg(test)]

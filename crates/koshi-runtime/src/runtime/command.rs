@@ -1041,7 +1041,7 @@ impl Server {
         ) {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
-                "the client is too far behind to be moved right now; try again",
+                "The client is too far behind to be moved right now. Try again.",
             ));
         }
         tracing::info!(

@@ -1355,8 +1355,8 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
         build_expected_client_binding(
             "notification-center",
             "<Del>",
-            "decline-selected-download",
-            ClientActionKind::DeclineSelectedDownload,
+            "deny-selected-download",
+            ClientActionKind::DenySelectedDownload,
         ),
         build_expected_client_binding(
             "notification-center",
@@ -1367,8 +1367,8 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
         build_expected_client_binding(
             "notification-center",
             "n",
-            "decline-selected-question",
-            ClientActionKind::DeclineSelectedQuestion,
+            "deny-selected-question",
+            ClientActionKind::DenySelectedQuestion,
         ),
         build_expected_client_binding(
             "notification-center",
@@ -1826,7 +1826,7 @@ fn a_chord_leader_drops_the_ambiguous_prefix_labels() {
 }
 
 #[test]
-fn this_build_writes_config_schema_version_two() {
-    // Every config file this build writes carries schema version 2.
-    assert_eq!(SCHEMA_VERSION, 2);
+fn this_build_writes_config_schema_version_three() {
+    // Every config file this build writes carries schema version 3.
+    assert_eq!(SCHEMA_VERSION, 3);
 }

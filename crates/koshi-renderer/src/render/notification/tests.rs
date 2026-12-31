@@ -11,12 +11,15 @@ use std::collections::VecDeque;
 
 use ratatui::style::{Color, Modifier};
 
+use koshi_config::hints::KeymapHintCatalog;
 use koshi_config::types::ToastPosition;
 use koshi_core::geometry::Size;
 use koshi_core::ids::PaneId;
+use koshi_core::lock::LockMode;
 use koshi_core::notification::{
     NotificationEntry, NotificationId, NotificationSeverity, NotificationSubject,
 };
+use koshi_core::registry::ActionRegistry;
 
 use crate::floating_pane_tray::tests::build_tray_test_render_snapshot;
 use crate::images::ImageRenderMode;
@@ -45,6 +48,22 @@ fn render_notification_frame(
     viewer_chrome: ViewerChrome,
     notification_view: NotificationView<'_>,
 ) -> Buffer {
+    render_hinted_notification_frame(
+        render_snapshot,
+        viewer_chrome,
+        notification_view,
+        &KeymapHints::default(),
+    )
+}
+
+/// [`render_notification_frame`] with the keys of `keymap_hints` on the bottom
+/// borders.
+fn render_hinted_notification_frame(
+    render_snapshot: &RenderSnapshot,
+    viewer_chrome: ViewerChrome,
+    notification_view: NotificationView<'_>,
+    keymap_hints: &KeymapHints,
+) -> Buffer {
     let viewport_area = build_viewport_area(render_snapshot);
     let mut render_buffer = Buffer::empty(viewport_area);
     render_frame(
@@ -54,7 +73,7 @@ fn render_notification_frame(
             &viewer_chrome,
             viewport_area,
             &Theme::default(),
-            &KeymapHints::default(),
+            keymap_hints,
         ),
         None,
         ImageRenderMode::Placeholder,
@@ -83,6 +102,8 @@ fn build_center_viewer_chrome(
         notification_center: Some(NotificationCenter {
             scroll_row_offset,
             selected_notification_id,
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille,
         }),
         ..ViewerChrome::default()
@@ -122,7 +143,7 @@ fn build_two_test_entries() -> VecDeque<NotificationEntry> {
         build_test_notification_entry(
             1,
             NotificationSeverity::Error,
-            "pane …a1b2 killed by signal 9",
+            "pane …a1b2 killed by signal 9.",
             2,
         ),
     ])
@@ -163,7 +184,7 @@ fn an_open_center_draws_one_card_per_entry_newest_first_then_the_wrapped_dropped
             "│╭──────────────── ✕ ─╮│",
             "││ [Koshi] Error ×2   ││",
             "││ pane …a1b2 killed  ││",
-            "││ by signal 9        ││",
+            "││ by signal 9.       ││",
             "│╰────────────────────╯│",
             "│╭──────────────── ✕ ─╮│",
             "││ [Koshi] Warning    ││",
@@ -521,12 +542,11 @@ fn a_toast_in_place_draws_its_close_control_its_header_and_its_text() {
     );
 
     assert_eq!(
-        format_right_box_rows(&render_buffer, 1..6),
+        format_right_box_rows(&render_buffer, 1..5),
         [
-            "╭────────────────── ✕ ─╮",
-            "│ [Koshi] Error ×2     │",
+            "╭ [Koshi] Error ×2 ─ ✕ ╮",
             "│ pane …a1b2 killed by │",
-            "│ signal 9             │",
+            "│ signal 9.            │",
             "╰──────────────────────╯",
         ]
     );
@@ -554,7 +574,7 @@ fn a_toast_ends_its_last_text_row_in_an_ellipsis_when_more_text_follows() {
     );
 
     assert_eq!(
-        format_right_box_rows(&render_buffer, 3..5),
+        format_right_box_rows(&render_buffer, 2..4),
         ["│ one two three four   │", "│ five six seven eigh… │"]
     );
 }
@@ -589,10 +609,9 @@ fn the_question_about_remote_actions_shows_its_whole_text_and_its_two_answers() 
     );
 
     assert_eq!(
-        format_right_box_rows(&render_buffer, 1..12),
+        format_right_box_rows(&render_buffer, 1..11),
         [
-            "╭─────── Allow Deny ✕ ─╮",
-            "│ [Koshi] Info         │",
+            "╭ [Koshi] Info ───── ✕ ╮",
             "│ Let desk act on this │",
             "│ machine? It can open │",
             "│ links and files,     │",
@@ -601,7 +620,7 @@ fn the_question_about_remote_actions_shows_its_whole_text_and_its_two_answers() 
             "│ clipboard and ssh    │",
             "│ agent. Change it     │",
             "│ later in koshi.kdl.  │",
-            "╰──────────────────────╯",
+            "╰────────── Allow Deny─╯",
         ]
     );
 }
@@ -628,8 +647,8 @@ fn a_toast_header_wider_than_its_row_ends_in_an_ellipsis() {
     );
 
     assert_eq!(
-        format_right_box_rows(&render_buffer, 2..3),
-        ["│ [Koshi] Warning ×12… │"]
+        format_right_box_rows(&render_buffer, 1..2),
+        ["╭ [Koshi] Warning ×… ✕ ╮"]
     );
 }
 
@@ -653,9 +672,9 @@ fn a_summary_toast_draws_the_count_at_its_loudest_severity() {
     );
 
     assert_eq!(
-        format_right_box_rows(&render_buffer, 2..5),
+        format_right_box_rows(&render_buffer, 1..4),
         [
-            "│ [Koshi] Error        │",
+            "╭ [Koshi] Error ──── ✕ ╮",
             "│ 36 more              │",
             "│ notifications in th… │",
         ]
@@ -681,9 +700,9 @@ fn a_half_hidden_right_toast_draws_its_left_columns_at_the_pane_area_edge() {
     assert_eq!(
         format_right_box_rows(&render_buffer, 1..4),
         [
-            "────────────╭───────────",
-            "            │ [Koshi] Er",
+            "────────────╭ [Koshi] Er",
             "            │ pane …a1b2",
+            "            │ signal 9. ",
         ]
     );
 }
@@ -711,7 +730,7 @@ fn a_wide_glyph_the_slide_edge_cuts_is_drawn_as_a_blank() {
         },
     );
 
-    assert_eq!(format_rendered_cells(&render_buffer, 3, 75..80), "│ 世  ");
+    assert_eq!(format_rendered_cells(&render_buffer, 2, 75..80), "│ 世  ");
 }
 
 #[test]
@@ -899,19 +918,19 @@ fn a_download_offer_card_draws_save_and_decline_in_place_of_a_dismiss_button() {
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 2, 56..80),
-        "│╭───── Save Decline ─╮│"
+        "│╭──────── Save Deny ─╮│"
     );
 }
 
 #[test]
-fn a_download_offer_card_narrower_than_18_columns_draws_neither_word_nor_a_dismiss_button() {
-    let nineteen_column_size = Size {
-        column_count: 19,
+fn a_download_offer_card_narrower_than_17_columns_draws_neither_word_nor_a_dismiss_button() {
+    let sixteen_column_size = Size {
+        column_count: 16,
         row_count: 24,
     };
     let notification_entries = VecDeque::from([build_test_download_entry()]);
     let render_buffer = render_notification_frame(
-        &build_tray_test_render_snapshot(nineteen_column_size, &[]),
+        &build_tray_test_render_snapshot(sixteen_column_size, &[]),
         build_open_center_viewer_chrome(0),
         NotificationView {
             center_entries: &build_center_entries(&notification_entries),
@@ -921,8 +940,8 @@ fn a_download_offer_card_narrower_than_18_columns_draws_neither_word_nor_a_dismi
     );
 
     assert_eq!(
-        format_rendered_cells(&render_buffer, 2, 0..19),
-        "│╭───────────────╮│"
+        format_rendered_cells(&render_buffer, 2, 0..16),
+        "│╭────────────╮│"
     );
 }
 
@@ -975,8 +994,13 @@ fn a_toast_about_a_download_offer_draws_save_and_decline_left_of_its_close_contr
     );
 
     assert_eq!(
-        format_right_box_rows(&render_buffer, 1..2),
-        ["╭───── Save Decline ✕ ─╮"]
+        format_right_box_rows(&render_buffer, 1..5),
+        [
+            "╭ [Koshi] Info ───── ✕ ╮",
+            "│ codex needs approval │",
+            "│                      │",
+            "╰─────────── Save Deny─╯",
+        ]
     );
 }
 
@@ -1002,6 +1026,49 @@ fn a_toast_with_a_focus_control_draws_it_left_of_its_close_control() {
 
     assert_eq!(
         format_right_box_rows(&render_buffer, 1..2),
-        ["╭─────────────── ↗  ✕ ─╮"]
+        ["╭ [Koshi] Error … ↗  ✕ ╮"]
     );
+}
+
+#[test]
+fn an_empty_center_shows_only_the_labels_and_keys_that_do_something() {
+    let keymap_hints = KeymapHintCatalog::from_registry(&ActionRegistry::new()).build_frame_hints(
+        LockMode::NotificationCenter,
+        false,
+        false,
+    );
+    for (has_cleared_entries, expected_label_row, expected_bottom_border) in [
+        (
+            false,
+            "│                      │",
+            "╰ ? keys · Esc close ──╯",
+        ),
+        (true, "│      Undo clear      │", "╰ u undo · Esc close ──╯"),
+    ] {
+        let mut viewer_chrome = build_open_center_viewer_chrome(0);
+        if let Some(notification_center) = viewer_chrome.notification_center.as_mut() {
+            notification_center.has_clearable_entries = false;
+            notification_center.has_cleared_entries = has_cleared_entries;
+        }
+
+        let render_buffer = render_hinted_notification_frame(
+            &build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &[]),
+            viewer_chrome,
+            NotificationView {
+                center_entries: &build_center_entries(&VecDeque::new()),
+                dropped_entry_count: 0,
+                shown_toast: None,
+            },
+            &keymap_hints,
+        );
+
+        assert_eq!(
+            format_rendered_cells(&render_buffer, 21, 56..80),
+            expected_label_row
+        );
+        assert_eq!(
+            format_rendered_cells(&render_buffer, 22, 56..80),
+            expected_bottom_border
+        );
+    }
 }

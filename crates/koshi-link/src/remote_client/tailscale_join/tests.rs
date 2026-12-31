@@ -20,7 +20,7 @@ const EVE_USER_ID: i64 = 22;
 
 /// How a refusal ends that a code gets around.
 const CODE_STEP: &str = ". To join with a code instead, run `koshi invite` on that machine, then \
-                         `koshi join --invite` on this one";
+                         `koshi join --invite` on this one.";
 
 /// The fingerprint of the certificate that `desk` presents.
 const DESK_FINGERPRINT: &str = "abababababababababababababababababababababababababababababababab";
@@ -247,13 +247,11 @@ fn a_command_that_a_refusal_prints_keeps_the_session_the_person_named() {
     };
     assert_eq!(
         format_collect_refusal(CollectRefusal::NoInvite, &desk),
-        "desk has no invite for laptop; run `koshi invite --tailscale laptop` on desk, then \
-         `koshi join --remote desk web` here"
+        "desk has no invite for laptop. Run `koshi invite --tailscale laptop` on desk, then `koshi join --remote desk web` here."
     );
     assert_eq!(
         format_collect_refusal(CollectRefusal::CodeNotMade, &desk),
-        "desk could not make the code: its koshi restarts, or could not save it. The invite still \
-         waits; run `koshi join --remote desk web` again"
+        "desk could not make the code: its koshi restarts, or could not save it. The invite still waits. Run `koshi join --remote desk web` again."
     );
 
     assert_eq!(
@@ -298,8 +296,7 @@ fn two_saved_servers_at_the_address_of_the_device_are_both_refused() {
             vec![first_server, second_server]
         ),
         Err(
-            "invalid arguments: more than one saved server answers to desk; run `koshi remote \
-             list` and name the one you mean"
+            "invalid arguments: More than one saved server answers to desk. Run `koshi remote list` and name the one you mean."
                 .to_string()
         )
     );
@@ -310,26 +307,23 @@ fn a_word_that_leads_to_no_other_device_says_what_is_wrong() {
     for (server_reference, expected_text) in [
         (
             "tablet",
-            "no saved server and no Tailscale device is named tablet; run `koshi remote list` or \
-             `tailscale status`",
+            "No saved server and no Tailscale device is named tablet. Run `koshi remote list` or `tailscale status`.",
         ),
         (
             "tab\u{1b}let",
-            "no saved server and no Tailscale device is named tablet; run `koshi remote list` or \
-             `tailscale status`",
+            "No saved server and no Tailscale device is named tablet. Run `koshi remote list` or `tailscale status`.",
         ),
         (
             "192.0.2.20:7654",
-            "192.0.2.20:7654 is not saved; run `koshi invite` on that machine, then `koshi join \
-             --invite` on this one",
+            "192.0.2.20:7654 is not saved. Run `koshi invite` on that machine, then `koshi join --invite` on this one.",
         ),
         (
             "laptop",
-            "laptop is this machine; run `koshi join` to open its sessions",
+            "laptop is this machine. Run `koshi join` to open its sessions.",
         ),
         (
             "100.101.102.104:7654",
-            "100.101.102.104:7654 is this machine; run `koshi join` to open its sessions",
+            "100.101.102.104:7654 is this machine. Run `koshi join` to open its sessions.",
         ),
     ] {
         assert_eq!(
@@ -373,12 +367,11 @@ fn a_machine_with_no_tailscale_gives_the_refusal_of_an_unknown_server() {
     for (server_reference, expected_text) in [
         (
             "desk",
-            "invalid arguments: no saved server is named desk; run `koshi remote list`",
+            "invalid arguments: No saved server is named desk. Run `koshi remote list`.",
         ),
         (
             "desk:7654",
-            "invalid arguments: desk:7654 is not saved; run `koshi invite` on that machine, then \
-             `koshi join --invite` on this one",
+            "invalid arguments: desk:7654 is not saved. Run `koshi invite` on that machine, then `koshi join --invite` on this one.",
         ),
     ] {
         assert_eq!(
@@ -497,8 +490,7 @@ fn each_refusal_of_an_invite_names_the_next_step() {
     for (collect_refusal, expected_text) in [
         (
             CollectRefusal::NoInvite,
-            "desk has no invite for laptop; run `koshi invite --tailscale laptop` on desk, then \
-             `koshi join --remote desk` here"
+            "desk has no invite for laptop. Run `koshi invite --tailscale laptop` on desk, then `koshi join --remote desk` here."
                 .to_string(),
         ),
         (
@@ -521,8 +513,7 @@ fn each_refusal_of_an_invite_names_the_next_step() {
         ),
         (
             CollectRefusal::CodeNotMade,
-            "desk could not make the code: its koshi restarts, or could not save it. The invite \
-             still waits; run `koshi join --remote desk` again"
+            "desk could not make the code: its koshi restarts, or could not save it. The invite still waits. Run `koshi join --remote desk` again."
                 .to_string(),
         ),
     ] {
@@ -557,8 +548,7 @@ fn a_koshi_that_does_not_know_the_request_is_named_as_older() {
         read_answer_of_desk(build_refused_frame(Some(4)))
             .expect_err("no code came")
             .to_string(),
-        "desk could not make the code: its koshi restarts, or could not save it. The invite still \
-         waits; run `koshi join --remote desk` again"
+        "desk could not make the code: its koshi restarts, or could not save it. The invite still waits. Run `koshi join --remote desk` again."
     );
     assert_eq!(
         read_answer_of_desk(RemoteServerFrame::Welcome {

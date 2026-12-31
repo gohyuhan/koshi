@@ -198,12 +198,12 @@ fn an_attempt_that_moved_no_bytes_past_the_redial_window_ends_the_run_with_its_e
         &mut transfer_redial,
         false,
         "upload",
-        build_runtime_error("the connection to the session ended"),
+        build_runtime_error("the connection to The session ended."),
     );
 
     assert_eq!(
         wait_result.map_err(|attempt_error| attempt_error.to_string()),
-        Err("the connection to the session ended".to_string())
+        Err("the connection to The session ended.".to_string())
     );
     assert_eq!(transfer_redial, Some(running_transfer_redial));
     assert!(started_at.elapsed() < Duration::from_secs(1));
@@ -219,7 +219,7 @@ fn an_attempt_that_moved_bytes_starts_a_new_schedule_past_the_redial_window() {
         &mut transfer_redial,
         true,
         "upload",
-        build_runtime_error("the connection to the session ended"),
+        build_runtime_error("the connection to The session ended."),
     );
 
     let waited_duration = started_at.elapsed();

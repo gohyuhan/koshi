@@ -258,15 +258,15 @@ print anything. `Open` opens, and `Deny` opens nothing.
   the program gets the click. koshi holds the click until the session answers,
   and for 5 seconds at most. A key press, a paste or another click sends it at
   once.
-- A path that names no file or folder posts `no file or folder src/gone.rs on
+- A path that names no file or folder posts `No file or folder src/gone.rs on
   desk`, while the program in the pane takes no mouse input.
 - Hold Ctrl alone. Ctrl+Shift+click, and a click in a pane that is not focused,
   open nothing.
 - The click works with any `allow-remote-actions`. A terminal that joined with
   access to one session opens nothing.
 - A Windows machine shows no session folder. There a click on a file of `desk`
-  posts `this Windows machine shows no folder of desk; koshi download
-  /home/user/report.pdf in the pane brings a copy`. Addresses open.
+  posts `This Windows machine shows no folder of desk. For a copy, run `koshi
+  download /home/user/report.pdf` in the pane.`. Addresses open.
 
 ## `copy`
 
@@ -480,7 +480,7 @@ notification's header reads `<pane> · <level>`, and its text reads
 - `<pane>` is the pane's [name and folder](#pane-name-and-folder), or
   `pane …a1b2` (the last four hex digits of the pane id) when the pane has
   neither. The header drops
-  every `[` and `]` of it, so only koshi's own notifications read `[Koshi]`.
+  every plain and full-width square bracket of it, so only koshi's own notifications read `[Koshi]`.
 - `<place>` is the name of the tab that holds the pane, or `floating` for a
   floating pane.
 - `<what>` is what the program sent:
@@ -552,12 +552,12 @@ folder, such as `uploads/20261127T100000Z-3f9a0c1d/shot.png`.
 `koshi download` and `koshi upload` ([cli.md](cli.md#moving-files)) read the
 same block.
 
-`download-folder` takes an absolute path. An empty value or a relative path
-is ignored with a warning, such as ``ignored `file-transfer.download-folder`:
-`Downloads` is not an absolute path``. koshi does not expand `~` and does
-not create the folder. If the folder does not exist when a download starts,
-the download is refused:
-`download-folder /media/usb does not exist; create it or change download-folder`.
+`download-folder` takes an absolute path. An empty value or a relative path is
+ignored with a warning, such as ``ignored `file-transfer.download-folder`:
+`Downloads` is not an absolute path``. koshi does not expand `~` and does not
+create the folder. If the folder does not exist when a download starts, the
+download is refused: `download-folder /media/usb does not exist. Create it or
+change download-folder.`.
 
 On macOS and Windows, every file and folder that a download saves carries the
 download mark of the OS: the `com.apple.quarantine` attribute on macOS, and the
@@ -661,16 +661,16 @@ the session machine and shows on the session machine. Linux uses the D-Bus
 notification service there. macOS runs
 `osascript -e 'display notification …'`. Windows shows a toast.
 
-A block with no string argument is ignored with a warning, such as
-``ignored `remote-server`: expected a string``. A second block that names the
-same server is ignored with a warning. An unknown key in a block is ignored
-with a warning. A change applies at once to each server this terminal
-connects to next, and to each connection this terminal already holds.
-When `allow-remote-actions` becomes `#false`, or its block goes, this terminal
-ends every forward that it carries for the server, also while it reconnects.
-The open connections of these forwards close. A notice reads `the forwards of
-desk ended: allow-remote-actions is off`. A forward that a `koshi forward`
-command in a shell of this machine carries stays.
+A block with no string argument is ignored with a warning, such as ``ignored
+`remote-server`: expected a string``. A second block that names the same server
+is ignored with a warning. An unknown key in a block is ignored with a warning.
+A change applies at once to each server this terminal connects to next, and to
+each connection this terminal already holds. When `allow-remote-actions`
+becomes `#false`, or its block goes, this terminal ends every forward that it
+carries for the server, also while it reconnects. The open connections of these
+forwards close. A notice reads `The forwards of desk ended, because
+allow-remote-actions is off.`. A forward that a `koshi forward` command in a
+shell of this machine carries stays.
 
 ### The question at the first join
 
@@ -706,8 +706,8 @@ it later in koshi.kdl.` The question shows as a toast and as a card in the
   question.
 - If koshi cannot write the file, a warning states the reason, such as
   `allow-remote-actions was not saved: config failed:
-  /home/user/.config/koshi/koshi.kdl is not KDL; add allow-remote-actions by
-  hand; koshi asks again at the next join`.
+  /home/user/.config/koshi/koshi.kdl is not KDL. Add allow-remote-actions by
+  hand. koshi asks again at the next join.`.
 - A join with a secret that opens one session only does not ask. To allow such
   a server, write the block by hand.
 - A join whose standard input is not a terminal does not ask.
@@ -774,16 +774,15 @@ loopback ports, the question also names each port to forward, such as `pane
 
 A question shows ` Open` and ` Deny` on its toast and on its card in the
 notification center. When the one reason to ask is a scheme that this list does
-not name, and every link that asks has that scheme, the question shows
-` Always` too. `Always` adds that scheme to `open-url-schemes` in this
-terminal's `koshi.kdl`, then opens the request. If the file cannot be
-written, the request still opens, and a toast reads
-`open-url-schemes was not saved: <reason>`. A question waits until you
-answer it. It goes when the program that asked ends, and when this terminal's
-connection to the session ends. At most
-255 questions wait at once. The next request that asks is refused, and a
-notification says so: `pane …a1b2 on desk asks to open zoommtg://join?id=1, and
-koshi could not ask you: 255 questions wait in this terminal`.
+not name, and every link that asks has that scheme, the question shows `
+Always` too. `Always` adds that scheme to `open-url-schemes` in this terminal's
+`koshi.kdl`, then opens the request. If the file cannot be written, the request
+still opens, and a toast reads `open-url-schemes was not saved: <reason>`. A
+question waits until you answer it. It goes when the program that asked ends,
+and when this terminal's connection to the session ends. At most 255 questions
+wait at once. The next request that asks is refused, and a notification says
+so: `pane …a1b2 on desk asks to open zoommtg://join?id=1 … koshi could not ask
+you, because 255 questions wait in this terminal`.
 
 Before an `http` or `https` link opens, each port it names on `localhost`,
 `127.0.0.1` or `[::1]` is forwarded from this machine to the same port on
@@ -842,20 +841,20 @@ that receives the pane of the connecting program at that moment:
 goes to the session machine's own socket. Example: a terminal on the session
 machine types in the pane, and the session machine's `ssh-agent` answers.
 2. If the receiving terminal is on another machine, the session sends that
-terminal a viewer socket question. The question names the pane, the server
-and the variable, such as `pane …a1b2 on desk asks to use your ssh agent
-(SSH_AUTH_SOCK)`. For another variable it reads `pane …a1b2 on desk asks to
-use your local socket (VAR)`. Its buttons are `Allow once`, `Always for
-desk` and `Deny`. When the card or toast is too narrow for the full buttons,
-they read `Yes`, `Always` and `Deny`, chosen by display width.
+terminal a viewer socket question. The question names the pane, the server and
+the variable, such as `pane …a1b2 on desk asks to use your ssh agent
+(SSH_AUTH_SOCK).`. For another variable it reads `pane …a1b2 on desk asks to
+use your local socket (VAR).`. Its buttons are `Allow once`, `Always for desk`
+and `Deny`. When the card or toast is too narrow for the full buttons, they
+read `Yes`, `Always` and `Deny`, chosen by display width.
 3. `Allow once` connects the receiving terminal's own local socket for this
 connection only. The next connection asks again.
 4. `Always for desk` connects the local socket and adds the variable to this
 attachment's shared list. It queues a write that adds the variable to
 `share-sockets` in this terminal's `koshi.kdl` for that server; later
 connections from this attachment use the local socket with no question. A
-failed write posts `share-sockets was not saved: <detail>` and the config
-file keeps its old list.
+failed write posts `share-sockets was not saved: <detail>` and the config file
+keeps its old list.
 5. `Deny` gives the program the refusal bytes below. A question with no answer
 in 30 seconds gets the same refusal. A late accepted answer ends its stream.
 
@@ -1313,7 +1312,7 @@ carry a session protocol or a resume format in a shape that the next build
 cannot read. Example: after an update from 0.7.0-pr.1, every pane and its
 program keep running, but each pane comes back in a tab of its own, and a
 floating pane becomes a tab. A client of the new build that attaches to a
-session that 0.7.0-pr.1 still runs exits with `koshi: the session ended
+session that 0.7.0-pr.1 still runs exits with `koshi: The session ended.
 unexpectedly`.
 
 ## `allow-beta-features`
@@ -1476,8 +1475,8 @@ is saved under now, and `koshi invite` to save it again:
 
 ```text
 koshi: the server at laptop.local:7654 is not saved any more: it was forgotten, saved under another address, or replaced by another machine
-  the session continues without you
-  run `koshi remote list` to find the name that server is saved under now, then reattach with `koshi join --remote <server> session-<uuid>`; if it is not saved, run `koshi invite` on that machine, then `koshi join --invite` on this one
+  The session continues without you.
+  Run `koshi remote list` to find the name that server is saved under now, then reattach with `koshi join --remote <server> session-<uuid>`. If it is not saved, run `koshi invite` on that machine, then `koshi join --invite` on this one
 ```
 
 Saved servers that cannot be read print `the saved servers could not be
@@ -1487,9 +1486,9 @@ program file is still the old one, print both format numbers, then the two
 commands, after `with the newer koshi,`:
 
 ```text
-koshi: the saved servers file at /home/user/.local/share/koshi/remote/servers is from a newer koshi: it is in format 4, and this koshi reads format 3; use the newer koshi
-  the session continues without you
-  with the newer koshi, run `koshi join --remote laptop.local:7654` to see that server's sessions; if session session-<uuid> is among them, reattach with `koshi join --remote laptop.local:7654 session-<uuid>`
+koshi: the saved servers file at /home/user/.local/share/koshi/remote/servers is from a newer koshi: it is in format 4, and this koshi reads format 3. Use the newer koshi.
+  The session continues without you.
+  With the newer koshi: Run `koshi join --remote laptop.local:7654` to see that server's sessions. If session session-<uuid> is among them, reattach with `koshi join --remote laptop.local:7654 session-<uuid>`
 ```
 
 Off, a dropped link ends the terminal, printing how to attach again by hand.
@@ -1737,17 +1736,16 @@ that terminal has not left, so the session keeps running.
 A restart into a new build, such as the one `koshi update` starts, is not a
 leaving. Each attached terminal reconnects by itself. Keys and pastes typed
 while it reconnects go to the restarted session under the rules of
-[`remote-reconnect`](#remote-reconnect). If the pane that takes your input after the restart is not
-the pane your screen showed, the keys and pastes typed before your screen shows
-the restarted session are dropped, and koshi shows `Keys not sent: your view
-changed as you typed. Type
-them again`. A keybinding typed in that time does not run. The quit
-keybinding leaves at once. A terminal that does not
-come back is dropped, for example a terminal that runs koshi 0.4.0, which
-cannot attach to a newer session. A terminal on this machine that ends while
-it joins the restarted session, before it has sent anything there, has not
-left either. The session keeps running even when no terminal is left; rejoin
-it with `koshi join <session>`.
+[`remote-reconnect`](#remote-reconnect). If the pane that takes your input
+after the restart is not the pane your screen showed, the keys and pastes typed
+before your screen shows the restarted session are dropped, and koshi shows
+`Keys not sent: your view changed as you typed. Type them again.`. A keybinding
+typed in that time does not run. The quit keybinding leaves at once. A terminal
+that does not come back is dropped, for example a terminal that runs koshi
+0.4.0, which cannot attach to a newer session. A terminal on this machine that
+ends while it joins the restarted session, before it has sent anything there,
+has not left either. The session keeps running even when no terminal is left;
+rejoin it with `koshi join <session>`.
 
 Quit leaves the session; it never ends one on its own. With this setting off,
 `<leader>q` detaches your terminal and the session keeps running. With it on,
@@ -1820,13 +1818,13 @@ While this is on, your `koshi` lists the other users' sessions with limits:
   folder, within the same limits. A lookup by `<user id>/<session id>`, such
   as `1001/session-3f2a…`, reads that path only in the folders that user owns,
   and reads no file of yours.
-- A session id that two sockets advertise is reached through neither by its
-  id alone. `koshi join <id>` is refused with `session <id> is advertised 2
-  times in the shared directory, by user ids 1001, 1002; koshi reaches none of
-  them; name the owner to reach one, such as 1001/<id>`, and a listing counts
-  that session among the sessions that did not answer. The example names the
-  lowest user id whose folders advertise the id once. When the folders of every
-  owner advertise it more than once, the sentence ends at `none of them`.
+- A session id that two sockets advertise is reached through neither by its id
+  alone. `koshi join <id>` is refused with `Session <id> is advertised 2 times
+  in the shared directory, by user ids 1001, 1002. koshi reaches none of them.
+  Name the owner to reach one, such as 1001/<id>`, and a listing counts that
+  session among the sessions that did not answer. The example names the lowest
+  user id whose folders advertise the id once. When the folders of every owner
+  advertise it more than once, the sentence ends at `none of them`.
 - A socket that another user names after one of your session ids is never
   taken for that session, also while that session restarts.
 - `koshi list-sessions` and `koshi server-version` ask up to 16 sessions at
@@ -1841,12 +1839,12 @@ While this is on, your `koshi` lists the other users' sessions with limits:
   code 4. A lookup is refused and names the path, for example ``cannot tell
   whether `quiet-lake` is unique (/tmp/koshi/1002 could not be read:
   Input/output error (os error 5))``.
-- The router asks at most 16 of the other users' sessions at once, and a
-  lookup by session id asks only that session. A session past that limit is
-  not asked. A lookup by its id is refused with `session <id> is running but
-  did not answer: 16 sessions other local users started are already being
-  asked; run the command again`. A lookup by name counts it among the running
-  sessions that did not answer.
+- The router asks at most 16 of the other users' sessions at once, and a lookup
+  by session id asks only that session. A session past that limit is not asked.
+  A lookup by its id is refused with `session <id> is running but did not
+  answer: 16 sessions other local users started are already being asked. Run
+  the command again.`. A lookup by name counts it among the running sessions
+  that did not answer.
 - A lookup by name that matches one session another user started, while any
   other session did not answer, is refused with ``cannot tell whether
   `quiet-lake` is unique (1 running session did not answer)``. A session of
@@ -1939,7 +1937,7 @@ are commented out — they have no fixed default. `default-shell` comes from `$S
 
 ```kdl
 // koshi.kdl — the complete default configuration.
-version 2
+version 3
 
 theme "default"
 allow-beta-features #false

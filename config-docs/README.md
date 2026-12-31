@@ -50,7 +50,7 @@ Every file must declare one top-level `version` with one integer argument,
 starting at 1, and no child block:
 
 ```kdl
-version 2
+version 3
 ```
 
 `koshi config check` validates every present known file without changing it.
@@ -79,9 +79,11 @@ on. A running session asks the installed build which resume formats it reads
 before its restart; that question changes no file, and the new session server
 that replaces the session migrates the files as it starts.
 
-Current schema version is `2`. Version `1` files migrate to version `2`.
-Version `2` files are reported as current and stay unchanged. For example,
-`version 1` in `koshi.kdl` becomes `version 2` when the updated server starts.
+Current schema version is `3`. Version `1` and `2` files migrate to version
+`3`. The step from `2` to `3` renames the action
+`core:decline-selected-download` to `core:deny-selected-download`. Version `3`
+files are reported as current and stay unchanged. For example,
+`version 1` in `koshi.kdl` becomes `version 3` when the updated server starts.
 Migration does not repair bad fields: an unknown key or a bad value stays in
 the migrated file, the server skips it, and `koshi config check` still
 rejects it.

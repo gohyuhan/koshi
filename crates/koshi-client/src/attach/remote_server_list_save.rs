@@ -3,8 +3,8 @@
 //! `allow-forward-targets`.
 //!
 //! One worker thread per [`RemoteServerListSaver`] writes one value at a time.
-//! It starts at the first save. A failed write posts
-//! `<key> was not saved: <detail>` and leaves the file as it is.
+//! It starts at the first save. A failed write posts `<key> was not saved:
+//! <detail>` and leaves the file as it is.
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -160,8 +160,8 @@ fn save_list_value(
         .map(|config_error| config_error.to_string())
 }
 
-/// Post `save_failure_detail` on `client` as a `Warning`
-/// `<key> was not saved: <detail>`. Posts nothing for `None`.
+/// Post `save_failure_detail` on `client` as a `Warning` `<key> was not saved:
+/// <detail>`. Posts nothing for `None`.
 pub(super) fn post_remote_server_list_save_failure(
     client: &mut Client,
     list_key: RemoteServerListKey,
@@ -171,7 +171,7 @@ pub(super) fn post_remote_server_list_save_failure(
         client.post_core_notification(
             NotificationSeverity::Warning,
             &format!(
-                "{} was not saved: {save_failure_detail}",
+                "{} was not saved: {save_failure_detail}.",
                 list_key.get_key_text()
             ),
             NonZeroU32::MIN,

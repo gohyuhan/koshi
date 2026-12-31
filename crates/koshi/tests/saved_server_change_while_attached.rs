@@ -289,10 +289,7 @@ fn a_viewer_whose_saved_server_was_renamed_names_the_new_name_when_its_link_ends
     assert_eq!(
         client_error_text,
         format!(
-            "koshi: the session ended unexpectedly\n  \
-             run `koshi join --remote lab` to see that server's sessions; \
-             if session {session_id} is among them, reattach with \
-             `koshi join --remote lab {session_id}`\n"
+            "koshi: The session ended unexpectedly.\n  Run `koshi join --remote lab` to see that server's sessions. If session {session_id} is among them, reattach with `koshi join --remote lab {session_id}`.\n"
         )
     );
 }
@@ -324,14 +321,7 @@ fn a_viewer_whose_saved_server_was_renamed_names_the_new_name_in_a_refused_dial(
     assert_eq!(
         client_error_text,
         format!(
-            "koshi: the server {listener_address} did not admit the connection: the token \
-             expired, was revoked, or was never granted on that machine. `koshi invite --list` on that \
-             machine shows when each grant expires or was revoked. to get access again, run \
-             `koshi invite` there, then `koshi join --invite` on this machine\n  \
-             the session continues without you\n  \
-             run `koshi join --remote lab` to see that server's sessions; \
-             if session {session_id} is among them, reattach with \
-             `koshi join --remote lab {session_id}`\n"
+            "koshi: the server {listener_address} did not admit the connection: the token expired, was revoked, or was never granted on that machine. `koshi invite --list` on that machine shows when each grant expires or was revoked. to get access again, run `koshi invite` there, then `koshi join --invite` on this machine\n  The session continues without you.\n  Run `koshi join --remote lab` to see that server's sessions. If session {session_id} is among them, reattach with `koshi join --remote lab {session_id}`.\n"
         )
     );
 }
@@ -379,12 +369,7 @@ fn a_viewer_dials_again_with_the_secret_its_saved_server_holds_now() {
 /// joined session `session_id` through.
 fn build_not_saved_ending_text(listener_address: SocketAddr, session_id: SessionId) -> String {
     format!(
-        "koshi: the server at {listener_address} is not saved any more: it was forgotten, saved \
-         under another address, or replaced by another machine\n  \
-         the session continues without you\n  \
-         run `koshi remote list` to find the name that server is saved under now, then reattach \
-         with `koshi join --remote <server> {session_id}`; if it is not saved, run `koshi invite` \
-         on that machine, then `koshi join --invite` on this one\n"
+        "koshi: the server at {listener_address} is not saved any more: it was forgotten, saved under another address, or replaced by another machine\n  The session continues without you.\n  Run `koshi remote list` to find the name that server is saved under now, then reattach with `koshi join --remote <server> {session_id}`. If it is not saved, run `koshi invite` on that machine, then `koshi join --invite` on this one.\n"
     )
 }
 
@@ -489,10 +474,7 @@ fn a_viewer_whose_address_two_saved_servers_hold_stops_dialing_and_names_the_nex
     assert_eq!(
         client_error_text,
         format!(
-            "koshi: more than one saved server is at {listener_address}\n  \
-             the session continues without you\n  \
-             run `koshi remote list` to see the saved servers at {listener_address}, keep one of \
-             them, then reattach with `koshi join --remote {listener_address} {session_id}`\n"
+            "koshi: more than one saved server is at {listener_address}\n  The session continues without you.\n  Run `koshi remote list` to see the saved servers at {listener_address}, keep one of them, then reattach with `koshi join --remote {listener_address} {session_id}`.\n"
         )
     );
 }
@@ -523,11 +505,7 @@ fn a_viewer_whose_saved_servers_cannot_be_read_stops_dialing_and_names_the_next_
     assert_eq!(
         client_error_text,
         format!(
-            "koshi: the saved servers could not be read: {store_read_error}\n  \
-             the session continues without you\n  \
-             once the saved servers can be read, run `koshi join --remote {listener_address}` \
-             to see that server's sessions; if session {session_id} is among them, reattach with \
-             `koshi join --remote {listener_address} {session_id}`\n"
+            "koshi: the saved servers could not be read: {store_read_error}\n  The session continues without you.\n  Once the saved servers can be read: Run `koshi join --remote {listener_address}` to see that server's sessions. If session {session_id} is among them, reattach with `koshi join --remote {listener_address} {session_id}`.\n"
         )
     );
 }
@@ -574,8 +552,7 @@ fn write_store_of_newer_koshi(home_directory: &Path) -> PathBuf {
 /// [`write_store_of_newer_koshi`] wrote.
 fn format_newer_store_message(server_store_path: &Path) -> String {
     format!(
-        "the saved servers file at {} is from a newer koshi: it is in format {}, and this koshi \
-         reads format {SERVER_STORE_FORMAT}; use the newer koshi",
+        "the saved servers file at {} is from a newer koshi: it is in format {}, and this koshi reads format {SERVER_STORE_FORMAT}. Use the newer koshi.",
         server_store_path.display(),
         SERVER_STORE_FORMAT + 1
     )
@@ -598,11 +575,7 @@ fn a_viewer_whose_store_a_newer_koshi_wrote_stops_dialing_while_its_own_program_
     assert_eq!(
         client_error_text,
         format!(
-            "koshi: {}\n  \
-             the session continues without you\n  \
-             with the newer koshi, run `koshi join --remote {listener_address}` to see that \
-             server's sessions; if session {session_id} is among them, reattach with `koshi \
-             join --remote {listener_address} {session_id}`\n",
+            "koshi: {}\n  The session continues without you.\n  With the newer koshi: Run `koshi join --remote {listener_address}` to see that server's sessions. If session {session_id} is among them, reattach with `koshi join --remote {listener_address} {session_id}`.\n",
             format_newer_store_message(&server_store_path)
         )
     );
@@ -631,7 +604,7 @@ fn a_viewer_whose_program_file_was_replaced_runs_the_new_one_once_and_exits_with
     assert_eq!(
         client_error_text,
         format!(
-            "koshi: another koshi build is installed now; attaching to session {} again with {}\n\
+            "koshi: another koshi build is installed now. koshi attaches to session {} again with {}.\n\
              koshi: {}\n",
             attached_viewer.session_id,
             client_program_path.display(),

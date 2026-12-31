@@ -2004,6 +2004,8 @@ fn an_image_the_open_notification_center_or_the_drawn_toast_meets_is_left_out() 
             notification_center: Some(NotificationCenter {
                 scroll_row_offset: 0,
                 selected_notification_id: None,
+                has_clearable_entries: true,
+                has_cleared_entries: false,
                 hidden_per_mille: 0,
             }),
             ..ViewerChrome::default()

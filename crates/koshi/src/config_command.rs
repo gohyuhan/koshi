@@ -71,7 +71,7 @@ impl ConfigFileMigration {
 /// What migrating every config file in one directory produced.
 struct ConfigMigrationReport {
     /// One line per file, in path order, each ending in `\n`:
-    /// `"/home/user/.config/koshi/koshi.kdl: migrated version 1 to 2"` for a
+    /// `"/home/user/.config/koshi/koshi.kdl: migrated version 1 to 3"` for a
     /// file written on the new schema, and
     /// `"/home/user/.config/koshi/koshi.kdl: current (version 2)"` for one left
     /// as it is. A directory holding no config file gives the one line
@@ -901,7 +901,7 @@ pub(crate) struct ConfigReport {
     /// One line per file that validated, in path order:
     /// `"/home/user/.config/koshi/koshi.kdl: valid (version 2)"` for a file on
     /// this build's schema, and
-    /// `"/home/user/.config/koshi/koshi.kdl: valid (version 1; migrate to version 2)"`
+    /// `"/home/user/.config/koshi/koshi.kdl: valid (version 1; migrate to version 3)"`
     /// for one on an older schema.
     pub(crate) config_report_lines: Vec<String>,
     /// One message per file that could not be read or did not validate.

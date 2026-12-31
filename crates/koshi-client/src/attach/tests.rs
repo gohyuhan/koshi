@@ -492,8 +492,7 @@ fn a_line_that_is_not_a_listed_number_is_refused() {
         assert_eq!(
             selection_error.to_string(),
             format!(
-                "invalid arguments: `{typed_input}` is not one of the listed sessions; \
-                 expected a number 1 to 3"
+                "invalid arguments: `{typed_input}` is not one of the listed sessions. Expected a number 1 to 3."
             )
         );
         assert_eq!(
@@ -867,9 +866,7 @@ fn a_death_reports_the_cause_and_how_to_reattach() {
     assert_eq!(
         ending_error.to_string(),
         format!(
-            "the session ended unexpectedly\n  \
-             run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi join {session_id}`"
+            "The session ended unexpectedly.\n  Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join {session_id}`."
         )
     );
     assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
@@ -1406,7 +1403,7 @@ fn an_attach_commit_refused_while_restarting_is_session_restarting() {
     let CliError::SessionRestarting { detail } = attach_error else {
         panic!("expected SessionRestarting, got {attach_error:?}");
     };
-    assert_eq!(detail, "the session is restarting; ask again in a moment");
+    assert_eq!(detail, "The session is restarting. Ask again in a moment.");
 }
 
 #[test]
@@ -3306,9 +3303,7 @@ fn a_restart_this_client_cannot_come_back_from_reports_the_restart_and_the_attac
     assert_eq!(
         ending_error.to_string(),
         format!(
-            "the session restarted and this client could not reconnect to it\n  \
-             run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi join {session_id}`"
+            "The session restarted, and this client could not reconnect to it.\n  Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join {session_id}`."
         )
     );
     assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
@@ -3329,9 +3324,7 @@ fn a_restart_whose_new_image_refuses_this_client_reports_the_refusal_and_the_att
     assert_eq!(
         ending_error.to_string(),
         format!(
-            "the session restarted and refused this client: IPC unavailable: this session holds \
-             no such client\n  run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi join {session_id}`"
+            "The session restarted and refused this client: IPC unavailable: this session holds no such client.\n  Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join {session_id}`."
         )
     );
     assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
@@ -3694,10 +3687,7 @@ fn a_restart_into_an_incompatible_build_with_no_client_path_reports_the_attach_c
     assert_eq!(
         ending_error.to_string(),
         format!(
-            "the session restarted into another koshi build, and this client could not \
-             reconnect to the session: this client could not read the path it was started from\n  \
-             run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi join {session_id}`"
+            "the session restarted into another koshi build, and this client could not reconnect to the session: this client could not read the path it was started from.\n  Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join {session_id}`."
         )
     );
     assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
@@ -3727,10 +3717,7 @@ fn a_restart_into_an_incompatible_build_whose_client_path_cannot_start_reports_w
     assert_eq!(
         ending_error.to_string(),
         format!(
-            "the session restarted into another koshi build, and this client could not \
-             reconnect to the session: could not start {}: {expected_start_error}\n  \
-             run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi join {session_id}`",
+            "the session restarted into another koshi build, and this client could not reconnect to the session: could not start {}: {expected_start_error}.\n  Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join {session_id}`.",
             missing_executable_path.display()
         )
     );
@@ -3971,9 +3958,7 @@ fn a_refused_build_reports_the_refusal_when_no_other_build_can_take_over() {
         assert_eq!(
             ending_error.to_string(),
             format!(
-                "the koshi on host:7654 runs a newer release\n  \
-                 the session continues without you\n  \
-                 {}",
+                "the koshi on host:7654 runs a newer release\n  The session continues without you.\n  {}",
                 build_reattach_instructions(&build_remote_home(), session_id)
             )
         );
@@ -4005,7 +3990,7 @@ fn a_refused_build_whose_replaced_program_cannot_start_reports_why_and_the_way_b
         ending_error.to_string(),
         format!(
             "another koshi build is installed now, and this client could not reconnect to the \
-             session: could not start {}: {expected_start_error}\n  {}",
+             session: could not start {}: {expected_start_error}.\n  {}",
             program_path.display(),
             build_reattach_instructions(&build_remote_home(), session_id)
         )
@@ -4115,9 +4100,7 @@ fn a_store_from_a_newer_koshi_gives_the_way_back_with_that_koshi() {
             session_id
         ),
         format!(
-            "with the newer koshi, run `koshi join --remote laptop.local:7654` to see that \
-             server's sessions; if session {session_id} is among them, reattach with \
-             `koshi join --remote laptop.local:7654 {session_id}`"
+            "With the newer koshi: Run `koshi join --remote laptop.local:7654` to see that server's sessions. If session {session_id} is among them, reattach with `koshi join --remote laptop.local:7654 {session_id}`."
         )
     );
 }
@@ -4360,8 +4343,7 @@ fn the_way_back_to_another_users_session_names_its_owner() {
     assert_eq!(
         build_reattach_instructions(&home, session_id),
         format!(
-            "run `koshi list-sessions`; if session {session_id} is still listed, reattach with \
-             `koshi join 1001/{session_id}`"
+            "Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join 1001/{session_id}`."
         )
     );
 }
@@ -8795,7 +8777,7 @@ fn a_repeated_native_frame_failure_uses_capped_retry_delay() {
             screen.refresh_at(&mut client, Some(active_tab_id), retry_at);
             assert!(
                 Instant::now() < deadline,
-                "native image retry did not reach the next failed commit"
+                "native image retry did not reach the next failed commit."
             );
             if screen.native_retry_delay > expected_delay {
                 break;
@@ -14014,8 +13996,8 @@ fn a_binding_typed_against_an_older_painted_frame_during_a_restart_is_held_as_no
     assert_eq!(
         posted_texts,
         vec![
-            String::from("core:toggle-lock: your view changed as you typed"),
-            String::from("core:toggle-notification-center: your view changed as you typed"),
+            String::from("core:toggle-lock: your view changed as you typed."),
+            String::from("core:toggle-notification-center: your view changed as you typed."),
         ]
     );
 
@@ -14083,7 +14065,7 @@ fn a_lock_binding_typed_against_an_older_painted_frame_keeps_the_lock_mode_and_w
     assert_eq!(
         posted_texts,
         vec![String::from(
-            "core:toggle-lock: your view changed as you typed"
+            "core:toggle-lock: your view changed as you typed."
         )]
     );
 }
@@ -15316,8 +15298,7 @@ fn a_number_too_large_to_parse_is_refused_like_any_other_line() {
 
     assert_eq!(
         selection_error.to_string(),
-        "invalid arguments: `99999999999999999999999999` is not one of the listed \
-         sessions; expected a number 1 to 1"
+        "invalid arguments: `99999999999999999999999999` is not one of the listed sessions. Expected a number 1 to 1."
     );
     assert_eq!(
         CliExitCode::from(&selection_error),
@@ -19956,7 +19937,7 @@ fn each_rejection_posts_one_warning_led_by_the_action_its_key_fired() {
                 fired_action: Some(build_test_action_reference("confirm-floating-pane-move")),
                 reject_reason: RejectReason::InvalidState,
                 help: Some(format!(
-                    "{tiled_pane_id} is tiled; only a floating pane moves this way"
+                    "{tiled_pane_id} is tiled. Only a floating pane moves this way."
                 )),
             }),
             build_session_event_incoming(SessionEvent::CommandRejected {
@@ -19975,22 +19956,21 @@ fn each_rejection_posts_one_warning_led_by_the_action_its_key_fired() {
             (
                 client_owner,
                 NotificationSeverity::Warning,
-                String::from("core:resize-pane-left: below minimum size"),
+                String::from("core:resize-pane-left: below minimum size."),
                 1,
             ),
             (
                 client_owner,
                 NotificationSeverity::Warning,
                 format!(
-                    "core:confirm-floating-pane-move: {tiled_pane_id} is tiled; only a floating \
-                     pane moves this way"
+                    "core:confirm-floating-pane-move: {tiled_pane_id} is tiled. Only a floating pane moves this way."
                 ),
                 1,
             ),
             (
                 client_owner,
                 NotificationSeverity::Warning,
-                String::from("invalid in the current state"),
+                String::from("invalid in the current state."),
                 1,
             ),
         ]
@@ -20006,7 +19986,7 @@ fn the_viewer_holds_each_session_post_once_and_a_resync_adds_only_what_it_missed
     let first_entry = session_notification_queue
         .post_core_entry(
             NotificationSeverity::Error,
-            "pane …a1b2 killed by signal 9",
+            "pane …a1b2 killed by signal 9.",
             None,
             NonZeroU32::MIN,
             SystemTime::UNIX_EPOCH,
@@ -20051,7 +20031,7 @@ fn the_viewer_holds_each_session_post_once_and_a_resync_adds_only_what_it_missed
             (
                 session_owner,
                 NotificationSeverity::Error,
-                String::from("pane …a1b2 killed by signal 9"),
+                String::from("pane …a1b2 killed by signal 9."),
                 1,
             ),
             (
@@ -20113,13 +20093,13 @@ fn a_resync_posts_each_held_rejection_run_once_with_its_count_and_counts_the_dro
             (
                 client_owner,
                 NotificationSeverity::Warning,
-                String::from("core:resize-pane-left: below minimum size"),
+                String::from("core:resize-pane-left: below minimum size."),
                 4,
             ),
             (
                 client_owner,
                 NotificationSeverity::Warning,
-                String::from("target no longer exists"),
+                String::from("target no longer exists."),
                 1,
             ),
         ]
@@ -20142,7 +20122,7 @@ fn a_resync_carrying_another_sessions_queue_leaves_the_history_as_it_was() {
         NotificationQueue::from_owner(NotificationQueueOwner::Session(SessionId::new()));
     foreign_notification_queue.post_core_entry(
         NotificationSeverity::Error,
-        "pane …a1b2 killed by signal 9",
+        "pane …a1b2 killed by signal 9.",
         None,
         NonZeroU32::MIN,
         SystemTime::UNIX_EPOCH,
@@ -20187,6 +20167,8 @@ fn the_notification_center_binding_opens_the_center_and_sends_no_request() {
         Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: false,
+            has_cleared_entries: false,
             hidden_per_mille: 1000,
         })
     );
@@ -20817,8 +20799,8 @@ fn the_toast_clock_stops_while_the_pane_area_holds_no_row_for_the_first_text_row
     let wakeup_with_room = compute_wakeup_at_row_count(24);
 
     assert_ne!(wakeup_with_room, None);
-    assert_eq!(compute_wakeup_at_row_count(6), wakeup_with_room);
-    assert_eq!(compute_wakeup_at_row_count(5), None);
+    assert_eq!(compute_wakeup_at_row_count(5), wakeup_with_room);
+    assert_eq!(compute_wakeup_at_row_count(4), None);
 }
 
 #[test]
@@ -20925,9 +20907,9 @@ fn a_requested_action_that_builds_a_session_command_is_refused_and_sends_nothing
         ),
         Some(ClientActionRefusal {
             reject_reason: RejectReason::InvalidState,
-            help: "core:next-tab builds a session command; a viewer runs only viewer-local \
-                   actions"
-                .to_string(),
+            help:
+                "core:next-tab builds a session command. A viewer runs only viewer-local actions."
+                    .to_string(),
         })
     );
     assert_eq!(
@@ -20951,8 +20933,7 @@ fn a_requested_clipboard_upload_is_unauthorized_and_starts_no_upload() {
         ),
         Some(ClientActionRefusal {
             reject_reason: RejectReason::Unauthorized,
-            help: "core:upload-clipboard-image reads or writes files on this machine; it runs \
-                   only from this terminal's own keys"
+            help: "core:upload-clipboard-image reads or writes files on this machine. It runs only from this terminal's own keys."
                 .to_string(),
         })
     );
@@ -20998,8 +20979,7 @@ fn a_requested_placement_action_in_normal_mode_is_refused_and_changes_nothing() 
         ),
         Some(ClientActionRefusal {
             reject_reason: RejectReason::InvalidState,
-            help: "core:select-pane-target-left runs only in pane-placement mode; the client \
-                   is in normal mode"
+            help: "core:select-pane-target-left runs only in pane-placement mode, and the client is in normal mode."
                 .to_string(),
         })
     );
@@ -21165,8 +21145,8 @@ fn a_binding_typed_against_an_older_painted_frame_runs_nothing_and_warns() {
     assert_eq!(
         posted_texts,
         vec![
-            String::from("core:toggle-notification-center: your view changed as you typed"),
-            String::from("core:next-tab: your view changed as you typed"),
+            String::from("core:toggle-notification-center: your view changed as you typed."),
+            String::from("core:next-tab: your view changed as you typed."),
         ]
     );
 
@@ -22195,8 +22175,7 @@ fn a_bare_join_with_no_session_names_the_start_of_each_server_that_can_start_one
     );
     assert_eq!(
         build_no_local_session_error(&["desk".to_string(), "studio".to_string()]).to_string(),
-        "no koshi session is running; to start one on a saved server, run `koshi --remote desk` \
-         or `koshi --remote studio`"
+        "no koshi session is running. To start one on a saved server, run `koshi --remote desk` or `koshi --remote studio`."
     );
 }
 

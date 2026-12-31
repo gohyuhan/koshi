@@ -268,8 +268,7 @@ fn every_path_that_leads_to_the_ssh_agent_is_refused() {
         )
     };
     let agent_refusal = Some(
-        "a forward never connects to the ssh agent; run koshi forward ssh-agent --remote desk on \
-         the machine of that terminal to share it"
+        "A forward never connects to the ssh agent. To share it, run `koshi forward ssh-agent --remote desk` on the machine of that terminal."
             .to_string(),
     );
 
@@ -341,8 +340,7 @@ fn a_socket_path_resolves_to_the_file_its_links_lead_to_outside_every_session_fo
         assert_eq!(
             list_real_path_names(&refused_text, &session_folders_directory),
             Err(format!(
-                "{refused_text} is in a session folder; a forward connects only to a socket that \
-                 a program on the machine of that terminal made"
+                "{refused_text} is in a session folder. A forward connects only to a socket that a program on the machine of that terminal made."
             ))
         );
     }
@@ -361,8 +359,7 @@ fn every_name_of_an_ssh_agent_pipe_is_refused() {
         )
     };
     let agent_refusal = Some(
-        "a forward never connects to the ssh agent; run koshi forward ssh-agent --remote desk on \
-         the machine of that terminal to share it"
+        "A forward never connects to the ssh agent. To share it, run `koshi forward ssh-agent --remote desk` on the machine of that terminal."
             .to_string(),
     );
     assert_eq!(
@@ -545,12 +542,12 @@ fn a_question_names_the_pane_the_server_and_the_target_and_starts_nothing() {
         viewer.list_questions(),
         vec![
             (
-                "pane …a1b2 on desk asks to connect to localhost:3000 from this machine"
+                "pane …a1b2 on desk asks to connect to localhost:3000 from this machine."
                     .to_string(),
                 7
             ),
             (
-                "pane …a1b2 on desk asks to connect to localhost:3001 from this machine"
+                "pane …a1b2 on desk asks to connect to localhost:3001 from this machine."
                     .to_string(),
                 8
             ),
@@ -605,8 +602,9 @@ fn a_link_that_changes_after_the_question_changes_nothing_and_a_socket_that_goes
             build_link_forward(forward_start_request_id),
         );
     }
-    let question_text =
-        format!("pane …a1b2 on desk asks to connect to the socket {app_path_text} on this machine");
+    let question_text = format!(
+        "pane …a1b2 on desk asks to connect to the socket {app_path_text} on this machine."
+    );
     assert_eq!(
         viewer.list_questions(),
         vec![(question_text.clone(), 7), (question_text, 8)]
@@ -895,7 +893,7 @@ fn build_socket_connect_end(socket_path: &str) -> ForwardConnectEnd {
 /// The question about the socket at `socket_path`.
 #[cfg(unix)]
 fn build_socket_question_text(socket_path: &str) -> String {
-    format!("pane …a1b2 on desk asks to connect to the socket {socket_path} on this machine")
+    format!("pane …a1b2 on desk asks to connect to the socket {socket_path} on this machine.")
 }
 
 #[cfg(unix)]
@@ -997,7 +995,7 @@ fn a_socket_that_is_not_proven_either_way_asks_again_and_then_starts() {
             viewer.list_questions(),
             vec![(
                 format!(
-                    "{}. koshi could not tell whether this is an ssh agent",
+                    "{} koshi could not tell whether this is an ssh agent.",
                     build_socket_question_text(socket_path)
                 ),
                 7

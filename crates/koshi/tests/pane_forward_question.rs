@@ -172,7 +172,7 @@ fn y_starts_the_forward_and_a_permission_that_ends_closes_its_connections() {
     wait_for_screen(
         &terminal_client,
         "said that the forward ended",
-        |screen_text| screen_text.contains("the forwards of"),
+        |screen_text| screen_text.contains("The forwards of"),
     );
     let close_deadline = Instant::now() + WAIT_DURATION;
     while TcpStream::connect((Ipv4Addr::LOCALHOST, router_port)).is_ok() {

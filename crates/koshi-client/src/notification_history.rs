@@ -7,10 +7,10 @@
 //! and one post at a time in each `NotificationPosted`. The history holds each
 //! entry once, by its id, in the order the entries arrived, oldest first.
 //!
-//! Example: the session posts `pane …a1b2 killed by signal 9`, then this
+//! Example: the session posts `pane …a1b2 killed by signal 9.`, then this
 //! viewer posts `core:resize-pane-left: below minimum size`. The history holds
-//! both, the session's entry first. A `Resync` that carries the session's
-//! entry again adds nothing.
+//! both, the session's entry first. A `Resync` that carries the session's entry
+//! again adds nothing.
 //!
 //! A viewer of a session on its own machine holds one entry per notice. When
 //! the viewer and the session both post the `Warning`
@@ -378,8 +378,11 @@ impl NotificationHistory {
     /// `None` while it is closed.
     #[must_use]
     pub(crate) fn get_notification_center(&self) -> Option<NotificationCenter> {
+        let has_clearable_entries = self.has_clearable_entries();
         self.notification_center
             .map(|center_state| NotificationCenter {
+                has_clearable_entries,
+                has_cleared_entries: self.has_cleared_entries(),
                 scroll_row_offset: center_state.scroll_row_offset,
                 selected_notification_id: center_state.selected_notification_id,
                 hidden_per_mille: center_state.slide.hidden_per_mille,
@@ -602,17 +605,13 @@ impl NotificationHistory {
     /// adds only entries newer than every entry taken before.
     ///
     /// Example: after a clear, a `Resync` that carries the session's entry
-    /// `pane …a1b2 killed by signal 9` again adds nothing, and the next new
+    /// `pane …a1b2 killed by signal 9.` again adds nothing, and the next new
     /// entry of the same queue is the only entry the center lists.
     ///
     /// A clear that removes an entry or a dropped count is the one that
     /// [`restore_cleared_entries`](Self::restore_cleared_entries) undoes.
     pub(crate) fn clear_merged_entries(&mut self) {
-        if self.dropped_entry_count > 0
-            || self
-                .list_merged_entries()
-                .any(|merged_entry| !is_question_entry(merged_entry))
-        {
+        if self.has_clearable_entries() {
             self.cleared_notifications = Some(ClearedNotifications {
                 center_entries: self.merged_entries.clone(),
                 dropped_entry_count: self.dropped_entry_count,
@@ -629,6 +628,16 @@ impl NotificationHistory {
         }
         self.notification_toast.clear_previews();
         self.revision += 1;
+    }
+
+    /// Whether [`clear_merged_entries`](Self::clear_merged_entries) removes
+    /// anything: an entry that asks no question, or a dropped count.
+    #[must_use]
+    pub(crate) fn has_clearable_entries(&self) -> bool {
+        self.dropped_entry_count > 0
+            || self
+                .list_merged_entries()
+                .any(|merged_entry| !is_question_entry(merged_entry))
     }
 
     /// Whether [`restore_cleared_entries`](Self::restore_cleared_entries) has a

@@ -1048,6 +1048,10 @@ fn a_failed_write_to_the_real_tool_ends_the_writing_with_no_error() {
     assert_eq!(&real_tool_input_bytes, b"ab");
 }
 
+/// How long the stand-in session has to answer one part of the largest size in
+/// an unoptimized build.
+const DEBUG_BUILD_PART_ANSWER_TIMEOUT_DURATION: Duration = Duration::from_secs(60);
+
 #[test]
 fn a_copy_whose_second_part_meets_the_session_replacing_its_image_goes_again_from_its_first_part() {
     let runtime_directory = build_test_runtime_directory();
@@ -1089,6 +1093,7 @@ fn a_copy_whose_second_part_meets_the_session_replacing_its_image_goes_again_fro
         false,
         runtime_directory.path(),
         &in_session_context,
+        DEBUG_BUILD_PART_ANSWER_TIMEOUT_DURATION,
     )
     .expect("the input reads");
 
