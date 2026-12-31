@@ -8,9 +8,7 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use koshi_daemon::session_folder::SessionFolderSignal;
-use koshi_daemon::session_folder::{SessionFolderError, ROOT_ENTRY_ID};
+use koshi_daemon::session_folder::{SessionFolderError, SessionFolderSignal, ROOT_ENTRY_ID};
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::file_service::FileEntryKind;
 use koshi_ipc::remote_tokens::TokenScope;

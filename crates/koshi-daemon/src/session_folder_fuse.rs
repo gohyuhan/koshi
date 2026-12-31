@@ -1977,7 +1977,7 @@ impl Filesystem for SharedFileSystem {
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
-        mut reply: ReplyDirectory,
+        reply: ReplyDirectory,
     ) {
         let cached_entries = self
             .directory_entries_by_handle
