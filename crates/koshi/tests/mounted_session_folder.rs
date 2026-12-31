@@ -1703,6 +1703,9 @@ fn a_program_saves_in_the_mounted_folder_soon_on_a_silent_link() {
 /// The calls of a program that failed with an input/output error, while another
 /// thread lists, stats and reads everything in `mounted_folder` until
 /// `run_outage` returns. Each entry is the call and its error.
+///
+/// Linux 6.19 gives a program an input/output error for every failed read of a
+/// file, whatever error koshi answers. On Linux the list leaves reads out.
 fn list_io_errors_during(mounted_folder: &Path, run_outage: impl FnOnce()) -> Vec<String> {
     let is_done = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -1721,11 +1724,12 @@ fn list_io_errors_during(mounted_folder: &Path, run_outage: impl FnOnce()) -> Ve
                     Ok(folder_entries) => {
                         for folder_entry in folder_entries {
                             match folder_entry {
-                                Ok(folder_entry) => {
-                                    if let Err(call_error) = std::fs::read(folder_entry.path()) {
+                                Ok(folder_entry) => match std::fs::read(folder_entry.path()) {
+                                    Err(call_error) if !cfg!(target_os = "linux") => {
                                         note("read", call_error);
                                     }
-                                }
+                                    _ => {}
+                                },
                                 Err(call_error) => note("next name", call_error),
                             }
                         }
@@ -1747,7 +1751,8 @@ fn list_io_errors_during(mounted_folder: &Path, run_outage: impl FnOnce()) -> Ve
 }
 
 /// Over 200 outages, with a delete on each side, a rename and an edit in each
-/// one, no list, stat or read in the mounted folder gives an input/output error.
+/// one, koshi answers no list, stat or read in the mounted folder with an
+/// input/output error. The log of the router has one line for each such answer.
 /// Every second link goes silent, and the others close.
 #[test]
 #[ignore = "mounts a folder: needs fusermount3 on Linux"]
@@ -1823,11 +1828,15 @@ fn no_call_in_the_mounted_folder_fails_with_an_io_error_over_200_outages() {
             });
             std::thread::sleep(Duration::from_millis(500));
         });
+        let router_log_text = std::fs::read_to_string(&router_log_path).unwrap_or_default();
+        let logged_io_errors: Vec<&str> = router_log_text
+            .lines()
+            .filter(|log_line| log_line.contains("the session folder gave an input/output error"))
+            .collect();
         assert_eq!(
-            io_errors,
-            Vec::<String>::new(),
-            "outage {outage_number}; the log of the router:\n{}",
-            std::fs::read_to_string(&router_log_path).unwrap_or_default()
+            (io_errors, logged_io_errors),
+            (Vec::<String>::new(), Vec::<&str>::new()),
+            "outage {outage_number}; the log of the router:\n{router_log_text}"
         );
         if outage_number % 20 == 0 {
             eprintln!("outage {outage_number} gave no input/output error");
