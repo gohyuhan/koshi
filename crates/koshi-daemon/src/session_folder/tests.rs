@@ -1718,6 +1718,29 @@ fn the_outbox_sender_waits_after_a_refusal_for_the_release() {
 }
 
 #[test]
+fn a_closed_folder_opens_again_while_a_copy_of_its_lock_file_stays_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let first = SessionFolder::open(directory.path(), &server).expect("the folder opens");
+    // A program that starts now holds such a copy until its own program runs.
+    let copied_lock_file = first
+        .state_lease
+        .read()
+        .unwrap()
+        .as_ref()
+        .expect("the open folder holds its lease")
+        .lock_file
+        .try_clone()
+        .expect("the lock file copies");
+
+    first.close();
+
+    let second = SessionFolder::open(directory.path(), &server).expect("the folder opens again");
+    drop(copied_lock_file);
+    second.close();
+}
+
+#[test]
 fn exclusive_state_lease_ends_at_close_or_drop() {
     let directory = tempfile::tempdir().unwrap();
     let server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));

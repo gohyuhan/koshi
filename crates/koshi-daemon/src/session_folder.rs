@@ -2301,7 +2301,7 @@ fn run_watch_reader(
 
 /// One session folder: the viewer-side state of one saved server.
 pub struct SessionFolder {
-    state_lease: std::sync::RwLock<Option<std::fs::File>>,
+    state_lease: std::sync::RwLock<Option<StateFolderLease>>,
     shared: Arc<SharedSessionFolder>,
 }
 
@@ -2384,16 +2384,8 @@ impl SessionFolder {
             resolve_session_folder_state_path(state_directory, certificate_fingerprint);
         koshi_paths::ensure_private_directory(&resolve_session_folder_states_path(state_directory))
             .map_err(SessionFolderError::StateFolder)?;
-        let lease = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(state_folder_path.with_extension("lock"))
+        let lease = StateFolderLease::try_take(&state_folder_path.with_extension("lock"))
             .map_err(SessionFolderError::StateFolder)?;
-        lease
-            .try_lock()
-            .map_err(|lock_error| SessionFolderError::StateFolder(lock_error.into()))?;
         let format_file_path = state_folder_path.join("format");
         match std::fs::read(&format_file_path) {
             Ok(format_file_bytes) => {
@@ -4773,6 +4765,38 @@ impl SessionFolder {
     }
 }
 
+/// The exclusive lock on the state folder of one server. Dropping it unlocks the
+/// lock file, also while a program that starts at that moment holds a copy of
+/// the open file.
+struct StateFolderLease {
+    /// The open lock file, locked exclusively.
+    lock_file: std::fs::File,
+}
+
+impl StateFolderLease {
+    /// Take the lock on `lock_file_path`, creating the file when it is missing.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] while another open file holds the lock, and
+    /// the [`io::Error`] of a file that cannot be opened or locked.
+    fn try_take(lock_file_path: &Path) -> io::Result<StateFolderLease> {
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_file_path)?;
+        lock_file.try_lock()?;
+        Ok(StateFolderLease { lock_file })
+    }
+}
+
+impl Drop for StateFolderLease {
+    fn drop(&mut self) {
+        let _ = self.lock_file.unlock();
+    }
+}
+
 impl Drop for SessionFolder {
     fn drop(&mut self) {
         self.close();
@@ -4782,7 +4806,7 @@ impl Drop for SessionFolder {
 impl SessionFolder {
     fn begin_call(
         &self,
-    ) -> Result<std::sync::RwLockReadGuard<'_, Option<std::fs::File>>, SessionFolderError> {
+    ) -> Result<std::sync::RwLockReadGuard<'_, Option<StateFolderLease>>, SessionFolderError> {
         let lease = self
             .state_lease
             .read()
