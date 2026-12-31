@@ -1092,11 +1092,11 @@ fn a_copy_whose_second_part_meets_the_session_replacing_its_image_goes_again_fro
     )
     .expect("the input reads");
 
-    session_thread.join().expect("the stand-in session exits");
     assert!(
         matches!(copy_routing, CopyRouting::TookByTerminal),
         "expected TookByTerminal, got {copy_routing:?}"
     );
+    session_thread.join().expect("the stand-in session exits");
     assert_eq!(
         new_image_part_receiver.try_iter().collect::<Vec<usize>>(),
         vec![MAX_CLIPBOARD_COPY_PART_BYTE_COUNT, 1]
