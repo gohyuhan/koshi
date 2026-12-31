@@ -336,9 +336,7 @@ fn a_code_on_the_command_line_is_refused_and_not_repeated() {
     assert_eq!(
         run_koshi_under_home(joining_home.path(), &["join", "--invite", &code_text]),
         build_failed_output(
-            "invalid arguments: a code is not given on the command line, where the other \
-             accounts of this machine can read it; run `koshi join --invite` alone and paste the code \
-             when it asks",
+            "invalid arguments: a code is not given on the command line, where the other accounts of this machine can read it. Run `koshi join --invite` alone and paste the code when it asks",
             CliExitCode::UsageOrConfig
         )
     );
@@ -949,7 +947,7 @@ fn a_code_of_this_machine_saves_nothing_and_names_the_local_attach() {
             &format_code(&invite_code)
         ),
         build_failed_output(
-            "this code is from this machine; run `koshi join` to open its sessions",
+            "this code is from this machine. Run `koshi join` to open its sessions",
             CliExitCode::RuntimeAction
         )
     );
@@ -1127,8 +1125,7 @@ fn the_command_a_terminal_of_koshi_0_7_runs_after_a_restart_joins_its_session() 
     assert_eq!(
         run_koshi_under_home(home_directory.path(), &["attach"]),
         build_failed_output(
-            "invalid arguments: `koshi attach` is now `koshi join`; it takes the same session \
-             and the same `--remote`",
+            "invalid arguments: `koshi attach` is now `koshi join`. It takes the same session and the same `--remote`",
             CliExitCode::UsageOrConfig
         )
     );

@@ -2775,7 +2775,7 @@ fn floating_pane_dimension_parses_cells_and_percents_and_refuses_the_rest() {
         assert_eq!(
             parse_floating_pane_dimension(refused_size),
             Err(format!(
-                "`{refused_size}` is not a size; give cells from 1 to 65535, like `80`, or a percent, like `60%`"
+                "`{refused_size}` is not a size. Give cells from 1 to 65535, like `80`, or a percent, like `60%`"
             ))
         );
     }
@@ -5153,8 +5153,7 @@ fn every_registered_action_runs_as_its_key_does_or_names_the_verb_that_takes_its
                 assert_eq!(
                     run_error.to_string(),
                     format!(
-                        "invalid arguments: {action_reference} takes arguments; run \
-                         {verb_invocation}"
+                        "invalid arguments: {action_reference} takes arguments. Run {verb_invocation}"
                     )
                 );
                 let verb_name = verb_invocation
@@ -5418,11 +5417,11 @@ fn a_command_with_no_terminal_attached_names_the_flag_that_replaces_it_or_asks_f
     let help_cases: [(&[&str], &str); 4] = [
         (
             &["koshi", "next-tab"],
-            "the command acts on an attached terminal; attach one first",
+            "the command acts on an attached terminal. Attach one first",
         ),
         (
             &["koshi", "lock"],
-            "the command acts on an attached terminal; attach one first",
+            "the command acts on an attached terminal. Attach one first",
         ),
         (&["koshi", "close-tab"], "pass --tab <name-or-id>"),
         (&["koshi", "close-pane"], "pass --pane <pane-id>"),

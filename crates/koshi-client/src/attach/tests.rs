@@ -220,6 +220,18 @@ fn process_runtime_input(
     runtime_event: RuntimeEvent,
     read_at: Instant,
 ) {
+    process_runtime_input_over_frame(client, uplink, None, runtime_event, read_at);
+}
+
+/// [`process_runtime_input`] with `mouse_frame` as the frame this terminal
+/// painted last.
+fn process_runtime_input_over_frame(
+    client: &mut Client,
+    uplink: &mut Uplink,
+    mouse_frame: Option<&MouseFrame>,
+    runtime_event: RuntimeEvent,
+    read_at: Instant,
+) {
     let read_stamp = InputReadStamp {
         read_at,
         painted_input_pane_moved_by_others_count: client
@@ -232,7 +244,7 @@ fn process_runtime_input(
             client,
             uplink,
             &mut cell_size_query,
-            None,
+            mouse_frame,
             None,
             TerminalInput {
                 runtime_events: vec![runtime_event],
@@ -20317,7 +20329,7 @@ fn a_continuous_command_fired_in_the_center_drops_the_prefix_it_rearmed() {
 
 /// `mouse_frame` as `client` paints it now: with the viewer chrome `client`
 /// holds.
-fn paint_viewer_chrome(client: &Client, mouse_frame: &MouseFrame) -> MouseFrame {
+fn paint_viewer_chrome(client: &mut Client, mouse_frame: &MouseFrame) -> MouseFrame {
     let mut painted_mouse_frame = mouse_frame.clone();
     painted_mouse_frame.viewer_chrome = client.build_viewer_chrome(
         mouse_frame.client_snapshot.active_tab_id,
@@ -20383,7 +20395,7 @@ fn a_press_on_the_toast_close_control_beside_the_open_tray_withdraws_the_toast_a
     let start = Instant::now();
     client.advance_notification_clocks(start, false, &|_| false);
     client.advance_notification_clocks(start + Duration::from_secs(1), false, &|_| false);
-    let painted_mouse_frame = paint_viewer_chrome(&client, &mouse_frame);
+    let painted_mouse_frame = paint_viewer_chrome(&mut client, &mouse_frame);
 
     let pending_mouse_actions = press_once(
         &mut client,
@@ -20420,7 +20432,7 @@ fn a_press_on_the_notification_button_while_the_tray_is_open_closes_the_tray_and
         NonZeroU32::MIN,
         SystemTime::UNIX_EPOCH,
     );
-    let painted_mouse_frame = paint_viewer_chrome(&client, &mouse_frame);
+    let painted_mouse_frame = paint_viewer_chrome(&mut client, &mouse_frame);
     let button_cell = (0..TEST_VIEWPORT_SIZE.column_count)
         .map(|column| Point { column, row: 0 })
         .find(|cell| {
@@ -20456,7 +20468,7 @@ fn a_press_on_the_notification_button_while_the_center_is_open_closes_it_and_sen
         SystemTime::UNIX_EPOCH,
     );
     client.open_notification_center(Some(&mouse_frame));
-    let painted_mouse_frame = paint_viewer_chrome(&client, &mouse_frame);
+    let painted_mouse_frame = paint_viewer_chrome(&mut client, &mouse_frame);
     let button_cell = (0..TEST_VIEWPORT_SIZE.column_count)
         .map(|column| Point { column, row: 0 })
         .find(|cell| {
@@ -20486,7 +20498,7 @@ fn a_press_on_the_tray_button_while_the_center_is_open_closes_the_center_and_ope
     let mut client = build_client_viewing(&mouse_frame);
     client.client_config.should_reduce_motion = true;
     client.open_notification_center(Some(&mouse_frame));
-    let painted_mouse_frame = paint_viewer_chrome(&client, &mouse_frame);
+    let painted_mouse_frame = paint_viewer_chrome(&mut client, &mouse_frame);
     let tray_button_cell = (0..TEST_VIEWPORT_SIZE.column_count)
         .map(|column| Point { column, row: 0 })
         .find(|cell| {
@@ -20531,6 +20543,7 @@ fn build_one_row_toast(hidden_per_mille: u16) -> Option<NotificationToast> {
         toast_control: None,
         toast_position: ToastPosition::TopRight,
         text_row_count: 1,
+        has_more_text_rows: false,
         hidden_per_mille,
     })
 }
@@ -22429,9 +22442,10 @@ fn build_viewer_with_question_center() -> TestViewerWithoutLink {
         Some(&viewer.mouse_frame),
     );
     let active_tab_id = viewer.mouse_frame.client_snapshot.active_tab_id;
-    viewer
+    viewer.mouse_frame = viewer
         .screen
-        .refresh(&mut viewer.client, Some(active_tab_id));
+        .refresh(&mut viewer.client, Some(active_tab_id))
+        .expect("the frame with the center is drawn");
     viewer
 }
 
@@ -22447,9 +22461,10 @@ fn a_key_pressed_while_the_closed_center_is_drawn_reaches_no_pane() {
         key_input: crate::tests::build_key_input_for_chord(build_plain_chord(character)),
     };
 
-    process_runtime_input(
+    process_runtime_input_over_frame(
         &mut viewer.client,
         &mut uplink,
+        Some(&viewer.mouse_frame),
         build_press('y'),
         Instant::now(),
     );
@@ -22507,7 +22522,7 @@ fn a_center_opened_and_answered_between_two_frames_holds_back_no_key() {
         Some(&viewer.mouse_frame),
     );
 
-    for character in ['y', 'a'] {
+    for character in ['n', 'a'] {
         process_runtime_input(
             &mut viewer.client,
             &mut uplink,

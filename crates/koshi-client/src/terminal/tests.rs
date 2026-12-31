@@ -4276,7 +4276,6 @@ fn pane_insertion_preview_shows_both_messages_and_terminal_contents() {
         Some(&placement_target),
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
-        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -4985,7 +4984,6 @@ impl ListedRowPaintCheck {
                         keybinding_hint_popup_content: frame_inputs
                             .keybinding_hint_popup_content
                             .as_deref(),
-                        prompt_card_text: frame_inputs.prompt_card_text.as_deref(),
                         drawn_rows,
                     }
                     .render(render_area, frame_buffer);
@@ -5373,12 +5371,11 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
         has_placement_state: false,
         notification_revision: 0,
         keybinding_hint_popup_content: None,
-        prompt_card_text: None,
         peer_cursor_markers: FramePeerCursorMarkers::default(),
         pane_chip_groups: FramePaneChipGroups::default(),
         tooltip: None,
     };
-    let changes: [FrameInputsChange; 14] = [
+    let changes: [FrameInputsChange; 13] = [
         ("the region solve", |frame_inputs| {
             frame_inputs.committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 1);
         }),
@@ -5434,12 +5431,9 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
         ("the prompt card", |frame_inputs| {
             frame_inputs.viewer_chrome.prompt_card = Some(PromptCard {
                 card_kind: PromptCardKind::FileUploadProgress,
-                text_column_count: 4,
+                card_text: "Uploading a.png to desk · 4%".into(),
                 hovered_button: None,
             });
-        }),
-        ("the prompt card text", |frame_inputs| {
-            frame_inputs.prompt_card_text = Some("Uploading a.png to desk · 4%".to_string());
         }),
     ];
 
@@ -5505,7 +5499,6 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
         has_placement_state: false,
         notification_revision: 0,
         keybinding_hint_popup_content: None,
-        prompt_card_text: None,
         peer_cursor_markers: FramePeerCursorMarkers::default(),
         pane_chip_groups: FramePaneChipGroups::default(),
         tooltip: None,

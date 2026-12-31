@@ -34,7 +34,7 @@ pub fn run_open_command(
         Some(in_session_context) => in_session_context,
         None => {
             return Err(CliError::InvalidArgs {
-                detail: "koshi open needs a koshi pane".to_string(),
+                detail: "`koshi open` needs a koshi pane".to_string(),
             })
         }
     };
@@ -113,7 +113,7 @@ fn parse_local_file_url_path(
             .is_some_and(|local_hostname| url_host.eq_ignore_ascii_case(local_hostname));
     if !is_local_host {
         return Err(format!(
-            "{file_url} names the machine {url_host}; koshi open opens files of this machine"
+            "{file_url} names the machine {url_host}. `koshi open` opens files of this machine"
         ));
     }
     match find_drive_path_in_url_path(&decoded_path) {
@@ -181,8 +181,7 @@ pub fn format_viewer_open_refusal(refusal: &ViewerOpenRefusal) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "several terminals can open the target: {candidate_text}; name one with \
-                 --client <id>"
+                "several terminals can open the target: {candidate_text}. Name one with `--client <id>`"
             )
         }
         ViewerOpenRefusal::HandledLocally => "the session handled the target locally".to_string(),
@@ -197,7 +196,7 @@ pub fn format_viewer_open_refusal(refusal: &ViewerOpenRefusal) -> String {
             "the receiving terminal has no program that opens links (xdg-open)".to_string()
         }
         ViewerOpenRefusal::WrongTargetKind => {
-            "the receiving terminal cannot open a file or a folder; run koshi download to bring a copy"
+            "the receiving terminal cannot open a file or a folder. Run `koshi download` to bring a copy"
                 .to_string()
         }
         ViewerOpenRefusal::UnsupportedOption { option_name } => {
@@ -216,8 +215,7 @@ pub fn format_viewer_open_refusal(refusal: &ViewerOpenRefusal) -> String {
             "the path is not valid on the session machine".to_string()
         }
         ViewerOpenRefusal::InvalidUrl => {
-            "the receiving terminal opens no such link: it has no scheme, it holds a space or a \
-             control character, or its host is not valid; a file opens with its path"
+            "the receiving terminal opens no such link: it has no scheme, it holds a space or a control character, or its host is not valid. A file opens with its path"
                 .to_string()
         }
         ViewerOpenRefusal::DeclinedByViewer => {

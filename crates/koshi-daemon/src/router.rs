@@ -775,7 +775,7 @@ enum UnansweredSessionReason {
     /// Asking the session failed while something listens at its address, such
     /// as a refused Hello or a protocol version outside this build's range.
     DescriptionFailed {
-        /// The failure asking The session ended. in.
+        /// The failure asking the session ended in.
         description_error: CliError,
     },
     /// The session's endpoint file exists and cannot be read, such as one a

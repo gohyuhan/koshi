@@ -479,7 +479,7 @@ fn a_token_for_one_session_is_refused_by_both_verbs_with_the_scope_reason() {
 
     assert_eq!(
         String::from_utf8_lossy(&download_output.stderr),
-        "koshi: this token reaches one session; koshi download --remote needs a token for the whole machine.\n"
+        "koshi: this token reaches one session. `koshi download --remote` needs a token for the whole machine.\n"
     );
     assert_eq!(String::from_utf8_lossy(&download_output.stdout), "");
     assert_eq!(
@@ -494,8 +494,7 @@ fn a_token_for_one_session_is_refused_by_both_verbs_with_the_scope_reason() {
     );
     assert_eq!(
         String::from_utf8_lossy(&upload_output.stderr),
-        "koshi: this token reaches one session; koshi upload --remote needs a token for the \
-         whole machine.\n"
+        "koshi: this token reaches one session. `koshi upload --remote` needs a token for the whole machine.\n"
     );
     assert_eq!(String::from_utf8_lossy(&upload_output.stdout), "");
     assert_eq!(
@@ -569,7 +568,7 @@ fn upload_without_remote_is_refused_naming_the_drop() {
 
     assert_eq!(
         String::from_utf8_lossy(&upload_output.stderr),
-        "koshi: invalid arguments: koshi upload needs --remote; to send a file into a pane, drop it on the window.\n"
+        "koshi: invalid arguments: `koshi upload` needs `--remote`. To send a file into a pane, drop it on the window.\n"
     );
     assert_eq!(String::from_utf8_lossy(&upload_output.stdout), "");
     assert_eq!(
@@ -594,7 +593,7 @@ fn download_outside_a_pane_without_remote_is_refused_naming_remote() {
 
     assert_eq!(
         String::from_utf8_lossy(&download_output.stderr),
-        "koshi: invalid arguments: koshi download runs in a koshi pane; to download from a server, add --remote <server>.\n"
+        "koshi: invalid arguments: koshi download runs in a koshi pane. To download from a server, add `--remote <server>`.\n"
     );
     assert_eq!(String::from_utf8_lossy(&download_output.stdout), "");
     assert_eq!(

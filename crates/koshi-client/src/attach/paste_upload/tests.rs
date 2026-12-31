@@ -162,7 +162,7 @@ fn find_card(client: &Client) -> Option<(PromptCardKind, String)> {
     client
         .prompt_card
         .as_ref()
-        .map(|prompt_card| (prompt_card.card_kind, prompt_card.card_text.clone()))
+        .map(|prompt_card| (prompt_card.card_kind, prompt_card.card_text.to_string()))
 }
 
 #[test]

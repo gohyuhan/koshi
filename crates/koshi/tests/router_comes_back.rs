@@ -207,13 +207,13 @@ fn after_the_third_end_the_next_command_starts_the_router() {
     assert!(router_row.contains(
         "fail     no router runs beside 1 running session, so no other machine can connect"
     ));
-    assert!(router_row.trim_end().ends_with("run: koshi list-sessions"));
+    assert!(router_row.trim_end().ends_with("run `koshi list-sessions`"));
 
     let listing_output = run_koshi_under_home(test_home_directory.path(), &["list-sessions"]);
     assert_eq!(listing_output.exit_code, Some(0));
     assert_eq!(
         listing_output.standard_error,
-        "koshi: no router was running; koshi started one\n"
+        "koshi: no router was running, so koshi started one.\n"
     );
     assert_router_serves(&runtime_directory, &running_sessions.session_addresses[0]);
 }
@@ -256,9 +256,7 @@ fn restart_servers_replaces_a_router_of_another_program_file() {
     let restart_output = run_koshi_under_home(test_home_directory.path(), &["restart-servers"]);
 
     let router_line = format!(
-        "koshi ended the running router (process {}), which ran koshi {build_version} from \
-         {ended_program_path}, and started a router on koshi {build_version}; every session keeps \
-         running",
+        "koshi ended the running router (process {}), which ran koshi {build_version} from {ended_program_path}, and started a router on koshi {build_version}. Every session keeps running.",
         ended_endpoint.process_id,
         build_version = env!("CARGO_PKG_VERSION"),
     );

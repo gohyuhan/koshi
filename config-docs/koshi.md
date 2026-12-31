@@ -474,13 +474,14 @@ reason each pane shows in its `attention` column ([cli.md](cli.md)).
 Each reason a pane takes also posts one notification to the session. Every
 attached client lists it in its notification center
 ([`notifications`](#notifications)). A bell posts no notification. The
-notification's header reads `<pane> · <level>`, and its text reads
+notification's header reads `<level> · <pane>`, and its text reads
 `<place> · <what>`:
 
 - `<pane>` is the pane's [name and folder](#pane-name-and-folder), or
   `pane …a1b2` (the last four hex digits of the pane id) when the pane has
-  neither. The header drops
-  every plain and full-width square bracket of it, so only koshi's own notifications read `[Koshi]`.
+  neither. The header starts with the level, so only koshi's own notifications
+  start with `[Koshi]`. A header too wide for its row loses the end of
+  `<pane>`.
 - `<place>` is the name of the tab that holds the pane, or `floating` for a
   floating pane.
 - `<what>` is what the program sent:
@@ -502,9 +503,9 @@ has one.
 Examples:
 
 ```text
-pane …a1b2 · Warning     agents · codex: blocked (question) — Which branch?
-cargo test · Warning      build · failed — exit 101 after 2m 14s
-pane …09f3 · Info         floating · Claude Code: Waiting for input
+Warning · pane …a1b2      agents · codex: blocked (question) — Which branch?
+Warning · cargo test      build · failed — exit 101 after 2m 14s
+Info · pane …09f3         floating · Claude Code: Waiting for input
 ```
 
 A pane posts each reason at most once between two visits. A visit is one of

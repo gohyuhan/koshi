@@ -285,7 +285,8 @@ fn a_save_answer_with_no_transfer_ticket_fails_and_declines_with_the_reason() {
     );
     select_offer_entry(&mut client);
 
-    client.answer_selected_download(DownloadAnswer::Save, None);
+    let mouse_frame = crate::notification_center::tests::paint_center_frame(&mut client);
+    client.answer_selected_download(DownloadAnswer::Save, Some(&mouse_frame));
     test_pane_download
         .uplink
         .apply_download_answers(&mut client);

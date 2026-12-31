@@ -26,6 +26,7 @@ use koshi_core::client::ClientOrigin;
 use koshi_core::discovery::{ClientDiscovery, SessionOverview};
 use koshi_core::event::RejectReason;
 use koshi_core::ids::SessionId;
+use koshi_core::notification::end_sentence;
 use koshi_core::text::sanitize_reported_text;
 use koshi_host::host_addresses;
 use koshi_ipc::invite_addresses::list_host_addresses_for_listen_address;
@@ -140,7 +141,7 @@ pub(crate) fn open_remote_access(
     resolve_remote_access_ready(
         config_file_path.as_deref(),
         get_local_hostname(),
-        |router_file_fact| eprintln!("koshi: {router_file_fact}"),
+        |router_file_fact| eprintln!("{}", end_sentence(&format!("koshi: {router_file_fact}"))),
         prompt::read_default_yes_answer,
         |router_request_kind| {
             router_client::submit_router_request(runtime_directory, router_request_kind)

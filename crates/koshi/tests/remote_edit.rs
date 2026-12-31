@@ -322,8 +322,7 @@ fn remote_edit_of_a_server_whose_join_is_pending_changes_the_addresses_and_dials
     assert_eq!(
         String::from_utf8_lossy(&edit_output.stdout),
         format!(
-            "{EDIT_OPENING_LINE}that machine has not answered the join yet; the next connection \
-             finishes it.\nupdated work at 127.0.0.1:2.\n"
+            "{EDIT_OPENING_LINE}that machine has not answered the join yet. The next connection finishes it.\nupdated work at 127.0.0.1:2.\n"
         )
     );
     assert_eq!(

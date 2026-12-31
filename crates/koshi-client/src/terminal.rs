@@ -151,8 +151,6 @@ pub(crate) struct SnapshotWidget<'a> {
     /// The rows of the open keybinding hint popup, or `None` while it is
     /// closed.
     pub(crate) keybinding_hint_popup_content: Option<&'a KeybindingHintPopupContent>,
-    /// The text of the prompt card, or `None` while no card shows.
-    pub(crate) prompt_card_text: Option<&'a str>,
     /// The rows of the buffer the frame draws.
     pub(crate) drawn_rows: DrawnRows<'a>,
 }
@@ -168,7 +166,6 @@ impl Widget for SnapshotWidget<'_> {
             self.placement_target,
             self.notification_view,
             self.keybinding_hint_popup_content,
-            self.prompt_card_text,
             self.drawn_rows,
             render_buffer,
         );
@@ -1767,8 +1764,6 @@ pub(crate) struct FrameInputs {
     /// The rows of the open keybinding hint popup, or `None` while it is
     /// closed.
     keybinding_hint_popup_content: Option<Arc<KeybindingHintPopupContent>>,
-    /// The text of the prompt card, or `None` while no card shows.
-    prompt_card_text: Option<String>,
     /// The peer cursor markers of the frame drawn from these inputs
     /// ([`FrameGeometry::get_peer_cursor_markers`]).
     peer_cursor_markers: FramePeerCursorMarkers,
@@ -1814,7 +1809,6 @@ impl FrameInputs {
             has_placement_state,
             notification_revision,
             keybinding_hint_popup_content,
-            prompt_card_text,
             peer_cursor_markers: _,
             pane_chip_groups: _,
             tooltip: _,
@@ -1835,7 +1829,6 @@ impl FrameInputs {
             || self.terminal_size != *terminal_size
             || self.notification_revision != *notification_revision
             || self.keybinding_hint_popup_content != *keybinding_hint_popup_content
-            || self.prompt_card_text != *prompt_card_text
         {
             return None;
         }
@@ -2048,7 +2041,6 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
             || frame_paint.placement_presentation.is_some(),
         notification_revision: frame_paint.notification_revision,
         keybinding_hint_popup_content: frame_paint.keybinding_hint_popup_content.clone(),
-        prompt_card_text: frame_paint.prompt_card_text.clone(),
         peer_cursor_markers: frame_geometry.get_peer_cursor_markers().clone(),
         pane_chip_groups: frame_geometry.get_pane_chip_groups().clone(),
         tooltip: frame_geometry.get_tooltip().cloned(),
@@ -2088,7 +2080,6 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
                         keybinding_hint_popup_content: frame_inputs
                             .keybinding_hint_popup_content
                             .as_deref(),
-                        prompt_card_text: frame_inputs.prompt_card_text.as_deref(),
                         drawn_rows,
                     }
                     .render(render_area, frame_buffer);

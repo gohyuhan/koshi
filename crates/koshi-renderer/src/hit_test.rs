@@ -292,7 +292,7 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
     }
 
     // The prompt card draws over the toast and the panes.
-    if let Some(prompt_card) = frame_layout.viewer_chrome.prompt_card {
+    if let Some(prompt_card) = frame_layout.viewer_chrome.prompt_card.as_ref() {
         let frame_pane_area = compute_frame_pane_area(frame_layout.clone(), viewport_area);
         if let Some(card_layout) = find_prompt_card_layout(prompt_card, frame_pane_area) {
             if let Some(card_button) = card_layout.find_button_at(screen_point) {

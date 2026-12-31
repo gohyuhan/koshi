@@ -425,8 +425,7 @@ fn a_router_whose_config_migration_fails_warns_and_serves() {
     assert_eq!(
         String::from_utf8_lossy(&router_output.stderr),
         format!(
-            "koshi: config failed: config parse error in {}: line 2, column 6: No closing '}}' for child block; \
-             starting with the config files as they are\n",
+            "koshi: config failed: config parse error in {}: line 2, column 6: No closing '}}' for child block. koshi starts with the config files as they are.\n",
             app_config_path.display()
         )
     );

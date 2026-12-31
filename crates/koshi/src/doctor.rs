@@ -718,7 +718,7 @@ fn check_config(doctor_context: &DoctorContext) -> DoctorOutcome {
     if !config_report.config_file_errors.is_empty() {
         return DoctorOutcome::build_failure_outcome(
             config_report.config_file_errors.join("; "),
-            "run koshi config check to see each file",
+            "run `koshi config check` to see each file",
         );
     }
     if config_report.config_report_lines.is_empty() {
@@ -742,7 +742,7 @@ fn check_shell(doctor_context: &DoctorContext) -> DoctorOutcome {
     match inspect_program(&doctor_context.shell, doctor_context.path_entries.as_ref()) {
         ProgramAvailability::NotExecutable => DoctorOutcome::build_failure_outcome(
             format!("{shell_path} is on this machine and carries no execute bit"),
-            &format!("run chmod +x {shell_path}"),
+            &format!("run `chmod +x {shell_path}`"),
         ),
         ProgramAvailability::Missing => match doctor_context.shell_source {
             ShellSource::Config => DoctorOutcome::build_failure_outcome(
@@ -840,7 +840,7 @@ fn check_viewer_socket_paths(doctor_context: &DoctorContext) -> Vec<DoctorOutcom
 }
 
 /// The help of a check that fails because no router runs.
-const START_ROUTER_STEP: &str = "run: koshi list-sessions";
+const START_ROUTER_STEP: &str = "run `koshi list-sessions`";
 
 /// Why this machine needs a router while none runs: a session of this user
 /// runs, or remote access is on and `koshi.kdl` names a remote listen address.
@@ -889,7 +889,7 @@ fn check_router(doctor_context: &DoctorContext) -> DoctorOutcome {
         RunningRouterRemoteStatus::PreviousRelease => DoctorOutcome::build_failure_outcome(
             "the running router runs koshi 0.4.0 or older, which this koshi cannot talk to"
                 .to_string(),
-            "run: koshi restart-servers",
+            "run `koshi restart-servers`",
         ),
         RunningRouterRemoteStatus::NoAnswer {
             error_detail: router_error_detail,
@@ -943,12 +943,12 @@ fn check_session_log_file(doctor_context: &DoctorContext) -> DoctorOutcome {
             session_log_file.display()
         )),
         Ok(None) => DoctorOutcome::build_success_outcome(
-            "not inside a koshi pane; each session writes koshi-log-<session-id>.log in the log directory, and koshi list-sessions names the id"
+            "not inside a koshi pane. Each session writes koshi-log-<session-id>.log in the log directory, and `koshi list-sessions` names the id"
                 .to_string(),
         ),
         Err(in_session_error) => DoctorOutcome::build_warning_outcome(
             format!("the session's log file cannot be named: {in_session_error}"),
-            "run koshi doctor from a shell koshi started, or unset KOSHI",
+            "run `koshi doctor` from a shell koshi started, or unset KOSHI",
         ),
     }
 }
@@ -1039,7 +1039,7 @@ fn check_remote_listener(doctor_context: &DoctorContext) -> DoctorOutcome {
     };
     let listener_help = listener_outcome.help.unwrap_or_else(|| {
         format!(
-            "to change the remote port, edit `remote-listen` in {}, then run: koshi invite",
+            "to change the remote port, edit `remote-listen` in {}, then run `koshi invite`",
             router_config_file_path.display()
         )
     });
@@ -1087,22 +1087,22 @@ fn check_remote_listen_address(doctor_context: &DoctorContext) -> DoctorOutcome 
             ConfigMismatch::FileChanged {
                 remote_listen_setting: RemoteListenSetting::Address(_),
                 ..
-            } => "run: koshi invite".to_string(),
+            } => "run `koshi invite`".to_string(),
             ConfigMismatch::FileChanged {
                 config_file_path,
                 remote_listen_setting: RemoteListenSetting::Invalid { .. },
             } => format!(
-                "fix the problem in {}, then run: koshi invite",
+                "fix the problem in {}, then run `koshi invite`",
                 config_file_path.display()
             ),
             ConfigMismatch::FileChanged {
                 remote_listen_setting: RemoteListenSetting::Unset,
                 ..
             }
-            | ConfigMismatch::UnnamedRouterFile { .. } => "run: koshi restart-servers".to_string(),
+            | ConfigMismatch::UnnamedRouterFile { .. } => "run `koshi restart-servers`".to_string(),
         };
         let mismatch_reason = match serving_description {
-            Some(serving_description) => format!("{serving_description}; {mismatch_fact}"),
+            Some(serving_description) => format!("{serving_description}. {mismatch_fact}"),
             None => mismatch_fact,
         };
         return DoctorOutcome::build_warning_outcome(mismatch_reason, &mismatch_help);
@@ -1111,18 +1111,17 @@ fn check_remote_listen_address(doctor_context: &DoctorContext) -> DoctorOutcome 
         return match &remote_access_status.address_watch_error {
             Some(watch_error) => DoctorOutcome::build_warning_outcome(
                 format!(
-                    "{serving_description}; the port does not follow its address: {}",
+                    "{serving_description}. The port does not follow its address: {}",
                     sanitize_reported_text(watch_error)
                 ),
-                "run: koshi invite",
+                "run `koshi invite`",
             ),
             None => DoctorOutcome::build_success_outcome(serving_description),
         };
     }
     let Some(remote_listen_address) = remote_access_status.remote_listen_address else {
         return DoctorOutcome::build_success_outcome(
-            "the router read no remote listen address when it started, so nothing is listening; \
-             `koshi invite` opens a port"
+            "the router read no remote listen address when it started, so nothing is listening. `koshi invite` opens a port"
                 .to_string(),
         );
     };
@@ -1131,15 +1130,14 @@ fn check_remote_listen_address(doctor_context: &DoctorContext) -> DoctorOutcome 
             format!(
                 "the router serves {remote_listen_address} and names no certificate fingerprint"
             ),
-            "run: koshi restart-servers",
+            "run `koshi restart-servers`",
         );
     }
     if remote_access_status.is_remote_access_enabled {
         return build_closed_port_outcome(remote_listen_address, remote_access_status);
     }
     DoctorOutcome::build_success_outcome(format!(
-        "remote access is off, so nothing is listening; `koshi invite` opens \
-         {remote_listen_address}"
+        "remote access is off, so nothing is listening. `koshi invite` opens {remote_listen_address}"
     ))
 }
 
@@ -1160,18 +1158,16 @@ fn build_closed_port_outcome(
                 "remote access is on, and nothing is listening on {remote_listen_address}: the \
                  router could not open it when it started"
             ),
-            "run: koshi invite",
+            "run `koshi invite`",
         );
     };
     let closed_fact =
         sanitize_reported_text(&closed_reason.format_with_address(remote_listen_address));
     match (closed_reason, &remote_access_status.address_watch_error) {
         (RemotePortClosedReason::AddressAbsent, None) => DoctorOutcome::build_warning_outcome(
-            format!("{closed_fact}; the port opens when it is"),
+            format!("{closed_fact}. The port opens when it is"),
             &format!(
-                "turn on the network that has this address. Tailscale in userspace mode never \
-                 gives it to the machine; then set remote-listen to 127.0.0.1:{} and run: koshi \
-                 invite",
+                "turn on the network that has this address. Tailscale in userspace mode never gives it to the machine. Then set remote-listen to 127.0.0.1:{} and run `koshi invite`",
                 remote_listen_address.port()
             ),
         ),
@@ -1181,14 +1177,14 @@ fn build_closed_port_outcome(
                     "{closed_fact}, and the port does not follow it: {}",
                     sanitize_reported_text(watch_error)
                 ),
-                "turn on the network that has this address, then run: koshi invite",
+                "turn on the network that has this address, then run `koshi invite`",
             )
         }
         (RemotePortClosedReason::AddressNotNamed, _) => {
-            DoctorOutcome::build_warning_outcome(closed_fact, "run: koshi invite")
+            DoctorOutcome::build_warning_outcome(closed_fact, "run `koshi invite`")
         }
         (RemotePortClosedReason::OpenFailed { .. }, _) => {
-            DoctorOutcome::build_warning_outcome(closed_fact, "fix that, then run: koshi invite")
+            DoctorOutcome::build_warning_outcome(closed_fact, "fix that, then run `koshi invite`")
         }
     }
 }
@@ -1215,7 +1211,7 @@ fn check_remote_connections(doctor_context: &DoctorContext) -> DoctorOutcome {
 }
 
 /// The help of a remote row that the router row explains.
-const ROUTER_ROW_STEP: &str = "follow the router row's help, then run: koshi doctor";
+const ROUTER_ROW_STEP: &str = "follow the router row's help, then run `koshi doctor`";
 
 /// The `warn` answer of a remote row when the running router gave no remote
 /// access status: the reason `the running router did not answer, so this is
@@ -1254,9 +1250,9 @@ fn inspect_runtime_directory(
         if permission_mode != 0o700 {
             return DoctorOutcome::build_failure_outcome(
                 format!(
-                    "{displayed_path} has mode {permission_mode:03o}; koshi serves a session socket only from a directory with mode 700"
+                    "{displayed_path} has mode {permission_mode:03o}. koshi serves a session socket only from a directory with mode 700"
                 ),
-                &format!("run chmod 700 {displayed_path}"),
+                &format!("run `chmod 700 {displayed_path}`"),
             );
         }
     }
@@ -1287,7 +1283,7 @@ fn build_absent_directory_outcome(directory_path: &Path, creation_event: &str) -
     let displayed_path = directory_path.display();
     match find_nearest_existing_path(directory_path) {
         Some((existing_path, true)) => DoctorOutcome::build_success_outcome(format!(
-            "{displayed_path} does not exist yet; koshi creates it under {} {creation_event}",
+            "{displayed_path} does not exist yet. koshi creates it under {} {creation_event}",
             existing_path.display()
         )),
         Some((existing_path, false)) if existing_path == directory_path => DoctorOutcome::build_failure_outcome(
@@ -1450,7 +1446,7 @@ fn format_single_line(message_text: String) -> String {
 /// Nothing registered is `ok`. A named program that is gone, or that is another
 /// file than this koshi, is `fail`. A system that cannot say is `warn`.
 fn check_autostart(doctor_context: &DoctorContext) -> DoctorOutcome {
-    const REGISTER_AGAIN: &str = "run: koshi autostart on";
+    const REGISTER_AGAIN: &str = "run `koshi autostart on`";
     let registered_program = match &doctor_context.autostart_program {
         None => {
             return DoctorOutcome::build_success_outcome(
@@ -1460,7 +1456,7 @@ fn check_autostart(doctor_context: &DoctorContext) -> DoctorOutcome {
         Some(Err(query_error)) => {
             return DoctorOutcome::build_warning_outcome(
                 format!("the registration cannot be read: {query_error}"),
-                "run: koshi autostart status",
+                "run `koshi autostart status`",
             )
         }
         Some(Ok(registered_program)) => registered_program,
@@ -1520,8 +1516,7 @@ fn check_uploads(doctor_context: &DoctorContext) -> DoctorOutcome {
         let staging_lifetime_day_count =
             (STAGING_FOLDER_LIFETIME_DURATION.as_secs() / (24 * 60 * 60)) as usize;
         format!(
-            "; {} unfinished ({}), each deleted {} after it started unless an upload is sending \
-             to it",
+            ". {} unfinished ({}), each deleted {} after it started unless an upload is sending to it",
             upload_folders.unfinished_folder_count,
             format_byte_count(upload_folders.unfinished_byte_count),
             format_counted_noun(staging_lifetime_day_count, "day", "days")
@@ -1545,12 +1540,11 @@ fn check_session_folder(doctor_context: &DoctorContext) -> DoctorOutcome {
         doctor_context.path_entries.as_ref(),
     ) {
         ProgramAvailability::Runnable => DoctorOutcome::build_success_outcome(
-            "fusermount3 is here, so koshi folder can show the folder of a server".to_string(),
+            "fusermount3 is here, so `koshi folder` can show the folder of a server".to_string(),
         ),
         ProgramAvailability::NotExecutable | ProgramAvailability::Missing => {
             DoctorOutcome::build_warning_outcome(
-                "this machine has no fusermount3 that you can run, so koshi folder shows no \
-                 folder"
+                "this machine has no fusermount3 that you can run, so `koshi folder` shows no folder"
                     .to_string(),
                 "install fuse3",
             )
@@ -1585,8 +1579,7 @@ fn check_terminal_focus(doctor_context: &DoctorContext) -> Vec<DoctorOutcome> {
         .map(|(session_name, client_discovery)| DoctorOutcome {
             verdict: Verdict::Warn,
             reason: format_single_line(format!(
-                "{} ({}) in session {} sends no focus reports, so the pane it shows can be marked \
-                 waiting; in tmux: set -g focus-events on",
+                "{} ({}) in session {} sends no focus reports, so the pane it shows can be marked waiting. In tmux, run `set -g focus-events on`",
                 sanitize_reported_text(&client_discovery.label),
                 compute_client_number(client_discovery.color_index),
                 sanitize_reported_text(session_name),

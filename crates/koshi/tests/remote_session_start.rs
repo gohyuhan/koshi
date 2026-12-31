@@ -306,8 +306,7 @@ fn a_command_with_no_terminal_starts_nothing_and_names_the_headless_start() {
     assert_eq!(
         desk.run_koshi(&["--remote", "desk"]),
         build_failed_output(
-            "invalid arguments: this terminal cannot open a session; `koshi --headless --remote \
-             desk` starts one",
+            "invalid arguments: this terminal cannot open a session. `koshi --headless --remote desk` starts one",
             CliExitCode::UsageOrConfig
         )
     );
@@ -316,7 +315,7 @@ fn a_command_with_no_terminal_starts_nothing_and_names_the_headless_start() {
     assert_eq!(
         desk.run_koshi(&["join", "--remote", "desk"]),
         build_failed_output(
-            "desk runs no session; `koshi --headless --remote desk` starts one",
+            "desk runs no session. `koshi --headless --remote desk` starts one",
             CliExitCode::SessionNotFound
         )
     );

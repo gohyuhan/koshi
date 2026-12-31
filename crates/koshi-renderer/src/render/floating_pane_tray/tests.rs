@@ -68,7 +68,6 @@ fn render_tray_frame_rows(
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
-        None,
         drawn_rows,
         render_buffer,
     );

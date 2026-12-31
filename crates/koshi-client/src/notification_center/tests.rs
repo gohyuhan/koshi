@@ -113,7 +113,7 @@ fn build_sliding_center_client() -> (Client, MouseFrame) {
 
 /// `mouse_frame` as `client` paints it now: with the viewer chrome `client`
 /// holds, and the notification cards and the toast that chrome draws.
-fn paint_mouse_frame(client: &Client, mouse_frame: &MouseFrame) -> MouseFrame {
+fn paint_mouse_frame(client: &mut Client, mouse_frame: &MouseFrame) -> MouseFrame {
     let mut painted_mouse_frame = mouse_frame.clone();
     painted_mouse_frame.viewer_chrome = client.build_viewer_chrome(
         mouse_frame.client_snapshot.active_tab_id,
@@ -122,6 +122,13 @@ fn paint_mouse_frame(client: &Client, mouse_frame: &MouseFrame) -> MouseFrame {
     painted_mouse_frame.drawn_notifications =
         client.build_drawn_notifications(painted_mouse_frame.build_frame_layout());
     painted_mouse_frame
+}
+
+/// An `80x24` frame that draws what `client` shows now, its open center
+/// included.
+pub(crate) fn paint_center_frame(client: &mut Client) -> MouseFrame {
+    let (_, mouse_frame) = build_center_client();
+    paint_mouse_frame(client, &mouse_frame)
 }
 
 /// `mouse_frame` with a `viewport_size` viewport and the compiled-in region
@@ -683,7 +690,7 @@ fn a_left_press_on_a_card_selects_it_and_on_its_dismiss_button_removes_it() {
     let (mut client, mouse_frame) = build_center_client();
     post_own_entries(&mut client, 3);
     open_center(&mut client, &mouse_frame);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let card_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(SECOND_CARD_HEADER_CELL),
@@ -696,7 +703,7 @@ fn a_left_press_on_a_card_selects_it_and_on_its_dismiss_button_removes_it() {
     );
     let texts_after_the_newest_dismiss = list_merged_entry_texts(&client);
     let selected_after_the_newest_dismiss = find_selected_text(&client);
-    let repainted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let repainted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     client.handle_notification_center_mouse(
         build_left_mouse_press(SECOND_CARD_DISMISS_BUTTON_CELL),
         &repainted_mouse_frame,
@@ -723,7 +730,7 @@ fn a_press_on_a_card_under_a_painted_keybinding_hint_popup_that_closed_selects_t
         ClientActionKind::ToggleKeybindingHintPopup,
         Some(&mouse_frame),
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     assert!(client.close_keybinding_hint_popup(), "the popup was open");
 
     let card_answer = client.handle_notification_center_mouse(
@@ -741,7 +748,7 @@ fn a_press_on_a_drawn_card_acts_on_that_card_after_a_newer_entry_arrives() {
     let (mut client, mouse_frame) = build_center_client();
     post_own_entries(&mut client, 2);
     open_center(&mut client, &mouse_frame);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     client.post_core_notification(
         NotificationSeverity::Info,
         "entry 2",
@@ -906,7 +913,7 @@ fn a_center_that_slides_out_takes_the_events_on_its_cells_and_acts_on_none() {
 fn a_press_on_the_notification_button_opens_the_center_and_a_second_press_closes_it() {
     let (mut client, mouse_frame) = build_center_client();
     post_own_entries(&mut client, 1);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     let closed_center_button_cell = get_notification_button_cell(&painted_mouse_frame);
 
     let opening_actions = client.handle_mouse(
@@ -917,7 +924,7 @@ fn a_press_on_the_notification_button_opens_the_center_and_a_second_press_closes
     let is_open_after_the_first_press = client
         .get_notification_history()
         .is_notification_center_open();
-    let repainted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let repainted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     let open_center_button_cell = get_notification_button_cell(&repainted_mouse_frame);
     let center_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(open_center_button_cell),
@@ -1236,6 +1243,7 @@ fn the_toast_takes_the_text_rows_of_its_preview_at_the_panel_width() {
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 2,
+            has_more_text_rows: true,
             hidden_per_mille: 1000,
         })
     );
@@ -1262,6 +1270,7 @@ fn the_toast_clock_slides_the_toast_in_and_names_its_next_wakeup() {
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 1,
+            has_more_text_rows: false,
             hidden_per_mille: 125,
         })
     );
@@ -1298,6 +1307,7 @@ fn reduced_motion_and_a_longer_toast_duration_set_the_toast_clock() {
         toast_control: None,
         toast_position: ToastPosition::TopRight,
         text_row_count: 1,
+        has_more_text_rows: false,
         hidden_per_mille: 0,
     });
     assert_eq!(first_frame, shown_toast);
@@ -1319,7 +1329,7 @@ fn a_left_press_on_the_toast_close_control_withdraws_the_toast_and_keeps_its_ent
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let press_answer = client.handle_notification_toast_mouse(
         build_left_mouse_press(TOAST_CLOSE_CONTROL_CELL),
@@ -1361,7 +1371,7 @@ fn a_press_on_a_toast_close_control_under_a_painted_keybinding_hint_popup_that_c
         ClientActionKind::ToggleKeybindingHintPopup,
         Some(&mouse_frame),
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     assert!(client.close_keybinding_hint_popup(), "the popup was open");
 
     let press_answer = client.handle_notification_toast_mouse(
@@ -1398,7 +1408,7 @@ fn the_pointer_on_the_toast_close_control_hovers_no_pane() {
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let hovered_pane_ids: Vec<Option<PaneId>> = [PANE_CONTENT_CELL, TOAST_CLOSE_CONTROL_CELL]
         .into_iter()
@@ -1425,7 +1435,7 @@ fn a_press_on_a_drawn_toast_close_control_leaves_the_toast_that_replaced_it() {
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     client.advance_notification_clocks(
         compute_instant_after_milliseconds(start, 1500),
         false,
@@ -1466,6 +1476,7 @@ fn a_press_on_a_drawn_toast_close_control_leaves_the_toast_that_replaced_it() {
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 1,
+            has_more_text_rows: false,
             hidden_per_mille: 0,
         })
     );
@@ -1482,7 +1493,7 @@ fn a_right_press_on_the_toast_close_control_is_taken_and_keeps_the_toast() {
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let press_answer = client.handle_notification_toast_mouse(
         build_right_mouse_press(TOAST_CLOSE_CONTROL_CELL),
@@ -1501,6 +1512,7 @@ fn a_right_press_on_the_toast_close_control_is_taken_and_keeps_the_toast() {
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 1,
+            has_more_text_rows: false,
             hidden_per_mille: 0,
         })
     );
@@ -1518,7 +1530,7 @@ fn a_press_on_the_toast_body_opens_the_center_on_its_entry_and_a_motion_on_its_c
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     let toast_notification_id = client
         .notification_history
         .find_toast_notification_id()
@@ -1640,7 +1652,7 @@ fn build_blocked_pane_toast_client() -> (Client, MouseFrame, PaneId) {
     let pane_id = PaneId::new();
     take_blocked_pane_post(&mut client, pane_id);
     client.advance_notification_clocks(Instant::now(), false, &|_| false);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     (client, painted_mouse_frame, pane_id)
 }
 
@@ -1749,7 +1761,7 @@ fn a_press_on_the_toast_focus_control_closes_the_open_tray() {
     let pane_id = PaneId::new();
     take_blocked_pane_post(&mut client, pane_id);
     client.advance_notification_clocks(Instant::now(), false, &|_| false);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let press_answer = client.handle_notification_toast_mouse(
         build_left_mouse_press(TOAST_FOCUS_PANE_CONTROL_CELL),
@@ -1766,7 +1778,7 @@ fn a_left_press_on_a_cards_focus_button_closes_the_center_and_returns_a_focus_pa
     let pane_id = PaneId::new();
     take_blocked_pane_post(&mut client, pane_id);
     open_center(&mut client, &mouse_frame);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let press_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(NEWEST_CARD_FOCUS_PANE_BUTTON_CELL),
@@ -1786,7 +1798,7 @@ fn a_press_on_the_focus_button_of_a_card_whose_pane_closed_since_the_paint_keeps
     let pane_id = PaneId::new();
     take_blocked_pane_post(&mut client, pane_id);
     open_center(&mut client, &mouse_frame);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     client.apply_notification_pane_removal(pane_id);
 
     let press_answer = client.handle_notification_center_mouse(
@@ -1906,7 +1918,10 @@ fn enter_on_a_selected_download_offer_queues_save_and_removes_its_entry() {
         "desk sends a.pdf (1.5 kB) to your Downloads folder.",
     );
 
-    client.answer_selected_download(DownloadAnswer::Save, None);
+    let (_, mouse_frame) = build_center_client();
+    let mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+
+    client.answer_selected_download(DownloadAnswer::Save, Some(&mouse_frame));
 
     assert_eq!(
         client.take_download_answers(),
@@ -2153,7 +2168,7 @@ fn build_download_offer_toast_client() -> (Client, MouseFrame, Instant) {
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     (client, painted_mouse_frame, start)
 }
 
@@ -2305,7 +2320,7 @@ fn build_open_request_toast_client(can_trust_url_scheme: bool) -> (Client, Mouse
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     (client, painted_mouse_frame, start)
 }
 
@@ -2380,7 +2395,7 @@ fn a_left_press_on_always_on_an_open_request_card_queues_always_and_removes_the_
         SystemTime::UNIX_EPOCH,
     ));
     open_center(&mut client, &mouse_frame);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let press_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(Point { column: 66, row: 2 }),
@@ -2563,6 +2578,7 @@ fn accepting_and_declining_answer_a_selected_question_of_every_kind_and_remove_i
             let (mut client, mouse_frame) = build_center_client();
             post_question(&mut client);
             open_center(&mut client, &mouse_frame);
+            let mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
             client.apply_client_action(client_action_kind, Some(&mouse_frame));
 
@@ -2612,6 +2628,7 @@ fn a_withdrawn_question_of_every_kind_leaves_the_next_question_unselected_and_un
             ClientActionKind::SelectOlderNotification,
             Some(&mouse_frame),
         );
+        let mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
         client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
 
         assert_eq!(
@@ -2642,6 +2659,7 @@ fn an_answer_key_pressed_twice_answers_one_question_and_leaves_the_next_unselect
         ));
         post_test_download_offer(&mut client);
         open_center(&mut client, &mouse_frame);
+        let mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
         client.apply_client_action(client_action_kind, Some(&mouse_frame));
         client.apply_client_action(client_action_kind, Some(&mouse_frame));
@@ -2668,6 +2686,7 @@ fn the_center_closes_after_its_last_question_is_answered_and_its_plain_cards_sta
     post_own_entries(&mut client, 1);
     post_test_open_request(&mut client);
     open_center(&mut client, &mouse_frame);
+    let mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
 
@@ -2765,7 +2784,7 @@ fn a_press_on_the_last_answer_of_a_card_closes_the_center_that_opened_for_it() {
     let (mut client, mouse_frame) = build_center_client();
     post_test_open_request(&mut client);
     open_center(&mut client, &mouse_frame);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     client.handle_notification_center_mouse(
         build_left_mouse_press(Point { column: 66, row: 2 }),
@@ -2809,7 +2828,7 @@ fn a_center_that_the_person_uses_stays_after_its_last_question() {
     ];
     for use_center in use_the_center {
         let (mut client, mouse_frame) = build_question_center_client();
-        let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+        let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
         use_center(&mut client, &painted_mouse_frame);
         client.remove_remote_action_request_notification();
@@ -3008,12 +3027,13 @@ fn a_left_press_on_each_remote_action_toast_answer_records_it_and_removes_the_qu
             false,
             &|_| false,
         );
-        let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+        let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
         assert_eq!(
             client.build_notification_toast(&mouse_frame.committed_regions),
             Some(NotificationToast {
                 toast_position: ToastPosition::TopRight,
                 text_row_count: 8,
+                has_more_text_rows: false,
                 hidden_per_mille: 0,
                 toast_control: Some(ToastControl::QuestionAnswers(QuestionKind::RemoteActions)),
             })
@@ -3212,6 +3232,7 @@ fn a_resize_that_leaves_no_room_keeps_the_question_of_the_open_center() {
 fn an_answer_on_one_terminal_leaves_the_same_question_on_another() {
     let (mut first_client, mouse_frame) = build_question_center_client();
     let (mut second_client, _) = build_question_center_client();
+    let mouse_frame = paint_mouse_frame(&mut first_client, &mouse_frame);
 
     first_client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
 
@@ -3220,5 +3241,33 @@ fn an_answer_on_one_terminal_leaves_the_same_question_on_another() {
     assert_eq!(
         list_merged_entry_texts(&second_client),
         vec!["entry 0", REMOTE_ACTION_QUESTION_TEXT]
+    );
+}
+
+#[test]
+fn a_card_taller_than_the_body_is_answered_only_after_every_row_was_shown() {
+    let (mut client, mouse_frame) = build_center_client();
+    assert!(client.post_download_offer_notification(
+        &"long offer text ".repeat(50),
+        TransferId::from_bytes([2; 32]),
+        SystemTime::UNIX_EPOCH,
+    ));
+    open_center(&mut client, &mouse_frame);
+    let mut painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+
+    let mut press_count = 0;
+    while !list_merged_entry_texts(&client).is_empty() && press_count < 20 {
+        client.apply_client_action(
+            ClientActionKind::SaveSelectedDownload,
+            Some(&painted_mouse_frame),
+        );
+        painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+        press_count += 1;
+    }
+
+    assert!(press_count > 1 && press_count < 20, "{press_count} presses");
+    assert_ne!(
+        take_queued_test_answers(&mut client),
+        QueuedTestAnswers::default()
     );
 }

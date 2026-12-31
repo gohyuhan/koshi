@@ -439,9 +439,6 @@ pub(crate) struct ViewerPaint {
     /// The rows of the open keybinding hint popup, or `None` while it is
     /// closed ([`Client::get_keybinding_hint_popup_content`]).
     pub(crate) keybinding_hint_popup_content: Option<Arc<KeybindingHintPopupContent>>,
-    /// The text of the prompt card, or `None` while no card shows
-    /// ([`Client::get_prompt_card_text`]).
-    pub(crate) prompt_card_text: Option<String>,
 }
 
 /// What one paint draws for a placement preview: the preview, and the tab it
@@ -561,7 +558,6 @@ impl ViewerPaint {
             notification_revision: client.get_notification_history().get_revision(),
             config_revision: client.get_config_revision(),
             keybinding_hint_popup_content: client.get_keybinding_hint_popup_content().cloned(),
-            prompt_card_text: client.get_prompt_card_text().map(str::to_owned),
         }
     }
 }
@@ -3090,7 +3086,7 @@ impl Uplink {
         }
     }
 
-    /// Note that the attachment's link to The session ended, and apply it to
+    /// Note that the attachment's link to the session ended, and apply it to
     /// the forward worker, the paste upload and the pane downloads. An input
     /// that waits for the answer to the question before an Enter is dropped, as
     /// `[Cancel]` drops it. Input typed from here on is held for the next link

@@ -1196,22 +1196,17 @@ fn a_mismatch_fact_says_what_the_router_listens_on_or_has() {
         (
             &unnamed_router_file,
             true,
-            "the running router does not name the koshi.kdl it reads, and listens on the remote \
-             listen address 127.0.0.1:7654; this koshi reads koshi-config/koshi.kdl, which names \
-             no remote listen address",
+            "the running router does not name the koshi.kdl it reads, and listens on the remote listen address 127.0.0.1:7654. This koshi reads koshi-config/koshi.kdl, which names no remote listen address",
         ),
         (
             &unnamed_router_file,
             false,
-            "the running router does not name the koshi.kdl it reads, and has the remote listen \
-             address 127.0.0.1:7654; this koshi reads koshi-config/koshi.kdl, \
-             which names no remote listen address",
+            "the running router does not name the koshi.kdl it reads, and has the remote listen address 127.0.0.1:7654. This koshi reads koshi-config/koshi.kdl, which names no remote listen address",
         ),
         (
             &no_file_at_all,
             true,
-            "the running router does not name the koshi.kdl it reads, and listens on the remote \
-             listen address 127.0.0.1:7654; this koshi reads no koshi.kdl",
+            "the running router does not name the koshi.kdl it reads, and listens on the remote listen address 127.0.0.1:7654. This koshi reads no koshi.kdl",
         ),
     ] {
         assert_eq!(

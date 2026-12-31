@@ -113,13 +113,14 @@ impl TestFollow {
         self.client
             .notification_history
             .open_notification_center(true);
+        let mouse_frame = crate::notification_center::tests::paint_center_frame(&mut self.client);
         self.client.apply_client_action(
             if is_accepting {
                 ClientActionKind::AcceptSelectedQuestion
             } else {
                 ClientActionKind::DenySelectedQuestion
             },
-            None,
+            Some(&mouse_frame),
         );
         self.uplink.apply_waiting_edit_answers(&mut self.client);
     }
@@ -472,9 +473,11 @@ fn an_answer_given_before_a_newer_save_arrives_names_the_revision_the_person_saw
         .client
         .notification_history
         .open_notification_center(true);
+    let mouse_frame =
+        crate::notification_center::tests::paint_center_frame(&mut test_follow.client);
     test_follow
         .client
-        .apply_client_action(ClientActionKind::DenySelectedQuestion, None);
+        .apply_client_action(ClientActionKind::DenySelectedQuestion, Some(&mouse_frame));
 
     test_follow.take_change(build_edit_change(WaitingEdit {
         edit_revision: 2,

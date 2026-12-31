@@ -25,6 +25,7 @@ use koshi_config::layer::PartialKoshiConfig;
 use koshi_core::byte_count::format_byte_count;
 use koshi_core::command::CliExitCode;
 use koshi_core::ids::ClientId;
+use koshi_core::notification::end_sentence;
 use koshi_ipc::router::SessionSelector;
 use koshi_ipc::transfer::{
     DownloadOfferUpdate, DownloadRefusal, TransferFailure, TransferId, TransferStop, UploadRefusal,
@@ -90,8 +91,7 @@ pub fn run_pane_download(
 ) -> Result<(), CliError> {
     let Some(in_session_context) = in_session_context else {
         return Err(CliError::InvalidArgs {
-            detail: "koshi download runs in a koshi pane; to download from a server, add \
-                     --remote <server>"
+            detail: "koshi download runs in a koshi pane. To download from a server, add `--remote <server>`"
                 .to_string(),
         });
     };
@@ -148,7 +148,7 @@ pub fn run_pane_download(
                 DownloadOfferUpdate::ReceiverAway => {
                     progress_line.clear();
                     eprintln!(
-                        "{receiving_client_label} disconnected; waiting for it to join again"
+                        "{receiving_client_label} disconnected. koshi waits for it to join again."
                     );
                 }
                 DownloadOfferUpdate::ReceiverReturned {
@@ -157,7 +157,7 @@ pub fn run_pane_download(
                     progress_line.clear();
                     receiving_client_label = returned_client_label;
                     progress_label = format!("{download_subject} → {receiving_client_label}");
-                    eprintln!("{receiving_client_label} joined again");
+                    eprintln!("{receiving_client_label} joined again.");
                     if !has_accepted {
                         progress_line.write_line(&format!(
                             "waiting for {receiving_client_label} to accept {download_subject}"
@@ -175,7 +175,7 @@ pub fn run_pane_download(
                     progress_line.clear();
                     for saved_name in saved_names {
                         println!(
-                            "saved as {saved_name} in the download folder of {receiving_client_label}"
+                            "saved as {saved_name} in the download folder of {receiving_client_label}."
                         );
                     }
                     return Ok(());
@@ -504,8 +504,7 @@ fn open_remote_attempt(
         link_timeout,
         |live_transfer_connection_count| {
             eprintln!(
-                "koshi {verb_name}: {live_transfer_connection_count} transfers of this token \
-                 run; waiting for one to end"
+                "koshi {verb_name}: {live_transfer_connection_count} transfers of this token run. koshi waits for one to end."
             );
         },
     )
@@ -564,7 +563,7 @@ fn wait_after_dial_failure(
 /// due 1 second later. Every other end widens the pause of `transfer_redial`
 /// ([`RedialSchedule::schedule_next_dial`]): 2 seconds, 4, 8, then 8, inside
 /// 120 seconds of its start. Standard error gets `koshi download: the
-/// connection to The session ended; dialing again`.
+/// connection to the session ended. koshi dials again.`.
 ///
 /// # Errors
 /// `attempt_error`, with no wait, when the widened pause would end 120
@@ -591,7 +590,10 @@ fn wait_for_redial(
         }
         _ => TransferRedial::from_connection_end_at(ended_at),
     };
-    eprintln!("koshi {verb_name}: {attempt_error}; dialing again");
+    eprintln!(
+        "koshi {verb_name}: {} koshi dials again.",
+        end_sentence(&attempt_error.to_string())
+    );
     next_transfer_redial.redial_schedule.wait_for_next_dial();
     *transfer_redial = Some(next_transfer_redial);
     Ok(())
@@ -602,8 +604,7 @@ fn wait_for_redial(
 fn build_one_session_token_refusal(verb_name: &str) -> CliError {
     CliError::Runtime {
         detail: format!(
-            "this token reaches one session; koshi {verb_name} --remote needs a token for the \
-             whole machine"
+            "this token reaches one session. `koshi {verb_name} --remote` needs a token for the whole machine"
         ),
     }
 }
@@ -729,7 +730,11 @@ impl UploadInterrupt {
         if standard_error.is_terminal() {
             let _ = standard_error.write_all(ERASE_LINE_BYTES);
         }
-        let _ = writeln!(standard_error, "koshi: {interrupt_error}");
+        let _ = writeln!(
+            standard_error,
+            "koshi: {}",
+            end_sentence(&interrupt_error.to_string())
+        );
         std::process::exit(CliExitCode::from(&interrupt_error).get_exit_code());
     }
 }
@@ -743,7 +748,7 @@ fn format_upload_stop_text(
     total_byte_count: u64,
 ) -> String {
     format!(
-        "stopped uploading {upload_subject} after {} of {}; run it again to start over",
+        "stopped uploading {upload_subject} after {} of {}. Run it again to start over",
         format_byte_count(held_byte_count),
         format_byte_count(total_byte_count)
     )

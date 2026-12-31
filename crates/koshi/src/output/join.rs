@@ -37,8 +37,8 @@ pub fn render_merging_server(merging_server_label: &str, server_label: &str) -> 
 /// Example: `desk` with no held name and [`JoinNextStep::Opening`] gives `Saved desk.
 /// Opening its sessions.`. `desk-2` with the held name `desk` puts `Another saved
 /// server is named desk, so this one is desk-2.` in front. `desk` with
-/// [`JoinNextStep::Attach`] and the session `web` gives `Saved desk. Run \`koshi
-/// join --remote desk web\` to open that session.`.
+/// [`JoinNextStep::Attach`] and the session `web` gives `Saved desk. Run `koshi
+/// join --remote desk web` to open that session.`.
 #[must_use]
 pub fn render_joined_server(
     server_label: &str,

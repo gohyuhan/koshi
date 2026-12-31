@@ -2409,7 +2409,7 @@ impl CliCommand {
             && !choice_flags.is_empty()
         {
             return Some(format!(
-                "{SEVERAL_CLIENTS_ATTACHED_HELP}; pass {}",
+                "{SEVERAL_CLIENTS_ATTACHED_HELP}. Pass {}",
                 choice_flags.join(" or ")
             ));
         }
@@ -2420,7 +2420,7 @@ impl CliCommand {
                 .filter(|choice_flag| *choice_flag != CLIENT_CHOICE_FLAG)
                 .collect();
             return Some(if target_flags.is_empty() {
-                "the command acts on an attached terminal; attach one first".to_string()
+                "the command acts on an attached terminal. Attach one first".to_string()
             } else {
                 format!("pass {}", target_flags.join(" or "))
             });
@@ -2606,7 +2606,7 @@ pub fn build_actions_run_request(
         Err(ResolveError::ArgumentsRequired { action_reference }) => {
             return Err(CliError::InvalidArgs {
                 detail: format!(
-                    "{action_reference} takes arguments; run {}",
+                    "{action_reference} takes arguments. Run {}",
                     format_argument_verb_invocation(&action_reference)
                 ),
             })
@@ -2795,7 +2795,7 @@ fn parse_floating_pane_dimension(
         .map(FloatingPaneDimension::Cells)
         .map_err(|_| {
             format!(
-                "`{dimension_argument}` is not a size; give cells from 1 to 65535, like `80`, or a percent, like `60%`"
+                "`{dimension_argument}` is not a size. Give cells from 1 to 65535, like `80`, or a percent, like `60%`"
             )
         })
 }

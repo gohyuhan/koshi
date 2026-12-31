@@ -2549,6 +2549,7 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 2,
+            has_more_text_rows: false,
             hidden_per_mille,
         }),
         ..ViewerChrome::default()
@@ -2581,6 +2582,7 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
                 toast_control: Some(crate::notification::ToastControl::FocusPane),
                 toast_position: ToastPosition::TopRight,
                 text_row_count: 2,
+                has_more_text_rows: false,
                 hidden_per_mille: 0,
             }),
             ..ViewerChrome::default()
@@ -2614,6 +2616,7 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
                 )),
                 toast_position: ToastPosition::TopRight,
                 text_row_count: 2,
+                has_more_text_rows: false,
                 hidden_per_mille: 0,
             }),
             ..ViewerChrome::default()
@@ -2622,7 +2625,13 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
     );
     for (screen_point, expected_hit_region) in [
         (
-            build_screen_point(68, 4),
+            build_screen_point(67, 4),
+            HitRegion::NotificationToastQuestionAnswer {
+                question_answer: QuestionAnswer::SaveDownload,
+            },
+        ),
+        (
+            build_screen_point(71, 4),
             HitRegion::NotificationToastQuestionAnswer {
                 question_answer: QuestionAnswer::SaveDownload,
             },
@@ -2630,23 +2639,18 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
         (
             build_screen_point(72, 4),
             HitRegion::NotificationToastQuestionAnswer {
-                question_answer: QuestionAnswer::SaveDownload,
-            },
-        ),
-        (
-            build_screen_point(73, 4),
-            HitRegion::NotificationToastQuestionAnswer {
                 question_answer: QuestionAnswer::DenyDownload,
             },
         ),
         (
-            build_screen_point(77, 4),
+            build_screen_point(76, 4),
             HitRegion::NotificationToastQuestionAnswer {
                 question_answer: QuestionAnswer::DenyDownload,
             },
         ),
         (build_screen_point(76, 1), HitRegion::NotificationToastClose),
-        (build_screen_point(67, 4), HitRegion::NotificationToast),
+        (build_screen_point(66, 4), HitRegion::NotificationToast),
+        (build_screen_point(77, 4), HitRegion::NotificationToast),
     ] {
         assert_eq!(
             resolve_hit_region(download_toast_frame_layout.clone(), screen_point),

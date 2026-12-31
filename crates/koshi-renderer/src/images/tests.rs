@@ -1136,7 +1136,6 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
-        None,
         DrawnRows::Every,
         &mut placeholder_buffer,
     );
@@ -1170,7 +1169,6 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
-        None,
         DrawnRows::Every,
         &mut placement_buffer,
     );
@@ -1196,7 +1194,6 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
-        None,
         None,
         DrawnRows::Every,
         &mut native_buffer,
@@ -1225,7 +1222,6 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
-        None,
         DrawnRows::Every,
         &mut unavailable_buffer,
     );
@@ -1248,7 +1244,6 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
-        None,
         None,
         DrawnRows::Every,
         &mut other_unavailable_buffer,
@@ -2018,6 +2013,7 @@ fn an_image_the_open_notification_center_or_the_drawn_toast_meets_is_left_out() 
                 toast_control: None,
                 toast_position: ToastPosition::TopRight,
                 text_row_count: 2,
+                has_more_text_rows: false,
                 hidden_per_mille: 0,
             }),
             ..ViewerChrome::default()
@@ -2365,7 +2361,6 @@ fn a_raised_pane_covers_the_cells_images_and_cursor_of_the_panes_under_it() {
             None,
             None,
             build_test_notification_view(&NotificationCenterEntries::default()),
-            None,
             None,
             DrawnRows::Every,
             &mut screen_buffer,

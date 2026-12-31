@@ -82,7 +82,6 @@ fn render_hinted_notification_frame(
         None,
         notification_view,
         None,
-        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -124,6 +123,7 @@ fn build_top_right_toast_viewer_chrome(text_row_count: u16, hidden_per_mille: u1
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count,
+            has_more_text_rows: false,
             hidden_per_mille,
         }),
         ..ViewerChrome::default()
@@ -620,7 +620,7 @@ fn the_question_about_remote_actions_shows_its_whole_text_and_its_two_answers() 
             "│ clipboard and ssh    │",
             "│ agent. Change it     │",
             "│ later in koshi.kdl.  │",
-            "╰────────── Allow Deny─╯",
+            "╰───────── Allow Deny ─╯",
         ]
     );
 }
@@ -999,7 +999,7 @@ fn a_toast_about_a_download_offer_draws_save_and_decline_left_of_its_close_contr
             "╭ [Koshi] Info ───── ✕ ╮",
             "│ codex needs approval │",
             "│                      │",
-            "╰─────────── Save Deny─╯",
+            "╰────────── Save Deny ─╯",
         ]
     );
 }

@@ -469,8 +469,7 @@ fn a_name_another_record_answers_to_is_refused() {
         validate_server_name_available(&server_store, "work")
             .expect_err("another saved server answers to it")
             .to_string(),
-        "invalid arguments: work already answers for a saved server; \
-         run `koshi remote list` and pick another name"
+        "invalid arguments: work already answers for a saved server. Run `koshi remote list` and pick another name"
     );
 }
 
@@ -549,8 +548,7 @@ fn an_address_of_another_record_is_refused_unless_that_record_is_another_machine
 
         let expected_result = if is_refused {
             Err(format!(
-                "invalid arguments: {server_address} already answers for a saved server; run \
-                 `koshi remote edit {server_address}` to change it"
+                "invalid arguments: {server_address} already answers for a saved server. Run `koshi remote edit {server_address}` to change it"
             ))
         } else {
             Ok(())
@@ -652,8 +650,7 @@ fn a_name_another_record_took_meanwhile_is_refused_and_changes_nothing() {
         replace_saved_server(&mut server_store, "192.0.2.4:7654", &taken_saved_server)
             .expect_err("work is taken")
             .to_string(),
-        "invalid arguments: work already answers for a saved server; \
-         run `koshi remote list` and pick another name"
+        "invalid arguments: work already answers for a saved server. Run `koshi remote list` and pick another name"
     );
     assert_eq!(
         server_store.saved_servers,
@@ -675,8 +672,7 @@ fn a_replacement_refused_after_the_record_left_puts_every_saved_server_back() {
         replace_saved_server(&mut server_store, "work", &moved_saved_server)
             .expect_err("the other saved server already answers to that address")
             .to_string(),
-        "invalid arguments: 192.0.2.4:7654 already answers for a saved server; \
-         run `koshi remote edit 192.0.2.4:7654` to change it"
+        "invalid arguments: 192.0.2.4:7654 already answers for a saved server. Run `koshi remote edit 192.0.2.4:7654` to change it"
     );
     assert_eq!(
         server_store.saved_servers,
@@ -795,8 +791,7 @@ fn a_secret_another_koshi_replaced_meanwhile_refuses_the_edit() {
         )
         .expect_err("the secret is not the one that was asked about")
         .to_string(),
-        "invalid arguments: work changed while the questions were open, so nothing \
-         was saved; run `koshi remote edit work` again"
+        "invalid arguments: work changed while the questions were open, so nothing was saved. Run `koshi remote edit work` again"
     );
 }
 
@@ -816,8 +811,7 @@ fn a_fingerprint_another_koshi_wrote_meanwhile_refuses_the_edit() {
             )
             .expect_err("the fingerprint is not the one that was asked about")
             .to_string(),
-            "invalid arguments: work changed while the questions were open, so nothing \
-             was saved; run `koshi remote edit work` again"
+            "invalid arguments: work changed while the questions were open, so nothing was saved. Run `koshi remote edit work` again"
         );
     }
 }
@@ -837,8 +831,7 @@ fn an_address_another_koshi_moved_meanwhile_refuses_the_edit() {
         )
         .expect_err("it sits at another address now")
         .to_string(),
-        "invalid arguments: work changed while the questions were open, so nothing \
-         was saved; run `koshi remote edit work` again"
+        "invalid arguments: work changed while the questions were open, so nothing was saved. Run `koshi remote edit work` again"
     );
 }
 
@@ -856,8 +849,7 @@ fn an_address_another_koshi_added_meanwhile_refuses_the_edit() {
         )
         .expect_err("it holds one more address now")
         .to_string(),
-        "invalid arguments: work changed while the questions were open, so nothing \
-         was saved; run `koshi remote edit work` again"
+        "invalid arguments: work changed while the questions were open, so nothing was saved. Run `koshi remote edit work` again"
     );
 }
 
@@ -875,8 +867,7 @@ fn a_replacement_whose_second_address_is_taken_is_refused_and_changes_nothing() 
         replace_saved_server(&mut server_store, "work", &moved_saved_server)
             .expect_err("the other saved server already answers to the second address")
             .to_string(),
-        "invalid arguments: 192.0.2.4:7654 already answers for a saved server; \
-         run `koshi remote edit 192.0.2.4:7654` to change it"
+        "invalid arguments: 192.0.2.4:7654 already answers for a saved server. Run `koshi remote edit 192.0.2.4:7654` to change it"
     );
     assert_eq!(
         server_store.saved_servers,
@@ -913,8 +904,7 @@ fn a_name_another_koshi_changed_meanwhile_refuses_the_edit() {
         )
         .expect_err("it answers to another name now")
         .to_string(),
-        "invalid arguments: laptop.local:7654 changed while the questions were open, \
-         so nothing was saved; run `koshi remote edit laptop.local:7654` again"
+        "invalid arguments: laptop.local:7654 changed while the questions were open, so nothing was saved. Run `koshi remote edit laptop.local:7654` again"
     );
 }
 

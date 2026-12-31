@@ -79,7 +79,7 @@ const LATE_JOB_PANE_SHELL_SCRIPT: &str = "start /b ping -n 600 127.0.0.1 >nul & 
 /// the background job in its own process group.
 #[cfg(unix)]
 const QUIT_SESSION_ENDING_OUTPUT: &str =
-    "the session quit; koshi ended 1 process it left running\n";
+    "the session quit, and koshi ended 1 process it left running.\n";
 
 /// What `kill-session` prints for a session whose pane runs
 /// [`PANE_SHELL_SCRIPT`] and that answers `Quit`: nothing. The process
@@ -425,7 +425,7 @@ fn kill_session_ends_a_session_that_does_not_answer_and_every_process_under_it()
     assert_eq!(
         standard_output,
         format!(
-            "the session did not quit (IPC unavailable: the session did not answer in time); koshi ended its process {session_process_id} and {} processes under it\n",
+            "the session did not quit (IPC unavailable: the session did not answer in time), so koshi ended its process {session_process_id} and {} processes under it.\n",
             session_tree_records.len()
         )
     );

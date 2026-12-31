@@ -240,7 +240,7 @@ fn a_client_that_the_remote_listing_names_is_detached_by_its_id() {
         desk.run_remote(&["detach"]),
         KoshiRunOutput {
             standard_output: String::new(),
-            standard_error: "koshi: invalid arguments: koshi detach --remote needs an id; `koshi list-clients --remote desk` prints them.\n"
+            standard_error: "koshi: invalid arguments: `koshi detach --remote` needs an id. `koshi list-clients --remote desk` prints them.\n"
                 .to_string(),
             exit_code: Some(CliExitCode::UsageOrConfig.get_exit_code()),
         }
@@ -402,7 +402,7 @@ fn doctor_with_remote_says_that_it_checks_the_machine_it_runs_on() {
         run_koshi_under_home(home_directory.path(), &["doctor", "--remote", "desk"]),
         KoshiRunOutput {
             standard_output: String::new(),
-            standard_error: "koshi: invalid arguments: `koshi doctor` checks the machine it runs on; to check another machine, run it there.\n"
+            standard_error: "koshi: invalid arguments: `koshi doctor` checks the machine it runs on. To check another machine, run it there.\n"
                 .to_string(),
             exit_code: Some(CliExitCode::UsageOrConfig.get_exit_code()),
         }

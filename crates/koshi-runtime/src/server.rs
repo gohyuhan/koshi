@@ -1631,8 +1631,8 @@ impl Server {
     }
 
     /// Tell every attached client that this session ended, and return once
-    /// every one of them holds that frame. Each client then says The session
-    /// ended. Every viewer action request that waits for an answer is answered
+    /// every one of them holds that frame. Each client then says `The session
+    /// ended.` Every viewer action request that waits for an answer is answered
     /// first
     /// ([`answer_client_actions_at_session_ending`](Self::answer_client_actions_at_session_ending)).
     ///

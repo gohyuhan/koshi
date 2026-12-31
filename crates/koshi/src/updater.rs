@@ -45,6 +45,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use koshi_config::layer::merge_client;
 use koshi_config::types::{ClientConfig, UpdateConfig};
 use koshi_core::ids::SessionId;
+use koshi_core::notification::end_sentence;
 use koshi_host::process_tree;
 use koshi_ipc::endpoint::{resolve_update_lock_path, EndpointFile, ServerProgramFile};
 use koshi_ipc::error::IpcError;
@@ -154,24 +155,24 @@ pub fn run_update_command(app_config_outcome: &AppConfigOutcome) -> Result<(), C
                 "the path of this koshi could not be read: {program_path_error}"
             ))
         })?;
-    let (update_result, restart_scope) =
-        match resolve_install_source(&program_path, IS_RELEASE_BUILD) {
-            InstallSource::SourceBuild => {
-                println!(
-                    "koshi {APP_VERSION} at {} was built from source; koshi update downloads \
-                     nothing for it, and restarts every running server into the koshi at that \
-                     path",
+    let (update_result, restart_scope) = match resolve_install_source(
+        &program_path,
+        IS_RELEASE_BUILD,
+    ) {
+        InstallSource::SourceBuild => {
+            println!(
+                    "koshi {APP_VERSION} at {} was built from source, so `koshi update` downloads nothing for it. It restarts every running server into the koshi at that path.",
                     program_path.display()
                 );
-                (Ok(()), RestartScope::EveryServer)
-            }
-            InstallSource::Release(release_install) => (
-                update_release_install(&release_install, app_config_outcome),
-                RestartScope::ServersNotOnVersion {
-                    program_path: &program_path,
-                },
-            ),
-        };
+            (Ok(()), RestartScope::EveryServer)
+        }
+        InstallSource::Release(release_install) => (
+            update_release_install(&release_install, app_config_outcome),
+            RestartScope::ServersNotOnVersion {
+                program_path: &program_path,
+            },
+        ),
+    };
     restart_servers_into_program_file(&program_path, restart_scope);
     update_result.map_err(build_update_error)
 }
@@ -207,7 +208,7 @@ fn update_release_install(
     update_state.last_check_unix_seconds = Some(get_current_unix_seconds());
     let _ = save_update_state(&update_state);
     let Some(release_tag) = available_release_tag else {
-        println!("koshi {APP_VERSION} is already the latest version");
+        println!("koshi {APP_VERSION} is already the latest version.");
         return Ok(());
     };
     install_update(release_install, &release_tag)
@@ -228,7 +229,7 @@ pub fn run_restart_servers_command() -> Result<(), CliError> {
     } else {
         Err(CliError::Runtime {
             detail: format!(
-                "not every running koshi server now runs koshi {APP_VERSION}; see the lines above"
+                "not every running koshi server now runs koshi {APP_VERSION}. The lines above say which"
             ),
         })
     }
@@ -306,10 +307,13 @@ pub fn prompt_startup_update(app_config_outcome: &AppConfigOutcome) {
     );
     match install_result {
         Ok(()) => {
-            println!("relaunch koshi to use the new version");
+            println!("start koshi again to use the new version.");
             koshi_host::process_end::end_process(0);
         }
-        Err(update_install_error) => eprintln!("koshi: update failed: {update_install_error}"),
+        Err(update_install_error) => eprintln!(
+            "{}",
+            end_sentence(&format!("koshi: update failed: {update_install_error}"))
+        ),
     }
 }
 
@@ -381,12 +385,10 @@ fn install_update(release_install: &ReleaseInstall, release_tag: &str) -> Result
         return upgrade_through_homebrew(brew_path, formula_name);
     }
     install_release(release_tag)?;
-    println!("updated to koshi {}", strip_version_prefix(release_tag));
+    println!("updated to koshi {}.", strip_version_prefix(release_tag));
     if *release_install == ReleaseInstall::Scoop {
         eprintln!(
-            "koshi: this koshi came from Scoop, which still lists the version it installed; \
-             `scoop update koshi` skips koshi while any koshi from this install runs, and koshi \
-             update keeps this install current"
+            "koshi: this koshi came from Scoop, which still lists the version it installed. `scoop update koshi` skips koshi while any koshi from this install runs, and `koshi update` keeps this install current."
         );
     }
     Ok(())
@@ -407,8 +409,7 @@ fn install_update(release_install: &ReleaseInstall, release_tag: &str) -> Result
 fn upgrade_through_homebrew(brew_path: &Path, formula_name: &str) -> Result<(), String> {
     if formula_name != HOMEBREW_FORMULA_NAME {
         return Err(format!(
-            "this koshi comes from the Homebrew formula {formula_name}, which stays on its \
-             version; move to the newest koshi with: brew install {HOMEBREW_TAPPED_FORMULA_NAME}"
+            "this koshi comes from the Homebrew formula {formula_name}, which stays on its version. Run `brew install {HOMEBREW_TAPPED_FORMULA_NAME}` to move to the newest koshi"
         ));
     }
     let upgrade_status = std::process::Command::new(brew_path)
@@ -416,8 +417,7 @@ fn upgrade_through_homebrew(brew_path: &Path, formula_name: &str) -> Result<(), 
         .status()
         .map_err(|brew_spawn_error| {
             format!(
-                "{} could not be run: {brew_spawn_error}; upgrade with: brew upgrade \
-                 {HOMEBREW_TAPPED_FORMULA_NAME}",
+                "{} could not be run: {brew_spawn_error}. Run `brew upgrade {HOMEBREW_TAPPED_FORMULA_NAME}` to upgrade",
                 brew_path.display()
             )
         })?;
@@ -440,10 +440,9 @@ fn restart_servers_into_program_file(program_path: &Path, restart_scope: Restart
             let _ = restart_servers_into_version(&installed_version, restart_scope);
         }
         Err(version_read_error) => {
-            eprintln!(
-                "koshi: the running servers keep the builds they run: {version_read_error}; run \
-                 koshi restart-servers to move them"
-            );
+            eprintln!("{}", end_sentence(&format!(
+                "koshi: run `koshi restart-servers` to move the running servers. Each keeps the build it runs, because: {version_read_error}"
+            )));
         }
     }
 }
@@ -494,8 +493,11 @@ fn restart_servers_into_version(expected_version: &str, restart_scope: RestartSc
         Ok(runtime_directory) => runtime_directory,
         Err(runtime_directory_error) => {
             eprintln!(
-                "koshi: the running sessions and the router could not be reached: \
+                "{}",
+                end_sentence(&format!(
+                    "koshi: the running sessions and the router could not be reached: \
                  {runtime_directory_error}"
+                ))
             );
             return false;
         }
@@ -526,16 +528,22 @@ fn take_update_lock(runtime_directory: &Path) -> Option<fs::File> {
         Err(open_error) if open_error.kind() == io::ErrorKind::NotFound => return None,
         Err(open_error) => {
             eprintln!(
-                "koshi: the update lock {} could not be taken: {open_error}",
-                update_lock_path.display()
+                "{}",
+                end_sentence(&format!(
+                    "koshi: the update lock {} could not be taken: {open_error}",
+                    update_lock_path.display()
+                ))
             );
             return None;
         }
     };
     if let Err(lock_error) = update_lock_file.lock() {
         eprintln!(
-            "koshi: the update lock {} could not be taken: {lock_error}",
-            update_lock_path.display()
+            "{}",
+            end_sentence(&format!(
+                "koshi: the update lock {} could not be taken: {lock_error}",
+                update_lock_path.display()
+            ))
         );
         return None;
     }
@@ -599,7 +607,7 @@ fn restart_router_into_version(
         })
     {
         println!(
-            "the running router already runs koshi {expected_version}; every session keeps running"
+            "the running router already runs koshi {expected_version}, and every session keeps running."
         );
         return true;
     }
@@ -621,21 +629,19 @@ fn restart_router_into_version(
         Ok(None) => true,
         Ok(Some(VersionProbeOutcome::Installed)) => {
             println!(
-                "the running router restarted into koshi {expected_version}; every session keeps running"
+                "the running router restarted into koshi {expected_version}, and every session keeps running."
             );
             true
         }
         Ok(Some(VersionProbeOutcome::NotInstalled(reported_version))) => {
             eprintln!(
-                "koshi: the running router still reports {reported_version} after the restart request; \
-                 it keeps serving that build; every session keeps running"
+                "koshi: the running router still reports {reported_version} after the restart request. It keeps serving that build, and every session keeps running."
             );
             false
         }
         Ok(Some(VersionProbeOutcome::Silent)) => {
             eprintln!(
-                "koshi: the router restart was not confirmed: no router answered within \
-                 {} seconds; every session keeps running",
+                "koshi: the router restart was not confirmed, because no router answered within {} seconds. Every session keeps running.",
                 RESTART_CONFIRM_WAIT_DURATION.as_secs()
             );
             false
@@ -654,10 +660,9 @@ fn restart_router_into_version(
             &format!("{UNKNOWN_PROTOCOL_ROUTER_TEXT} ({refusal_detail})"),
         ),
         Err(router_restart_error) => {
-            eprintln!(
-                "koshi: the running router could not be restarted: {router_restart_error}; it keeps serving the old \
-                 build until it exits"
-            );
+            eprintln!("{}", end_sentence(&format!(
+                "koshi: the running router keeps serving the old build until it exits, because it could not be restarted: {router_restart_error}"
+            )));
             false
         }
     }
@@ -757,8 +762,11 @@ fn stop_router(
         Ok(router_endpoint_file) => router_endpoint_file,
         Err(endpoint_file_error) => {
             eprintln!(
+                "{}",
+                end_sentence(&format!(
                 "koshi: the running router runs {router_detail}, and its endpoint file could not \
                  be read: {endpoint_file_error}"
+            ))
             );
             return RouterStop::NotStopped;
         }
@@ -774,15 +782,13 @@ fn stop_router(
         Some(router_program_file) if !is_release_newer(&router_program_file.build_version) => {}
         Some(router_program_file) if router_program_file.build_version == expected_version => {
             println!(
-                "the running router already runs koshi {expected_version}; every session keeps \
-                 running"
+                "the running router already runs koshi {expected_version}, and every session keeps running."
             );
             return RouterStop::AlreadyOnVersion;
         }
         Some(router_program_file) => {
             eprintln!(
-                "koshi: the running router runs koshi {} from {}, which is newer than this koshi \
-                 {APP_VERSION}; it keeps running; every session keeps running",
+                "koshi: the running router runs koshi {} from {}, which is newer than this koshi {APP_VERSION}. It keeps running, and so does every session.",
                 sanitize_reported_text(&router_program_file.build_version),
                 sanitize_reported_text(&router_program_file.program_path)
             );
@@ -793,8 +799,8 @@ fn stop_router(
     let Some(router_record) = find_server_process_record(&router_endpoint_path, router_process_id)
     else {
         eprintln!(
-            "koshi: the running router runs {router_detail}; koshi cannot confirm that process \
-             {router_process_id} is the router, and leaves it running. If it is, end it with: {}",
+            "koshi: the running router runs {router_detail}. koshi cannot confirm that process \
+             {router_process_id} is the router, and leaves it running. If it is, end it with `{}`.",
             format_router_kill_command(router_process_id)
         );
         return RouterStop::NotStopped;
@@ -804,7 +810,7 @@ fn stop_router(
     if !process_tree::wait_for_processes_to_end(router_records, PROCESS_STOP_GRACE_DURATION) {
         eprintln!(
             "koshi: the running router (process {router_process_id}) runs {router_detail}, and \
-             still runs after koshi ended it"
+             still runs after koshi ended it."
         );
         return RouterStop::NotStopped;
     }
@@ -840,24 +846,21 @@ fn report_started_router(
     match started_router_version {
         Ok(started_router_version) if started_router_version == expected_version => {
             println!(
-                "{router_end_clause}, and started a router on koshi {expected_version}; every \
-                 session keeps running"
+                "{router_end_clause}, and started a router on koshi {expected_version}. Every session keeps running."
             );
             true
         }
         Ok(started_router_version) => {
             eprintln!(
-                "koshi: {router_end_clause}; the router started after it reports koshi {}, not \
-                 {expected_version}; every session keeps running",
+                "koshi: {router_end_clause}. The router started after it reports koshi {}, not {expected_version}. Every session keeps running.",
                 sanitize_reported_text(&started_router_version)
             );
             false
         }
         Err(router_start_error) => {
-            eprintln!(
-                "koshi: {router_end_clause}, and could not start a new one: {router_start_error}; \
-                 the next koshi command starts one; every session keeps running"
-            );
+            eprintln!("{}", end_sentence(&format!(
+                "koshi: {router_end_clause}, and could not start a new one. The next koshi command starts one, and every session keeps running. The start failed with: {router_start_error}"
+            )));
             false
         }
     }
@@ -1134,10 +1137,9 @@ fn restart_sessions_into_version(
         ) {
             Ok(session_outcomes) => session_outcomes,
             Err(unread_path) => {
-                eprintln!(
-                    "koshi: the running sessions could not be listed: {unread_path}; each keeps \
-                     serving the old build until it is ended and started again"
-                );
+                eprintln!("{}", end_sentence(&format!(
+                    "koshi: each running session keeps serving the old build until it is ended and started again, because the sessions could not be listed: {unread_path}"
+                )));
                 has_every_session_restarted = false;
                 continue;
             }
@@ -1145,56 +1147,49 @@ fn restart_sessions_into_version(
         for (session_id, session_outcome) in session_outcomes {
             match session_outcome {
                 SessionOutcome::Confirmed => println!(
-                    "{session_id} restarted into koshi {expected_version}; its panes keep running"
+                    "{session_id} restarted into koshi {expected_version}, and its panes keep running."
                 ),
                 SessionOutcome::StillOnVersion(reported_version) => {
                     eprintln!(
-                        "koshi: {session_id} still reports {reported_version} after the restart; it keeps serving \
-                         that build; its panes keep running"
+                        "koshi: {session_id} still reports {reported_version} after the restart. It keeps serving that build, and its panes keep running."
                     );
                     has_every_session_restarted = false;
                 }
                 SessionOutcome::Unconfirmed => {
                     eprintln!(
-                        "koshi: the restart of {session_id} was not confirmed: it answered nothing \
-                         within {} seconds; its panes keep running",
+                        "koshi: the restart of {session_id} was not confirmed, because it answered nothing within {} seconds. Its panes keep running.",
                         RESTART_CONFIRM_WAIT_DURATION.as_secs()
                     );
                     has_every_session_restarted = false;
                 }
                 SessionOutcome::Unanswered(unanswered_detail) => {
                     eprintln!(
-                        "koshi: the restart of {session_id} was not confirmed: it took the request \
-                         and gave no answer ({unanswered_detail}), and did not report koshi \
-                         {expected_version} within {} seconds; it may still restart, and its \
-                         panes keep running",
+                        "koshi: the restart of {session_id} was not confirmed. It took the request, gave no answer ({unanswered_detail}), and did not report koshi {expected_version} within {} seconds. It may still restart, and its panes keep running.",
                         RESTART_CONFIRM_WAIT_DURATION.as_secs()
                     );
                     has_every_session_restarted = false;
                 }
                 SessionOutcome::Failed(error_detail) => {
-                    eprintln!(
-                        "koshi: {session_id} could not be restarted: {error_detail}; it keeps serving the old \
-                         build until you end that session and start it again"
-                    );
+                    eprintln!("{}", end_sentence(&format!(
+                        "koshi: {session_id} keeps serving the old build until you end that session and start it again, because it could not be restarted: {error_detail}"
+                    )));
                     has_every_session_restarted = false;
                 }
                 SessionOutcome::Incompatible(refusal_detail) => {
-                    eprintln!(
+                    eprintln!("{}", end_sentence(&format!(
                         "koshi: {session_id} runs a koshi version this one cannot talk to: \
                          {refusal_detail}"
-                    );
+                    )));
                     has_every_session_restarted = false;
                 }
                 SessionOutcome::AlreadyOnVersion => println!(
-                    "{session_id} already runs koshi {expected_version}; its panes keep running"
+                    "{session_id} already runs koshi {expected_version}, and its panes keep running."
                 ),
                 SessionOutcome::OnOtherProgramFile(session_program_file) => {
                     let running_version =
                         sanitize_reported_text(&session_program_file.build_version);
                     eprintln!(
-                        "koshi: {session_id} runs koshi {running_version} from {}, a program file \
-                         this koshi does not replace; it keeps running koshi {running_version}",
+                        "koshi: {session_id} runs koshi {running_version} from {}, a program file this koshi does not replace. It keeps running koshi {running_version}.",
                         sanitize_reported_text(&session_program_file.program_path)
                     );
                     has_every_session_restarted = false;
@@ -1265,8 +1260,7 @@ fn end_sessions_without_restart_request(
     if !crate::prompt::read_yes_answer(&end_question) {
         for (_, session_id) in sessions_without_restart_request {
             eprintln!(
-                "koshi: {session_id} keeps running koshi 0.2.0, and so do its panes; run koshi \
-                 restart-servers again to end it"
+                "koshi: {session_id} keeps running koshi 0.2.0, and so do its panes. Run `koshi restart-servers` again to end it."
             );
         }
         return false;
@@ -1287,19 +1281,20 @@ fn end_sessions_without_restart_request(
             Ok(_) => {
                 let _ = writeln!(
                     io::stdout(),
-                    "{session_id} ran koshi 0.2.0; koshi ended it and the programs in its panes"
+                    "{session_id} ran koshi 0.2.0, so koshi ended it and the programs in its panes."
                 );
             }
             Err(CliError::SessionNotFound { .. }) => {
                 let _ = writeln!(
                     io::stdout(),
-                    "{session_id} ran koshi 0.2.0 and no longer runs"
+                    "{session_id} ran koshi 0.2.0 and no longer runs."
                 );
             }
             Err(end_error) => {
                 let _ = writeln!(
                     io::stderr(),
-                    "koshi: {session_id} could not be ended: {end_error}"
+                    "koshi: {session_id} could not be ended: {}",
+                    end_sentence(&end_error.to_string())
                 );
                 has_every_session_ended = false;
             }
@@ -1420,13 +1415,10 @@ pub fn format_previous_release_session_note(
     match session_count {
         0 => None,
         1 => Some(format!(
-            "1 session that an older koshi started runs from {previous_release_runtime_directory}, \
-             which this koshi does not list; run koshi restart-servers to move it or end it"
+            "1 session that an older koshi started runs from {previous_release_runtime_directory}, which this koshi does not list. Run `koshi restart-servers` to move it or end it"
         )),
         session_count => Some(format!(
-            "{session_count} sessions that an older koshi started run from \
-             {previous_release_runtime_directory}, which this koshi does not list; run koshi \
-             restart-servers to move them or end them"
+            "{session_count} sessions that an older koshi started run from {previous_release_runtime_directory}, which this koshi does not list. Run `koshi restart-servers` to move them or end them"
         )),
     }
 }
@@ -1449,13 +1441,10 @@ pub fn format_koshi_0_1_0_window_note(
     match open_window_count {
         0 => None,
         1 => Some(format!(
-            "1 koshi 0.1.0 window runs from {previous_release_runtime_directory}; this koshi \
-             cannot talk to it, and it ends when its terminal closes"
+            "1 koshi 0.1.0 window runs from {previous_release_runtime_directory}. This koshi cannot talk to it, and it ends when its terminal closes"
         )),
         open_window_count => Some(format!(
-            "{open_window_count} koshi 0.1.0 windows run from \
-             {previous_release_runtime_directory}; this koshi cannot talk to them, and each one \
-             ends when its terminal closes"
+            "{open_window_count} koshi 0.1.0 windows run from {previous_release_runtime_directory}. This koshi cannot talk to them, and each one ends when its terminal closes"
         )),
     }
 }
@@ -2042,7 +2031,7 @@ fn take_install_lock(executable_path: &Path) -> Result<LockedFile, String> {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => {
             eprintln!(
-                "koshi: waiting while another koshi install holds {}",
+                "koshi: waiting while another koshi install holds {}.",
                 install_lock_path.display()
             );
             install_lock_file
@@ -2530,7 +2519,7 @@ fn replace_with_sudo(
     release_tag: &str,
 ) -> Result<(), String> {
     eprintln!(
-        "koshi: updating {} needs elevated permissions",
+        "koshi: updating {} needs elevated permissions.",
         executable_path.display()
     );
     let ended_staged_copy_paths = list_staged_copies_of_ended_updates(executable_path);

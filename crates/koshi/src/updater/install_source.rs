@@ -97,7 +97,7 @@ pub(crate) fn find_update_surviving_path(program_path: &Path) -> PathBuf {
                 return Some(prefix.join("opt").join(formula_name).join("bin/koshi"));
             }
             if is_scoop_install(&program_file_path) {
-                // Built from the given path. A canonical Windows path starts `\\?\`.
+                // Built from the given path. A canonical Windows path starts `\\?`.
                 let app_directory = program_path.parent()?.parent()?;
                 return Some(app_directory.join("current").join("koshi.exe"));
             }

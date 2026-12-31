@@ -733,10 +733,12 @@ card. A narrow center drops whole entries, and keeps `Esc close` longest. Above
 that last row, the center lists one card per notification, newest first. A card
 shows a header above the text: `[Koshi] Error` above `pane …a1b2 killed by
 signal 9.`. Only koshi's own notifications show `[Koshi]`. A notification from
-a program in a pane shows the pane's name and folder, with every square bracket,
-plain or full-width, removed, then ` · ` and the level: `cargo test · Warning` above `build · failed
-— exit 101 after 2m 14s`. A notification that repeats shows the count in its
-header: `[Koshi] Warning ×3`. Each card holds a dismiss button `✕` on its top
+a program in a pane shows the level first, then ` · ` and the pane's name and
+folder: `Warning · cargo test` above `build · failed — exit 101 after 2m 14s`.
+No header of a program starts with `[Koshi]`, whatever the program names its
+pane. A header too wide for its row loses the end of the name, and the level
+stays. A notification that repeats shows the count in its header: `[Koshi]
+Warning ×3`, and `Warning ×3 · cargo test`. Each card holds a dismiss button `✕` on its top
 border. A card about a pane also holds `↗` left of `✕` while the session holds
 that pane, and `pane closed` after the pane closes. When this client held more
 notifications than it keeps, the text under the last card reads `3 older

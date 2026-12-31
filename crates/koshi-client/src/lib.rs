@@ -64,6 +64,7 @@ use koshi_core::geometry::Direction;
 use koshi_core::key::PendingKeySequence;
 use koshi_core::lock::LockMode;
 use koshi_core::notification::end_sentence;
+use koshi_core::notification::NotificationId;
 use koshi_core::notification::{NotificationSeverity, MAX_QUEUED_NOTIFICATION_COUNT};
 use koshi_core::registry::ActionRegistry;
 use koshi_core::{
@@ -298,6 +299,20 @@ pub(crate) struct ViewerRestorePoint {
     pointer_hover: PointerHover,
 }
 
+/// The rows of one card that were on the screen, from its top border down,
+/// in one or more frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadCardRows {
+    /// The card's entry.
+    notification_id: NotificationId,
+    /// The width of the center's body the rows were counted in.
+    body_column_count: u16,
+    /// How many rows were on the screen, counted from the top border.
+    row_count: usize,
+    /// Whether the card's bottom border is one of them.
+    is_whole: bool,
+}
+
 /// What the terminal shows of the notification center, as the last frame
 /// written to it draws it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,6 +537,8 @@ pub struct Client {
     /// What the terminal shows of the notification center, which decides the
     /// keys held back ([`Client::is_key_for_closed_center`]).
     painted_notification_center: PaintedNotificationCenter,
+    /// How far the selected card of the center was on the screen.
+    read_card_rows: Option<ReadCardRows>,
     /// The read times of this terminal's input events, shared with its input
     /// thread: no input timer is judged at the clock while an event the thread
     /// read is still on its way.
@@ -704,6 +721,7 @@ impl Client {
             painted_input_view: None,
             pending_key_sequence: None,
             painted_notification_center: PaintedNotificationCenter::Absent,
+            read_card_rows: None,
             input_read_clock: Arc::default(),
             last_mouse_press: None,
             mouse_capture: None,

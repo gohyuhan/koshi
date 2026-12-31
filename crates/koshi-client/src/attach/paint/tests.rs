@@ -2318,7 +2318,6 @@ fn two_panes_of_different_tabs_draw_their_own_uri() {
                             shown_toast: None,
                         },
                         None,
-                        None,
                         drawn_rows,
                         frame_buffer,
                     );

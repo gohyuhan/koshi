@@ -134,7 +134,7 @@ fn refusals_use_the_documented_text() {
     );
     assert_eq!(
         format_viewer_open_refusal(&ViewerOpenRefusal::WrongTargetKind),
-        "the receiving terminal cannot open a file or a folder; run koshi download to bring a copy"
+        "the receiving terminal cannot open a file or a folder. Run `koshi download` to bring a copy"
     );
     assert_eq!(
         format_viewer_open_refusal(&ViewerOpenRefusal::UnsupportedOption {
@@ -148,8 +148,7 @@ fn refusals_use_the_documented_text() {
     );
     assert_eq!(
         format_viewer_open_refusal(&ViewerOpenRefusal::InvalidUrl),
-        "the receiving terminal opens no such link: it has no scheme, it holds a space or a \
-         control character, or its host is not valid; a file opens with its path"
+        "the receiving terminal opens no such link: it has no scheme, it holds a space or a control character, or its host is not valid. A file opens with its path"
     );
     assert_eq!(
         format_viewer_open_refusal(&ViewerOpenRefusal::DeclinedByViewer),
@@ -182,8 +181,7 @@ fn a_file_url_of_another_machine_or_with_no_path_is_refused() {
     assert_eq!(
         parse_local_file_url_path("file://laptop/home/user/notes.md", Some("desk")),
         Err(
-            "file://laptop/home/user/notes.md names the machine laptop; koshi open opens files \
-             of this machine"
+            "file://laptop/home/user/notes.md names the machine laptop. `koshi open` opens files of this machine"
                 .to_string()
         )
     );

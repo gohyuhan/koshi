@@ -86,13 +86,13 @@ fn a_session_that_quit_names_the_processes_koshi_ended_after_it() {
         render_session_end_report(&SessionEndReport::Quit {
             stopped_process_count: 1
         }),
-        "the session quit; koshi ended 1 process it left running\n"
+        "the session quit, and koshi ended 1 process it left running.\n"
     );
     assert_eq!(
         render_session_end_report(&SessionEndReport::Quit {
             stopped_process_count: 2
         }),
-        "the session quit; koshi ended 2 processes it left running\n"
+        "the session quit, and koshi ended 2 processes it left running.\n"
     );
 }
 
@@ -104,8 +104,7 @@ fn a_session_that_did_not_quit_names_the_quit_failure_and_its_process() {
             session_process_id: 5000,
             stopped_process_count: 3,
         }),
-        "the session did not quit (IPC unavailable: the session did not answer in time); \
-         koshi ended its process 5000 and 3 processes under it\n"
+        "the session did not quit (IPC unavailable: the session did not answer in time), so koshi ended its process 5000 and 3 processes under it.\n"
     );
     assert_eq!(
         render_session_end_report(&SessionEndReport::Stopped {
@@ -113,7 +112,6 @@ fn a_session_that_did_not_quit_names_the_quit_failure_and_its_process() {
             session_process_id: 5000,
             stopped_process_count: 0,
         }),
-        "the session did not quit (session session-0 is not running); koshi ended its \
-         process 5000 and 0 processes under it\n"
+        "the session did not quit (session session-0 is not running), so koshi ended its process 5000 and 0 processes under it.\n"
     );
 }

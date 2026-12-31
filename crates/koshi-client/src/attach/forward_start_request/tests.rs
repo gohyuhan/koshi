@@ -1183,15 +1183,22 @@ fn the_second_question_shows_a_toast_after_the_center_of_the_first_one_closed() 
     let mouse_frame = build_mouse_frame(&[build_plain_mouse_pane(pane_id)], Some(pane_id));
     let mut viewer = TestForwardViewer::new();
     viewer.client = build_client_viewing(&mouse_frame);
+    viewer.client.client_config.should_reduce_motion = true;
     viewer.take_socket_request(7, closed_path.to_str().expect("text"));
     viewer.client.apply_client_action(
         ClientActionKind::ToggleNotificationCenter,
         Some(&mouse_frame),
     );
 
-    viewer
-        .client
-        .apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
+    // The path of the socket makes the card's rows depend on the temporary
+    // directory: each `y` shows its next rows, and the one after its last row
+    // answers.
+    for _ in 0..8 {
+        let mouse_frame = crate::notification_center::tests::paint_center_frame(&mut viewer.client);
+        viewer
+            .client
+            .apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
+    }
     assert!(!viewer
         .client
         .get_notification_history()

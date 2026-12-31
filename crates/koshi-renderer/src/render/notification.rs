@@ -13,9 +13,9 @@ use crate::floating_chrome::{
 };
 use crate::notification::{
     build_row_rect, compute_card_dismiss_button_column, compute_card_focus_pane_button_column,
-    compute_card_text_column_count, format_notification_header, list_card_question_answer_columns,
-    list_notification_center_rows, list_toast_question_answer_rects, CardControl,
-    NotificationCenterLayout, NotificationCenterRow, NotificationToastLayout,
+    compute_card_text_column_count, find_notification_card_row_range, format_notification_header,
+    list_card_question_answer_columns, list_notification_center_rows, list_toast_bottom_controls,
+    CardControl, NotificationCenterLayout, NotificationCenterRow, NotificationToastLayout,
     NotificationToastView, NotificationView, ToastControl, CARD_PANE_CLOSED_COLUMN_COUNT,
     CARD_PANE_CLOSED_TEXT, NOTIFICATION_CENTER_TITLE_TEXT, NOTIFICATION_CLEAR_ALL_LABEL_TEXT,
     NOTIFICATION_CLEAR_LABEL_SEPARATOR_TEXT, NOTIFICATION_TOAST_CLOSE_CONTROL_TEXT,
@@ -177,11 +177,23 @@ fn draw_notification_center_box(
         .map(|(position, entry_count)| format!(" {position}/{entry_count} "));
     // A key that acts on nothing does not show.
     let entry_count = notification_view.center_entries.list_center_entries().len();
+    let body_rect = center_layout.body_rect;
+    // The select keys also scroll through a card taller than the body.
+    let is_selected_card_tall = notification_center
+        .selected_notification_id
+        .and_then(|selected_notification_id| {
+            find_notification_card_row_range(
+                notification_view,
+                body_rect.size.column_count,
+                selected_notification_id,
+            )
+        })
+        .is_some_and(|card_row_range| card_row_range.len() > usize::from(body_rect.size.row_count));
     let shown_frame_keys: Vec<FrameKey> = NOTIFICATION_CENTER_FRAME_KEYS
         .iter()
         .filter(|frame_key| match frame_key.action_names.first() {
             Some(&"undo-notification-clear") => notification_center.has_cleared_entries,
-            Some(&"select-newer-notification") => entry_count > 1,
+            Some(&"select-newer-notification") => entry_count > 1 || is_selected_card_tall,
             Some(&"open-selected-notification") => entry_count > 0,
             Some(&"clear-notifications") => notification_center.has_clearable_entries,
             _ => true,
@@ -198,7 +210,6 @@ fn draw_notification_center_box(
         screen_buffer,
     );
 
-    let body_rect = center_layout.body_rect;
     let row_start = notification_view
         .compute_center_body_rows(body_rect, notification_center.scroll_row_offset)
         .row_start;
@@ -371,14 +382,14 @@ fn draw_notification_center_row(
                 mark_selected_card_row(screen_buffer, row_rect, theme);
             }
         }
-        NotificationCenterRow::CardBottomBorder(notification_entry) => {
+        NotificationCenterRow::CardBottomBorder(center_entry) => {
             let glyphs = theme.border_glyph_set.get_border_glyphs();
             let dash_text = glyphs.horizontal.repeat(usize::from(card_column_count - 2));
             write_text_clipped(
                 screen_buffer,
                 row_rect,
                 &format!("{}{dash_text}{}", glyphs.bottom_left, glyphs.bottom_right),
-                compute_card_border_style(notification_entry.notification_id),
+                compute_card_border_style(center_entry.get_notification_entry().notification_id),
             );
         }
         NotificationCenterRow::StatusText(text_row) => {
@@ -482,9 +493,10 @@ fn copy_slid_box(
 ///   as the title, in the header's severity style
 ///   ([`compute_notification_severity_style`]), ` ✕ ` in the close control's
 ///   cells, and ` ↗ ` left of it for [`ToastControl::FocusPane`].
-/// - The bottom border holds the text of each answer, such as ` Save` and
-///   ` Deny`, in the cells of [`list_toast_question_answer_rects`] for
-///   [`ToastControl::QuestionAnswers`].
+/// - The bottom border holds the controls of
+///   [`list_toast_bottom_controls`] for [`ToastControl::QuestionAnswers`],
+///   such as ` Save` and ` Deny`, or ` Deny` and ` Read` for a text the box
+///   does not hold whole, with one blank column after the last one.
 /// - The rows between hold the rows the text takes in a toast of the box's
 ///   width ([`NotificationToastView::compute_toast_text_rows`]). Text that
 ///   needs more rows than the box holds keeps the rows that fit, and its last
@@ -540,13 +552,18 @@ pub(super) fn draw_notification_toast(
             );
         }
         Some(ToastControl::QuestionAnswers(question_kind)) => {
-            for (_, answer_rect, answer_control_text) in
-                list_toast_question_answer_rects(box_rect, question_kind)
+            for (_, control_rect, control_text) in
+                list_toast_bottom_controls(box_rect, question_kind, toast_layout.is_text_whole)
             {
+                write_text_clipped(&mut box_buffer, control_rect, &control_text, border_style);
                 write_text_clipped(
                     &mut box_buffer,
-                    answer_rect,
-                    &answer_control_text,
+                    build_row_rect(
+                        control_rect.origin.column + control_rect.size.column_count,
+                        control_rect.origin.row,
+                        1,
+                    ),
+                    " ",
                     border_style,
                 );
             }

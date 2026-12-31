@@ -351,7 +351,6 @@ pub(crate) fn render_frame_to_buffer(
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
-        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -419,7 +418,6 @@ fn render_placement_preview(
         Some(placement_presentation),
         placement_target,
         build_test_notification_view(&NotificationCenterEntries::default()),
-        None,
         None,
         DrawnRows::Every,
         &mut render_buffer,
@@ -2193,7 +2191,6 @@ fn reused_buffer_is_blanked_before_painting() {
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
-        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -3651,7 +3648,6 @@ fn letterbox_clips_to_a_buffer_smaller_than_the_area() {
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
-        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
@@ -3695,7 +3691,6 @@ fn an_area_smaller_than_the_committed_regions_letterboxes_nothing_below_it() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
-        None,
         None,
         DrawnRows::Every,
         &mut render_buffer,
@@ -5520,7 +5515,6 @@ fn render_core_frame_rows(
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
-        None,
         None,
         drawn_rows,
         screen_buffer,

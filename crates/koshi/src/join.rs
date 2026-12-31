@@ -65,9 +65,7 @@ pub fn refuse_code_on_command_line(
         return Ok(());
     }
     Err(CliError::InvalidArgs {
-        detail: "a code is not given on the command line, where the other accounts of this \
-                 machine can read it; run `koshi join --invite` alone and paste the code when it \
-                 asks"
+        detail: "a code is not given on the command line, where the other accounts of this machine can read it. Run `koshi join --invite` alone and paste the code when it asks"
             .to_string(),
     })
 }
@@ -106,9 +104,9 @@ pub fn parse_previous_attach_arguments(
         _ => {}
     }
     Err(CliError::InvalidArgs {
-        detail: "`koshi attach` is now `koshi join`; it takes the same session and the same \
-                 `--remote`"
-            .to_string(),
+        detail:
+            "`koshi attach` is now `koshi join`. It takes the same session and the same `--remote`"
+                .to_string(),
     })
 }
 
@@ -357,10 +355,9 @@ fn finish_join(
                 None => {
                     return Err(CliError::RemoteSessionNotRunning {
                         detail: format!(
-                            "{server_label} runs no session; `koshi --headless --remote {}` \
-                             starts one",
-                            format_join_arguments(server_label, None)
-                        ),
+                        "{server_label} runs no session. `koshi --headless --remote {}` starts one",
+                        format_join_arguments(server_label, None)
+                    ),
                     })
                 }
             }
@@ -386,7 +383,7 @@ fn require_terminal_for_start(server_label: &str) -> Result<(), CliError> {
     }
     Err(CliError::InvalidArgs {
         detail: format!(
-            "this terminal cannot open a session; `koshi --headless --remote {}` starts one",
+            "this terminal cannot open a session. `koshi --headless --remote {}` starts one",
             format_join_arguments(server_label, None)
         ),
     })
@@ -433,7 +430,7 @@ pub fn run_join_with_invite(
     };
     if is_code_of_this_machine(&invite_code) {
         return Err(CliError::Runtime {
-            detail: "this code is from this machine; run `koshi join` to open its sessions"
+            detail: "this code is from this machine. Run `koshi join` to open its sessions"
                 .to_string(),
         });
     }

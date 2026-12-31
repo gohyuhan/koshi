@@ -73,9 +73,7 @@ fn explain_reports_file_default_and_meaning_for_each_config_file_kind() {
         ),
         (
             "koshi.allow-other-users",
-            "koshi.allow-other-users\nfile: koshi.kdl\ndefault: #false\n\
-             Let other users of this machine reach your sessions. macOS and Linux only; no effect \
-             on Windows.\n",
+            "koshi.allow-other-users\nfile: koshi.kdl\ndefault: #false\nLet other users of this machine reach your sessions. It works on macOS and Linux only, and has no effect on Windows.\n",
         ),
         (
             "koshi.shared-sessions-dir",
@@ -1041,7 +1039,7 @@ fn migrate_write_failure_reports_files_already_migrated() {
     assert_eq!(
         config_error.to_string(),
         format!(
-            "config failed: migration write failed for {}: storage io error: injected failure\n{} may already contain migrated data; check it before retrying\nfiles already migrated before this failure:\n{}: migrated version 1 to 3",
+            "config failed: migration write failed for {}: storage io error: injected failure.\n{} may already hold migrated data. Check it before you try again.\nfiles already migrated before this failure:\n{}: migrated version 1 to 3",
             app_config_path.display(),
             app_config_path.display(),
             keybinding_config_path.display(),
@@ -1077,7 +1075,7 @@ fn migrate_write_failure_warns_that_the_failing_file_may_have_changed() {
     assert_eq!(
         config_error.to_string(),
         format!(
-            "config failed: migration write failed for {}: storage io error: injected fsync failure\n{} may already contain migrated data; check it before retrying",
+            "config failed: migration write failed for {}: storage io error: injected fsync failure.\n{} may already hold migrated data. Check it before you try again.",
             app_config_path.display(),
             app_config_path.display(),
         )
@@ -1400,7 +1398,7 @@ fn check_validates_koshi_kdl_from_what_the_start_read_found_and_parses_no_text_a
     assert_eq!(
         report_text,
         format!(
-            "{}: valid (version 1; migrate to version 3)\n",
+            "{}: valid (version 1. Migrate to version 3.)\n",
             app_config_path.display()
         )
     );
@@ -1514,7 +1512,7 @@ fn check_reports_an_older_valid_koshi_kdl_as_valid_with_the_version_to_migrate_t
     assert_eq!(
         check_result,
         Ok(format!(
-            "{}: valid (version 1; migrate to version 3)\n",
+            "{}: valid (version 1. Migrate to version 3.)\n",
             app_config_path.display()
         ))
     );
@@ -1842,7 +1840,7 @@ fn migrate_write_failure_leaves_an_unchanged_file_out_of_the_already_migrated_li
     assert_eq!(
         config_error.to_string(),
         format!(
-            "config failed: migration write failed for {}: storage io error: injected failure\n{} may already contain migrated data; check it before retrying",
+            "config failed: migration write failed for {}: storage io error: injected failure.\n{} may already hold migrated data. Check it before you try again.",
             app_config_path.display(),
             app_config_path.display(),
         )

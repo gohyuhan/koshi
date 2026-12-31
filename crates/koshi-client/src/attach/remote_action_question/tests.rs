@@ -129,13 +129,14 @@ fn a_question_about_the_server_that_finds_no_place_posts_a_warning() {
 /// `is_accepting` and `Deny` otherwise.
 fn answer_newest_question(client: &mut Client, is_accepting: bool) {
     client.notification_history.open_notification_center(true);
+    let mouse_frame = crate::notification_center::tests::paint_center_frame(client);
     client.apply_client_action(
         if is_accepting {
             ClientActionKind::AcceptSelectedQuestion
         } else {
             ClientActionKind::DenySelectedQuestion
         },
-        None,
+        Some(&mouse_frame),
     );
 }
 

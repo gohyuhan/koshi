@@ -216,7 +216,7 @@ fn build_joined_output() -> KoshiRunOutput {
 /// The failure of a command for the server `server_label`, which runs no
 /// session.
 fn format_no_session_text(server_label: &str) -> String {
-    format!("{server_label} runs no session; `koshi --headless --remote {server_label}` starts one")
+    format!("{server_label} runs no session. `koshi --headless --remote {server_label}` starts one")
 }
 
 /// What a command that failed with `error_text` prints.

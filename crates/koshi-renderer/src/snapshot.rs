@@ -704,11 +704,13 @@ pub struct NotificationToast {
     /// [`MAX_TOAST_TEXT_ROW_COUNT`](crate::notification::MAX_TOAST_TEXT_ROW_COUNT)
     /// otherwise.
     pub text_row_count: u16,
+    /// Whether the toast's text wraps to more rows than `text_row_count`.
+    pub has_more_text_rows: bool,
     /// How much of the toast's width lies past its side edge, in thousandths:
     /// `0` in place, `1000` fully past the edge, and `500` half past it.
     pub hidden_per_mille: u16,
-    /// What the toast's top border holds left of its close control, or
-    /// `None` for the close control alone.
+    /// What the toast holds besides its title and its close control, or
+    /// `None` for nothing.
     pub toast_control: Option<crate::notification::ToastControl>,
 }
 

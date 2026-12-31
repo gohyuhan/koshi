@@ -10,7 +10,8 @@
 //! no link to the session. Under the question before an Enter, every key that
 //! the card's mode does not bind still goes to the pane.
 
-use koshi_core::display_width::compute_text_display_width;
+use std::sync::Arc;
+
 use koshi_core::lock::LockMode;
 use koshi_core::mouse::{MouseButton, MouseInput, MouseKind};
 use koshi_renderer::prompt_card::{PromptCard, PromptCardButton, PromptCardKind};
@@ -29,7 +30,7 @@ pub(crate) struct PromptCardState {
     pub(crate) card_kind: PromptCardKind,
     /// The text on the card's text row, such as
     /// `Uploading shot.png to desk · 45% · 2.1 MB/s`.
-    pub(crate) card_text: String,
+    pub(crate) card_text: Arc<str>,
 }
 
 impl Client {
@@ -44,7 +45,7 @@ impl Client {
         }
         self.prompt_card = Some(PromptCardState {
             card_kind,
-            card_text,
+            card_text: card_text.into(),
         });
     }
 
@@ -59,11 +60,11 @@ impl Client {
     }
 
     /// The card's text, or `None` while no card shows.
-    #[must_use]
+    #[cfg(test)]
     pub(crate) fn get_prompt_card_text(&self) -> Option<&str> {
         self.prompt_card
             .as_ref()
-            .map(|prompt_card| prompt_card.card_text.as_str())
+            .map(|prompt_card| &*prompt_card.card_text)
     }
 
     /// The keymap mode of the card that shows: `FileUploadQuestion` for the
@@ -83,15 +84,14 @@ impl Client {
             })
     }
 
-    /// The card a frame draws: its kind, the columns its text takes, and the
-    /// button the pointer is over. `None` while no card shows.
+    /// The card a frame draws: its kind, its text, and the button the pointer
+    /// is over. `None` while no card shows.
     #[must_use]
     pub(crate) fn find_shown_prompt_card(&self) -> Option<PromptCard> {
         let prompt_card = self.prompt_card.as_ref()?;
         Some(PromptCard {
             card_kind: prompt_card.card_kind,
-            text_column_count: u16::try_from(compute_text_display_width(&prompt_card.card_text))
-                .unwrap_or(u16::MAX),
+            card_text: Arc::clone(&prompt_card.card_text),
             hovered_button: self.pointer_hover.hovered_prompt_card_button,
         })
     }

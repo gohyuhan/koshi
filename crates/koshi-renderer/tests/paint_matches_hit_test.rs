@@ -332,7 +332,6 @@ fn paint_render_snapshot_with_notifications(
         None,
         notification_view,
         None,
-        None,
         DrawnRows::Every,
         &mut screen_buffer,
     );
@@ -599,7 +598,6 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
             shown_toast: None,
         },
         Some(&popup_content),
-        None,
         DrawnRows::Every,
         &mut screen_buffer,
     );
@@ -664,11 +662,11 @@ fn every_prompt_card_cell_classifies_as_what_was_painted() {
     let card_text = "Upload a.png?";
     let prompt_card = PromptCard {
         card_kind: PromptCardKind::FileUploadQuestion,
-        text_column_count: 13,
+        card_text: card_text.into(),
         hovered_button: None,
     };
     let viewer_chrome = ViewerChrome {
-        prompt_card: Some(prompt_card),
+        prompt_card: Some(prompt_card.clone()),
         ..ViewerChrome::default()
     };
     let viewport_area = build_viewport_area(TEST_VIEWPORT_SIZE);
@@ -693,7 +691,6 @@ fn every_prompt_card_cell_classifies_as_what_was_painted() {
             shown_toast: None,
         },
         None,
-        Some(card_text),
         DrawnRows::Every,
         &mut screen_buffer,
     );
@@ -708,7 +705,7 @@ fn every_prompt_card_cell_classifies_as_what_was_painted() {
     // The pane area of the 60x14 viewport: every row between the tabline and
     // the statusline.
     let card_layout = find_prompt_card_layout(
-        prompt_card,
+        &prompt_card,
         RatatuiRect::new(0, 1, TEST_VIEWPORT_SIZE.column_count, 12),
     )
     .expect("the test viewport fits the card");
@@ -1106,6 +1103,7 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
             toast_control: Some(ToastControl::FocusPane),
             toast_position: ToastPosition::BottomLeft,
             text_row_count: 1,
+            has_more_text_rows: false,
             hidden_per_mille: 0,
         }),
         ..ViewerChrome::default()
@@ -1842,6 +1840,7 @@ fn every_control_of_every_surface_is_hit_where_it_is_drawn_at_three_sizes() {
             toast_control: Some(toast_control),
             toast_position: ToastPosition::TopRight,
             text_row_count: 1,
+            has_more_text_rows: false,
             hidden_per_mille: 0,
         }),
         ..ViewerChrome::default()
@@ -1849,7 +1848,7 @@ fn every_control_of_every_surface_is_hit_where_it_is_drawn_at_three_sizes() {
     let card_of = |card_kind| ViewerChrome {
         prompt_card: Some(PromptCard {
             card_kind,
-            text_column_count: 13,
+            card_text: "Upload a.png?".into(),
             hovered_button: None,
         }),
         ..ViewerChrome::default()
@@ -1990,7 +1989,6 @@ fn every_control_of_every_surface_is_hit_where_it_is_drawn_at_three_sizes() {
                     .keybinding_hint_popup
                     .as_ref()
                     .map(|_| &popup_content),
-                viewer_chrome.prompt_card.as_ref().map(|_| "Upload a.png?"),
                 DrawnRows::Every,
                 &mut screen_buffer,
             );

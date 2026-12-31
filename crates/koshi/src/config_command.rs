@@ -131,8 +131,7 @@ const CONFIG_FIELD_HELP: &[ConfigFieldHelp] = &[
         "koshi.allow-other-users",
         "koshi.kdl",
         "#false",
-        "Let other users of this machine reach your sessions. macOS and Linux only; no effect \
-         on Windows.",
+        "Let other users of this machine reach your sessions. It works on macOS and Linux only, and has no effect on Windows.",
     ),
     build_config_field_help(
         "koshi.shared-sessions-dir",
@@ -144,9 +143,7 @@ const CONFIG_FIELD_HELP: &[ConfigFieldHelp] = &[
         "koshi.remote-listen",
         "koshi.kdl",
         "unset",
-        "IP address and port the remote listener binds to, such as 192.0.2.20:7654. Setting \
-         it opens nothing; `koshi invite` opens the port, and moves an open port to a \
-         changed address. The router also reads it when it starts.",
+        "IP address and port the remote listener binds to, such as 192.0.2.20:7654. Setting it opens nothing. `koshi invite` opens the port, and moves an open port to a changed address. The router also reads it when it starts.",
     ),
     build_config_field_help(
         "koshi.auto-close-session",
@@ -950,7 +947,7 @@ pub(crate) fn validate_config_directory(
                 ));
             }
             Ok(Some(Ok(validated_config))) => config_report_lines.push(format!(
-                "{}: valid (version {}; migrate to version {})",
+                "{}: valid (version {}. Migrate to version {}.)",
                 config_path.display(),
                 validated_config.schema_version,
                 koshi_config::types::SCHEMA_VERSION
@@ -1095,7 +1092,7 @@ fn migrate_config_directory_with(
             migrated_config_file.get_source_text().as_bytes(),
         ) {
             let mut detail = format!(
-                "migration write failed for {}: {write_error}\n{} may already contain migrated data; check it before retrying",
+                "migration write failed for {}: {write_error}.\n{} may already hold migrated data. Check it before you try again.",
                 config_path.display(),
                 config_path.display()
             );

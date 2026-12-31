@@ -3,9 +3,14 @@
 //! Enter goes to a pane after typed input was lost. This module places the card
 //! and its buttons; [`crate::render_frame`] draws it.
 
+use std::sync::Arc;
+
 use ratatui::layout::Rect as RatatuiRect;
 
 use koshi_core::geometry::{Point, Rect, Size};
+
+use crate::notification::{build_row_rect, wrap_text_rows};
+use crate::render::get_text_width;
 
 /// The file upload question's button that uploads the pasted files.
 pub const UPLOAD_BUTTON_TEXT: &str = "[Upload]";
@@ -32,9 +37,6 @@ const CARD_GAP_COLUMN_COUNT: u16 = 2;
 /// The rows of a card with its buttons beside its text: the top border, one
 /// row, the bottom border.
 const CARD_ROW_COUNT: u16 = 3;
-
-/// The rows of a card with its buttons under its text.
-const STACKED_CARD_ROW_COUNT: u16 = 4;
 
 /// Which prompt card a viewer shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,12 +87,12 @@ impl PromptCardButton {
 }
 
 /// The prompt card one frame draws.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptCard {
     /// Which card it is.
     pub card_kind: PromptCardKind,
-    /// The cells the card's text takes when drawn whole.
-    pub text_column_count: u16,
+    /// The text the card reads, such as `Upload a.png (2.0 kB) to desk?`.
+    pub card_text: Arc<str>,
     /// The button the viewer's pointer is over, drawn in the hover style.
     pub hovered_button: Option<PromptCardButton>,
 }
@@ -120,9 +122,15 @@ impl PromptCardKind {
 pub struct PromptCardLayout {
     /// The card's whole box, its border ring included.
     pub card_rect: Rect,
-    /// The cells of the text row the text may take, one row tall.
+    /// The cells the card's text takes, one row for each of `text_rows`.
     pub text_rect: Rect,
-    /// Each button with its cells, left to right.
+    /// The rows of the card's text, top first. A row wider than `text_rect`
+    /// is cut.
+    pub text_rows: Vec<String>,
+    /// Whether the text wraps to more rows than the card holds. The last row
+    /// then ends in `…`.
+    pub has_more_text_rows: bool,
+    /// Each button with its cells, left to right, then top to bottom.
     pub button_rects: Vec<(PromptCardButton, Rect)>,
 }
 
@@ -141,114 +149,181 @@ impl PromptCardLayout {
 /// pane area.
 ///
 /// The card sits on the last rows of the pane area, centered across it, with
-/// its border ring and one blank column on each side inside it. It is as wide
-/// as its content needs, and no wider than the pane area.
+/// its border ring and one blank column on each side inside it.
 ///
-/// - The card is 3 rows tall and holds one row: the text, 2 blank columns,
-///   then each button with 2 blank columns between buttons.
-/// - A pane area too narrow for that row with the whole text, and at least 4
-///   rows tall, gives a card of 4 rows: the text, then the buttons under it.
+/// - A pane area wide enough for the whole text, 2 blank columns and the
+///   buttons side by side gives a card of 3 rows.
+/// - Else the text wraps ([`wrap_text_rows`]) to as many rows as it needs, in
+///   a card as wide as the pane area at most, with the buttons under it. A
+///   button that does not fit after the one before it takes the next row.
+/// - A pane area with too few rows for every text row keeps the rows that fit,
+///   and the last one ends in `…`.
+/// - A pane area with too few rows for one text row over the button rows gives
+///   the 3-row card, with its one text row cut.
 ///
-/// A card too narrow for its text cuts the text. `None` when the pane area has
-/// fewer than 3 rows, or too few columns for the border, the padding and the
-/// buttons with one cell of text.
+/// `None` when the pane area has fewer than 3 rows, is narrower than the
+/// widest button and 4 columns, or has room for neither form.
 ///
-/// Example: a progress card with 20 columns of text over an 80x24 pane area at
-/// `(0, 1)` is 32 columns wide at `(24, 22)`: text at `(26, 23)`, 20 wide, and
-/// `[Stop]` at `(48, 23)`. Over a 20x10 pane area at `(0, 1)` it is 20 columns
-/// wide at `(0, 7)`: text at `(2, 8)`, 16 wide, and `[Stop]` at `(2, 9)`.
+/// Example: the card `The paste has 3 lines. Send it to the pane?` with
+/// `[Send paste]` and `[Cancel]` over a 40x10 pane area at `(0, 1)` is 40
+/// columns wide and 5 rows tall at `(0, 6)`: 2 text rows of 36 columns at
+/// `(2, 7)`, and both buttons on row `9`.
 #[must_use]
 pub fn find_prompt_card_layout(
-    prompt_card: PromptCard,
+    prompt_card: &PromptCard,
     pane_area: RatatuiRect,
 ) -> Option<PromptCardLayout> {
     let card_buttons = prompt_card.card_kind.list_buttons();
+    let widest_button_column_count = card_buttons
+        .iter()
+        .map(|card_button| button_text_column_count(*card_button))
+        .max()
+        .unwrap_or(0);
+    if pane_area.height < CARD_ROW_COUNT || pane_area.width < 4 + widest_button_column_count {
+        return None;
+    }
     let buttons_column_count: u16 = card_buttons
         .iter()
         .map(|card_button| button_text_column_count(*card_button))
         .sum::<u16>()
         + CARD_GAP_COLUMN_COUNT * (card_buttons.len() as u16 - 1);
-    let frame_column_count = 4 + CARD_GAP_COLUMN_COUNT + buttons_column_count;
-    let row_column_count = frame_column_count.saturating_add(prompt_card.text_column_count);
-    let is_stacked = row_column_count > pane_area.width
-        && pane_area.height >= STACKED_CARD_ROW_COUNT
-        && pane_area.width >= 4 + buttons_column_count;
-    let least_card_column_count = if is_stacked {
-        4 + buttons_column_count
-    } else {
-        frame_column_count + 1
-    };
-    if pane_area.height < CARD_ROW_COUNT || pane_area.width < least_card_column_count {
+    let text_width = get_text_width(&prompt_card.card_text);
+    let beside_column_count =
+        (4 + CARD_GAP_COLUMN_COUNT + buttons_column_count).saturating_add(text_width.max(1));
+
+    if beside_column_count > pane_area.width {
+        let content_column_count = text_width
+            .max(buttons_column_count)
+            .min(pane_area.width - 4);
+        let button_offsets = list_button_offsets(card_buttons, content_column_count);
+        let button_row_count = button_offsets.last().map_or(0, |(_, row)| row + 1);
+        let max_text_row_count = pane_area.height.saturating_sub(2 + button_row_count);
+        if max_text_row_count > 0 {
+            let mut text_rows = wrap_text_rows(&prompt_card.card_text, content_column_count);
+            let has_more_text_rows = text_rows.len() > usize::from(max_text_row_count);
+            text_rows.truncate(usize::from(max_text_row_count));
+            return Some(build_card_layout(
+                pane_area,
+                content_column_count,
+                text_rows,
+                has_more_text_rows,
+                card_buttons,
+                &button_offsets,
+            ));
+        }
+    }
+
+    // The buttons beside one row of text, which is cut where the pane area
+    // is too narrow for it.
+    let least_column_count = 4 + CARD_GAP_COLUMN_COUNT + buttons_column_count + 1;
+    if pane_area.width < least_column_count {
         return None;
     }
-    let (card_column_count, card_row_count) = if is_stacked {
-        let content_column_count = prompt_card.text_column_count.max(buttons_column_count);
-        (
-            content_column_count.saturating_add(4).min(pane_area.width),
-            STACKED_CARD_ROW_COUNT,
-        )
-    } else {
-        (
-            row_column_count.clamp(least_card_column_count, pane_area.width),
-            CARD_ROW_COUNT,
-        )
-    };
-    let card_rect = Rect::from_origin_and_size(
-        Point {
-            column: pane_area.x + (pane_area.width - card_column_count) / 2,
-            row: pane_area.y + pane_area.height - card_row_count,
-        },
-        Size {
-            column_count: card_column_count,
-            row_count: card_row_count,
-        },
+    let card_column_count = beside_column_count.min(pane_area.width);
+    let text_column_count = card_column_count - (4 + CARD_GAP_COLUMN_COUNT + buttons_column_count);
+    let card_rect = build_card_rect(pane_area, card_column_count, CARD_ROW_COUNT);
+    let text_rect = build_row_rect(
+        card_rect.origin.column + 2,
+        card_rect.origin.row + 1,
+        text_column_count,
     );
-    let text_column_count = if is_stacked {
-        card_column_count - 4
-    } else {
-        card_column_count - frame_column_count
-    };
+    let mut button_column = text_rect.origin.column + text_column_count + CARD_GAP_COLUMN_COUNT;
+    let button_rects = card_buttons
+        .iter()
+        .map(|card_button| {
+            let column_count = button_text_column_count(*card_button);
+            let button_rect = build_row_rect(button_column, text_rect.origin.row, column_count);
+            button_column += column_count + CARD_GAP_COLUMN_COUNT;
+            (*card_button, button_rect)
+        })
+        .collect();
+    Some(PromptCardLayout {
+        card_rect,
+        text_rect,
+        text_rows: vec![prompt_card.card_text.to_string()],
+        has_more_text_rows: false,
+        button_rects,
+    })
+}
+
+/// The column and row of each of `card_buttons` in rows `column_count` cells
+/// wide, counted from the first button.
+fn list_button_offsets(card_buttons: &[PromptCardButton], column_count: u16) -> Vec<(u16, u16)> {
+    let (mut column, mut row) = (0, 0);
+    card_buttons
+        .iter()
+        .map(|card_button| {
+            let button_column_count = button_text_column_count(*card_button);
+            if column > 0 && column + button_column_count > column_count {
+                column = 0;
+                row += 1;
+            }
+            let offset = (column, row);
+            column += button_column_count + CARD_GAP_COLUMN_COUNT;
+            offset
+        })
+        .collect()
+}
+
+/// The card with `text_rows` over its buttons at `button_offsets`.
+fn build_card_layout(
+    pane_area: RatatuiRect,
+    content_column_count: u16,
+    text_rows: Vec<String>,
+    has_more_text_rows: bool,
+    card_buttons: &[PromptCardButton],
+    button_offsets: &[(u16, u16)],
+) -> PromptCardLayout {
+    let text_row_count = text_rows.len() as u16;
+    let button_row_count = button_offsets.last().map_or(0, |(_, row)| row + 1);
+    let card_rect = build_card_rect(
+        pane_area,
+        content_column_count + 4,
+        text_row_count + button_row_count + 2,
+    );
     let text_rect = Rect::from_origin_and_size(
         Point {
             column: card_rect.origin.column + 2,
             row: card_rect.origin.row + 1,
         },
         Size {
-            column_count: text_column_count,
-            row_count: 1,
+            column_count: content_column_count,
+            row_count: text_row_count,
         },
     );
-    let (mut button_column, button_row) = if is_stacked {
-        (text_rect.origin.column, text_rect.origin.row + 1)
-    } else {
-        (
-            text_rect.origin.column + text_rect.size.column_count + CARD_GAP_COLUMN_COUNT,
-            text_rect.origin.row,
-        )
-    };
-    let mut button_rects = Vec::with_capacity(card_buttons.len());
-    for card_button in card_buttons {
-        let button_column_count = button_text_column_count(*card_button);
-        button_rects.push((
-            *card_button,
-            Rect::from_origin_and_size(
-                Point {
-                    column: button_column,
-                    row: button_row,
-                },
-                Size {
-                    column_count: button_column_count,
-                    row_count: 1,
-                },
-            ),
-        ));
-        button_column += button_column_count + CARD_GAP_COLUMN_COUNT;
-    }
-    Some(PromptCardLayout {
+    let button_rects = card_buttons
+        .iter()
+        .zip(button_offsets)
+        .map(|(card_button, (column, row))| {
+            let button_rect = build_row_rect(
+                text_rect.origin.column + column,
+                text_rect.origin.row + text_row_count + row,
+                button_text_column_count(*card_button),
+            );
+            (*card_button, button_rect)
+        })
+        .collect();
+    PromptCardLayout {
         card_rect,
         text_rect,
+        text_rows,
+        has_more_text_rows,
         button_rects,
-    })
+    }
+}
+
+/// The box of the given size on the last rows of `pane_area`, centered.
+fn build_card_rect(pane_area: RatatuiRect, column_count: u16, row_count: u16) -> Rect {
+    Rect::from_origin_and_size(
+        Point {
+            column: pane_area.x + (pane_area.width - column_count) / 2,
+            row: pane_area.y + pane_area.height - row_count,
+        },
+        Size {
+            column_count,
+            row_count,
+        },
+    )
 }
 
 /// The cells `card_button`'s text takes: each button text is ASCII, one cell a

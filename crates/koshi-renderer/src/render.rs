@@ -501,7 +501,7 @@ pub fn build_frame_geometry_with_client_chip_groups<'a>(
         notification_toast_layout: find_drawn_notification_toast_layout(
             painted_frame_layout.clone(),
         ),
-        prompt_card_layout: viewer_chrome.prompt_card.and_then(|prompt_card| {
+        prompt_card_layout: viewer_chrome.prompt_card.as_ref().and_then(|prompt_card| {
             find_prompt_card_layout(
                 prompt_card,
                 compute_pane_area(committed_regions, viewport_area),
@@ -707,8 +707,7 @@ fn find_placement_hover_tint(
 ///     cell.
 /// 11. Draws the viewer's prompt card over every cell drawn before it,
 ///     at `frame_geometry`'s `prompt_card_layout`, while
-///     `viewer_chrome.prompt_card` is `Some`, the card fits, and
-///     `prompt_card_text` is `Some`. It shows `prompt_card_text`.
+///     `viewer_chrome.prompt_card` is `Some` and the card fits.
 /// 12. Draws the tabline in the first committed region, over that margin, with
 ///     the tray button ` ⧉ ` and the notification button ` ● ` while the row
 ///     has room for them, and the client chips left of them while another
@@ -774,7 +773,6 @@ pub fn render_frame(
     placement_target: Option<&TiledPlacementTarget>,
     notification_view: NotificationView<'_>,
     keybinding_hint_popup_content: Option<&KeybindingHintPopupContent>,
-    prompt_card_text: Option<&str>,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
 ) {
@@ -1047,15 +1045,13 @@ pub fn render_frame(
     }
 
     // The prompt card draws over the toast and every pane.
-    if let (Some(prompt_card), Some(card_layout), Some(card_text)) = (
-        viewer_chrome.prompt_card,
+    if let (Some(prompt_card), Some(card_layout)) = (
+        viewer_chrome.prompt_card.as_ref(),
         &frame_geometry.prompt_card_layout,
-        prompt_card_text,
     ) {
         draw_prompt_card(
             card_layout,
             prompt_card,
-            card_text,
             keymap_hints,
             theme,
             drawn_rows,

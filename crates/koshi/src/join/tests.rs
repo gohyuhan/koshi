@@ -18,9 +18,7 @@ fn an_invite_code_and_every_word_beside_the_invite_flag_are_refused_and_not_repe
             refuse_code_on_command_line(session_argument, should_use_invite)
                 .expect_err("the word is refused")
                 .to_string(),
-            "invalid arguments: a code is not given on the command line, where the other \
-             accounts of this machine can read it; run `koshi join --invite` alone and paste \
-             the code when it asks"
+            "invalid arguments: a code is not given on the command line, where the other accounts of this machine can read it. Run `koshi join --invite` alone and paste the code when it asks"
         );
     }
     for session_argument in ["quiet-lake", "", SESSION_ID_TEXT] {
@@ -69,8 +67,7 @@ fn a_terminal_of_an_earlier_release_comes_back_and_every_other_attach_names_join
             parse_previous_attach_arguments(&build_arguments(&arguments), server_reference)
                 .expect_err("the command has a new name")
                 .to_string(),
-            "invalid arguments: `koshi attach` is now `koshi join`; it takes the same session \
-             and the same `--remote`"
+            "invalid arguments: `koshi attach` is now `koshi join`. It takes the same session and the same `--remote`"
         );
     }
 }

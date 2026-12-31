@@ -38,7 +38,7 @@ fn run_paste_command_with_targets_and_flag(
         Some(in_session_context) => in_session_context,
         None => {
             return Err(CliError::InvalidArgs {
-                detail: "koshi paste needs a koshi pane".to_string(),
+                detail: "`koshi paste` needs a koshi pane".to_string(),
             })
         }
     };

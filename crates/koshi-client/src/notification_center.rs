@@ -25,7 +25,7 @@ use koshi_core::notification::{
 use koshi_ipc::transfer::TransferId;
 use koshi_renderer::notification::{
     compute_notification_panel_column_count, find_drawn_notification_center_layout,
-    find_notification_card_at, find_notification_card_row_range, CardButton,
+    find_notification_card_at, find_notification_card_row_range, CardButton, NotificationCardRow,
     NotificationCenterLayout, QuestionAnswer, QuestionKind, ToastControl, WaitingEditChoice,
 };
 use koshi_renderer::snapshot::{
@@ -42,7 +42,7 @@ use crate::notification_history::{format_waiting_questions_text, NotificationTak
 use crate::notification_toast::ToastTiming;
 use crate::{
     Client, ClipboardReadAnswer, DownloadAnswer, ForwardStartAnswer, PaintedNotificationCenter,
-    PlacementInputAction, ViewerOpenAnswer, ViewerSocketAnswer,
+    PlacementInputAction, ReadCardRows, ViewerOpenAnswer, ViewerSocketAnswer,
 };
 
 impl Client {
@@ -425,6 +425,19 @@ impl Client {
         else {
             return;
         };
+        if download_answer == DownloadAnswer::Save
+            && self
+                .notification_history
+                .find_entry_download_id(selected_notification_id)
+                .is_some()
+            && !self.confirm_card_read_for_answer(
+                selected_notification_id,
+                QuestionAnswer::SaveDownload,
+                mouse_frame,
+            )
+        {
+            return;
+        }
         self.answer_download_entry(selected_notification_id, download_answer);
         self.reveal_selected_notification(mouse_frame);
     }
@@ -460,7 +473,10 @@ impl Client {
         } else {
             question_kind.get_declining_answer()
         };
-        if let Some(chosen_answer) = chosen_answer {
+        let Some(chosen_answer) = chosen_answer else {
+            return;
+        };
+        if self.confirm_card_read_for_answer(selected_notification_id, chosen_answer, mouse_frame) {
             self.answer_question_entry(selected_notification_id, chosen_answer);
             self.reveal_selected_notification(mouse_frame);
         }
@@ -1066,6 +1082,8 @@ impl Client {
     /// `is_selecting_newer`, and one entry older otherwise, and bring it into
     /// view as `mouse_frame`, the frame this viewer last painted, lays out the
     /// center ([`reveal_notification_card`](Self::reveal_notification_card)).
+    /// A selected card taller than the body scrolls through its rows in that
+    /// direction first ([`scroll_within_selected_card`](Self::scroll_within_selected_card)).
     /// Does nothing while the center is not open, and at the newest or the
     /// oldest card in that direction.
     pub(crate) fn select_adjacent_notification(
@@ -1073,6 +1091,11 @@ impl Client {
         is_selecting_newer: bool,
         mouse_frame: Option<&MouseFrame>,
     ) {
+        // A card taller than the body scrolls through before the selection
+        // leaves it.
+        if self.scroll_within_selected_card(is_selecting_newer, mouse_frame) {
+            return;
+        }
         if let Some(selected_notification_id) = self
             .notification_history
             .select_adjacent_entry(is_selecting_newer)
@@ -1467,7 +1490,13 @@ impl Client {
                     .dismiss_merged_entry(card_hit.notification_id);
             }
             Some(CardButton::QuestionAnswer(question_answer)) => {
-                self.answer_question_entry(card_hit.notification_id, question_answer);
+                if self.confirm_card_read_for_answer(
+                    card_hit.notification_id,
+                    question_answer,
+                    Some(mouse_frame),
+                ) {
+                    self.answer_question_entry(card_hit.notification_id, question_answer);
+                }
             }
             Some(CardButton::FocusPane(_)) => {
                 let Some(focus_pane_id) = self
@@ -1540,9 +1569,13 @@ impl Client {
     /// shared with the rows the center keeps
     /// ([`NotificationView::compute_center_body_rows`](koshi_renderer::notification::NotificationView::compute_center_body_rows)),
     /// and the number of the shown toast while `frame_layout` draws a toast.
+    ///
+    /// Records how far the selected card was on the screen: the rows drawn
+    /// with the center in place and no keybinding hint popup over it, joined
+    /// to the rows drawn before, while no row between them was skipped.
     #[must_use]
     pub(crate) fn build_drawn_notifications(
-        &self,
+        &mut self,
         frame_layout: FrameLayout<'_>,
     ) -> DrawnNotifications {
         let center_card_rows = match (
@@ -1560,6 +1593,7 @@ impl Client {
             }
             _ => Arc::default(),
         };
+        self.record_read_card_rows(&frame_layout, &center_card_rows);
         DrawnNotifications {
             center_card_rows,
             toast_number: frame_layout
@@ -1568,6 +1602,171 @@ impl Client {
                 .as_ref()
                 .and(self.notification_history.find_shown_toast_number()),
         }
+    }
+
+    /// Add the rows of the selected card among `card_rows`, as
+    /// `frame_layout` draws them, to the rows of it that were on the screen.
+    fn record_read_card_rows(
+        &mut self,
+        frame_layout: &FrameLayout<'_>,
+        card_rows: &[Option<NotificationCardRow>],
+    ) {
+        let Some(body_column_count) = find_uncovered_center_body_column_count(frame_layout) else {
+            return;
+        };
+        let Some(selected_notification_id) = self.find_open_center_selected_notification_id()
+        else {
+            return;
+        };
+        let mut selected_rows = card_rows
+            .iter()
+            .flatten()
+            .filter(|card_row| card_row.notification_id == selected_notification_id);
+        let Some(first_row) = selected_rows.next() else {
+            return;
+        };
+        let last_row = selected_rows.next_back().unwrap_or(first_row);
+        let read_card_rows = self.read_card_rows.filter(|read_card_rows| {
+            read_card_rows.notification_id == selected_notification_id
+                && read_card_rows.body_column_count == body_column_count
+        });
+        let read_row_count = read_card_rows.map_or(0, |read_card_rows| read_card_rows.row_count);
+        if first_row.card_row_index > read_row_count {
+            return;
+        }
+        self.read_card_rows = Some(ReadCardRows {
+            notification_id: selected_notification_id,
+            body_column_count,
+            row_count: read_row_count.max(last_row.card_row_index + 1),
+            is_whole: last_row.is_bottom_border
+                || read_card_rows.is_some_and(|read_card_rows| read_card_rows.is_whole),
+        });
+    }
+
+    /// Whether every row of the card of `notification_id` was on the screen:
+    /// `mouse_frame`, the frame this viewer last painted, draws the card from
+    /// its top border to its bottom border, or the frames that drew the
+    /// selected card showed each of its rows.
+    fn is_card_read(
+        &self,
+        notification_id: NotificationId,
+        mouse_frame: Option<&MouseFrame>,
+    ) -> bool {
+        let Some(mouse_frame) = mouse_frame else {
+            return false;
+        };
+        let Some(body_column_count) =
+            find_uncovered_center_body_column_count(&mouse_frame.build_frame_layout())
+        else {
+            return false;
+        };
+        let is_read_over_frames = self.read_card_rows.is_some_and(|read_card_rows| {
+            read_card_rows.notification_id == notification_id
+                && read_card_rows.body_column_count == body_column_count
+                && read_card_rows.is_whole
+        });
+        let drawn_rows = || {
+            mouse_frame
+                .drawn_notifications
+                .center_card_rows
+                .iter()
+                .flatten()
+                .filter(|card_row| card_row.notification_id == notification_id)
+        };
+        is_read_over_frames
+            || (drawn_rows().any(|card_row| card_row.card_row_index == 0)
+                && drawn_rows().any(|card_row| card_row.is_bottom_border))
+    }
+
+    /// Whether `question_answer` may act on the question of the entry
+    /// `notification_id`: it is a `Deny`
+    /// ([`QuestionAnswer::is_refusal`]), or every row of the card was on the
+    /// screen ([`is_card_read`](Self::is_card_read)). Else selects the card,
+    /// draws the center from the first row of it that was not on the screen,
+    /// and returns `false`.
+    fn confirm_card_read_for_answer(
+        &mut self,
+        notification_id: NotificationId,
+        question_answer: QuestionAnswer,
+        mouse_frame: Option<&MouseFrame>,
+    ) -> bool {
+        if question_answer.is_refusal() || self.is_card_read(notification_id, mouse_frame) {
+            return true;
+        }
+        self.notification_history.select_entry(notification_id);
+        let read_row_count = self
+            .read_card_rows
+            .filter(|read_card_rows| read_card_rows.notification_id == notification_id)
+            .map_or(0, |read_card_rows| read_card_rows.row_count);
+        if read_row_count == 0 {
+            self.reveal_notification_card(notification_id, mouse_frame);
+            return false;
+        }
+        let Some((_, center_layout)) = self.find_open_center_layout(mouse_frame) else {
+            return false;
+        };
+        if let Some(card_row_range) = find_notification_card_row_range(
+            self.notification_history.build_notification_view(),
+            center_layout.body_rect.size.column_count,
+            notification_id,
+        ) {
+            self.notification_history
+                .set_notification_center_scroll_row_offset(card_row_range.start + read_row_count);
+        }
+        false
+    }
+
+    /// Move the center's body by one body height, less one row, within the
+    /// selected card: toward its top with `is_toward_top`, and toward its
+    /// bottom otherwise. Returns `false`, moving nothing, for a card that fits
+    /// the body and for a card with no further row in that direction.
+    fn scroll_within_selected_card(
+        &mut self,
+        is_toward_top: bool,
+        mouse_frame: Option<&MouseFrame>,
+    ) -> bool {
+        let Some(selected_notification_id) = self.find_open_center_selected_notification_id()
+        else {
+            return false;
+        };
+        let Some((notification_center, center_layout)) = self.find_open_center_layout(mouse_frame)
+        else {
+            return false;
+        };
+        let notification_view = self.notification_history.build_notification_view();
+        let body_rect = center_layout.body_rect;
+        let Some(card_row_range) = find_notification_card_row_range(
+            notification_view,
+            body_rect.size.column_count,
+            selected_notification_id,
+        ) else {
+            return false;
+        };
+        let body_row_count = usize::from(body_rect.size.row_count);
+        if card_row_range.len() <= body_row_count {
+            return false;
+        }
+        let drawn_scroll_row_offset = notification_view.compute_drawn_center_scroll_row_offset(
+            body_rect,
+            notification_center.scroll_row_offset,
+        );
+        let step_row_count = body_row_count - 1;
+        let scroll_row_offset = if is_toward_top {
+            if card_row_range.start >= drawn_scroll_row_offset {
+                return false;
+            }
+            drawn_scroll_row_offset
+                .saturating_sub(step_row_count)
+                .max(card_row_range.start)
+        } else {
+            if card_row_range.end <= drawn_scroll_row_offset + body_row_count {
+                return false;
+            }
+            (drawn_scroll_row_offset + step_row_count).min(card_row_range.end - body_row_count)
+        };
+        self.notification_history
+            .set_notification_center_scroll_row_offset(scroll_row_offset);
+        true
     }
 
     /// The tabline's notification button, with the count of unread entries.
@@ -1598,13 +1797,11 @@ impl Client {
         let toast_column_count = compute_notification_panel_column_count(
             committed_regions.solved_regions.pane_rect.size.column_count,
         );
-        let text_row_count = shown_toast
-            .compute_toast_text_rows(toast_column_count)
-            .text_rows
-            .len() as u16;
+        let toast_text_rows = shown_toast.compute_toast_text_rows(toast_column_count);
         Some(NotificationToast {
             toast_position: self.client_config.notifications.toast_position,
-            text_row_count,
+            text_row_count: toast_text_rows.text_rows.len() as u16,
+            has_more_text_rows: toast_text_rows.has_more_rows,
             hidden_per_mille,
             toast_control: self.find_toast_control(),
         })
@@ -1639,6 +1836,19 @@ impl Client {
             should_reduce_motion: self.client_config.should_reduce_motion,
         }
     }
+}
+
+/// The width of the body of the center `frame_layout` draws in place with no
+/// keybinding hint popup, or `None` for every other frame.
+fn find_uncovered_center_body_column_count(frame_layout: &FrameLayout<'_>) -> Option<u16> {
+    let viewer_chrome = &frame_layout.viewer_chrome;
+    if viewer_chrome.keybinding_hint_popup.is_some()
+        || viewer_chrome.notification_center?.hidden_per_mille != 0
+    {
+        return None;
+    }
+    let center_layout = find_drawn_notification_center_layout(frame_layout.clone())?;
+    Some(center_layout.body_rect.size.column_count)
 }
 
 /// `mouse_frame`'s frame layout with `notification_center` shown: the viewer

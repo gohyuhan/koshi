@@ -456,7 +456,7 @@ fn a_stand_in_with_no_real_tool_on_path_exits_with_127() {
     assert_eq!(stand_in_output.status.code(), Some(127));
     assert_eq!(
         String::from_utf8_lossy(&stand_in_output.stderr),
-        "koshi: no xclip found on PATH outside koshi's stand-in folder\n"
+        "koshi: no xclip found on PATH outside koshi's stand-in folder.\n"
     );
 }
 
@@ -1132,7 +1132,7 @@ fn an_xdg_open_with_no_pane_and_no_real_tool_prints_the_refusal_and_exits_one() 
     assert_eq!(output.status.code(), Some(127));
     assert_eq!(
         String::from_utf8_lossy(&output.stderr).trim(),
-        "koshi: no xdg-open found on PATH outside koshi's stand-in folder"
+        "koshi: no xdg-open found on PATH outside koshi's stand-in folder."
     );
 }
 

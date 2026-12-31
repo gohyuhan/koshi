@@ -318,7 +318,7 @@ fn load_restarted_endpoint(
 /// The line `koshi update` and `koshi restart-servers` print for a session
 /// that came back on this build.
 fn format_restarted_line(session_id: SessionId) -> String {
-    format!("{session_id} restarted into koshi {BUILD_VERSION}; its panes keep running")
+    format!("{session_id} restarted into koshi {BUILD_VERSION}, and its panes keep running.")
 }
 
 #[test]
@@ -337,8 +337,7 @@ fn update_on_a_build_from_source_restarts_a_session_already_on_this_version() {
     assert_eq!(
         String::from_utf8_lossy(&update_output.stdout),
         format!(
-            "koshi {BUILD_VERSION} at {} was built from source; koshi update downloads nothing \
-             for it, and restarts every running server into the koshi at that path\n{}\n",
+            "koshi {BUILD_VERSION} at {} was built from source, so `koshi update` downloads nothing for it. It restarts every running server into the koshi at that path.\n{}\n",
             Path::new(env!("CARGO_BIN_EXE_koshi")).display(),
             format_restarted_line(advertised_sessions[0].session_id)
         )
@@ -443,9 +442,7 @@ fn restart_servers_ends_a_router_of_koshi_0_4_0_and_starts_a_router_of_this_buil
     assert_eq!(
         String::from_utf8_lossy(&restart_output.stdout),
         format!(
-            "koshi ended the running router (process {}), which ran a koshi version this one \
-             cannot talk to, and started a router on koshi {BUILD_VERSION}; every session keeps \
-             running\n",
+            "koshi ended the running router (process {}), which ran a koshi version this one cannot talk to, and started a router on koshi {BUILD_VERSION}. Every session keeps running.\n",
             previous_release_router.get_process_id()
         )
     );
@@ -488,9 +485,7 @@ fn restart_servers_leaves_a_session_of_koshi_0_2_0_running_without_a_yes() {
     assert_eq!(
         String::from_utf8_lossy(&restart_output.stderr),
         format!(
-            "{}koshi: {session_id} keeps running koshi 0.2.0, and so do its panes; run koshi \
-             restart-servers again to end it\nkoshi: not every running koshi server now runs \
-             koshi {BUILD_VERSION}; see the lines above.\n",
+            "{}koshi: {session_id} keeps running koshi 0.2.0, and so do its panes. Run `koshi restart-servers` again to end it.\nkoshi: not every running koshi server now runs koshi {BUILD_VERSION}; see the lines above.\n",
             format_end_question(&[session_id])
         )
     );
@@ -524,7 +519,7 @@ fn restart_servers_ends_a_session_of_koshi_0_2_0_once_the_user_answers_yes() {
     );
     assert_eq!(
         String::from_utf8_lossy(&restart_output.stdout),
-        format!("{session_id} ran koshi 0.2.0; koshi ended it and the programs in its panes\n")
+        format!("{session_id} ran koshi 0.2.0, so koshi ended it and the programs in its panes.\n")
     );
     assert_eq!(
         restart_output.status.code(),
@@ -558,9 +553,7 @@ fn restart_servers_in_a_pane_of_a_session_of_koshi_0_2_0_ends_that_session_after
     assert_eq!(
         String::from_utf8_lossy(&restart_output.stdout),
         format!(
-            "{second_listed_session_id} ran koshi 0.2.0; koshi ended it and the programs in its \
-             panes\n{first_listed_session_id} ran koshi 0.2.0; koshi ended it and the programs in \
-             its panes\n"
+            "{second_listed_session_id} ran koshi 0.2.0, so koshi ended it and the programs in its panes.\n{first_listed_session_id} ran koshi 0.2.0; koshi ended it and the programs in its panes\n"
         )
     );
     assert_eq!(
@@ -652,8 +645,7 @@ fn a_session_in_the_runtime_directory_of_koshi_0_2_0_is_named_by_list_sessions_a
     assert_eq!(
         String::from_utf8_lossy(&listing_output.stderr),
         format!(
-            "koshi: 1 session that an older koshi started runs from {}, which this koshi does not \
-             list; run koshi restart-servers to move it or end it\n",
+            "koshi: 1 session that an older koshi started runs from {}, which this koshi does not list. Run `koshi restart-servers` to move it or end it\n",
             previous_release_runtime_directory.display()
         )
     );
@@ -677,7 +669,7 @@ fn a_session_in_the_runtime_directory_of_koshi_0_2_0_is_named_by_list_sessions_a
     );
     assert_eq!(
         String::from_utf8_lossy(&restart_output.stdout),
-        format!("{session_id} ran koshi 0.2.0; koshi ended it and the programs in its panes\n")
+        format!("{session_id} ran koshi 0.2.0, so koshi ended it and the programs in its panes.\n")
     );
     assert_eq!(
         restart_output.status.code(),
@@ -719,8 +711,7 @@ fn an_open_koshi_0_1_0_window_in_the_runtime_directory_of_koshi_0_1_0_is_named_b
     assert_eq!(
         String::from_utf8_lossy(&listing_output.stderr),
         format!(
-            "koshi: 1 koshi 0.1.0 window runs from {}; this koshi cannot talk to it, and it ends \
-             when its terminal closes\n",
+            "koshi: 1 koshi 0.1.0 window runs from {}. This koshi cannot talk to it, and it ends when its terminal closes\n",
             previous_release_runtime_directory.display()
         )
     );

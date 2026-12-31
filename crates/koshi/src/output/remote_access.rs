@@ -143,7 +143,7 @@ pub(crate) fn render_missing_listen_address(router_config_file_path: Option<&Pat
 /// Example: remote access off and the refusal `the remote listener could not
 /// open 192.0.2.20:7654: Address already in use` give `remote access stays off,
 /// and the port did not open: the remote listener could not open
-/// 192.0.2.20:7654: Address already in use. Run \`koshi invite\` once that is
+/// 192.0.2.20:7654: Address already in use. Run `koshi invite` once that is
 /// fixed.`
 pub(crate) fn render_port_refusal(is_remote_access_enabled: bool, open_refusal: &str) -> String {
     let remote_access_state = if is_remote_access_enabled {
@@ -369,8 +369,7 @@ pub fn render_config_mismatch_fact(
                 None => "no koshi.kdl".to_string(),
             };
             format!(
-                "the running router does not name the koshi.kdl it reads, and {router_fact}; \
-                 this koshi reads {config_file_description}"
+                "the running router does not name the koshi.kdl it reads, and {router_fact}. This koshi reads {config_file_description}"
             )
         }
     }

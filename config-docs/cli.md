@@ -2469,8 +2469,8 @@ A token for one session is refused:
 the whole machine`. A server that runs no session is refused with exit code 3:
 `` desk runs no session; `koshi --remote desk` starts one ``.
 
-If the connection drops, the verb prints `koshi download: the connection to The
-session ended; dialing again` on standard error, and connects again in the same
+If the connection drops, the verb prints `koshi download: the connection to the
+session ended. koshi dials again.` on standard error, and connects again in the same
 run to continue the copy. The first new dial goes out 1 second after the drop.
 Each dial that fails, and each connection that drops again before a new byte
 moved, doubles the pause before the next dial, up to 8 seconds: 1, 2, 4, 8,
