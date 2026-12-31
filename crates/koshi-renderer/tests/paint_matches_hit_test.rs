@@ -396,6 +396,17 @@ fn every_cell_classifies_as_what_was_painted() {
                         "tabline classified off the tabline row at ({column_index}, {row_index})"
                     );
                 }
+                HitRegion::SessionListButton => {
+                    assert_eq!(
+                        row_index, 0,
+                        "session name classified off the tabline row at ({column_index}, {row_index})"
+                    );
+                }
+                HitRegion::SessionListClose
+                | HitRegion::SessionListRow { .. }
+                | HitRegion::SessionList => {
+                    panic!("a closed session list was hit at ({column_index}, {row_index})")
+                }
                 HitRegion::Statusline => {
                     assert_eq!(
                         row_index, statusline_row_index,

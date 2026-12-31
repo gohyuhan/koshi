@@ -46,10 +46,12 @@ fn at_most_16_of_21_machines_are_read_at_a_time_and_every_one_is_answered() {
             build_answer()
         },
         WAIT_DURATION,
+        thread::Builder::new,
         move |machine_index, machine_update| {
             let _ = report_sender.send((machine_index, machine_update.read_state));
         },
-    );
+    )
+    .unwrap();
 
     session_list_reads.read_machines((0..21).collect());
 
@@ -91,10 +93,12 @@ fn a_read_past_its_time_limit_says_no_answer_once_and_is_stopped() {
             build_answer()
         },
         Duration::from_millis(50),
+        thread::Builder::new,
         move |_, machine_update| {
             let _ = report_sender.send(machine_update);
         },
-    );
+    )
+    .unwrap();
 
     session_list_reads.read_machines(vec![1]);
 
@@ -123,10 +127,12 @@ fn a_machine_that_is_being_read_gets_no_second_read_and_is_read_again_after_it()
             build_answer()
         },
         WAIT_DURATION,
+        thread::Builder::new,
         move |_, machine_update| {
             let _ = report_sender.send(machine_update.read_state);
         },
-    );
+    )
+    .unwrap();
 
     session_list_reads.read_machines(vec![1]);
     session_list_reads.read_machines(vec![1, 1]);
@@ -169,10 +175,12 @@ fn the_drop_of_the_reads_stops_every_read_and_nothing_is_reported_after_it() {
             build_answer()
         },
         WAIT_DURATION,
+        thread::Builder::new,
         move |machine_index, _| {
             let _ = report_sender.send(machine_index);
         },
-    );
+    )
+    .unwrap();
     session_list_reads.read_machines(vec![0, 1]);
     for _ in 0..2 {
         report_receiver.recv_timeout(WAIT_DURATION).unwrap();
@@ -200,10 +208,12 @@ fn a_read_that_panics_fails_its_machine_and_frees_its_place() {
             build_answer()
         },
         WAIT_DURATION,
+        thread::Builder::new,
         move |_, machine_update| {
             let _ = report_sender.send(machine_update);
         },
-    );
+    )
+    .unwrap();
 
     session_list_reads.read_machines(vec![1]);
 
@@ -217,4 +227,33 @@ fn a_read_that_panics_fails_its_machine_and_frees_its_place() {
         report_receiver.recv_timeout(WAIT_DURATION).unwrap(),
         MachineUpdate::reading(Vec::new())
     );
+}
+
+#[test]
+fn a_read_whose_thread_does_not_start_fails_its_machine_and_frees_its_place() {
+    let (report_sender, report_receiver) = mpsc::channel();
+    let session_list_reads = SessionListReads::start_with_read(
+        |_, _, _| build_answer(),
+        WAIT_DURATION,
+        // No machine can give a thread this much stack.
+        || thread::Builder::new().stack_size(1 << 60),
+        move |machine_index, machine_update| {
+            let _ = report_sender.send((machine_index, machine_update));
+        },
+    )
+    .unwrap();
+
+    session_list_reads.read_machines((0..20).collect());
+
+    let mut failed_machine_count = 0;
+    while failed_machine_count < 20 {
+        let (_, machine_update) = report_receiver.recv_timeout(WAIT_DURATION).unwrap();
+        if machine_update != MachineUpdate::reading(Vec::new()) {
+            assert_eq!(
+                machine_update,
+                MachineUpdate::failed("the read could not start")
+            );
+            failed_machine_count += 1;
+        }
+    }
 }

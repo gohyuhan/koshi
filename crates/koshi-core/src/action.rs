@@ -336,6 +336,25 @@ pub enum ClientActionKind {
     /// it, and restore it when the viewer minimized it. On the `+ new` tile,
     /// close the tray and create a floating pane.
     ActivateSelectedTrayTile,
+    /// Open the list of the sessions of every machine, which then holds the
+    /// viewer's keys, when it is closed, and close it when it is open.
+    ToggleSessionList,
+    /// Close the session list and return to the base input mode.
+    CloseSessionList,
+    /// Select the session list's row above the selected one.
+    SelectPreviousSessionListRow,
+    /// Select the session list's row below the selected one.
+    SelectNextSessionListRow,
+    /// Move this terminal to the session or tab of the selected row, or start a
+    /// session for a `+ new session` row.
+    OpenSelectedSessionListRow,
+    /// Start typing the text that filters the session list.
+    FindInSessionList,
+    /// Start a session on the machine of the selected row and move this
+    /// terminal to it.
+    StartSessionFromList,
+    /// Read every machine of the session list again.
+    ReloadSessionList,
     /// Open the notification center, which then holds the viewer's keys, when
     /// it is closed, and close it when it is open.
     ToggleNotificationCenter,
@@ -423,6 +442,9 @@ impl ClientActionKind {
             Self::UploadClipboardImage | Self::UploadPastedFiles | Self::SaveSelectedDownload => {
                 Some(OwnInputReason::MovesFiles)
             }
+            Self::OpenSelectedSessionListRow | Self::StartSessionFromList => {
+                Some(OwnInputReason::MovesTerminal)
+            }
             Self::PastePastedText
             | Self::DenySelectedDownload
             | Self::AcceptSelectedQuestion
@@ -451,6 +473,12 @@ impl ClientActionKind {
             | Self::CloseFloatingPaneTray
             | Self::SelectTrayTile(_)
             | Self::ActivateSelectedTrayTile
+            | Self::ToggleSessionList
+            | Self::CloseSessionList
+            | Self::SelectPreviousSessionListRow
+            | Self::SelectNextSessionListRow
+            | Self::FindInSessionList
+            | Self::ReloadSessionList
             | Self::ToggleNotificationCenter
             | Self::CloseNotificationCenter
             | Self::ClearNotifications
@@ -474,6 +502,9 @@ pub enum OwnInputReason {
     MovesFiles,
     /// The action answers a question that koshi asks the person at the viewer.
     AnswersQuestion,
+    /// The action moves the viewer's terminal to a session the person picked,
+    /// on this machine or a saved server, or starts one there.
+    MovesTerminal,
 }
 
 /// How far one scroll of the keybinding hint popup moves the rows it shows.
@@ -1033,6 +1064,70 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             Client,
             vec![ClientTarget],
             CoreClient(ClientActionKind::ActivateSelectedTrayTile),
+        ),
+        build_core_action_seed(
+            "toggle-session-list",
+            "Toggle Session List",
+            "Open the list of the sessions of this machine and of every saved server, or close it when it is open",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::ToggleSessionList),
+        ),
+        build_core_action_seed(
+            "close-session-list",
+            "Close Session List",
+            "Close the session list",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::CloseSessionList),
+        ),
+        build_core_action_seed(
+            "select-previous-session-list-row",
+            "Select Previous Session List Row",
+            "Select the row above in the session list",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::SelectPreviousSessionListRow),
+        ),
+        build_core_action_seed(
+            "select-next-session-list-row",
+            "Select Next Session List Row",
+            "Select the row below in the session list",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::SelectNextSessionListRow),
+        ),
+        build_core_action_seed(
+            "open-selected-session-list-row",
+            "Open Selected Session List Row",
+            "Move this terminal to the selected session or tab, or start a session for a new session row",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::OpenSelectedSessionListRow),
+        ),
+        build_core_action_seed(
+            "find-in-session-list",
+            "Find In Session List",
+            "Type text that filters the session list",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::FindInSessionList),
+        ),
+        build_core_action_seed(
+            "start-session-from-list",
+            "New Session From List",
+            "Start a session on the machine of the selected row and move this terminal to it",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::StartSessionFromList),
+        ),
+        build_core_action_seed(
+            "reload-session-list",
+            "Read Session List Again",
+            "Read every machine of the session list again",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::ReloadSessionList),
         ),
         build_core_action_seed(
             "toggle-notification-center",
@@ -1617,6 +1712,9 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
                 "select-newer-notification" | "select-older-notification" => {
                     Some("Select Notification")
                 }
+                "select-previous-session-list-row" | "select-next-session-list-row" => {
+                    Some("Select Row")
+                }
                 "scroll-keybinding-hint-popup-up" | "scroll-keybinding-hint-popup-down" => {
                     Some("Scroll")
                 }
@@ -1635,6 +1733,7 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             | "unlock"
             | "close-floating-pane-tray"
             | "close-notification-center"
+            | "close-session-list"
             | "close-keybinding-hint-popup"
             | "upload-pasted-files"
             | "paste-pasted-text"

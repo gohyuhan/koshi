@@ -539,6 +539,7 @@ fn every_lock_mode_prints_its_keymap_name_in_the_table_and_in_json() {
         (LockMode::FloatingPaneMove, "floating-pane-move"),
         (LockMode::FloatingPaneTray, "floating-pane-tray"),
         (LockMode::NotificationCenter, "notification-center"),
+        (LockMode::SessionList, "session-list"),
         (LockMode::KeybindingHintPopup, "keybinding-hint-popup"),
         (LockMode::FileUploadQuestion, "file-upload-question"),
         (LockMode::FileUploadProgress, "file-upload-progress"),

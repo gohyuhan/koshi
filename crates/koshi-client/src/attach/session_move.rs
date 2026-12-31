@@ -16,6 +16,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::io;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,12 +26,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use koshi_config::layer::ViewerConfigReading;
 use koshi_core::geometry::PixelCellSize;
-use koshi_core::ids::{PaneId, SessionId};
-use koshi_core::notification::NotificationSeverity;
+use koshi_core::ids::{PaneId, SessionId, TabId};
+use koshi_core::notification::{end_sentence, NotificationSeverity};
 use koshi_core::text::sanitize_reported_text;
+use koshi_ipc::remote_servers::SavedServer;
 use koshi_ipc::transfer::TransferStop;
 use koshi_link::error::CliError;
-use koshi_link::remote_client;
+use koshi_link::progress_line::ProgressLine;
+use koshi_link::remote_client::{self, RemoteLink};
+use koshi_link::router_client;
 
 use super::link_check::LinkCheck;
 use super::{
@@ -170,6 +174,9 @@ pub(super) struct MovedSession {
     pub(super) viewer_config_reading: ViewerConfigReading,
     /// What the move left behind, one `Warning` each on the new screen.
     pub(super) notices: Vec<String>,
+    /// The tab the terminal shows after it arrives, or `None` for the one the
+    /// session picks.
+    pub(super) tab_id: Option<TabId>,
     /// The terminal focus the left attachment last heard of, or `None` when
     /// it heard of none.
     pub(super) is_terminal_focused: Option<bool>,
@@ -204,12 +211,23 @@ pub(super) enum SessionMoveReport {
     InputMoved,
 }
 
+/// The session a move joins.
+pub(super) enum MoveTarget {
+    /// The session named, or `None` for the only session of a saved server.
+    Session(Option<SessionSelector>),
+    /// A session that the move starts.
+    NewSession,
+}
+
 /// What joining a target takes.
 pub(super) struct MoveRequest {
     /// Where the target runs.
     pub(super) home: Home,
-    /// The target, or `None` for the only session of a saved server.
-    pub(super) session_selector: Option<SessionSelector>,
+    /// The session to join there.
+    pub(super) target: MoveTarget,
+    /// The tab to show after the move, or `None` for the one the session
+    /// picks.
+    pub(super) tab_id: Option<TabId>,
     /// What the messages call the target, such as `session work on desk`.
     pub(super) target_label: String,
     /// What this terminal asks of the session at its attach.
@@ -224,52 +242,61 @@ pub(super) struct MoveRequest {
 pub(super) struct MoveFailure {
     /// Why, with no period at its end.
     pub(super) reason: String,
-    /// The next step, as whole sentences.
-    pub(super) next_step: String,
+    /// What the person does next.
+    pub(super) next_step: NextStep,
 }
 
-/// The command that lists the sessions where `home` is, in backquotes.
-fn build_list_command(home: &Home) -> String {
-    let Home::Remote {
-        saved_server_handle,
-    } = home
-    else {
-        return "`koshi list-sessions`".to_string();
-    };
-    match saved_server_handle.refresh_saved_server() {
-        Ok(saved_server) => format!(
-            "`koshi list-sessions --remote {}`",
-            remote_client::format_saved_server_label(&saved_server)
-        ),
-        Err(_) => "`koshi remote list`".to_string(),
+/// What a person does after a failed move.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NextStep {
+    /// Look at the sessions that run, in the session list.
+    SeeSessions,
+    /// Check that the machine of the target answers, then move again from the
+    /// session list.
+    CheckMachine,
+    /// Move again from the session list.
+    TryAgain,
+    /// These whole sentences.
+    Text(String),
+}
+
+impl NextStep {
+    /// The whole sentences of this step, where `list_opening` names how the
+    /// session list opens, such as `press Alt+o`.
+    fn format_sentences(&self, list_opening: &str) -> String {
+        match self {
+            NextStep::SeeSessions => {
+                format!("To see the sessions that run, {list_opening}.")
+            }
+            NextStep::CheckMachine => format!(
+                "Check that its machine is on and reachable. Then {list_opening} and pick it again."
+            ),
+            NextStep::TryAgain => format!("To try again, {list_opening}."),
+            NextStep::Text(sentences) => sentences.clone(),
+        }
     }
 }
 
 /// The next step after a dial or a join of a target of `home` that no answer
 /// came from: the machine, when it is another one.
-fn build_no_answer_step(home: &Home) -> String {
+fn build_no_answer_step(home: &Home) -> NextStep {
     match home {
-        Home::Local { .. } => format!(
-            "Run {} to see the sessions that run.",
-            build_list_command(home)
-        ),
-        Home::Remote { .. } => {
-            "Check that its machine is on and reachable, then run the command again.".to_string()
-        }
+        Home::Local { .. } => NextStep::SeeSessions,
+        Home::Remote { .. } => NextStep::CheckMachine,
     }
 }
 
 /// What a move to a target of `home` that ended with `dial_error` says.
 fn build_move_failure(dial_error: &CliError, home: &Home) -> MoveFailure {
     let next_step = match dial_error {
-        CliError::SessionNotFound { .. } => format!(
-            "Run {} to see the sessions that run.",
-            build_list_command(home)
-        ),
-        CliError::AccessRefused { .. } | CliError::ConnectionTokenRefused { .. } => {
-            "Ask the owner of that server for a new invite, then run `koshi join --invite`."
-                .to_string()
+        CliError::SessionNotFound { .. } | CliError::RemoteStartUnanswered { .. } => {
+            NextStep::SeeSessions
         }
+        CliError::AccessRefused { .. } | CliError::ConnectionTokenRefused { .. } => NextStep::Text(
+            "Ask the owner of that server for a new invite, then run `koshi join --invite`."
+                .to_string(),
+        ),
+        CliError::Runtime { .. } => NextStep::TryAgain,
         _ => build_no_answer_step(home),
     };
     MoveFailure {
@@ -305,7 +332,7 @@ fn find_only_session(
     match remote_session_listing.session_rows.as_slice() {
         [] => Err(MoveFailure {
             reason: "that server runs no session for you".to_string(),
-            next_step: format!("Run `koshi --remote {server_label}` to start one."),
+            next_step: NextStep::Text(format!("Run `koshi --remote {server_label}` to start one.")),
         }),
         [session_row] => Ok(SessionSelector::SessionId(session_row.session_id)),
         session_rows => {
@@ -319,7 +346,9 @@ fn find_only_session(
                     session_rows.len(),
                     session_names.join(", ")
                 ),
-                next_step: format!("Name one: run `koshi join --remote {server_label} <name>`."),
+                next_step: NextStep::Text(format!(
+                    "Name one: run `koshi join --remote {server_label} <name>`."
+                )),
             })
         }
     }
@@ -344,20 +373,24 @@ fn join_target(
     let client_config = koshi_link::config::resolve_client_config(app_config_layer.cloned());
     let shared_sessions_base_directory =
         koshi_link::config::resolve_shared_sessions_base_directory_for_layer(app_config_layer);
-    let session_selector = match (move_request.session_selector, &move_request.home) {
-        (Some(session_selector), _) => session_selector,
+    let (session_selector, opened_connection) = match (move_request.target, &move_request.home) {
+        (MoveTarget::Session(Some(session_selector)), _) => (session_selector, None),
         (
-            None,
+            MoveTarget::Session(None),
             Home::Remote {
                 saved_server_handle,
             },
-        ) => find_only_session(&move_request.home, saved_server_handle, dial_stop)?,
-        (None, Home::Local { .. }) => {
+        ) => (
+            find_only_session(&move_request.home, saved_server_handle, dial_stop)?,
+            None,
+        ),
+        (MoveTarget::Session(None), Home::Local { .. }) => {
             return Err(MoveFailure {
                 reason: "it names no session".to_string(),
                 next_step: build_no_answer_step(&move_request.home),
             })
         }
+        (MoveTarget::NewSession, home) => start_session(home)?,
     };
     let joined_session = dial_session(
         &move_request.home,
@@ -372,7 +405,7 @@ fn join_target(
         client_config.remote_link_timeout_ms,
         &client_config.remote_servers,
         client_config.notifications.should_show_system_notifications,
-        None,
+        opened_connection,
         false,
         Some(dial_stop),
     )
@@ -395,7 +428,49 @@ fn join_target(
         viewer_config_reading,
         notices: Vec::new(),
         is_terminal_focused: None,
+        tab_id: move_request.tab_id,
     }))
+}
+
+/// Start a session on the machine of `home`, as `koshi` and
+/// `koshi --remote` start one. Returns it, and on a server the connection that
+/// started it, which the attach goes over.
+///
+/// # Errors
+/// Why no session started, and what the person does next.
+fn start_session(
+    home: &Home,
+) -> Result<(SessionSelector, Option<(RemoteLink, SavedServer)>), MoveFailure> {
+    let build_failure = |start_error: CliError| build_move_failure(&start_error, home);
+    match home {
+        Home::Local {
+            runtime_directory, ..
+        } => {
+            let session_id = router_client::request_new_session(runtime_directory, None, None)
+                .map_err(build_failure)?;
+            Ok((SessionSelector::SessionId(session_id), None))
+        }
+        Home::Remote {
+            saved_server_handle,
+        } => {
+            let saved_server = saved_server_handle
+                .refresh_saved_server()
+                .map_err(|lookup_error| build_failure(lookup_error.into()))?;
+            let remote_session_start = remote_client::start_remote_session(
+                &saved_server,
+                None,
+                &mut ProgressLine::silent(),
+            )
+            .map_err(|dial_error| build_failure(dial_error.into()))?;
+            Ok((
+                SessionSelector::SessionId(remote_session_start.started_session.session_id),
+                Some((
+                    remote_session_start.remote_link,
+                    remote_session_start.saved_server,
+                )),
+            ))
+        }
+    }
 }
 
 /// Run `join` on its own thread, and report its end on `incoming_sender`,
@@ -405,19 +480,24 @@ fn join_target(
 fn spawn_move(
     join: impl FnOnce(&TransferStop) -> Result<Box<MovedSession>, MoveFailure> + Send + 'static,
     time_limit: Duration,
-    no_answer_step: String,
+    no_answer_step: NextStep,
     incoming_sender: mpsc::SyncSender<Incoming>,
     is_cancelled: Arc<AtomicBool>,
     dial_stop: Arc<TransferStop>,
-) {
+) -> io::Result<()> {
     let (result_sender, result_receiver) = mpsc::sync_channel(1);
     let join_dial_stop = Arc::clone(&dial_stop);
+    // A join thread that does not start drops `result_sender`, which the watch
+    // thread reports as a failed move.
     let join_spawn = thread::Builder::new()
         .name("koshi-attach-move-join".to_string())
         .spawn(move || {
             let _ = result_sender.send(join(&join_dial_stop));
         });
-    let watch_spawn = thread::Builder::new()
+    if let Err(spawn_error) = join_spawn {
+        tracing::warn!(%spawn_error, "a move did not start its join");
+    }
+    thread::Builder::new()
         .name("koshi-attach-move".to_string())
         .spawn(move || {
             let notice_delay = SLOW_MOVE_NOTICE_DELAY_DURATION.min(time_limit);
@@ -449,9 +529,8 @@ fn spawn_move(
                 is_cancelled,
                 move_result,
             }));
-        });
-    join_spawn.expect("spawn attach move join thread");
-    watch_spawn.expect("spawn attach move thread");
+        })?;
+    Ok(())
 }
 
 /// The thread that hands this terminal's input to the attachment on the
@@ -580,6 +659,7 @@ impl SessionMover {
     /// that arrived stands.
     pub(super) fn start_move(
         &mut self,
+        client: &mut Client,
         move_request: MoveRequest,
         incoming_sender: mpsc::SyncSender<Incoming>,
     ) {
@@ -591,7 +671,7 @@ impl SessionMover {
         let is_cancelled = Arc::new(AtomicBool::new(false));
         let dial_stop = Arc::new(TransferStop::default());
         let no_answer_step = build_no_answer_step(&move_request.home);
-        spawn_move(
+        let move_spawn = spawn_move(
             move |dial_stop| join_target(move_request, dial_stop),
             MOVE_TIME_LIMIT_DURATION,
             no_answer_step,
@@ -599,6 +679,16 @@ impl SessionMover {
             Arc::clone(&is_cancelled),
             Arc::clone(&dial_stop),
         );
+        if let Err(spawn_error) = move_spawn {
+            post_move_message(
+                client,
+                NotificationSeverity::Warning,
+                &end_sentence(&format!(
+                    "Could not move to {target_label}. You are still in this session: {spawn_error}"
+                )),
+            );
+            return;
+        }
         self.pending_move = Some(PendingMove::Joining {
             target_label,
             is_cancelled,
@@ -635,9 +725,7 @@ impl SessionMover {
             post_move_message(
                 client,
                 NotificationSeverity::Info,
-                &format!(
-                    "The move to {target_label} was cancelled. You are still in this session."
-                ),
+                &format!("Cancelled the move to {target_label}. You are still in this session."),
             );
         }
     }
@@ -734,8 +822,11 @@ impl SessionMover {
             post_move_message(
                 client,
                 NotificationSeverity::Info,
-                "This terminal stays. No pane can ask it to move to a server until it detaches \
-                 or moves. To go there yourself, detach and run `koshi join --remote <server>`.",
+                &format!(
+                    "This terminal stays. No pane can ask it to move to a server until it detaches \
+                     or moves. To go there yourself, {} and pick the session in the list.",
+                    client.describe_session_list_opening()
+                ),
             );
             return None;
         }
@@ -783,8 +874,9 @@ impl SessionMover {
                         client,
                         NotificationSeverity::Info,
                         &format!(
-                            "Moving to {target_label}; it has not answered yet. To stay, run \
-                             `koshi join` with the name of the session on the screen."
+                            "Moving to {target_label}. It has not answered yet. To stay, {} and \
+                             open the session on the screen.",
+                            client.describe_session_list_opening()
                         ),
                     );
                 }
@@ -819,14 +911,16 @@ impl SessionMover {
                         None
                     }
                     Err(move_failure) => {
+                        let next_step = move_failure
+                            .next_step
+                            .format_sentences(&client.describe_session_list_opening());
                         post_move_message(
                             client,
                             NotificationSeverity::Warning,
                             &format!(
                                 "Could not move to {target_label}: {}. You are still in this \
-                                 session. {}",
+                                 session. {next_step}",
                                 move_failure.reason.trim_end_matches('.'),
-                                move_failure.next_step
                             ),
                         );
                         held_ending

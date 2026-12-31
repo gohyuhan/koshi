@@ -132,6 +132,7 @@ fn a_built_in_mode_no_layer_binds_is_absent_from_the_merged_keymap() {
             ModeName::from_text("pane-move-choice"),
             ModeName::from_text("pane-placement"),
             ModeName::from_text("send-enter-question"),
+            ModeName::from_text("session-list"),
         ]
     );
 }
@@ -907,6 +908,7 @@ fn unregistered_mode_is_skipped() {
             ModeName::from_text("pane-move-choice"),
             ModeName::from_text("pane-placement"),
             ModeName::from_text("send-enter-question"),
+            ModeName::from_text("session-list"),
         ]
     );
 }

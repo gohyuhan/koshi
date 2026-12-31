@@ -838,12 +838,13 @@ joins that session first, and shows it at its first frame. Until then the screen
 shows the session you are in, and your keys go to it. A move that takes more
 than half a second says so in a notification. A move to another session while
 one runs takes its place. To stay, run `koshi join` with the session that is on
-the screen: the move is cancelled. `koshi detach` ends the move too. If the
+the screen, or open it in the session list: the move is cancelled. `koshi detach` ends the move too. If the
 session cannot be joined, or does not show a frame within 30 seconds, you stay
 where you are and a warning says why, such as `Could not move to session work:
-it did not answer within 30 seconds. You are still in this session. Run `koshi
-list-sessions` to see the sessions that run.` The last sentence names the next
-step that fits the failure. An upload, a download or a
+it did not answer within 30 seconds. You are still in this session. To see the
+sessions that run, press Alt+o.` The last sentence names the next step that
+fits the failure. The [session list](keybinding.md#session-list) moves the
+terminal too, and asks no question. An upload, a download or a
 question that the left session still had is named in a warning on the new screen.
 
 `koshi join --remote desk [SESSION]` run inside a koshi pane moves this terminal
@@ -1268,6 +1269,14 @@ to it runs it:
   `core:select-pane-target-left runs only in pane-placement mode, and the
   client is in normal mode.`, and exits 1. An action that closes a mode that is
   not open exits 0 and changes nothing.
+- The session list actions, such as `core:toggle-session-list`, run from
+  `actions run` only in a session of this machine and of your account.
+  Elsewhere `koshi actions run toggle-session-list` prints `command not
+  permitted`, then `core:toggle-session-list shows the servers of this
+  terminal. It runs only from this terminal's own keys in this session.`, and
+  exits 1.
+- `core:open-selected-session-list-row` and `core:start-session-from-list` move
+  the terminal. The client refuses them from `actions run` in every mode.
 - `core:upload-clipboard-image`, `core:upload-pasted-files` and
   `core:save-selected-download` read or write files on the client's machine.
   The client refuses them from `actions run` in every mode, and only its own

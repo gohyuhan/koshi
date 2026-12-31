@@ -1863,6 +1863,20 @@ fn show_undo_hint_while_a_clear_can_be_undone(
     }
 }
 
+/// Keep in `keymap_hints` only the keys that do what their label says while
+/// the session list's find runs: every letter goes to the filter, and `Esc`
+/// clears it.
+fn keep_hints_of_the_session_list_find(keymap_hints: &mut KeymapHints) {
+    Arc::make_mut(&mut keymap_hints.hint_bindings).retain(|hint_binding| {
+        matches!(
+            hint_binding.action_reference.action_name.get_name(),
+            "open-selected-session-list-row"
+                | "toggle-session-list"
+                | "toggle-keybinding-hint-popup"
+        )
+    });
+}
+
 /// Draw `displayed_snapshot`, the frame in the pane layout shown to the user,
 /// through `paint_driver`, keeping the outer terminal's window title and
 /// cursor style in step with the focused pane.
@@ -1956,6 +1970,9 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
             &mut keymap_hints,
             client.notification_history.has_cleared_entries(),
         );
+    }
+    if client.is_session_list_finding() {
+        keep_hints_of_the_session_list_find(&mut keymap_hints);
     }
     let terminal_size = client.get_viewport_size();
     let render_area = Rect::new(0, 0, terminal_size.column_count, terminal_size.row_count);

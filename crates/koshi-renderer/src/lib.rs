@@ -20,6 +20,7 @@ pub mod placement;
 pub mod prompt_card;
 pub mod region;
 pub mod render;
+pub mod session_list;
 pub mod snapshot;
 mod statusline_hints;
 pub mod theme;

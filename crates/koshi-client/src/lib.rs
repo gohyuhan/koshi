@@ -40,6 +40,7 @@ mod prompt_card;
 
 /// The list of the sessions of this machine and of every saved server.
 pub mod session_list;
+mod session_list_popup;
 
 mod viewer_opener;
 
@@ -99,6 +100,7 @@ use crate::notification_history::{
     NotificationCenterState, NotificationHistory, NotificationTakeError,
 };
 use crate::prompt_card::PromptCardState;
+use crate::session_list_popup::{SessionListChoice, SessionListPopup};
 
 #[cfg(test)]
 mod tests;
@@ -646,6 +648,15 @@ pub struct Client {
     /// or `None` while it is closed. It stays open over every other mode, and
     /// while the viewer is not [`LinkStatus::Linked`].
     keybinding_hint_popup: Option<KeybindingHintPopupState>,
+    /// The open session list, or `None` while it is closed.
+    session_list: Option<SessionListPopup>,
+    /// The row picked in the session list that the attachment has not taken.
+    session_list_choice: Option<SessionListChoice>,
+    /// The names of that row's machine and session.
+    session_list_choice_names: Option<(String, Option<String>)>,
+    /// Whether `koshi actions run` may work the session list: the session runs
+    /// on this machine, and this viewer reaches what its account reaches.
+    is_session_list_requestable: bool,
     /// The prompt card this viewer shows at the bottom of its pane area,
     /// or `None` while it shows none. The attachment sets it while a paste
     /// upload asks or runs. It stays while the link to the session drops.
@@ -753,6 +764,10 @@ impl Client {
             pane_move_mode: None,
             floating_pane_tray: None,
             keybinding_hint_popup: None,
+            session_list: None,
+            session_list_choice: None,
+            session_list_choice_names: None,
+            is_session_list_requestable: false,
             prompt_card: None,
             notification_history: NotificationHistory::from_client_id(client_id),
             queued_download_answers: Vec::new(),
@@ -1046,6 +1061,7 @@ impl Client {
         self.close_floating_pane_tray();
         self.close_notification_center_of_ended_question();
         self.close_notification_center();
+        self.close_session_list();
     }
 
     /// The client's own outer-terminal size in cells.
@@ -1066,6 +1082,9 @@ impl Client {
         }
         self.viewport_size = viewport_size;
         self.fit_keybinding_hint_popup_to_viewport();
+        if self.session_list.is_some() {
+            self.fit_session_list_to_viewport();
+        }
     }
 
     /// Record the session that supplies the current event stream. Another
@@ -1891,6 +1910,11 @@ impl Client {
     #[must_use]
     pub(crate) fn get_notification_history(&self) -> &NotificationHistory {
         &self.notification_history
+    }
+
+    /// Record whether `koshi actions run` may work the session list.
+    pub(crate) fn set_session_list_requestable(&mut self, is_requestable: bool) {
+        self.is_session_list_requestable = is_requestable;
     }
 
     /// Record whether the session runs on this viewer's machine

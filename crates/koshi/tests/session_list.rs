@@ -33,7 +33,8 @@ fn read_machines(saved_desk: &SavedDesk, saved_servers: Vec<SavedServer>) -> Vec
         move |machine_index, machine_update| {
             let _ = report_sender.send((machine_index, machine_update));
         },
-    );
+    )
+    .expect("the reads start");
     session_list_reads.read_machines((0..machine_count).collect());
     let mut final_updates: Vec<Option<MachineUpdate>> = vec![None; machine_count];
     let wait_deadline = Instant::now() + WAIT_DURATION;
@@ -114,7 +115,8 @@ fn the_drop_of_the_reads_closes_the_connection_to_a_server_that_says_nothing() {
         None,
         vec![silent_server],
         |_, _| {},
-    );
+    )
+    .expect("the reads start");
     session_list_reads.read_machines(vec![1]);
     let (mut silent_connection, _) = silent_listener.accept().expect("the read dials");
     // Shorter than the time limit of a read, so only the drop can close it.

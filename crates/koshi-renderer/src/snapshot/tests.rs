@@ -696,6 +696,7 @@ fn viewer_chrome_defaults_to_no_pointer_no_tab_offset_and_no_reconnect() {
     assert_eq!(
         ViewerChrome::default(),
         ViewerChrome {
+            session_list: None,
             raised_pane_ids: Vec::new(),
             hovered_pane_id: None,
             tooltip_hover: None,
@@ -1432,6 +1433,7 @@ fn a_frame_draws_a_floating_pane_slot_as_placement_mode_and_room_allow() {
             build_placement_chrome(PaneId::new())
                 .is_floating_pane_slot_drawn(active_tab_layout_area, &floating_pane_slot),
             ViewerChrome {
+                session_list: None,
                 is_pane_placement_visible: true,
                 ..ViewerChrome::default()
             }

@@ -117,6 +117,51 @@ pub const NOTIFICATION_CENTER_FRAME_KEYS: &[FrameKey] = &[
     },
 ];
 
+/// The keys on the session list's bottom border.
+pub const SESSION_LIST_FRAME_KEYS: &[FrameKey] = &[
+    FrameKey {
+        action_names: &[
+            "select-previous-session-list-row",
+            "select-next-session-list-row",
+        ],
+        verb: "move",
+    },
+    FrameKey {
+        action_names: &["open-selected-session-list-row"],
+        verb: "open",
+    },
+    FrameKey {
+        action_names: &["find-in-session-list"],
+        verb: "find",
+    },
+    FrameKey {
+        action_names: &["start-session-from-list"],
+        verb: "new",
+    },
+    FrameKey {
+        action_names: &["reload-session-list"],
+        verb: "read again",
+    },
+    SHOW_KEYS_FRAME_KEY,
+    FrameKey {
+        action_names: &["close-session-list"],
+        verb: "close",
+    },
+];
+
+/// The keys on the session list's bottom border while the typed characters
+/// filter it.
+pub const SESSION_LIST_FIND_FRAME_KEYS: &[FrameKey] = &[
+    FrameKey {
+        action_names: &["open-selected-session-list-row"],
+        verb: "open",
+    },
+    FrameKey {
+        action_names: &["close-session-list"],
+        verb: "clear find",
+    },
+];
+
 /// The keys on the floating pane tray's bottom border.
 pub const FLOATING_PANE_TRAY_FRAME_KEYS: &[FrameKey] = &[
     FrameKey {

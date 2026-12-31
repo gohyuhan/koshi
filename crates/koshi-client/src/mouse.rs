@@ -398,6 +398,7 @@ impl Client {
                 .filter(|tabline_peek| tabline_peek.active_tab_id == active_tab_id)
                 .map(|tabline_peek| tabline_peek.first_visible_tab_index),
             link_status: self.link_status,
+            session_list: self.find_session_list_content(),
             linked_tag: self.find_linked_tag(),
             server_label: self.server_label.clone(),
             floating_pane_move_draft: match (
@@ -573,6 +574,10 @@ impl Client {
                 | HitRegion::PromptCardButton { .. }
                 | HitRegion::PromptCard
                 | HitRegion::Statusline
+                | HitRegion::SessionListButton
+                | HitRegion::SessionListClose
+                | HitRegion::SessionListRow { .. }
+                | HitRegion::SessionList
                 | HitRegion::None => PlacementInputAction::Consumed,
             },
             MouseKind::Drag(MouseButton::Left) => {
@@ -1440,7 +1445,14 @@ impl Client {
                 self.toggle_notification_center(Some(mouse_frame));
                 Vec::new()
             }
-            HitRegion::FloatingPaneTrayTile { .. }
+            HitRegion::SessionListButton => {
+                self.toggle_session_list();
+                Vec::new()
+            }
+            HitRegion::SessionListClose
+            | HitRegion::SessionListRow { .. }
+            | HitRegion::SessionList
+            | HitRegion::FloatingPaneTrayTile { .. }
             | HitRegion::FloatingPaneTrayToggleMinimizeAll
             | HitRegion::FloatingPaneTrayClose
             | HitRegion::FloatingPaneTray
@@ -1846,7 +1858,11 @@ impl Client {
     /// [`Double`](ClickCount::Double); again at `260ms` →
     /// [`Triple`](ClickCount::Triple); again at `900ms` → `Single`, the run
     /// having lapsed. A fourth press right after a `Triple` also starts over.
-    fn record_click(&mut self, button: MouseButton, current_time: Instant) -> ClickCount {
+    pub(crate) fn record_click(
+        &mut self,
+        button: MouseButton,
+        current_time: Instant,
+    ) -> ClickCount {
         let click_count = match self.last_mouse_press {
             Some(last_mouse_press) if last_mouse_press.button != button => ClickCount::Single,
             Some(last_mouse_press)
@@ -2642,12 +2658,14 @@ pub(crate) fn build_focus_pane_action(pane_id: PaneId) -> MouseAction {
     })))
 }
 
-/// Whether `hit_region` is on the tab strip: the tabline row, the floating
-/// pane tray button, the notification button, a tab, or a scroll arrow.
+/// Whether `hit_region` is on the tab strip: the tabline row, the session
+/// name, the floating pane tray button, the notification button, a tab, or a
+/// scroll arrow.
 fn is_tab_strip_region(hit_region: HitRegion) -> bool {
     matches!(
         hit_region,
         HitRegion::Tabline
+            | HitRegion::SessionListButton
             | HitRegion::FloatingPaneTrayButton
             | HitRegion::NotificationButton
             | HitRegion::Tab { .. }

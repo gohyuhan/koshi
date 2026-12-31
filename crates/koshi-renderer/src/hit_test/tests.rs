@@ -345,7 +345,7 @@ fn mouse_hit_testing_stays_on_the_painted_region_revision() {
             painted_mouse_frame.build_frame_layout(),
             build_screen_point(1, 0)
         ),
-        HitRegion::Tabline
+        HitRegion::SessionListButton
     );
     assert_eq!(
         resolve_hit_region(
@@ -454,7 +454,10 @@ fn a_left_region_shifts_the_pane_area_right() {
     // The left region's own cells.
     assert_eq!(resolve_screen_hit_region(19, 20), HitRegion::None);
     // Both chrome rows still span the whole width.
-    assert_eq!(resolve_screen_hit_region(0, 0), HitRegion::Tabline);
+    assert_eq!(
+        resolve_screen_hit_region(0, 0),
+        HitRegion::SessionListButton
+    );
     assert_eq!(resolve_screen_hit_region(0, 39), HitRegion::Statusline);
 
     assert_eq!(
@@ -765,7 +768,10 @@ fn a_one_row_viewport_is_all_tabline() {
     };
 
     // The session block on the left and the mode tag on the right.
-    assert_eq!(resolve_screen_hit_region(0, 0), HitRegion::Tabline);
+    assert_eq!(
+        resolve_screen_hit_region(0, 0),
+        HitRegion::SessionListButton
+    );
     assert_eq!(resolve_screen_hit_region(39, 0), HitRegion::Tabline);
     // There is no second row to hit.
     assert_eq!(resolve_screen_hit_region(20, 1), HitRegion::None);
@@ -879,7 +885,7 @@ fn tabs_hit_by_column() {
             render_snapshot.build_frame_layout(ViewerChrome::default()),
             build_screen_point(1, 0)
         ),
-        HitRegion::Tabline
+        HitRegion::SessionListButton
     );
 }
 

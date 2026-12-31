@@ -311,6 +311,7 @@ mod remote_server_list_save;
 mod send_enter_question;
 mod sent_input;
 mod session_folder_follow;
+mod session_list_link;
 mod session_move;
 mod viewer_config_watch;
 mod viewer_open_request;
@@ -2323,6 +2324,15 @@ impl PartialEq for AttachmentEnding {
 /// All three arrive on one channel, so one blocking read serves the session,
 /// the keyboard and the attempt at once.
 enum Incoming {
+    /// A read of the open session list said something about one machine.
+    SessionList {
+        /// The number of the reads that reported it.
+        serial: u64,
+        /// The machine, `0` for this one.
+        machine_index: usize,
+        /// What the read says.
+        update: crate::session_list::MachineUpdate,
+    },
     /// A frame the session wrote, or the read that failed.
     Frame {
         /// Which connection the reader that sent this was reading. A client
@@ -2727,6 +2737,11 @@ struct Uplink {
     session_folder_follow: Option<session_folder_follow::SessionFolderFollow>,
     /// The move of this terminal to another session.
     session_mover: session_move::SessionMover,
+    /// The reads of the open session list.
+    session_list_link: session_list_link::SessionListLink,
+    /// The shared directory this attachment looks other users' sessions up
+    /// in, or `None` when there is none.
+    shared_sessions_base_directory: Option<PathBuf>,
     /// The events the move read before this attachment started, oldest first.
     /// The loop takes them before its channel.
     replayed_events: VecDeque<Incoming>,
@@ -4882,6 +4897,8 @@ fn attach_terminal(
     // `Some` once this terminal moved: what the left attachment knew of the
     // terminal's focus.
     let mut moved_terminal_focus: Option<Option<bool>> = None;
+    // The tab the move that reached this attachment asked to show.
+    let mut moved_tab_id: Option<TabId> = None;
 
     let (ending, session_id) = loop {
         let shared_sessions_base_directory = resolve_shared_sessions_base_directory_for_layer(
@@ -4954,6 +4971,9 @@ fn attach_terminal(
         );
         client.set_session_id(session_id);
         client.set_session_local(matches!(&home, Home::Local { .. }));
+        client.set_session_list_requestable(
+            matches!(&home, Home::Local { .. }) && client_origin.has_session_account_access(),
+        );
         client.set_output_terminal(terminal_owner.is_output_terminal());
         client.set_border_glyph_set(console_glyphs::detect_border_glyph_set());
         client.set_color_depth(console_colors::detect_color_depth());
@@ -4972,6 +4992,7 @@ fn attach_terminal(
             &held_panes,
             &|_| false,
         );
+        let list_shared_sessions_base_directory = shared_sessions_base_directory.clone();
         let upload_destination =
             find_upload_destination(&home, session_id, shared_sessions_base_directory);
         let remote_session = match &upload_destination {
@@ -5029,11 +5050,16 @@ fn attach_terminal(
                 &incoming_sender,
             ),
             session_mover,
+            session_list_link: session_list_link::SessionListLink::default(),
+            shared_sessions_base_directory: list_shared_sessions_base_directory,
             replayed_events: arrived_session.first_events,
         };
         uplink.take_attach_uptime(&mut client, session_uptime, attach_answered_at);
         uplink.take_server_access(&mut client, server_access);
         uplink.set_transfer_ticket(uplink.transfer_ticket.clone());
+        if let Some(tab_id) = moved_tab_id.take() {
+            session_list_link::focus_tab(&mut client, &mut uplink, tab_id);
+        }
         // A session this terminal moved to joined at the size of the moment the
         // move started, and heard of no focus change.
         if let Some(is_terminal_focused) = moved_terminal_focus {
@@ -5091,11 +5117,13 @@ fn attach_terminal(
             home: next_home,
             session_id: next_session_id,
             arrived_session: next_arrived_session,
+            tab_id: next_tab_id,
             viewer_config_reading: next_viewer_config_reading,
             notices,
             is_terminal_focused,
         } = moved_session;
         moved_terminal_focus = Some(is_terminal_focused);
+        moved_tab_id = next_tab_id;
         home = next_home;
         arrived_session = next_arrived_session;
         viewer_config_reading = next_viewer_config_reading;
@@ -5760,11 +5788,13 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                     None => target_session_id.to_string(),
                                 };
                                 uplink.session_mover.start_move(
+                                    client,
                                     session_move::MoveRequest {
                                         home: target_home,
-                                        session_selector: Some(SessionSelector::SessionId(
-                                            target_session_id,
+                                        target: session_move::MoveTarget::Session(Some(
+                                            SessionSelector::SessionId(target_session_id),
                                         )),
+                                        tab_id: None,
                                         target_label,
                                         attach_settings,
                                         cell_size: cell_size_query.get_current_cell_size(),
@@ -6253,6 +6283,13 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 Incoming::SessionFolder(session_folder_report) => {
                     uplink.handle_session_folder_report(client, *session_folder_report);
                 }
+                Incoming::SessionList {
+                    serial,
+                    machine_index,
+                    update,
+                } => uplink
+                    .session_list_link
+                    .apply_update(client, serial, machine_index, update),
                 // The pass ends with the refresh that paints the result.
                 Incoming::ImageOutputReady => {}
             }
@@ -6560,9 +6597,11 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 .answer_move_question(client, is_allowed)
         }) {
             uplink.session_mover.start_move(
+                client,
                 session_move::MoveRequest {
                     home: asked_move.home,
-                    session_selector: asked_move.session_selector,
+                    target: session_move::MoveTarget::Session(asked_move.session_selector),
+                    tab_id: None,
                     target_label: asked_move.target_label,
                     attach_settings,
                     cell_size: cell_size_query.get_current_cell_size(),
@@ -6580,6 +6619,19 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             remote_action_save_thread = Some(started_save_thread);
         }
         clipboard_read_requests.apply_clipboard_read_answers(uplink, client, current_time);
+        session_list_link::sync_session_list(
+            client,
+            uplink,
+            &session_list_link::SessionListPass {
+                home,
+                session_id,
+                mouse_frame: last_mouse_frame.as_ref(),
+                attach_settings,
+                cell_size: cell_size_query.get_current_cell_size(),
+                config_directory,
+                incoming_sender: &incoming_sender,
+            },
+        );
         // The placement target and the local input mode are read after the
         // refresh. A waiting frame that the refresh paints can end a local
         // input mode.
@@ -6726,6 +6778,7 @@ fn compute_incoming_image_byte_count(incoming_event: &Incoming) -> usize {
         | Incoming::ForwardWorkerReport(_)
         | Incoming::ConfigFilesRead(_)
         | Incoming::ImageOutputReady
+        | Incoming::SessionList { .. }
         | Incoming::ViewerOpenFinished { .. }
         | Incoming::ClickedOpenFinished { .. }
         | Incoming::ViewerOpenNeedsProgramConsent { .. }
@@ -8309,6 +8362,8 @@ fn run_without_link<B: Backend, W: Write>(
             }
             // The forwards that waited for it went with the link.
             Incoming::SshAgentProbeEnded => {}
+            // The session list closed with the link.
+            Incoming::SessionList { .. } => {}
             Incoming::SessionFolder(session_folder_report) => {
                 uplink.handle_session_folder_report(client, *session_folder_report);
             }
@@ -9905,6 +9960,8 @@ fn process_runtime_input_with_cell_size(
                     || uplink.paste_upload.is_holding_input()
                 {
                     pane_key_inputs.push(key_input);
+                } else if key_input.key_event_kind != KeyEventKind::Release {
+                    client.type_in_session_list_find(&key_input.associated_text);
                 }
                 return ControlFlow::Continue(());
             };
@@ -9960,6 +10017,7 @@ fn process_runtime_input_with_cell_size(
             if client.find_viewer_local_input_mode().is_some()
                 && !uplink.paste_upload.is_holding_input()
             {
+                client.type_in_session_list_find(&pasted_text);
                 return ControlFlow::Continue(());
             }
             // The text belongs to the program in the pane, so a selection
@@ -10194,6 +10252,10 @@ fn handle_terminal_input_event(
                     client.handle_keybinding_hint_popup_mouse(mouse_input, mouse_frame)
                 {
                     queue_mouse_actions(pending_mouse_actions, mouse_actions);
+                } else if let Some(mouse_actions) =
+                    client.handle_session_list_mouse(mouse_input, mouse_frame, read_at)
+                {
+                    queue_mouse_actions(pending_mouse_actions, mouse_actions);
                 } else if let Some(card_input_action) =
                     client.handle_prompt_card_mouse(mouse_input, mouse_frame)
                 {
@@ -10337,6 +10399,7 @@ fn adopt_painted_mouse_frame(
     mouse_frame: MouseFrame,
 ) {
     client.drop_gestures_the_frame_ended(&mouse_frame);
+    client.note_drawn_session_list(&mouse_frame);
     *last_mouse_frame = Some(mouse_frame);
 }
 

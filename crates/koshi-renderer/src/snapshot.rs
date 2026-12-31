@@ -67,6 +67,7 @@ use crate::notification::NotificationCardRow;
 use crate::prompt_card::PromptCard;
 use crate::region::{solve_core_regions, LinkTag, TablineInputs};
 use crate::render::TooltipHover;
+use crate::session_list::SessionListContent;
 
 /// The statusline data the renderer draws, re-exported from the keymap crate
 /// that produces it: `koshi_config::hints`.
@@ -599,6 +600,9 @@ pub struct ViewerChrome {
     /// area under the tray and hit-tested after it, while it is open and
     /// while it slides out. `None` while the center is closed.
     pub notification_center: Option<NotificationCenter>,
+    /// The viewer's session list, drawn over the panes and hit-tested before
+    /// them. `None` while the list is closed.
+    pub session_list: Option<Arc<SessionListContent>>,
     /// The tabline's notification button `●` and the unread count it shows.
     pub notification_button: NotificationButton,
     /// The viewer's toast as this frame draws it, over every other part of
@@ -774,7 +778,8 @@ pub fn find_shown_placement_handle_hover(
                 | LockMode::PaneMoveChoice
                 | LockMode::FloatingPaneTray
                 | LockMode::NotificationCenter => true,
-                LockMode::PanePlacement
+                LockMode::SessionList
+                | LockMode::PanePlacement
                 | LockMode::FloatingPaneMove
                 | LockMode::FileUploadQuestion
                 | LockMode::FileUploadProgress
@@ -789,7 +794,8 @@ pub fn find_shown_placement_handle_hover(
             | LockMode::FloatingPaneMove
             | LockMode::FloatingPaneTray
             | LockMode::NotificationCenter => !is_pinned && !is_floating_pane_move_waiting,
-            LockMode::PanePlacement
+            LockMode::SessionList
+            | LockMode::PanePlacement
             | LockMode::FileUploadQuestion
             | LockMode::FileUploadProgress
             | LockMode::SendEnterQuestion

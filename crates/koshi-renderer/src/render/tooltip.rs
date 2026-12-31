@@ -25,10 +25,11 @@ use koshi_core::display_width::compute_text_display_width;
 use koshi_core::geometry::{Direction, Point};
 use koshi_core::ids::{PaneId, TabId};
 
-use crate::hit_test::{find_statusline_area, HitRegion};
+use crate::hit_test::{find_statusline_area, find_tabline_area, HitRegion};
 use crate::keybinding_hint_popup::{format_chord_sequence_text, KEYBINDING_HINT_POPUP_TITLE_TEXT};
 use crate::notification::NOTIFICATION_CENTER_TITLE_TEXT;
 use crate::pane_buttons::{find_pane_button, PaneButton};
+use crate::session_list::SESSION_LIST_TITLE_TEXT;
 use crate::snapshot::{FrameLayout, KeymapHints, RenderSnapshot};
 use crate::statusline_hints::find_keybinding_hint_popup_button_column;
 use crate::theme::Theme;
@@ -89,6 +90,8 @@ pub enum TooltipHover {
 /// viewer's surfaces, or one on a pane's top border.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromeButton {
+    /// The session name on the tabline: `core:toggle-session-list`.
+    SessionList,
     /// The tabline's tray button ` ⧉ `: `core:toggle-floating-pane-tray`.
     FloatingPaneTray,
     /// The tabline's notification button ` ● `:
@@ -141,6 +144,7 @@ pub fn find_tooltip_hover(
     pointer_position: Point,
 ) -> Option<TooltipHover> {
     let chrome_button = match hit_region {
+        HitRegion::SessionListButton => ChromeButton::SessionList,
         HitRegion::FloatingPaneTrayButton => ChromeButton::FloatingPaneTray,
         HitRegion::NotificationButton => ChromeButton::NotificationCenter,
         HitRegion::KeybindingHintPopupButton => ChromeButton::KeybindingHintPopup,
@@ -180,6 +184,7 @@ pub fn find_tooltip_hover(
     let start_column = match chrome_button {
         // `find_pane_button` above returns a pane button's hover.
         ChromeButton::Pane { .. } => return None,
+        ChromeButton::SessionList => find_tabline_area(frame_layout).x,
         ChromeButton::FloatingPaneTray => {
             client_chip_groups
                 .tabline_layout
@@ -302,6 +307,7 @@ fn build_chrome_button_text_row(
     chrome_button: ChromeButton,
 ) -> Option<Line<'static>> {
     let (button_name, toggle_action_name) = match chrome_button {
+        ChromeButton::SessionList => (SESSION_LIST_TITLE_TEXT, "toggle-session-list"),
         ChromeButton::FloatingPaneTray => ("Floating panes", "toggle-floating-pane-tray"),
         ChromeButton::NotificationCenter => {
             (NOTIFICATION_CENTER_TITLE_TEXT, "toggle-notification-center")

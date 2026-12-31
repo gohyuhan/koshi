@@ -2525,6 +2525,7 @@ fn frame_hints_follow_the_viewers_own_mode() {
             "Toggle Pane Floating",
             "Toggle Pane Fullscreen",
             "Toggle Pane Pinned",
+            "Toggle Session List",
             "Undock Pane",
             "Upload Clipboard Image",
         ]

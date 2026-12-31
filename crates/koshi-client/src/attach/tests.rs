@@ -145,7 +145,7 @@ use koshi_test_support::fixtures::{
 impl<B: Backend> Screen<B> {
     /// A screen over `backend` that has drawn nothing yet, with no native
     /// image output and no cell measurement.
-    fn from_backend_and_viewport_size(backend: B, viewport_size: Size) -> Self {
+    pub(super) fn from_backend_and_viewport_size(backend: B, viewport_size: Size) -> Self {
         Self::from_backend_with_graphics_support(
             backend,
             viewport_size,
@@ -4495,6 +4495,8 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         waiting_link_click: None,
         session_folder_follow: None,
         session_mover: build_test_session_mover(),
+        session_list_link: session_list_link::SessionListLink::default(),
+        shared_sessions_base_directory: None,
         replayed_events: VecDeque::new(),
         untaken_inputs: VecDeque::new(),
         offline_hold: None,
@@ -4575,6 +4577,8 @@ fn build_test_control_socket() -> TestControlSocket {
             waiting_link_click: None,
             session_folder_follow: None,
             session_mover: build_test_session_mover(),
+            session_list_link: session_list_link::SessionListLink::default(),
+            shared_sessions_base_directory: None,
             replayed_events: VecDeque::new(),
             untaken_inputs: VecDeque::new(),
             offline_hold: None,
@@ -14468,6 +14472,8 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         waiting_link_click: None,
         session_folder_follow: None,
         session_mover: build_test_session_mover(),
+        session_list_link: session_list_link::SessionListLink::default(),
+        shared_sessions_base_directory: None,
         replayed_events: VecDeque::new(),
         untaken_inputs: VecDeque::new(),
         offline_hold: None,

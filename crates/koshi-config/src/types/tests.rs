@@ -131,6 +131,7 @@ fn default_server_and_client_configs_match_expected_settings() {
             &ModeName::from_text("pane-move-choice"),
             &ModeName::from_text("pane-placement"),
             &ModeName::from_text("send-enter-question"),
+            &ModeName::from_text("session-list"),
         ]
     );
 
@@ -558,8 +559,9 @@ fn the_default_keybindings_hold_the_table_for_their_own_leader() {
 }
 
 /// The modes whose surface is a list.
-const SHARED_LIST_MODE_NAMES: [&str; 3] = [
+const SHARED_LIST_MODE_NAMES: [&str; 4] = [
     "notification-center",
+    "session-list",
     "floating-pane-tray",
     "keybinding-hint-popup",
 ];
@@ -580,6 +582,13 @@ fn each_list_mode_binds_the_shared_keys_to_its_own_actions() {
             "select-older-notification",
             Some("open-selected-notification"),
             "close-notification-center",
+        ),
+        (
+            "session-list",
+            "select-previous-session-list-row",
+            "select-next-session-list-row",
+            Some("open-selected-session-list-row"),
+            "close-session-list",
         ),
         (
             "floating-pane-tray",
@@ -670,7 +679,7 @@ fn a_shift_modifier_leader_moves_every_leader_binding() {
         build_default_mode_bindings(Leader::Modifiers(BindingModifierFlags::SHIFT));
     let normal_mode_bindings = &mode_bindings_by_name[&ModeName::from_text("normal")];
 
-    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 35);
+    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 36);
     assert_eq!(
         normal_mode_bindings.bound_action_by_key_sequence
             [&build_single_chord_sequence(BindingModifierFlags::SHIFT, 'q')],
@@ -727,12 +736,12 @@ fn a_chord_leader_prefixes_the_locked_bindings_and_leaves_the_unlock_chord() {
 fn a_leader_chord_that_is_also_a_binding_keeps_both() {
     // `<A-f>` is the fullscreen binding and, here, the leader as well. The
     // one-chord sequence and the sequences it opens are separate map keys:
-    // the table holds all 35 normal-mode bindings.
+    // the table holds all 36 normal-mode bindings.
     let fullscreen_key_chord = build_character_chord(BindingModifierFlags::ALT, 'f');
     let mode_bindings_by_name = build_default_mode_bindings(Leader::Chord(fullscreen_key_chord));
     let normal_mode_bindings = &mode_bindings_by_name[&ModeName::from_text("normal")];
 
-    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 35);
+    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 36);
     assert_eq!(
         normal_mode_bindings.bound_action_by_key_sequence[&KeySequence::from(fullscreen_key_chord)],
         build_bound_action("toggle-pane-fullscreen")
@@ -1394,6 +1403,84 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
             "toggle-notification-center",
             ClientActionKind::ToggleNotificationCenter,
         ),
+        build_expected_client_binding(
+            "normal",
+            "<A-o>",
+            "toggle-session-list",
+            ClientActionKind::ToggleSessionList,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "<A-o>",
+            "toggle-session-list",
+            ClientActionKind::ToggleSessionList,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "<Up>",
+            "select-previous-session-list-row",
+            ClientActionKind::SelectPreviousSessionListRow,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "k",
+            "select-previous-session-list-row",
+            ClientActionKind::SelectPreviousSessionListRow,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "<Down>",
+            "select-next-session-list-row",
+            ClientActionKind::SelectNextSessionListRow,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "j",
+            "select-next-session-list-row",
+            ClientActionKind::SelectNextSessionListRow,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "<CR>",
+            "open-selected-session-list-row",
+            ClientActionKind::OpenSelectedSessionListRow,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "/",
+            "find-in-session-list",
+            ClientActionKind::FindInSessionList,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "n",
+            "start-session-from-list",
+            ClientActionKind::StartSessionFromList,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "r",
+            "reload-session-list",
+            ClientActionKind::ReloadSessionList,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "<Esc>",
+            "close-session-list",
+            ClientActionKind::CloseSessionList,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "?",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
         build_expected_binding(
             "normal",
             "<C-g>",
@@ -1639,6 +1726,7 @@ fn default_keybindings_use_non_typeable_openers_and_avoid_ambiguous_ctrl_chords(
             "floating-pane-move",
             "floating-pane-tray",
             "notification-center",
+            "session-list",
             "keybinding-hint-popup",
         ]
         .contains(&mode_name.get_name())
@@ -1651,6 +1739,7 @@ fn default_keybindings_use_non_typeable_openers_and_avoid_ambiguous_ctrl_chords(
             "file-upload-question",
             "file-upload-progress",
             "send-enter-question",
+            "session-list",
         ]
         .contains(&mode_name.get_name())
         {

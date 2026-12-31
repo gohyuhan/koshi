@@ -79,7 +79,8 @@ fn build_request_for_no_session(runtime_directory: &std::path::Path) -> MoveRequ
             runtime_directory: runtime_directory.to_path_buf(),
             owner_user_id: None,
         },
-        session_selector: Some(SessionSelector::SessionId(SessionId::new())),
+        target: MoveTarget::Session(Some(SessionSelector::SessionId(SessionId::new()))),
+        tab_id: None,
         target_label: "session work".to_string(),
         attach_settings: TEXT_ONLY_ATTACH_SETTINGS,
         cell_size: None,
@@ -122,7 +123,7 @@ fn build_request_for_session(
     session_id: SessionId,
 ) -> MoveRequest {
     MoveRequest {
-        session_selector: Some(SessionSelector::SessionId(session_id)),
+        target: MoveTarget::Session(Some(SessionSelector::SessionId(session_id))),
         ..build_request_for_no_session(runtime_directory)
     }
 }
@@ -163,15 +164,16 @@ fn a_target_that_answers_nothing_is_reported_as_slow_and_then_as_failed() {
             let _ = held_receiver.recv();
             Err(MoveFailure {
                 reason: "released".to_string(),
-                next_step: String::new(),
+                next_step: NextStep::TryAgain,
             })
         },
         Duration::from_secs(1),
-        "Try again.".to_string(),
+        NextStep::TryAgain,
         incoming_sender,
         Arc::new(AtomicBool::new(false)),
         Arc::clone(&dial_stop),
-    );
+    )
+    .expect("the move threads start");
 
     assert!(matches!(
         receive_report(&incoming_receiver),
@@ -184,7 +186,7 @@ fn a_target_that_answers_nothing_is_reported_as_slow_and_then_as_failed() {
         panic!("the target answered nothing");
     };
     assert_eq!(move_failure.reason, "it did not answer within 1 seconds");
-    assert_eq!(move_failure.next_step, "Try again.");
+    assert_eq!(move_failure.next_step, NextStep::TryAgain);
     assert!(dial_stop.get_stop_flag().load(Ordering::SeqCst));
 }
 
@@ -196,6 +198,7 @@ fn a_move_to_a_session_that_does_not_run_keeps_the_shown_session() {
         SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
 
     session_mover.start_move(
+        &mut build_client(),
         build_request_for_no_session(runtime_directory.path()),
         incoming_sender,
     );
@@ -225,8 +228,8 @@ fn a_second_move_takes_the_place_of_the_first_one() {
     let first_request = build_request_for_no_session(runtime_directory.path());
     let second_request = build_request_for_no_session(runtime_directory.path());
 
-    session_mover.start_move(first_request, incoming_sender.clone());
-    session_mover.start_move(second_request, incoming_sender);
+    session_mover.start_move(&mut build_client(), first_request, incoming_sender.clone());
+    session_mover.start_move(&mut build_client(), second_request, incoming_sender);
     let mut client = build_client();
     let mut live_report_count = 0;
     for _ in 0..2 {
@@ -295,6 +298,7 @@ fn a_mover_that_is_dropped_cancels_the_move_it_runs() {
     let mut session_mover =
         SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
     session_mover.start_move(
+        &mut build_client(),
         build_request_for_no_session(runtime_directory.path()),
         incoming_sender,
     );
@@ -334,6 +338,7 @@ fn an_arrived_target_takes_the_input_and_then_ends_the_left_attachment() {
         ),
         notices: Vec::new(),
         is_terminal_focused: None,
+        tab_id: None,
     });
     let mut client = build_client();
 
@@ -370,6 +375,7 @@ fn a_cancelled_move_closes_the_connection_to_a_target_that_answers_nothing() {
         SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
     let mut client = build_client();
     session_mover.start_move(
+        &mut build_client(),
         build_request_for_session(runtime_directory.path(), session_id),
         incoming_sender,
     );
@@ -386,7 +392,7 @@ fn a_cancelled_move_closes_the_connection_to_a_target_that_answers_nothing() {
         .expect("the connection ended");
     assert_eq!(
         list_notification_texts(&client),
-        ["The move to session work was cancelled. You are still in this session."]
+        ["Cancelled the move to session work. You are still in this session."]
     );
 }
 
@@ -401,11 +407,12 @@ fn a_move_that_runs_out_of_time_closes_the_connection_to_the_target() {
     spawn_move(
         move |dial_stop| join_target(move_request, dial_stop),
         Duration::from_secs(1),
-        "Try again.".to_string(),
+        NextStep::TryAgain,
         incoming_sender,
         Arc::new(AtomicBool::new(false)),
         Arc::new(TransferStop::default()),
-    );
+    )
+    .expect("the move threads start");
 
     connection_end_receiver
         .recv_timeout(TEST_WAIT_DURATION)
@@ -429,6 +436,7 @@ fn a_target_that_refuses_the_join_is_named_and_the_session_stays() {
     let mut client = build_client();
 
     session_mover.start_move(
+        &mut build_client(),
         build_request_for_session(runtime_directory.path(), session_id),
         incoming_sender,
     );
@@ -443,8 +451,7 @@ fn a_target_that_refuses_the_join_is_named_and_the_session_stays() {
         notification_texts[0].starts_with("Could not move to session work: ")
             && notification_texts[0].contains("this session takes no client")
             && notification_texts[0].ends_with(
-                ". You are still in this session. Run `koshi list-sessions` to see the sessions \
-                 that run."
+                ". You are still in this session. To see the sessions that run, press Alt+o."
             ),
         "{notification_texts:?}"
     );
@@ -466,6 +473,7 @@ fn run_attachment_while_a_move_runs(
     let mut uplink = build_test_uplink(request_sender);
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     uplink.session_mover.start_move(
+        &mut client,
         build_request_for_session(runtime_directory.path(), session_id),
         build_incoming_channel().0,
     );
@@ -553,7 +561,7 @@ fn after_a_deny_a_request_to_move_posts_nothing() {
         list_notification_texts(&client),
         [
             "This terminal stays. No pane can ask it to move to a server until it detaches or \
-             moves. To go there yourself, detach and run `koshi join --remote <server>`."
+             moves. To go there yourself, press Alt+o and pick the session in the list."
         ]
     );
 }
@@ -606,6 +614,7 @@ fn a_move_cancelled_after_its_commit_and_before_a_frame_says_it_leaves() {
     let mut session_mover =
         SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
     session_mover.start_move(
+        &mut build_client(),
         build_request_for_session(runtime_directory.path(), session_id),
         incoming_sender,
     );

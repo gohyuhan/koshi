@@ -7,6 +7,7 @@
 //! read: the connection to a saved server is shut down, and its thread ends.
 
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
@@ -62,18 +63,19 @@ pub struct SessionListReads {
 impl SessionListReads {
     /// Start the scheduling thread, which reads nothing until
     /// [`read_machines`](Self::read_machines). It gives `report` each update of
-    /// a machine.
+    /// a machine. A read whose thread does not start fails its machine.
     ///
     /// Index `0` reads this machine: the sessions `runtime_directory` holds and
     /// the ones `shared_sessions_base_directory` advertises. Index `n` reads
     /// `saved_servers[n - 1]`.
-    #[must_use]
+    /// # Errors
+    /// When the scheduling thread does not start.
     pub fn start(
         runtime_directory: PathBuf,
         shared_sessions_base_directory: Option<PathBuf>,
         saved_servers: Vec<SavedServer>,
         report: impl Fn(usize, MachineUpdate) + Send + 'static,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let read_machine =
             move |machine_index: usize,
                   transfer_stop: &TransferStop,
@@ -90,7 +92,12 @@ impl SessionListReads {
                     None => MachineUpdate::failed("not saved"),
                 }
             };
-        Self::start_with_read(read_machine, READ_TIME_LIMIT_DURATION, report)
+        Self::start_with_read(
+            read_machine,
+            READ_TIME_LIMIT_DURATION,
+            thread::Builder::new,
+            report,
+        )
     }
 
     fn start_with_read(
@@ -99,8 +106,9 @@ impl SessionListReads {
             + Sync
             + 'static,
         time_limit: Duration,
+        build_read_thread: fn() -> thread::Builder,
         report: impl Fn(usize, MachineUpdate) + Send + 'static,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let (event_sender, event_receiver) = mpsc::channel();
         let read_sender = event_sender.clone();
         let read_machine: Arc<ReadMachine> = Arc::new(read_machine);
@@ -112,11 +120,11 @@ impl SessionListReads {
                     &read_sender,
                     &read_machine,
                     time_limit,
+                    build_read_thread,
                     &report,
                 );
-            })
-            .expect("spawn session list thread");
-        SessionListReads { event_sender }
+            })?;
+        Ok(SessionListReads { event_sender })
     }
 
     /// Read the machines `machine_indexes` names. Each one reports
@@ -148,6 +156,7 @@ fn schedule_reads(
     read_sender: &mpsc::Sender<ReadEvent>,
     read_machine: &Arc<ReadMachine>,
     time_limit: Duration,
+    build_read_thread: fn() -> thread::Builder,
     report: &dyn Fn(usize, MachineUpdate),
 ) {
     let mut waiting_machine_indexes: VecDeque<usize> = VecDeque::new();
@@ -158,12 +167,21 @@ fn schedule_reads(
                 break;
             };
             let transfer_stop = Arc::new(TransferStop::default());
-            spawn_read(
+            let read_spawn = spawn_read(
+                build_read_thread(),
                 machine_index,
                 Arc::clone(read_machine),
                 Arc::clone(&transfer_stop),
                 read_sender.clone(),
             );
+            if let Err(spawn_error) = read_spawn {
+                tracing::warn!(%spawn_error, "a session list read did not start");
+                report(
+                    machine_index,
+                    MachineUpdate::failed("the read could not start"),
+                );
+                continue;
+            }
             running_reads.insert(
                 machine_index,
                 RunningRead {
@@ -237,12 +255,13 @@ fn schedule_reads(
 /// Run the read of `machine_index` on its own thread. A read that stops on an
 /// internal error ends as a failed one, so its place is free again.
 fn spawn_read(
+    read_thread: thread::Builder,
     machine_index: usize,
     read_machine: Arc<ReadMachine>,
     transfer_stop: Arc<TransferStop>,
     read_sender: mpsc::Sender<ReadEvent>,
-) {
-    thread::Builder::new()
+) -> io::Result<()> {
+    read_thread
         .name("koshi-session-list-read".to_string())
         .spawn(move || {
             let report_session = |session: ListedSession| {
@@ -253,8 +272,8 @@ fn spawn_read(
             }))
             .unwrap_or_else(|_| MachineUpdate::failed("the read stopped on an internal error"));
             let _ = read_sender.send(ReadEvent::Ended(machine_index, machine_update));
-        })
-        .expect("spawn session list read thread");
+        })?;
+    Ok(())
 }
 
 /// Ask every session of this machine to describe itself, and report each as it

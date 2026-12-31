@@ -329,3 +329,28 @@ fn a_tab_is_named_by_its_active_pane_and_waits_when_a_pane_of_it_does() {
         }
     );
 }
+
+#[test]
+fn a_failed_read_of_the_shown_server_keeps_the_session_on_the_screen_selected() {
+    let shown_session = build_listed_session("quiet-lake", &["claude"]);
+    let mut session_list = SessionList::new(
+        vec!["this machine".to_string(), "desk".to_string()],
+        1,
+        shown_session.clone(),
+    );
+
+    session_list.apply_machine_update(1, MachineUpdate::failed("no answer"));
+
+    assert_eq!(
+        session_list.find_selected_entry(),
+        Some(build_session_entry(1, &shown_session))
+    );
+    let desk = session_list.get_machine(1).expect("desk is listed");
+    assert_eq!(desk.sessions, vec![shown_session]);
+    assert_eq!(
+        desk.read_state,
+        MachineReadState::Failed {
+            row_text: "no answer".to_string()
+        }
+    );
+}

@@ -26,7 +26,9 @@ mod tests;
 ///
 /// The whole row is filled with the theme's surface color
 /// ([`Theme::get_surface_color`]). The session block on the left holds the
-/// session name ([`format_session_block_text`]). While a mode or a link state is
+/// session name ([`format_session_block_text`]), in reverse video while the
+/// lock mode is `SessionList`. A click on it opens or closes the session
+/// list. While a mode or a link state is
 /// on, the mode tag on the right holds it ([`build_mode_tags`]), and no mode
 /// tag is drawn otherwise. The tray button ` ⧉ ` sits left of the mode tag, in
 /// reverse video while the lock mode is `FloatingPaneTray`. The notification
@@ -118,6 +120,10 @@ pub(super) fn draw_tabline(
         );
     }
 
+    let mut session_style = compute_session_style(theme);
+    if tabline_inputs.lock_mode == LockMode::SessionList {
+        session_style = session_style.add_modifier(Modifier::REVERSED);
+    }
     let session_line = Line::from(Span::styled(
         format_session_block_text(
             tabline_inputs.server_label,
@@ -126,7 +132,7 @@ pub(super) fn draw_tabline(
                 .tab_strip_end_column
                 .saturating_sub(tabline_area.x),
         ),
-        compute_session_style(theme),
+        session_style,
     ));
     set_line_clipped(
         screen_buffer,

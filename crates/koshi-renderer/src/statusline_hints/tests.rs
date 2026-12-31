@@ -1652,7 +1652,7 @@ fn the_shipped_normal_row_at_178_columns_puts_the_bare_tab_ahead_of_shift_tab() 
         concat!(
             " Tab Next Tab  Ctrl +  l Lock  p PANE  t TAB  s RESIZE  g Mouse Select ",
             " q Quit  Alt +  f Toggle Pane Fullscreen  n Toggle Notification Center ",
-            " v Upload Clipboard Image …"
+            " o Toggle Session List …"
         )
     );
 }

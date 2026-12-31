@@ -74,6 +74,7 @@ use crate::pane_buttons::{compute_pane_button_strip, list_pane_buttons};
 use crate::pane_label::fit_pane_label;
 use crate::prompt_card::{find_prompt_card_layout, PromptCardLayout};
 use crate::region::{LinkTag, StatuslineInputs};
+use crate::session_list::find_session_list_layout;
 use crate::snapshot::{
     CommittedRegions, CursorStyle, GridView, KeymapHints, LayoutAreaSnapshot, LinkedTag,
     PaneHyperlink, PanePlacementPresentation, PaneSnapshot, PlacementHandleHover, Reconnecting,
@@ -104,6 +105,7 @@ mod pane_chip;
 mod peer_cursor_marker;
 mod placement;
 mod prompt_card;
+mod session_list;
 mod tooltip;
 
 use client_chip::draw_client_chip_group;
@@ -120,6 +122,7 @@ pub(crate) use peer_cursor_marker::PeerCursorMarker;
 use peer_cursor_marker::{draw_peer_cursor_markers, list_frame_peer_cursor_markers};
 use placement::draw_pane_placement_presentation;
 use prompt_card::draw_prompt_card;
+use session_list::draw_session_list;
 use tooltip::{draw_tooltip, solve_tooltip};
 pub use tooltip::{find_tooltip_hover, ChromeButton, ChromeButtonHover, Tooltip, TooltipHover};
 
@@ -1096,6 +1099,23 @@ pub fn render_frame(
             statusline_rect,
             screen_buffer,
         );
+    }
+
+    // The session list draws over every surface but the popup.
+    if let Some(session_list) = &viewer_chrome.session_list {
+        if let Some(list_layout) = find_session_list_layout(Size {
+            column_count: viewport_area.width,
+            row_count: viewport_area.height,
+        }) {
+            draw_session_list(
+                &list_layout,
+                session_list,
+                keymap_hints,
+                theme,
+                drawn_rows,
+                screen_buffer,
+            );
+        }
     }
 
     draw_open_keybinding_hint_popup(
@@ -2580,6 +2600,7 @@ fn lock_mode_tag(lock_mode: LockMode) -> Option<&'static str> {
         LockMode::FloatingPaneMove => Some("MOVE FLOAT"),
         LockMode::FloatingPaneTray => Some("TRAY"),
         LockMode::NotificationCenter => Some("NOTIFICATIONS"),
+        LockMode::SessionList => Some("SESSIONS"),
         LockMode::FileUploadQuestion => Some("UPLOAD?"),
         LockMode::FileUploadProgress => Some("UPLOADING"),
         LockMode::SendEnterQuestion => Some("ENTER?"),

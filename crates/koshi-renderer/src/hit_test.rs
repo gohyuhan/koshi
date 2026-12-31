@@ -65,6 +65,7 @@ use crate::render::{
     compute_content_rect, compute_pane_area, find_region_area, is_placement_handle_shown,
     solve_tabline_layout, ScrollArrow, FLOATING_PANE_TRAY_BUTTON_COLUMN_COUNT,
 };
+use crate::session_list::{find_session_list_layout, SessionListContent};
 use crate::snapshot::{DrawnFloatingPaneSlot, FrameLayout, LayoutAreaSnapshot};
 use crate::statusline_hints::find_keybinding_hint_popup_button_column;
 
@@ -161,6 +162,18 @@ pub enum HitRegion {
     /// The tabline's notification button ` ● ` or ` ●3 `; clicking it opens
     /// or closes the viewer's notification center.
     NotificationButton,
+    /// The session name at the left of the tabline, which opens the session
+    /// list.
+    SessionListButton,
+    /// The close button `✕` of the session list.
+    SessionListClose,
+    /// A row of the session list, by its index among the list's rows.
+    SessionListRow {
+        /// The row.
+        row_index: usize,
+    },
+    /// Every other cell of the session list.
+    SessionList,
     /// The close button `✕` on the top border of the viewer's notification
     /// center; clicking it closes the center.
     NotificationCenterClose,
@@ -261,6 +274,20 @@ pub fn resolve_hit_region(frame_layout: FrameLayout<'_>, screen_point: Point) ->
             if popup_layout.popup_rect.is_point_inside(screen_point) {
                 return HitRegion::KeybindingHintPopup;
             }
+        }
+    }
+
+    // The session list is painted over every surface but the popup.
+    if let Some(session_list) = &frame_layout.viewer_chrome.session_list {
+        if let Some(list_region) = classify_session_list_region(
+            session_list,
+            Size {
+                column_count: viewport_area.width,
+                row_count: viewport_area.height,
+            },
+            screen_point,
+        ) {
+            return list_region;
         }
     }
 
@@ -708,8 +735,34 @@ pub fn compute_tiled_pane_top_border(outer_rect: Rect) -> TiledPaneTopBorder {
     }
 }
 
-/// Classify a cell on the tabline row at `column`: the tray button, the
-/// notification button, a scroll arrow, the tab whose ribbon spans it, or
+/// The region of `screen_point` on the open list, or `None` off the list.
+fn classify_session_list_region(
+    session_list: &SessionListContent,
+    viewport_size: Size,
+    screen_point: Point,
+) -> Option<HitRegion> {
+    let layout = find_session_list_layout(viewport_size)?;
+    if !layout.list_rect.is_point_inside(screen_point) {
+        return None;
+    }
+    if layout
+        .close_button_rect
+        .is_some_and(|close_button_rect| close_button_rect.is_point_inside(screen_point))
+    {
+        return Some(HitRegion::SessionListClose);
+    }
+    if layout.body_rect.is_point_inside(screen_point) {
+        let row_index = session_list.first_shown_row_index
+            + usize::from(screen_point.row - layout.body_rect.origin.row);
+        if row_index < session_list.rows.len() {
+            return Some(HitRegion::SessionListRow { row_index });
+        }
+    }
+    Some(HitRegion::SessionList)
+}
+
+/// Classify a cell on the tabline row at `column`: the session name, the tray
+/// button, the notification button, a scroll arrow, the tab whose ribbon spans it, or
 /// [`Tabline`](HitRegion::Tabline) off all of them.
 fn classify_tabline_region(
     frame_layout: FrameLayout<'_>,
@@ -718,6 +771,9 @@ fn classify_tabline_region(
 ) -> HitRegion {
     let tabline_inputs = frame_layout.get_tabline_inputs();
     let tabline_geometry = solve_tabline_layout(tabline_inputs, tabline_rect);
+    if screen_column < tabline_rect.x + tabline_geometry.session_block_width {
+        return HitRegion::SessionListButton;
+    }
     if tabline_geometry
         .floating_pane_tray_button_column
         .is_some_and(|button_column| {
@@ -964,6 +1020,11 @@ fn compute_statusline_area(
             height: 1,
         }),
     }
+}
+
+/// The cells of the tabline.
+pub(crate) fn find_tabline_area(frame_layout: FrameLayout<'_>) -> RatatuiRect {
+    compute_tabline_area(frame_layout.clone(), compute_viewport_area(frame_layout))
 }
 
 /// The statusline row of `frame_layout` over its viewport, as

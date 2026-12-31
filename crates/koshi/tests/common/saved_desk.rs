@@ -87,6 +87,16 @@ impl SavedDesk {
         }
     }
 
+    /// The id of the router process.
+    pub fn get_router_process_id(&self) -> u32 {
+        self._router.get_process_id()
+    }
+
+    /// The id of the process of the session.
+    pub fn get_session_process_id(&self) -> u32 {
+        self._session_processes.session_addresses[0].process_id
+    }
+
     /// Join the session with `koshi join --remote desk` on a pseudo terminal.
     pub fn join(&self) -> TerminalKoshiCommand {
         self.join_with_environment(&[])

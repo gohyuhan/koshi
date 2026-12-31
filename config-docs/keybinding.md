@@ -103,9 +103,9 @@ keys under it: `PANE +7`. A key with no built-in name shows the count alone:
 
 A `mode` block holds the bindings for one built-in keymap — `"normal"`,
 `"locked"`, `"pane-placement"`, `"pane-move-choice"`, `"floating-pane-move"`,
-`"floating-pane-tray"`, `"notification-center"`, `"file-upload-question"`,
-`"file-upload-progress"`, `"send-enter-question"`, or
-`"keybinding-hint-popup"`. Normal and locked are base modes. The other nine are
+`"floating-pane-tray"`, `"notification-center"`, `"session-list"`,
+`"file-upload-question"`, `"file-upload-progress"`, `"send-enter-question"`,
+or `"keybinding-hint-popup"`. Normal and locked are base modes. The other ten are
 local modes. Each one takes priority over the base mode while it is open, and
 `"keybinding-hint-popup"` takes priority over every other mode. The two file
 upload modes and `"send-enter-question"` bind only the keys of their card
@@ -130,7 +130,7 @@ center.
 ## Full example
 
 Complete built-in keymap. `<leader>` bindings follow the configured leader.
-`<C-l>`, `<A-f>`, `<A-n>`, `<A-/>`, `<A-v>`, Tab, and Shift+Tab stay fixed. `unlock-alternative`
+`<C-l>`, `<A-f>`, `<A-n>`, `<A-o>`, `<A-/>`, `<A-v>`, Tab, and Shift+Tab stay fixed. `unlock-alternative`
 and `remove` are commented out: by default, koshi has no alternative unlock
 chord and removes no key.
 
@@ -181,6 +181,7 @@ mode "normal" {
     // explicit chords — they never move with the leader
     bind "<A-f>" "core:toggle-pane-fullscreen"
     bind "<A-n>" "core:toggle-notification-center"
+    bind "<A-o>" "core:toggle-session-list"
     bind "<A-/>" "core:toggle-keybinding-hint-popup"   // in every mode
     bind "<A-v>" "core:upload-clipboard-image"
     bind "<Tab>" "core:next-tab"
@@ -271,6 +272,22 @@ mode "notification-center" {
     bind "u" "core:undo-notification-clear"
     bind "<Esc>" "core:close-notification-center"
     bind "<A-n>" "core:toggle-notification-center"
+    bind "<A-/>" "core:toggle-keybinding-hint-popup"
+}
+
+mode "session-list" {
+    // The session list owns these keys while it is open.
+    bind "<Up>" "core:select-previous-session-list-row"
+    bind "<Down>" "core:select-next-session-list-row"
+    bind "k" "core:select-previous-session-list-row"
+    bind "j" "core:select-next-session-list-row"
+    bind "<CR>" "core:open-selected-session-list-row"
+    bind "/" "core:find-in-session-list"
+    bind "n" "core:start-session-from-list"
+    bind "r" "core:reload-session-list"
+    bind "?" "core:toggle-keybinding-hint-popup"
+    bind "<Esc>" "core:close-session-list"
+    bind "<A-o>" "core:toggle-session-list"
     bind "<A-/>" "core:toggle-keybinding-hint-popup"
 }
 
@@ -397,7 +414,8 @@ action to another key rejects the keymap. The same rule holds for
 `core:cancel-pane-move-choice` in `pane-move-choice`,
 `core:cancel-floating-pane-move` in `floating-pane-move`,
 `core:close-floating-pane-tray` in `floating-pane-tray`,
-`core:close-notification-center` in `notification-center`, and
+`core:close-notification-center` in `notification-center`,
+`core:close-session-list` in `session-list`, and
 `core:close-keybinding-hint-popup` in `keybinding-hint-popup`.
 
 `<leader>p m` opens the mode, then `<Right>` selects a destination instead of
@@ -640,6 +658,69 @@ Example: the session holds `htop`, `logs` and `notes`, and this client shows
 `htop` and `logs`. Tiles 1 and 2 are lit, and tile 3 is gray. Enter on tile 1
 minimizes `htop`, and tile 1 turns gray. `a` then minimizes `logs` too, and
 the label changes to `restore all`.
+
+## Session list
+
+`<A-o>` (`core:toggle-session-list`) or a click on the session name on the
+tabline opens one list of the sessions of this machine and of every saved
+server. The terminal moves to the one you pick. The session name shows in
+reverse video while the list is open, and the tabline shows the tag
+`SESSIONS`. `koshi actions run core:toggle-session-list` opens it too, from a
+shell of a session that runs on this machine.
+
+```text
+╭ Sessions ─────────────────────────────── ✕ ╮
+│ Find: / to type                            │
+│ this machine                               │
+│ ▌ quiet-lake              3 tabs  here     │
+│     1 claude  ~/storefront       ● waiting │
+│   + new session                            │
+│ staging-1  no answer                       │
+╰ Enter open · / find · Esc close ───────────╯
+```
+
+The list shows this machine first, then each server that
+`koshi remote list` names. Under each machine are its sessions, and under
+each session its tabs: the number, the name of the active pane and its folder.
+`here` marks the session on the screen. `● waiting` marks a session or a tab
+with a pane that waits for you.
+
+The rows of this machine arrive at once. Servers are read at the same time, at
+most 16 at once. A server that gave no answer within 10 seconds says
+`no answer`. A server that refuses the saved secret says `needs a new invite`,
+and one that presents another certificate says `certificate changed`. The
+list asks no question about a secret or a host key. A closed list reads
+nothing.
+
+The `session-list` keymap has priority over the normal or locked keymap while
+the list is open, and the list consumes every key it does not bind. No key
+reaches a pane.
+
+- Up or `k` and Down or `j` select the row above or below.
+- Enter (`core:open-selected-session-list-row`) moves the terminal to the
+  selected session or tab, and asks no question. The screen shows the session
+  you are in until the other one shows its first frame. On the session on the
+  screen, Enter closes the list and cancels a move under way. On one of its
+  tabs, Enter also shows that tab.
+- Enter on `+ new session`, or `n` (`core:start-session-from-list`), starts a
+  session on that machine and moves the terminal to it. A server offers it only
+  when your grant there is for the whole machine.
+- `/` (`core:find-in-session-list`) starts the find. The characters you type
+  then filter the rows. Escape clears the filter and ends the find.
+- `r` (`core:reload-session-list`) reads every machine again.
+- Escape (`core:close-session-list`), `<A-o>` or `✕` closes the list.
+
+A click selects a row, and a double click picks it. The wheel scrolls. A
+click outside the list closes it, and then acts as it does with no list.
+
+Locked mode binds no key for the list: `<A-o>` goes to the program in the
+pane. The click on the session name still opens it. To open it with a key in
+locked mode too, bind `core:toggle-session-list` in `mode "locked"`.
+
+A program in a pane cannot read the list, and a terminal attached from another
+machine does not show your servers to the session. In a session on another
+machine, or of another account, `koshi actions run` refuses every session
+list action.
 
 ## Notification center
 

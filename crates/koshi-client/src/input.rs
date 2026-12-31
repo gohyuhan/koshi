@@ -116,9 +116,10 @@ const BASE_INPUT_MODES: &[LockMode] = &[LockMode::Normal, LockMode::Locked];
 
 /// The viewer-local submodes the keybinding hint popup opens over, in the
 /// order the first one on owns the keyboard.
-const UNDER_POPUP_LOCAL_INPUT_MODES: [LockMode; 7] = [
+const UNDER_POPUP_LOCAL_INPUT_MODES: [LockMode; 8] = [
     LockMode::FileUploadQuestion,
     LockMode::FileUploadProgress,
+    LockMode::SessionList,
     LockMode::FloatingPaneTray,
     LockMode::NotificationCenter,
     LockMode::PanePlacement,
@@ -164,6 +165,16 @@ pub(crate) fn resolve_requested_client_action_modes(
             RunsIn(&[LockMode::FloatingPaneTray])
         }
         ClientActionKind::CloseFloatingPaneTray => Ends(LockMode::FloatingPaneTray),
+        ClientActionKind::ToggleSessionList => {
+            RunsIn(&[LockMode::Normal, LockMode::Locked, LockMode::SessionList])
+        }
+        ClientActionKind::SelectPreviousSessionListRow
+        | ClientActionKind::SelectNextSessionListRow
+        | ClientActionKind::OpenSelectedSessionListRow
+        | ClientActionKind::FindInSessionList
+        | ClientActionKind::StartSessionFromList
+        | ClientActionKind::ReloadSessionList => RunsIn(&[LockMode::SessionList]),
+        ClientActionKind::CloseSessionList => Ends(LockMode::SessionList),
         ClientActionKind::ToggleNotificationCenter => RunsIn(&[
             LockMode::Normal,
             LockMode::Locked,
@@ -190,6 +201,21 @@ pub(crate) fn resolve_requested_client_action_modes(
         ClientActionKind::SendEnter => RunsIn(&[LockMode::SendEnterQuestion]),
         ClientActionKind::CancelEnter => Ends(LockMode::SendEnterQuestion),
     }
+}
+
+/// Whether `client_action_kind` opens, reads or works the session list.
+fn is_session_list_action(client_action_kind: ClientActionKind) -> bool {
+    matches!(
+        client_action_kind,
+        ClientActionKind::ToggleSessionList
+            | ClientActionKind::CloseSessionList
+            | ClientActionKind::SelectPreviousSessionListRow
+            | ClientActionKind::SelectNextSessionListRow
+            | ClientActionKind::OpenSelectedSessionListRow
+            | ClientActionKind::FindInSessionList
+            | ClientActionKind::StartSessionFromList
+            | ClientActionKind::ReloadSessionList
+    )
 }
 
 /// The read times of this terminal's input events, and the move count of the
@@ -429,6 +455,7 @@ impl Client {
             LockMode::Normal | LockMode::Locked => self.lock_mode == lock_mode,
             LockMode::FloatingPaneTray => self.floating_pane_tray.is_some(),
             LockMode::NotificationCenter => self.notification_history.is_notification_center_open(),
+            LockMode::SessionList => self.is_session_list_open(),
             LockMode::PanePlacement => self.is_placement_mode_active(),
             LockMode::PaneMoveChoice => self.pane_move_mode == Some(PaneMoveMode::Choice),
             LockMode::FloatingPaneMove => {
@@ -473,8 +500,16 @@ impl Client {
         client_action_kind: ClientActionKind,
         action_reference: &ActionReference,
     ) -> RequestedClientActionFit {
+        if is_session_list_action(client_action_kind) && !self.is_session_list_requestable {
+            return RequestedClientActionFit::RunsOnlyFromOwnInput {
+                refusal_help: format!(
+                    "{action_reference} shows the servers of this terminal. It runs only from this terminal's own keys in this session."
+                ),
+            };
+        }
         if let Some(own_input_reason) = client_action_kind.find_own_input_reason() {
             let reason_text = match own_input_reason {
+                OwnInputReason::MovesTerminal => "moves this terminal to another session",
                 OwnInputReason::MovesFiles => "reads or writes files on this machine",
                 OwnInputReason::AnswersQuestion => {
                     "answers a question for the person at this terminal"
@@ -534,6 +569,7 @@ impl Client {
             self.close_pane_move_mode();
             self.close_floating_pane_tray();
             self.close_notification_center();
+            self.close_session_list();
             self.lock_mode = lock_mode;
             self.pending_key_sequence = None;
         }
@@ -701,6 +737,9 @@ impl Client {
                 | ClientActionKind::DenySelectedQuestion
         );
         let is_keybinding_hint_popup_action = client_action_kind.is_keybinding_hint_popup_action();
+        if !is_session_list_action(client_action_kind) && !is_keybinding_hint_popup_action {
+            self.close_session_list();
+        }
         let is_floating_pane_tray_open = self.floating_pane_tray.is_some();
         let is_notification_center_open = self.notification_history.is_notification_center_open();
         if (is_notification_center_action && is_floating_pane_tray_open)
@@ -783,6 +822,38 @@ impl Client {
             }
             ClientActionKind::ActivateSelectedTrayTile => {
                 self.activate_selected_tray_tile(mouse_frame)
+            }
+            ClientActionKind::ToggleSessionList => {
+                self.toggle_session_list();
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::CloseSessionList => {
+                self.close_session_list();
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::SelectPreviousSessionListRow => {
+                self.move_session_list_selection(false);
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::SelectNextSessionListRow => {
+                self.move_session_list_selection(true);
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::OpenSelectedSessionListRow => {
+                self.open_selected_session_list_row();
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::FindInSessionList => {
+                self.start_session_list_find();
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::StartSessionFromList => {
+                self.start_session_from_list();
+                PlacementInputAction::Consumed
+            }
+            ClientActionKind::ReloadSessionList => {
+                self.ask_session_list_reload();
+                PlacementInputAction::Consumed
             }
             ClientActionKind::ToggleNotificationCenter => {
                 self.toggle_notification_center(mouse_frame);
@@ -1605,6 +1676,14 @@ impl Client {
     pub fn resolve_key(&mut self, chord: KeyChord, input_read_stamp: InputReadStamp) -> KeyOutcome {
         let current_time = input_read_stamp.read_at;
         if chord == ESCAPE_KEY_CHORD && self.cancel_floating_pane_move_drag() {
+            self.pending_key_sequence = None;
+            return KeyOutcome::Discard;
+        }
+        // While the session list's find runs, typed characters filter its rows
+        // before any binding reads them.
+        if self.get_active_input_mode() == LockMode::SessionList
+            && self.take_session_list_find_key(chord)
+        {
             self.pending_key_sequence = None;
             return KeyOutcome::Discard;
         }

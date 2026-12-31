@@ -7,6 +7,7 @@
 
 use koshi_core::discovery::SessionOverview;
 use koshi_core::ids::{LayoutAreaId, SessionId, TabId};
+pub use koshi_renderer::session_list::SessionListEntry;
 
 pub mod reads;
 
@@ -146,32 +147,6 @@ pub struct ListedMachine {
     pub unanswered_session_count: usize,
 }
 
-/// A row that can be selected, named by what it shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionListEntry {
-    /// A session.
-    Session {
-        /// The machine, `0` for this one.
-        machine_index: usize,
-        /// The session.
-        session_id: SessionId,
-    },
-    /// A tab of a session.
-    Tab {
-        /// The machine, `0` for this one.
-        machine_index: usize,
-        /// The session.
-        session_id: SessionId,
-        /// The tab.
-        tab_id: TabId,
-    },
-    /// `+ new session` of a machine.
-    NewSession {
-        /// The machine, `0` for this one.
-        machine_index: usize,
-    },
-}
-
 /// One row of the list, top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionListRow {
@@ -272,7 +247,8 @@ impl SessionList {
     }
 
     /// Take `machine_update` of the machine `machine_index`. An index past the
-    /// last machine changes nothing.
+    /// last machine changes nothing. The session on the screen stays on its
+    /// machine also when an update leaves it out.
     ///
     /// When the session of the selected row ends, the selection moves to the
     /// next row that stands, else to the one before it.
@@ -289,7 +265,24 @@ impl SessionList {
                 machine.sessions.push(session);
             }
         } else {
+            // The session on the screen stays listed, whatever the read of its
+            // machine gave.
+            let (shown_machine_index, shown_session_id) = self.shown_session;
+            let kept_session = (machine_index == shown_machine_index
+                && !machine_update
+                    .sessions
+                    .iter()
+                    .any(|session| session.session_id == shown_session_id))
+            .then(|| {
+                machine
+                    .sessions
+                    .iter()
+                    .position(|session| session.session_id == shown_session_id)
+                    .map(|position| machine.sessions.swap_remove(position))
+            })
+            .flatten();
             machine.sessions = machine_update.sessions;
+            machine.sessions.extend(kept_session);
             machine.can_start_session = machine_update.can_start_session;
             machine.unanswered_session_count = machine_update.unanswered_session_count;
         }

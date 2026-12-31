@@ -905,6 +905,12 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             parse_default_key_sequence("<A-f>"),
             build_bound_action("toggle-pane-fullscreen"),
         ),
+        // The session list: an explicit chord that does not move with the
+        // leader.
+        (
+            parse_default_key_sequence("<A-o>"),
+            build_bound_action("toggle-session-list"),
+        ),
         // The notification center: an explicit chord that does not move with
         // the leader.
         (
@@ -1277,6 +1283,61 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
     .into_iter()
     .collect();
 
+    // The session list: the arrows and `j` `k` move, Enter opens, `/` finds.
+    let session_list_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
+        (
+            parse_default_key_sequence("<Up>"),
+            build_bound_action("select-previous-session-list-row"),
+        ),
+        (
+            parse_default_key_sequence("<Down>"),
+            build_bound_action("select-next-session-list-row"),
+        ),
+        (
+            parse_default_key_sequence("k"),
+            build_bound_action("select-previous-session-list-row"),
+        ),
+        (
+            parse_default_key_sequence("j"),
+            build_bound_action("select-next-session-list-row"),
+        ),
+        (
+            parse_default_key_sequence("<CR>"),
+            build_bound_action("open-selected-session-list-row"),
+        ),
+        (
+            parse_default_key_sequence("/"),
+            build_bound_action("find-in-session-list"),
+        ),
+        (
+            parse_default_key_sequence("n"),
+            build_bound_action("start-session-from-list"),
+        ),
+        (
+            parse_default_key_sequence("r"),
+            build_bound_action("reload-session-list"),
+        ),
+        (
+            parse_default_key_sequence("?"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+        (
+            parse_default_key_sequence("<Esc>"),
+            build_bound_action("close-session-list"),
+        ),
+        (
+            parse_default_key_sequence("<A-o>"),
+            build_bound_action("toggle-session-list"),
+        ),
+        // `Alt+/` opens the keybinding hint popup over this mode, and closes it.
+        (
+            parse_default_key_sequence("<A-/>"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
     // The file upload question card takes Enter to upload and Esc to paste the
     // text as it was pasted. Every other key is held for the pane.
     let file_upload_question_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
@@ -1420,6 +1481,13 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             ModeName::from_text(LockMode::NotificationCenter.get_keymap_name()),
             ModeBindings {
                 bound_action_by_key_sequence: notification_center_mode_bindings,
+                removed_key_sequences: BTreeSet::new(),
+            },
+        ),
+        (
+            ModeName::from_text(LockMode::SessionList.get_keymap_name()),
+            ModeBindings {
+                bound_action_by_key_sequence: session_list_mode_bindings,
                 removed_key_sequences: BTreeSet::new(),
             },
         ),

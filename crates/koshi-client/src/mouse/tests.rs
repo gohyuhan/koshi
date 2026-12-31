@@ -741,15 +741,32 @@ fn a_tab_strip_drag_before_a_repaint_steps_from_the_strip_the_ticks_scrolled_to(
     let current_time = Instant::now();
     scroll_tab_strip_down_twice(&mut client, &mouse_frame);
 
-    // Screen (0, 0) is the session block, which hit-tests as the bare tab strip.
+    let frame_layout = client.build_frame_layout_with_current_chrome(&mouse_frame);
+    let anchor_column = (0..TEST_VIEWPORT_SIZE.column_count)
+        .find(|column| {
+            resolve_hit_region(
+                frame_layout.clone(),
+                Point {
+                    column: *column,
+                    row: 0,
+                },
+            ) == HitRegion::Tabline
+        })
+        .expect("the strip has a cell of its own");
     client.handle_mouse(
-        build_left_mouse_press(Point { column: 0, row: 0 }),
+        build_left_mouse_press(Point {
+            column: anchor_column,
+            row: 0,
+        }),
         &mouse_frame,
         current_time,
     );
     // Six cells right of the anchor is one step toward the first tab.
     client.handle_mouse(
-        build_left_mouse_drag(Point { column: 6, row: 0 }),
+        build_left_mouse_drag(Point {
+            column: anchor_column + 6,
+            row: 0,
+        }),
         &mouse_frame,
         advance_time_by_seconds(current_time, 1),
     );
@@ -9164,7 +9181,7 @@ pub(crate) fn build_mouse_frame_on_tab_of(
 /// A frame of one focused plain pane `pane_id` on a `viewport_size`
 /// viewport: the tabline on row 0, the hint bar on the last row, and the pane
 /// box between them.
-fn build_one_pane_mouse_frame_with_viewport_size(
+pub(crate) fn build_one_pane_mouse_frame_with_viewport_size(
     pane_id: PaneId,
     viewport_size: Size,
 ) -> MouseFrame {

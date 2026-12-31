@@ -104,6 +104,7 @@ fn list_builtin_mode_names_returns_every_lock_mode() {
             "file-upload-question",
             "file-upload-progress",
             "send-enter-question",
+            "session-list",
             "keybinding-hint-popup",
         ]
         .map(ModeName::from_text),
@@ -442,6 +443,7 @@ fn no_layers_report_missing_required_bindings() {
             build_mode_cancel_binding_missing("floating-pane-move", "cancel-floating-pane-move"),
             build_mode_cancel_binding_missing("floating-pane-tray", "close-floating-pane-tray"),
             build_mode_cancel_binding_missing("notification-center", "close-notification-center"),
+            build_mode_cancel_binding_missing("session-list", "close-session-list"),
             build_mode_cancel_binding_missing("file-upload-question", "paste-pasted-text"),
             build_mode_cancel_binding_missing("file-upload-progress", "stop-file-upload"),
             build_mode_cancel_binding_missing("send-enter-question", "cancel-enter"),
@@ -1549,6 +1551,7 @@ fn a_chord_depth_of_zero_fails_the_unlock_guarantee() {
             build_mode_cancel_binding_missing("floating-pane-move", "cancel-floating-pane-move"),
             build_mode_cancel_binding_missing("floating-pane-tray", "close-floating-pane-tray"),
             build_mode_cancel_binding_missing("notification-center", "close-notification-center"),
+            build_mode_cancel_binding_missing("session-list", "close-session-list"),
             build_mode_cancel_binding_missing("file-upload-question", "paste-pasted-text"),
             build_mode_cancel_binding_missing("file-upload-progress", "stop-file-upload"),
             build_mode_cancel_binding_missing("send-enter-question", "cancel-enter"),

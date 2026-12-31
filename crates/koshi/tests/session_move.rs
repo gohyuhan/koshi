@@ -5,13 +5,16 @@
 //! client on a pseudo terminal joins the first one, and `koshi join <second>`
 //! is typed in its pane. The test reads the client's own screen and asks each
 //! session server which clients it holds.
+//!
+//! The same terminal moves from the session list too, opened with `<A-o>`, and
+//! what every process holds is counted after many moves.
 
 #![cfg(unix)]
 
 mod common;
 
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use koshi_core::command::CliExitCode;
 use koshi_core::ids::SessionId;
@@ -23,9 +26,7 @@ use koshi_terminal::grid::state::Cell;
 use tempfile::TempDir;
 
 use common::link_relay::{start_link_relay, LinkRelay};
-use common::saved_desk::{
-    format_screen, wait_for_screen, SavedDesk, CLEAR_ALL_LABEL, OPEN_CENTER_KEY,
-};
+use common::saved_desk::{format_screen, wait_for_screen, SavedDesk, OPEN_CENTER_KEY};
 use common::terminal_client::{start_terminal_koshi_command, TerminalKoshiCommand};
 use common::{
     build_saved_server, build_short_test_directory, connect_to_router, create_session,
@@ -33,6 +34,9 @@ use common::{
     wait_for_attached_client_count, write_saved_server_store, RunningRouter, RunningSessions,
     POLL_INTERVAL_DURATION, WAIT_DURATION,
 };
+
+/// The title on the top border of the open notification center.
+const CENTER_TITLE_TEXT: &str = "╭ Notifications";
 
 /// The bytes that enter and leave the alternate screen.
 const ENTER_ALTERNATE_SCREEN: &str = "\x1b[?1049h";
@@ -192,7 +196,7 @@ fn answer_move_question(terminal_client: &mut TerminalKoshiCommand, answer_key: 
     });
     terminal_client.type_text(OPEN_CENTER_KEY);
     wait_for_screen(terminal_client, "opened the center", |screen_text| {
-        screen_text.contains(CLEAR_ALL_LABEL)
+        screen_text.contains(CENTER_TITLE_TEXT)
     });
     terminal_client.type_text(answer_key);
 }
@@ -285,7 +289,7 @@ fn a_target_that_does_not_answer_keeps_the_pane_until_it_does() {
     echo_in_pane(&mut terminal_client, "waiting");
     terminal_client.type_text(OPEN_CENTER_KEY);
     wait_for_screen(&terminal_client, "opened the center", |screen_text| {
-        screen_text.contains(CLEAR_ALL_LABEL)
+        screen_text.contains(CENTER_TITLE_TEXT)
     });
     send_signal(second_process_id, libc::SIGCONT);
 
@@ -293,7 +297,7 @@ fn a_target_that_does_not_answer_keeps_the_pane_until_it_does() {
     wait_for_client_count(&saved_desk, second_session_id, 1);
     // The center of the left session is not open over the target.
     echo_in_pane(&mut terminal_client, "second");
-    assert!(!format_screen(&terminal_client).contains(CLEAR_ALL_LABEL));
+    assert!(!format_screen(&terminal_client).contains(CENTER_TITLE_TEXT));
 }
 
 /// Send `signal_number` to the process `process_id`, which this test's router
@@ -588,4 +592,432 @@ fn a_link_that_drops_during_a_move_with_reconnect_off_ends_the_terminal() {
         cut_link.terminal_client.wait_for_exit().code(),
         Some(CliExitCode::RuntimeAction.get_exit_code())
     );
+}
+
+/// The bytes a terminal sends for `<A-o>`, which opens the session list.
+const OPEN_LIST_KEY: &str = "\x1bo";
+
+/// The bytes of the keys the list reads.
+const ENTER_KEY: &str = "\r";
+const DOWN_KEY: &str = "\x1b[B";
+
+/// The title on the top border of the open session list.
+const LIST_TITLE_TEXT: &str = "╭ Sessions";
+
+/// The name of the session `session_id`.
+fn fetch_session_name(saved_desk: &SavedDesk, session_id: SessionId) -> String {
+    koshi_link::discovery::fetch_session_overview(
+        &resolve_runtime_directory_under_home(saved_desk.home_directory.path()),
+        None,
+        session_id,
+        None,
+        None,
+    )
+    .expect("the session describes itself")
+    .session
+    .session_name
+}
+
+/// `screen_text` with no blank. The cell after a wide character, such as one of
+/// a Japanese session name, reads as a blank.
+fn join_wide_characters(screen_text: &str) -> String {
+    screen_text.replace(' ', "")
+}
+
+/// Open the session list and filter it to `session_name`. Waits until the
+/// rows of this machine and of `desk` both name it.
+fn find_in_session_list(terminal_client: &mut TerminalKoshiCommand, session_name: &str) {
+    terminal_client.type_text(OPEN_LIST_KEY);
+    wait_for_screen(terminal_client, "opened the list", |screen_text| {
+        screen_text.contains(LIST_TITLE_TEXT)
+    });
+    terminal_client.type_text(&format!("/{session_name}"));
+    let find_text = join_wide_characters(&format!("Find: {session_name}▏"));
+    let session_name_text = join_wide_characters(session_name);
+    wait_for_screen(
+        terminal_client,
+        "listed the session on both machines",
+        |screen_text| {
+            join_wide_characters(screen_text).contains(&find_text)
+                && join_wide_characters(screen_text)
+                    .matches(&session_name_text)
+                    .count()
+                    >= 3
+        },
+    );
+}
+
+/// Wait until the tab bar names the session `session_name` and no list is
+/// open.
+fn wait_for_shown_session(terminal_client: &TerminalKoshiCommand, session_name: &str) {
+    wait_for_screen(terminal_client, "showed the session", |screen_text| {
+        screen_text.lines().next().is_some_and(|tab_bar| {
+            join_wide_characters(tab_bar).contains(&join_wide_characters(session_name))
+        }) && !screen_text.contains(LIST_TITLE_TEXT)
+    });
+}
+
+/// Two sessions of one home, both saved as `desk` too, and a terminal of this
+/// machine on the first one.
+struct ListedSessions {
+    saved_desk: SavedDesk,
+    session_names: [String; 2],
+    session_ids: [SessionId; 2],
+    second_session: RunningSessions,
+    terminal_client: TerminalKoshiCommand,
+}
+
+impl ListedSessions {
+    fn start() -> Self {
+        let saved_desk = SavedDesk::start(|_| TokenScope::HostWide);
+        let (second_session_id, second_session) = start_second_session(&saved_desk);
+        let session_ids = [saved_desk.session_id, second_session_id];
+        let session_names =
+            session_ids.map(|session_id| fetch_session_name(&saved_desk, session_id));
+        let terminal_client = join_as_local_client(&saved_desk);
+        wait_for_shown_session(&terminal_client, &session_names[0]);
+        ListedSessions {
+            saved_desk,
+            session_names,
+            session_ids,
+            second_session,
+            terminal_client,
+        }
+    }
+
+    /// Move the terminal to the session `session_index` from the list: the row
+    /// of this machine, or of `desk` when `is_through_server`.
+    fn move_to(&mut self, session_index: usize, is_through_server: bool) {
+        let session_name = self.session_names[session_index].clone();
+        find_in_session_list(&mut self.terminal_client, &session_name);
+        if is_through_server {
+            // The last row that the filter leaves is a row of `desk`.
+            self.terminal_client.type_text(&DOWN_KEY.repeat(8));
+        }
+        self.terminal_client.type_text(ENTER_KEY);
+        wait_for_client_count(&self.saved_desk, self.session_ids[1 - session_index], 0);
+        wait_for_client_count(&self.saved_desk, self.session_ids[session_index], 1);
+        wait_for_shown_session(&self.terminal_client, &session_name);
+    }
+
+    /// What the terminal, both sessions and the router hold.
+    fn count_held(&mut self) -> Vec<HeldResources> {
+        [
+            self.terminal_client.running_client.child_process.id(),
+            self.saved_desk.get_session_process_id(),
+            self.second_session.session_addresses[0].process_id,
+            self.saved_desk.get_router_process_id(),
+        ]
+        .map(count_held_resources)
+        .to_vec()
+    }
+
+    /// Wait until the terminal, both sessions and the router hold exactly
+    /// `expected_held`.
+    fn wait_for_held(&mut self, expected_held: &[HeldResources]) {
+        let wait_deadline = Instant::now() + WAIT_DURATION;
+        loop {
+            let held = self.count_held();
+            if held == expected_held {
+                return;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "the terminal, the two sessions and the router hold {held:?}, \
+                 and held {expected_held:?} before"
+            );
+            thread::sleep(POLL_INTERVAL_DURATION);
+        }
+    }
+
+    /// The counts once two readings half a second apart are equal.
+    fn count_settled_held(&mut self) -> Vec<HeldResources> {
+        let wait_deadline = Instant::now() + WAIT_DURATION;
+        let mut held = self.count_held();
+        loop {
+            thread::sleep(Duration::from_millis(500));
+            let next_held = self.count_held();
+            if next_held == held {
+                return held;
+            }
+            assert!(Instant::now() < wait_deadline, "the counts never settled");
+            held = next_held;
+        }
+    }
+}
+
+/// What one process holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldResources {
+    /// The processes it started that the system still lists.
+    child_process_count: usize,
+    thread_count: usize,
+    /// The open descriptors: files, pipes and sockets.
+    descriptor_count: usize,
+    /// The open descriptors that are sockets.
+    socket_count: usize,
+}
+
+/// The lines that `program` with `arguments` prints.
+fn list_output_lines(program: &str, arguments: &[&str]) -> Vec<String> {
+    let output = std::process::Command::new(program)
+        .args(arguments)
+        .output()
+        .unwrap_or_else(|run_error| panic!("{program} runs: {run_error}"));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// What the process `process_id` holds now.
+fn count_held_resources(process_id: u32) -> HeldResources {
+    let process_id_text = process_id.to_string();
+    let child_process_count = list_output_lines("ps", &["-A", "-o", "ppid="])
+        .iter()
+        .filter(|parent_id| parent_id.trim() == process_id_text)
+        .count();
+    #[cfg(target_os = "linux")]
+    let (thread_count, descriptor_targets) = {
+        let count_entries = |folder_name: &str| {
+            std::fs::read_dir(format!("/proc/{process_id}/{folder_name}"))
+                .expect("the process runs")
+                .count()
+        };
+        let descriptor_targets: Vec<bool> = std::fs::read_dir(format!("/proc/{process_id}/fd"))
+            .expect("the process runs")
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .map(|target| target.to_string_lossy().starts_with("socket:"))
+            .collect();
+        (count_entries("task"), descriptor_targets)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (thread_count, descriptor_targets) = {
+        // `ps -M` prints a header, then one line for each thread.
+        let thread_count = list_output_lines("ps", &["-M", "-p", &process_id_text]).len() - 1;
+        // `lsof -F ft` prints an `f` line and a `t` line for each file. A
+        // numbered `f` line is an open descriptor.
+        let mut is_descriptor = false;
+        let mut descriptor_targets = Vec::new();
+        for line in list_output_lines("lsof", &["-p", &process_id_text, "-F", "ft"]) {
+            if let Some(descriptor_name) = line.strip_prefix('f') {
+                is_descriptor = descriptor_name.parse::<u32>().is_ok();
+            } else if let Some(file_type) = line.strip_prefix('t') {
+                if is_descriptor {
+                    descriptor_targets.push(matches!(file_type, "unix" | "IPv4" | "IPv6"));
+                }
+            }
+        }
+        (thread_count, descriptor_targets)
+    };
+    HeldResources {
+        child_process_count,
+        thread_count,
+        descriptor_count: descriptor_targets.len(),
+        socket_count: descriptor_targets
+            .iter()
+            .filter(|is_socket| **is_socket)
+            .count(),
+    }
+}
+
+#[test]
+fn a_session_picked_in_the_list_takes_the_terminal_there_and_through_a_server() {
+    let mut listed_sessions = ListedSessions::start();
+
+    listed_sessions.move_to(1, false);
+    echo_in_pane(&mut listed_sessions.terminal_client, "second");
+    listed_sessions.move_to(0, true);
+    echo_in_pane(&mut listed_sessions.terminal_client, "first");
+    // The session name opens the list on the screen the terminal moved to.
+    listed_sessions
+        .terminal_client
+        .type_text("\x1b[<0;3;1M\x1b[<0;3;1m");
+    wait_for_screen(
+        &listed_sessions.terminal_client,
+        "opened the list",
+        |screen_text| screen_text.contains(LIST_TITLE_TEXT),
+    );
+
+    let terminal_text = listed_sessions.terminal_client.read_terminal_text();
+    assert_eq!(terminal_text.matches(ENTER_ALTERNATE_SCREEN).count(), 1);
+    assert_eq!(terminal_text.matches(LEAVE_ALTERNATE_SCREEN).count(), 0);
+}
+
+#[test]
+fn new_session_in_the_list_starts_a_session_here_and_on_a_server_and_moves_there() {
+    let saved_desk = SavedDesk::start(|_| TokenScope::HostWide);
+    let runtime_directory = resolve_runtime_directory_under_home(saved_desk.home_directory.path());
+    let mut terminal_client = join_as_local_client(&saved_desk);
+    let list_session_ids = || -> Vec<SessionId> {
+        let census_plan = koshi_link::discovery::plan_session_census(&runtime_directory, None);
+        koshi_link::discovery::fetch_planned_session_overviews_reporting(
+            &runtime_directory,
+            census_plan,
+            Instant::now() + WAIT_DURATION,
+            |_| {},
+        )
+        .sessions
+        .iter()
+        .map(|session_overview| session_overview.session.session_id)
+        .collect()
+    };
+    let mut known_session_ids = vec![saved_desk.session_id];
+
+    // `n` on the shown session starts one on this machine. The rows of `desk`
+    // stand last, so the Down keys reach its `+ new session`.
+    for start_keys in [
+        "n".to_string(),
+        format!("{}{ENTER_KEY}", DOWN_KEY.repeat(20)),
+    ] {
+        let shown_session_id = *known_session_ids.last().expect("a session is shown");
+        terminal_client.type_text(OPEN_LIST_KEY);
+        wait_for_screen(&terminal_client, "listed both machines", |screen_text| {
+            screen_text.contains(LIST_TITLE_TEXT)
+                && screen_text.matches("+ new session").count() == 2
+        });
+        terminal_client.type_text(&start_keys);
+        wait_for_client_count(&saved_desk, shown_session_id, 0);
+        let started_session_id = list_session_ids()
+            .into_iter()
+            .find(|session_id| !known_session_ids.contains(session_id))
+            .expect("a session started");
+        wait_for_client_count(&saved_desk, started_session_id, 1);
+        let session_name = fetch_session_name(&saved_desk, started_session_id);
+        wait_for_shown_session(&terminal_client, &session_name);
+        known_session_ids.push(started_session_id);
+    }
+    echo_in_pane(&mut terminal_client, "started");
+
+    for session_id in &known_session_ids[1..] {
+        common::run_koshi_under_home(
+            saved_desk.home_directory.path(),
+            &["kill-session", &session_id.to_string()],
+        );
+    }
+}
+
+#[test]
+fn a_pane_of_a_session_on_a_server_cannot_open_the_list() {
+    let saved_desk = SavedDesk::start(|_| TokenScope::HostWide);
+    let mut terminal_client = saved_desk.join();
+    wait_for_client_count(&saved_desk, saved_desk.session_id, 1);
+
+    terminal_client.type_text(&format!(
+        "\"{}\" actions run core:toggle-session-list\r",
+        env!("CARGO_BIN_EXE_koshi")
+    ));
+
+    wait_for_screen(&terminal_client, "refused the command", |screen_text| {
+        screen_text.contains("command not permitted")
+    });
+    assert!(!format_screen(&terminal_client).contains(LIST_TITLE_TEXT));
+}
+
+#[test]
+fn moves_between_two_sessions_of_this_machine_leave_nothing_behind() {
+    let mut listed_sessions = ListedSessions::start();
+    listed_sessions.move_to(1, false);
+    listed_sessions.move_to(0, false);
+    let held_after_first_round_trip = listed_sessions.count_settled_held();
+
+    for _ in 0..25 {
+        listed_sessions.move_to(1, false);
+        listed_sessions.move_to(0, false);
+    }
+
+    listed_sessions.wait_for_held(&held_after_first_round_trip);
+}
+
+#[test]
+fn moves_between_this_machine_and_a_server_leave_nothing_behind() {
+    let mut listed_sessions = ListedSessions::start();
+    listed_sessions.move_to(1, true);
+    listed_sessions.move_to(0, false);
+    let held_after_first_round_trip = listed_sessions.count_settled_held();
+
+    for _ in 0..25 {
+        listed_sessions.move_to(1, true);
+        listed_sessions.move_to(0, false);
+    }
+
+    listed_sessions.wait_for_held(&held_after_first_round_trip);
+}
+
+#[test]
+fn cancelled_moves_leave_nothing_behind_and_no_client_on_the_target() {
+    let mut listed_sessions = ListedSessions::start();
+    let target_process_id = listed_sessions.second_session.session_addresses[0].process_id;
+    let cancel_one_move = |listed_sessions: &mut ListedSessions| {
+        let [shown_name, target_name] = listed_sessions.session_names.clone();
+        find_in_session_list(&mut listed_sessions.terminal_client, &target_name);
+        send_signal(target_process_id, libc::SIGSTOP);
+        listed_sessions.terminal_client.type_text(ENTER_KEY);
+        wait_for_screen(
+            &listed_sessions.terminal_client,
+            "closed the list",
+            |screen_text| !screen_text.contains(LIST_TITLE_TEXT),
+        );
+        // Picking the session on the screen cancels the move.
+        listed_sessions.terminal_client.type_text(OPEN_LIST_KEY);
+        listed_sessions
+            .terminal_client
+            .type_text(&format!("/{shown_name}"));
+        let find_text = join_wide_characters(&format!("Find: {shown_name}▏"));
+        wait_for_screen(
+            &listed_sessions.terminal_client,
+            "found the shown session",
+            |screen_text| join_wide_characters(screen_text).contains(&find_text),
+        );
+        listed_sessions.terminal_client.type_text(ENTER_KEY);
+        wait_for_screen(
+            &listed_sessions.terminal_client,
+            "cancelled the move",
+            |screen_text| {
+                !screen_text.contains(LIST_TITLE_TEXT) && screen_text.contains("Cancelled")
+            },
+        );
+        send_signal(target_process_id, libc::SIGCONT);
+        wait_for_client_count(
+            &listed_sessions.saved_desk,
+            listed_sessions.session_ids[1],
+            0,
+        );
+    };
+    cancel_one_move(&mut listed_sessions);
+    let held_after_first_cancel = listed_sessions.count_settled_held();
+
+    for _ in 0..10 {
+        cancel_one_move(&mut listed_sessions);
+    }
+
+    listed_sessions.wait_for_held(&held_after_first_cancel);
+    assert_eq!(
+        count_clients(&listed_sessions.saved_desk, listed_sessions.session_ids[0]),
+        1
+    );
+}
+
+#[test]
+fn opening_and_closing_the_list_leaves_nothing_behind() {
+    let mut listed_sessions = ListedSessions::start();
+    let open_and_close = |listed_sessions: &mut ListedSessions| {
+        let target_name = listed_sessions.session_names[1].clone();
+        find_in_session_list(&mut listed_sessions.terminal_client, &target_name);
+        // The first Alt+o closes the find with the list.
+        listed_sessions.terminal_client.type_text(OPEN_LIST_KEY);
+        wait_for_screen(
+            &listed_sessions.terminal_client,
+            "closed the list",
+            |screen_text| !screen_text.contains(LIST_TITLE_TEXT),
+        );
+    };
+    open_and_close(&mut listed_sessions);
+    let held_after_first_open = listed_sessions.count_settled_held();
+
+    for _ in 0..50 {
+        open_and_close(&mut listed_sessions);
+    }
+
+    listed_sessions.wait_for_held(&held_after_first_open);
 }

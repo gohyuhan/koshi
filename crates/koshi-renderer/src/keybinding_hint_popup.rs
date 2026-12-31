@@ -690,9 +690,9 @@ fn format_chord_text(modifier_names: &str, key_text: &str) -> String {
     }
 }
 
-/// Each chord of `key_chords` as [`format_chord_text`] gives it, joined by a
+/// Each chord of `key_chords` as `format_chord_text` gives it, joined by a
 /// space: `<C-p> <S-u>` gives `Ctrl+p Shift+u`.
-pub(crate) fn format_chord_sequence_text(key_chords: &[KeyChord]) -> String {
+pub fn format_chord_sequence_text(key_chords: &[KeyChord]) -> String {
     key_chords
         .iter()
         .map(|key_chord| {
