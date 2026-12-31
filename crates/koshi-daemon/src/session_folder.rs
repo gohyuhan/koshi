@@ -10,6 +10,11 @@
 //! record to the kept entries. A dropped link ends the connection, and
 //! a call on it runs again on the next connection.
 //!
+//! A call that waits on desk makes the connection check the link, as
+//! `ForwardStreamEngine::check_waiting_link` states. A connection that desk
+//! went silent on ends, and counts desk as unreachable at once: a call that
+//! needs desk then does not wait, and a change of a file goes into the outbox.
+//!
 //! Calls share one deadline across dial, admission and transfer. After a dial
 //! that desk did not answer, a call that needs desk ends at once, and the outbox
 //! sender alone dials until desk answers. While no connection stands, the last
@@ -804,9 +809,10 @@ impl SharedSessionFolder {
     /// End the live connection of `connection_generation`: the
     /// slot returns to `Idle`, every folder goes `CheckedAtUse`,
     /// and the taken connection closes outside every lock. A call
-    /// for any other generation changes nothing.
+    /// for any other generation changes nothing. A connection whose link went
+    /// silent counts desk as unreachable.
     fn mark_connection_ended(&self, connection_generation: u64, end_reason: &str) {
-        let taken_connection = {
+        let (taken_connection, became_unreachable) = {
             let mut connection_slot = lock(&self.connection_slot);
             let is_connection_live = matches!(
                 &*connection_slot,
@@ -820,16 +826,21 @@ impl SharedSessionFolder {
             }
             lock(&self.kept_entries).set_current_connection(0, Arc::default());
             let previous_slot = std::mem::replace(&mut *connection_slot, ConnectionSlot::Idle);
+            let ConnectionSlot::Live { connection, .. } = previous_slot else {
+                return;
+            };
+            // A silent desk counts as unreachable before any caller sees the
+            // idle slot.
+            let became_unreachable = connection.is_link_silent()
+                && !self.is_closed.load(Ordering::SeqCst)
+                && !self.is_server_unreachable.swap(true, Ordering::SeqCst);
             drop(connection_slot);
             self.connection_slot_changed.notify_all();
-            match previous_slot {
-                ConnectionSlot::Live { connection, .. } => Some(connection),
-                _ => None,
-            }
+            (connection, became_unreachable)
         };
-        let Some(taken_connection) = taken_connection else {
-            return;
-        };
+        if became_unreachable {
+            self.send_signal(SessionFolderSignal::ReachabilityChanged);
+        }
         taken_connection.close();
         tracing::info!("the file service connection ended: {end_reason}");
         self.is_redial_due.store(true, Ordering::SeqCst);
@@ -3402,7 +3413,9 @@ impl SessionFolder {
                         .connection
                         .create_file(path_names, unix_mode)
                 },
-                || self.queue_file_creation(path_names, unix_mode),
+                |is_create_unanswered| {
+                    self.queue_file_creation(path_names, unix_mode, is_create_unanswered)
+                },
             )
         })
     }
@@ -3509,7 +3522,7 @@ impl SessionFolder {
                     .connection
                     .create_link(&path_names, link_target)
             },
-            || Ok(None),
+            |_| Ok(None),
         )?;
         let entry_id = self.shared.assign_entry_id(parent_entry_id, entry_name)?;
         Ok(FoundEntry {
@@ -3532,7 +3545,7 @@ impl SessionFolder {
                     .connection
                     .create_file(path_names, unix_mode)
             },
-            || Ok(None),
+            |_| Ok(None),
         )
     }
 
@@ -3565,7 +3578,7 @@ impl SessionFolder {
                 }
                 Ok(folder_attributes)
             },
-            || Ok(None),
+            |_| Ok(None),
         )
     }
 
@@ -3580,7 +3593,7 @@ impl SessionFolder {
     ///
     /// `queue_entry` creates the entry in the outbox, or gives `None`. It runs
     /// as [`SharedSessionFolder::route_change`] states, and after a call that
-    /// gave no answer.
+    /// gave no answer. Its argument is whether such a call ran.
     fn create_server_entry(
         &self,
         path_names: &[String],
@@ -3589,7 +3602,7 @@ impl SessionFolder {
             &LiveConnection,
             u64,
         ) -> Result<FileServiceAttributes, FileServiceCallError>,
-        queue_entry: impl Fn() -> Result<Option<FileServiceAttributes>, SessionFolderError>,
+        queue_entry: impl Fn(bool) -> Result<Option<FileServiceAttributes>, SessionFolderError>,
     ) -> Result<FileServiceAttributes, SessionFolderError> {
         let is_created_entry = |attributes: &FileServiceAttributes| {
             attributes.entry_kind == entry_kind
@@ -3601,7 +3614,7 @@ impl SessionFolder {
             let live_connection =
                 match self
                     .shared
-                    .route_change(&[path_names], call_start, &queue_entry)?
+                    .route_change(&[path_names], call_start, || queue_entry(has_lost_answer))?
                 {
                     ChangeRoute::Outbox(attributes) => return Ok(attributes),
                     ChangeRoute::Desk(live_connection) => live_connection,
@@ -3640,7 +3653,7 @@ impl SessionFolder {
                         .shared
                         .handle_call_error(call_error, live_connection.connection_generation);
                     if matches!(session_error, Some(SessionFolderError::Unreachable)) {
-                        if let Some(attributes) = queue_entry()? {
+                        if let Some(attributes) = queue_entry(true)? {
                             return Ok(attributes);
                         }
                     }
@@ -3708,7 +3721,8 @@ impl SessionFolder {
         let mut should_ask_desk = false;
         loop {
             let change_route = self.shared.route_change(&[&path_names], call_start, || {
-                let is_deletion_queued = self.queue_file_deletion(entry_id, &path_names)?;
+                let is_deletion_queued =
+                    self.queue_file_deletion(entry_id, &path_names, is_delete_sent)?;
                 Ok(is_deletion_queued.then_some(()))
             })?;
             let LiveConnection {
@@ -3775,7 +3789,7 @@ impl SessionFolder {
                         .shared
                         .handle_call_error(call_error, connection_generation);
                     if matches!(session_error, Some(SessionFolderError::Unreachable))
-                        && self.queue_file_deletion(entry_id, &path_names)?
+                        && self.queue_file_deletion(entry_id, &path_names, is_delete_sent)?
                     {
                         return Ok(());
                     }
@@ -3984,9 +3998,9 @@ impl SessionFolder {
         let shared = &self.shared;
         let pending_rename_path =
             shared.find_pending_rename_path(change_ticket.get_change_number());
-        let queue_rename = |sent_rename: &mut Option<PendingRename>| {
+        let queue_rename = |sent_rename: &mut Option<PendingRename>, is_unanswered: bool| {
             let queued_attributes =
-                self.queue_file_rename(rename_ids, from_path_names, to_path_names)?;
+                self.queue_file_rename(rename_ids, from_path_names, to_path_names, is_unanswered)?;
             if queued_attributes.is_some() {
                 clear_pending_rename(&pending_rename_path)
                     .map_err(SessionFolderError::StateFolder)?;
@@ -4000,7 +4014,7 @@ impl SessionFolder {
         loop {
             let change_route =
                 shared.route_change(&[from_path_names, to_path_names], call_start, || {
-                    queue_rename(sent_rename)
+                    queue_rename(sent_rename, has_lost_answer)
                 })?;
             let LiveConnection {
                 connection,
@@ -4035,7 +4049,7 @@ impl SessionFolder {
                 Err(call_error) => {
                     let session_error = shared.handle_call_error(call_error, connection_generation);
                     if matches!(session_error, Some(SessionFolderError::Unreachable)) {
-                        if let Some(attributes) = queue_rename(sent_rename)? {
+                        if let Some(attributes) = queue_rename(sent_rename, has_lost_answer)? {
                             return Ok(attributes);
                         }
                     }
@@ -4128,7 +4142,7 @@ impl SessionFolder {
                     drop(outbox_reservation);
                     has_lost_answer = true;
                     let session_error = shared.handle_call_error(call_error, connection_generation);
-                    if let Some(attributes) = queue_rename(sent_rename)? {
+                    if let Some(attributes) = queue_rename(sent_rename, has_lost_answer)? {
                         return Ok(attributes);
                     }
                     if let Some(session_error) = session_error {
@@ -7306,6 +7320,14 @@ fn send_one_outbox_entry(
             }
         };
         let Some(desk_file) = desk_file else {
+            if snapshot.meta.desk_may_lack {
+                shared
+                    .outbox
+                    .mark_file_absent(entry_number, waiting_names::read_unix_time())
+                    .map_err(outbox_error_to_session)?;
+                shared.wake_outbox_sender();
+                return Ok(());
+            }
             set_outbox_entry_state_if_revision(
                 shared,
                 send_claim,

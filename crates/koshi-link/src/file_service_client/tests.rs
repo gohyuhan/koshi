@@ -179,6 +179,7 @@ fn a_closed_peer_leaves_its_complete_answer_readable() {
     let deadline = Instant::now() + CALL_TIMEOUT_DURATION;
     let mut stream = CallStreamSocket {
         socket,
+        engine: ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None).unwrap(),
         deadline: Some(deadline),
         _slot_guard: Arc::new(RunningCallSlots::new()).acquire(deadline).unwrap(),
     };

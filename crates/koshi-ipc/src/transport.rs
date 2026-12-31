@@ -148,6 +148,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::{CancelIo, CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::error::IpcError;
+use crate::tls::SendQueueWatch;
 #[cfg(unix)]
 use crate::tls::{read_socket_bytes_before, PolledSocketReader};
 use crate::wire::{has_exactly_json_fields, Answer};
@@ -1505,6 +1506,12 @@ pub trait Deadlined: Send {
     /// Each socket call ends by the instant [`compute_step_deadline`] gives
     /// when it starts.
     fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>);
+
+    /// A second handle on the TCP send queue of a half that writes to a TCP
+    /// socket through TLS. `None` for every other half.
+    fn watch_send_queue(&self) -> Option<SendQueueWatch> {
+        None
+    }
 }
 
 /// The least time left a step under a deadline starts with: 1 ms. Less time
@@ -3023,6 +3030,13 @@ impl FrameWriter {
                 shared_frame_sink,
             },
         })
+    }
+
+    /// A second handle on the TCP send queue of this half
+    /// ([`Deadlined::watch_send_queue`]).
+    #[must_use]
+    pub fn watch_send_queue(&self) -> Option<SendQueueWatch> {
+        self.read_frame_sink(|frame_sink| frame_sink.writer_half.watch_send_queue())
     }
 
     /// Give this half a deadline, or `None` to take its deadline away. The

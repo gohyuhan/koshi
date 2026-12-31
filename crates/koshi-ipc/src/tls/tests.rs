@@ -29,6 +29,8 @@ use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{NamedGroup, ServerConfig, ServerConnection};
 
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::forward_stream::{ForwardStreamEngine, ForwardStreamRole};
 use crate::protocol::ConnectionToken;
 use crate::remote_invites::CollectRefusal;
 use crate::remote_wire::{
@@ -3667,4 +3669,86 @@ fn a_handshake_with_a_silent_peer_ends_at_its_deadline_with_no_read_timeout_on_t
         "the TLS handshake did not finish in time"
     );
     assert_eq!(dialled.read_timeout().expect("read the timeout"), None);
+}
+
+/// Poll the check of `viewer_engine`, as a waiting call does, for
+/// `wait_duration` or until the link has no check.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_on_link(viewer_engine: &ForwardStreamEngine, wait_duration: Duration) {
+    let deadline = Instant::now() + wait_duration;
+    let mut seen_read_count = None;
+    while let Some(check_wait) = viewer_engine.check_waiting_link(&mut seen_read_count) {
+        if Instant::now() >= deadline {
+            return;
+        }
+        // Another call starts to wait.
+        viewer_engine.check_waiting_link(&mut None);
+        std::thread::sleep(check_wait.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+/// A peer whose engine answers each probe keeps its link. A peer that takes the
+/// bytes and answers nothing loses it within 4 seconds.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_waiting_call_keeps_a_link_that_answers_and_ends_a_silent_one() {
+    for is_peer_answering in [true, false] {
+        let (server_config, certificate_fingerprint) = build_fresh_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let server_address = listener.local_addr().expect("read the bound address");
+        let (test_ended_sender, test_ended_receiver) = std::sync::mpsc::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept the client");
+            let mut tls_connection = rustls::Connection::Server(
+                ServerConnection::new(Arc::new(server_config)).expect("a server connection"),
+            );
+            run_tls_handshake(
+                &mut tls_connection,
+                &mut socket,
+                Instant::now() + LOOPBACK_TIMEOUT_DURATION,
+            )
+            .expect("the loopback handshake finishes");
+            let (reader, writer) =
+                split_tls_stream(tls_connection, socket).expect("split the loopback stream");
+            let (frame_reader, frame_writer) =
+                build_frame_halves(Box::new(reader), Box::new(writer));
+            let router_engine =
+                ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Router, None)
+                    .expect("an engine");
+            let silent_halves = if is_peer_answering {
+                let generation = router_engine.claim_link_generation().expect("a generation");
+                router_engine
+                    .attach_link(generation, frame_reader, frame_writer)
+                    .expect("the link attaches");
+                None
+            } else {
+                Some((frame_reader, frame_writer))
+            };
+            let _ = test_ended_receiver.recv();
+            drop(silent_halves);
+            router_engine.close_all();
+        });
+        let (reader, writer) = dial_tls_stream(
+            &server_address.to_string(),
+            &certificate_fingerprint,
+            LOOPBACK_TIMEOUT_DURATION,
+        )
+        .expect("the dial opens");
+        let (frame_reader, frame_writer) = build_frame_halves(Box::new(reader), Box::new(writer));
+        let viewer_engine =
+            ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
+                .expect("an engine");
+        let generation = viewer_engine.claim_link_generation().expect("a generation");
+        viewer_engine
+            .attach_link(generation, frame_reader, frame_writer)
+            .expect("the link attaches");
+        viewer_engine.measure_round_trip(Duration::from_millis(1));
+
+        wait_on_link(&viewer_engine, Duration::from_secs(4));
+
+        assert_eq!(viewer_engine.is_link_silent(), !is_peer_answering);
+        viewer_engine.close_all();
+        drop(test_ended_sender);
+        server_thread.join().expect("the server thread ends");
+    }
 }

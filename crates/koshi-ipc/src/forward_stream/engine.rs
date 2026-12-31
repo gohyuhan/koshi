@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use super::frame::{
     build_forward_data_frame_head, decode_forward_data_frame, ForwardConnectEnd,
@@ -14,12 +16,17 @@ use super::frame::{
     FORWARD_LINK_SILENCE_LIMIT_DURATION, MAX_FORWARD_DATA_BYTE_COUNT,
     MAX_STREAM_COUNT_PER_CONNECTION, STREAM_RECEIVE_WINDOW_BYTE_COUNT,
 };
+use super::link_check::{
+    compute_answer_window, LinkCheck, LinkCheckVerdict, CHECK_START_WAIT_DURATION,
+};
 use super::stream_socket::{
     carried_socket_from_stream_socket, CarriedSocket, PausableStepOutcome, StreamSocket,
     StreamSocketCloser,
 };
+use crate::error::IpcError;
 use crate::file_service::FileServiceStreamKind;
 use crate::remote_wire::{StreamResume, StreamResumeCount};
+use crate::tls::SendQueueWatch;
 use crate::transport::{FrameReader, FrameWriter, ReceivedFrame, WorkProgress};
 
 /// Which side of a forward connection the engine serves. Each side opens
@@ -149,8 +156,9 @@ struct PendingRegistration {
 /// Why a held link ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardLinkEndReason {
-    /// A read error, a write error, or the silence limit: the link dropped
-    /// and the streams stay for a return.
+    /// A read error, a write error, the silence limit, or a check of a waiting
+    /// call that found the link silent: the link dropped and the streams stay
+    /// for a return.
     Dropped,
     /// The viewer sent `Goodbye`: every stream ended on purpose.
     Goodbye,
@@ -343,6 +351,20 @@ pub(super) struct StreamTable {
     link_state: LinkState,
     link_generation: u64,
     link_end_reason: Option<ForwardLinkEndReason>,
+    /// Whether the last link ended with no byte from the peer, or with its
+    /// socket to the peer failing with no close from it.
+    is_link_silent: bool,
+    /// The reads of the current link that gave bytes.
+    received_read_count: Arc<AtomicU64>,
+    /// The send queue of the current link's socket, when the system reads it.
+    send_queue_watch: Option<Arc<SendQueueWatch>>,
+    /// The check that runs on the current link.
+    link_check: Option<LinkCheck>,
+    next_probe_id: u64,
+    /// The probe whose answer measures the round trip, and when it was queued.
+    round_trip_probe: Option<(u64, Instant)>,
+    /// The last measured round trip of the link.
+    round_trip_duration: Duration,
     pub(super) highest_viewer_open_stream_id: u32,
     pub(super) highest_router_open_stream_id: u32,
     last_data_stream_id: u32,
@@ -678,6 +700,38 @@ fn end_link_locked(table: &mut StreamTable, generation: u64, end_reason: Forward
     table.change_count += 1;
 }
 
+/// Queue one `LinkProbe` ahead of every queued frame. Its answer measures the
+/// round trip when `is_round_trip_measured`: the probe waits behind no byte.
+fn queue_link_probe_locked(table: &mut StreamTable, is_round_trip_measured: bool) {
+    let probe_id = table.next_probe_id;
+    table.next_probe_id += 1;
+    table.round_trip_probe = is_round_trip_measured.then(|| (probe_id, Instant::now()));
+    table
+        .pending_control_frames
+        .push_front(ForwardControlFrame::LinkProbe { probe_id });
+}
+
+/// End the link of `generation` as a silent link.
+fn end_silent_link(shared_table: &SharedStreamTable, generation: u64) {
+    {
+        let mut table = lock_stream_table(shared_table);
+        if table.link_generation == generation {
+            table.is_link_silent = true;
+        }
+    }
+    end_link(shared_table, generation, ForwardLinkEndReason::Dropped);
+}
+
+/// End the link of `generation` after its socket failed with `link_error`. A
+/// failure other than a close from the peer ends it as a silent link.
+fn end_failed_link(shared_table: &SharedStreamTable, generation: u64, link_error: &IpcError) {
+    if matches!(link_error, IpcError::Transport { .. }) {
+        end_silent_link(shared_table, generation);
+    } else {
+        end_link(shared_table, generation, ForwardLinkEndReason::Dropped);
+    }
+}
+
 /// End the link of `generation`. A file service engine whose live link
 /// ends also closes, as `close_all` does, and keeps the end reason.
 fn end_link(shared_table: &SharedStreamTable, generation: u64, end_reason: ForwardLinkEndReason) {
@@ -764,6 +818,13 @@ impl ForwardStreamEngine {
                     link_state: LinkState::NoLink,
                     link_generation: 0,
                     link_end_reason: None,
+                    is_link_silent: false,
+                    received_read_count: Arc::default(),
+                    send_queue_watch: None,
+                    link_check: None,
+                    next_probe_id: 1,
+                    round_trip_probe: None,
+                    round_trip_duration: Duration::ZERO,
                     highest_viewer_open_stream_id: 0,
                     highest_router_open_stream_id: 0,
                     last_data_stream_id: 0,
@@ -835,11 +896,17 @@ impl ForwardStreamEngine {
     pub fn attach_link(
         &self,
         claimed_generation: u64,
-        mut frame_reader: FrameReader,
+        frame_reader: FrameReader,
         frame_writer: FrameWriter,
     ) -> Option<u64> {
         let work_progress = WorkProgress::default();
+        let received_read_count = Arc::new(AtomicU64::new(0));
+        let mut frame_reader = frame_reader.count_received_reads(Arc::clone(&received_read_count));
         frame_reader.skip_keepalive_frames(&work_progress);
+        let send_queue_watch = frame_writer
+            .watch_send_queue()
+            .filter(|watch| watch.read_sent_byte_counts().is_some())
+            .map(Arc::new);
         frame_reader.set_idle_timeout(Some(FORWARD_LINK_SILENCE_LIMIT_DURATION));
         let mut frame_writer = frame_writer;
         frame_writer.set_idle_timeout(Some(FORWARD_LINK_SILENCE_LIMIT_DURATION));
@@ -856,6 +923,11 @@ impl ForwardStreamEngine {
             }
             table.link_state = LinkState::Live(claimed_generation);
             table.link_end_reason = None;
+            table.is_link_silent = false;
+            table.received_read_count = received_read_count;
+            table.send_queue_watch = send_queue_watch;
+            table.link_check = None;
+            table.round_trip_probe = None;
             table.change_count += 1;
             for stream in table.stream_by_id.values_mut() {
                 stream.outgoing.has_announced_end_on_current_link = false;
@@ -882,6 +954,88 @@ impl ForwardStreamEngine {
             ForwardLinkEndReason::Dropped,
         );
         None
+    }
+
+    /// Keep `first_estimate` as the round trip of the link, such as the time the
+    /// dial took, and send a `LinkProbe` whose answer replaces it with the
+    /// measured round trip.
+    pub fn measure_round_trip(&self, first_estimate: Duration) {
+        {
+            let mut table = lock_stream_table(&self.shared_table);
+            table.round_trip_duration = first_estimate;
+            queue_link_probe_locked(&mut table, true);
+        }
+        self.shared_table.notify_link_writer();
+    }
+
+    /// Whether the last link ended with no byte from the peer, or with its
+    /// socket failing with no close from the peer.
+    #[must_use]
+    pub fn is_link_silent(&self) -> bool {
+        lock_stream_table(&self.shared_table).is_link_silent
+    }
+
+    /// Check the link for a caller that waits on an answer of the peer, and
+    /// give how long the caller waits before it calls again. `None` when the
+    /// link has no check: no live link, or a system that does not read the send
+    /// queue of a socket. Such a link ends at
+    /// [`FORWARD_LINK_SILENCE_LIMIT_DURATION`].
+    ///
+    /// `seen_read_count` is `None` on the caller's first call, and holds the
+    /// caller's state after that.
+    ///
+    /// A caller that saw no byte from the peer since its last call starts a
+    /// check, or looks at the check that runs: one check runs per link. The
+    /// check queues a `LinkProbe`. It ends the link as a silent link when a
+    /// whole answer window passes with no byte from the peer, and the peer
+    /// acknowledged no byte that was written before the check started. The
+    /// window is 1.5 seconds, or twice the round trip when that is longer. The
+    /// link ends as [`ForwardLinkEndReason::Dropped`] does, and its socket
+    /// shuts down.
+    ///
+    /// Example: the link goes silent, and a caller waits. The probe goes out
+    /// 750 ms later, and the link ends 1.5 seconds after that.
+    pub fn check_waiting_link(&self, seen_read_count: &mut Option<u64>) -> Option<Duration> {
+        let mut table = lock_stream_table(&self.shared_table);
+        let generation = table.link_generation;
+        if !is_link_generation_live_locked(&table, generation) {
+            return None;
+        }
+        let send_queue_watch = Arc::clone(table.send_queue_watch.as_ref()?);
+        let read_count = table.received_read_count.load(Ordering::SeqCst);
+        if seen_read_count.replace(read_count) != Some(read_count) {
+            return Some(CHECK_START_WAIT_DURATION);
+        }
+        let sent_byte_counts = send_queue_watch.read_sent_byte_counts()?;
+        let round_trip_duration = table.round_trip_duration;
+        let current_time = Instant::now();
+        let Some(link_check) = &mut table.link_check else {
+            table.link_check = Some(LinkCheck::start(current_time, read_count, sent_byte_counts));
+            let is_send_queue_empty =
+                sent_byte_counts.acknowledged_byte_count >= sent_byte_counts.written_byte_count;
+            queue_link_probe_locked(&mut table, is_send_queue_empty);
+            drop(table);
+            self.shared_table.notify_link_writer();
+            return Some(compute_answer_window(round_trip_duration));
+        };
+        match link_check.judge(
+            current_time,
+            read_count,
+            sent_byte_counts,
+            round_trip_duration,
+        ) {
+            LinkCheckVerdict::Answered => {
+                table.link_check = None;
+                Some(CHECK_START_WAIT_DURATION)
+            }
+            LinkCheckVerdict::Wait(time_left) => Some(time_left),
+            LinkCheckVerdict::Silent => {
+                drop(table);
+                end_silent_link(&self.shared_table, generation);
+                send_queue_watch.shut_down();
+                None
+            }
+        }
     }
 
     /// Queue one control frame for the link writer. A grant for a stream
@@ -3039,12 +3193,12 @@ fn run_link_writer(
                     ForwardControlFrame::ResetStream { stream_id } => Some(*stream_id),
                     _ => None,
                 };
-                if frame_writer.send(&control_frame).is_err() {
+                if let Err(send_error) = frame_writer.send(&control_frame) {
                     {
                         let mut table = lock_stream_table(&shared_table);
                         table.is_writing_control_frame = false;
                     }
-                    end_link(&shared_table, generation, ForwardLinkEndReason::Dropped);
+                    end_failed_link(&shared_table, generation, &send_error);
                     return;
                 }
                 {
@@ -3070,11 +3224,10 @@ fn run_link_writer(
                 sent_byte_count_before_chunk,
             } => {
                 let frame_head = build_forward_data_frame_head(stream_id);
-                if frame_writer
-                    .send_binary_with_head(&frame_head, &chunk_bytes)
-                    .is_err()
+                if let Err(send_error) =
+                    frame_writer.send_binary_with_head(&frame_head, &chunk_bytes)
                 {
-                    end_link(&shared_table, generation, ForwardLinkEndReason::Dropped);
+                    end_failed_link(&shared_table, generation, &send_error);
                     return;
                 }
 
@@ -3366,8 +3519,8 @@ fn run_link_reader(
                     }
                 }
             }
-            Err(_) => {
-                end_link(&shared_table, generation, ForwardLinkEndReason::Dropped);
+            Err(receive_error) => {
+                end_failed_link(&shared_table, generation, &receive_error);
                 return;
             }
         }
@@ -3863,6 +4016,31 @@ fn apply_control_frame(
             shared_table.notify_engine_waiters();
             if let Some(record_ended_handler) = record_ended_handler {
                 record_ended_handler(forward_id);
+            }
+            ControlApplyOutcome::Applied
+        }
+        ForwardControlFrame::LinkProbe { probe_id } => {
+            let mut table = lock_stream_table(shared_table);
+            if !is_link_generation_live_locked(&table, generation) {
+                return ControlApplyOutcome::Applied;
+            }
+            table
+                .pending_control_frames
+                .push_front(ForwardControlFrame::LinkProbeAnswer { probe_id });
+            drop(table);
+            shared_table.notify_link_writer();
+            ControlApplyOutcome::Applied
+        }
+        ForwardControlFrame::LinkProbeAnswer { probe_id } => {
+            let mut table = lock_stream_table(shared_table);
+            if !is_link_generation_live_locked(&table, generation) {
+                return ControlApplyOutcome::Applied;
+            }
+            let answered_probe = table
+                .round_trip_probe
+                .take_if(|(waiting_probe_id, _)| *waiting_probe_id == probe_id);
+            if let Some((_, queued_at)) = answered_probe {
+                table.round_trip_duration = queued_at.elapsed();
             }
             ControlApplyOutcome::Applied
         }

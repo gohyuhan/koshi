@@ -56,6 +56,8 @@ fn every_control_frame_variant_round_trips_through_json() {
             sent_byte_count: 67890,
         },
         ForwardControlFrame::ResetStream { stream_id: 7 },
+        ForwardControlFrame::LinkProbe { probe_id: 4 },
+        ForwardControlFrame::LinkProbeAnswer { probe_id: 4 },
         ForwardControlFrame::Goodbye,
         ForwardControlFrame::RegisterForward {
             registration_id: 3,

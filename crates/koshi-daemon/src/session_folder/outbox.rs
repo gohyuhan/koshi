@@ -160,6 +160,35 @@ pub enum OutboxEntryKind {
     },
 }
 
+/// A file of the viewer that desk can hold at the path of a new file or of its
+/// deletion, after a change that went to desk and got no answer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum DeskMayHold {
+    /// The empty file that a create makes.
+    CreatedFile,
+    /// The file that a rename moves to the path.
+    MovedFile {
+        /// The file's identity on desk.
+        entry_identity_key: String,
+    },
+}
+
+impl DeskMayHold {
+    /// Whether `attributes` are of this file.
+    pub(crate) fn is_held_file(&self, attributes: &FileServiceAttributes) -> bool {
+        if attributes.entry_kind != FileEntryKind::RegularFile {
+            return false;
+        }
+        match self {
+            DeskMayHold::CreatedFile => attributes.file_length_bytes == 0,
+            DeskMayHold::MovedFile { entry_identity_key } => {
+                !entry_identity_key.is_empty()
+                    && *entry_identity_key == attributes.entry_identity_key
+            }
+        }
+    }
+}
+
 /// The file on desk that a rename moved to the path of an entry on the viewer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct MovedFile {
@@ -211,6 +240,13 @@ pub(crate) struct OutboxMeta {
     /// this entry over it. The next open removes that entry when it still has the
     /// path, and clears this number.
     pub replaced_entry_number: Option<u64>,
+    /// The file that desk can hold at the path of a `NewFile`, or of the
+    /// `Deletion` of one.
+    pub desk_may_hold: Option<DeskMayHold>,
+    /// Whether a delete or a rename of the path went to desk and got no
+    /// answer. Desk can then have no file at the path of a `Deletion`, or of
+    /// the edit that a new file there made of it.
+    pub desk_may_lack: bool,
 }
 
 impl OutboxMeta {
@@ -227,6 +263,8 @@ impl OutboxMeta {
             outbox_state,
             moved_from: None,
             replaced_entry_number: None,
+            desk_may_hold: None,
+            desk_may_lack: false,
         }
     }
 
@@ -248,6 +286,8 @@ impl OutboxMeta {
             outbox_state: OutboxEntryState::WaitingToSend,
             moved_from: None,
             replaced_entry_number: None,
+            desk_may_hold: None,
+            desk_may_lack: false,
         }
     }
 
@@ -797,6 +837,8 @@ impl Outbox {
                 new_unix_mode: None,
                 moved_from: None,
                 replaced_entry_number: None,
+                desk_may_hold: None,
+                desk_may_lack: false,
                 file_length_bytes: 0,
                 outbox_state: OutboxEntryState::Unreadable {
                     reason_text: reason_text.clone(),
@@ -1024,7 +1066,10 @@ impl Outbox {
 
     /// Give the viewer an empty new file with `unix_mode` at `path_names`, at
     /// `name_time_unix_ns`. A file there that the viewer deleted becomes an edit
-    /// of desk's file that replaces each byte. The caller reserved the file.
+    /// of desk's file that replaces each byte. A new file over the deletion of a
+    /// file that desk can hold stays a new file. `is_create_unanswered` is
+    /// whether a create of the path went to desk and got no answer. The caller
+    /// reserved the file.
     ///
     /// # Errors
     /// [`OutboxError::WrongState`] when the viewer has a waiting file at the
@@ -1034,6 +1079,7 @@ impl Outbox {
         path_names: &[String],
         unix_mode: u32,
         name_time_unix_ns: i64,
+        is_create_unanswered: bool,
     ) -> Result<(), OutboxError> {
         let _mutation_guard = lock(&self.mutation_lock);
         let Some(outbox_entry) = self.find_entry_by_path(path_names) else {
@@ -1048,6 +1094,8 @@ impl Outbox {
                 outbox_state: OutboxEntryState::WaitingToSend,
                 moved_from: None,
                 replaced_entry_number: None,
+                desk_may_hold: is_create_unanswered.then_some(DeskMayHold::CreatedFile),
+                desk_may_lack: false,
             };
             self.add_entry_unlocked(outbox_meta, |outbox_entry| {
                 self.store_entry_change(
@@ -1067,7 +1115,11 @@ impl Outbox {
             &outbox_entry,
             |log| log.append_truncate(0, deleted_meta.base_file_length_bytes, &self.folder_path),
             |outbox_meta| {
-                outbox_meta.entry_kind = OutboxEntryKind::Edit;
+                outbox_meta.entry_kind = if deleted_meta.desk_may_hold.is_some() {
+                    OutboxEntryKind::NewFile { name_time_unix_ns }
+                } else {
+                    OutboxEntryKind::Edit
+                };
                 outbox_meta.new_unix_mode = Some(unix_mode);
                 outbox_meta.file_length_bytes = 0;
                 outbox_meta.outbox_state = OutboxEntryState::WaitingToSend;
@@ -1076,9 +1128,12 @@ impl Outbox {
     }
 
     /// Delete the viewer's file at `path_names` at `name_time_unix_ns`. A file
-    /// that desk does not have at the path leaves no entry. Any other file leaves
+    /// that desk does not have and cannot hold at the path leaves no entry. Any
+    /// other file leaves
     /// a `Deletion`: of the version that its edit started from, or of
-    /// `desk_attributes` when no edit of it waits. The caller reserved the file.
+    /// `desk_attributes` when no edit of it waits. `is_delete_unanswered` is
+    /// whether a delete of the path went to desk and got no answer. The caller
+    /// reserved the file.
     ///
     /// # Errors
     /// [`OutboxError::WrongState`] for a file that is deleted already, and a
@@ -1088,29 +1143,35 @@ impl Outbox {
         path_names: &[String],
         desk_attributes: &FileServiceAttributes,
         name_time_unix_ns: i64,
+        is_delete_unanswered: bool,
     ) -> Result<(), OutboxError> {
         let _mutation_guard = lock(&self.mutation_lock);
         let deletion_kind = OutboxEntryKind::Deletion { name_time_unix_ns };
         let Some(outbox_entry) = self.find_entry_by_path(path_names) else {
-            let outbox_meta = OutboxMeta::from_base(path_names, deletion_kind, desk_attributes);
+            let mut outbox_meta = OutboxMeta::from_base(path_names, deletion_kind, desk_attributes);
+            outbox_meta.desk_may_lack = is_delete_unanswered;
             self.add_entry_unlocked(outbox_meta, |outbox_entry| {
                 self.store_entry_change(outbox_entry, |_| Ok(()), |_| {})
             })?;
             return Ok(());
         };
-        let entry_kind = lock(&outbox_entry.meta).entry_kind;
+        let (entry_kind, can_desk_hold_it) = {
+            let outbox_meta = lock(&outbox_entry.meta);
+            (outbox_meta.entry_kind, outbox_meta.desk_may_hold.is_some())
+        };
         match entry_kind {
-            OutboxEntryKind::NewFile { .. } => {
+            OutboxEntryKind::NewFile { .. } if !can_desk_hold_it => {
                 self.remove_entry_unlocked(outbox_entry.entry_number)
             }
             OutboxEntryKind::Deletion { .. } => Err(OutboxError::WrongState),
-            OutboxEntryKind::Edit => self.change_entry_unlocked(
+            OutboxEntryKind::Edit | OutboxEntryKind::NewFile { .. } => self.change_entry_unlocked(
                 &outbox_entry,
                 |_| Ok(()),
                 |outbox_meta| {
                     outbox_meta.entry_kind = deletion_kind;
                     outbox_meta.outbox_state = OutboxEntryState::WaitingToSend;
                     outbox_meta.moved_from = None;
+                    outbox_meta.desk_may_lack |= is_delete_unanswered;
                 },
             ),
         }
@@ -1168,6 +1229,7 @@ impl Outbox {
         source_attributes: &FileServiceAttributes,
         replaced_file: Option<&ReplacedFile<'_>>,
         name_time_unix_ns: i64,
+        is_rename_unanswered: bool,
     ) -> Result<(), OutboxError> {
         let _mutation_guard = lock(&self.mutation_lock);
         let outbox_entry = self
@@ -1175,9 +1237,12 @@ impl Outbox {
             .ok_or(OutboxError::NotFound)?;
         let source_meta = lock(&outbox_entry.meta).clone();
         let is_source_on_desk = source_meta.entry_kind == OutboxEntryKind::Edit;
-        let replaced_entry_number = self
-            .find_entry_by_path(to_path_names)
-            .map(|replaced_entry| replaced_entry.entry_number);
+        let replaced_entry = self.find_entry_by_path(to_path_names);
+        let held_at_new_path = replaced_entry
+            .as_ref()
+            .and_then(|replaced_entry| lock(&replaced_entry.meta).desk_may_hold.clone());
+        let replaced_entry_number =
+            replaced_entry.map(|replaced_entry| replaced_entry.entry_number);
         self.forget_moved_from(to_path_names)?;
         let moved_from = if is_source_on_desk {
             Some(MovedFile {
@@ -1191,6 +1256,13 @@ impl Outbox {
             Some(_) => OutboxEntryKind::Edit,
             None => OutboxEntryKind::NewFile { name_time_unix_ns },
         };
+        let desk_may_hold = match replaced_file {
+            Some(_) => None,
+            None if is_rename_unanswered && is_source_on_desk => Some(DeskMayHold::MovedFile {
+                entry_identity_key: source_attributes.entry_identity_key.clone(),
+            }),
+            None => held_at_new_path,
+        };
         let mut entry_times = lock(&outbox_entry.log).get_entry_times();
         let edit_modified_time = lock(&outbox_entry.log).find_modified_time();
         if edit_modified_time.is_none() {
@@ -1198,7 +1270,7 @@ impl Outbox {
                 source_attributes.modified_time_unix_ns,
             ));
         }
-        let deletion_entry = if is_source_on_desk {
+        let deletion_entry = if is_source_on_desk || source_meta.desk_may_hold.is_some() {
             let deletion_meta = OutboxMeta {
                 entry_kind: OutboxEntryKind::Deletion { name_time_unix_ns },
                 new_unix_mode: None,
@@ -1206,6 +1278,7 @@ impl Outbox {
                 outbox_state: OutboxEntryState::WaitingToSend,
                 moved_from: None,
                 replaced_entry_number: None,
+                desk_may_lack: is_rename_unanswered,
                 ..source_meta.clone()
             };
             let (deletion_entry, _) = self.store_new_entry(deletion_meta, |outbox_entry| {
@@ -1230,6 +1303,8 @@ impl Outbox {
                 outbox_meta.outbox_state = OutboxEntryState::WaitingToSend;
                 outbox_meta.moved_from = moved_from;
                 outbox_meta.replaced_entry_number = replaced_entry_number;
+                outbox_meta.desk_may_hold = desk_may_hold;
+                outbox_meta.desk_may_lack = false;
                 if let Some(replaced_file) = replaced_file {
                     outbox_meta.new_unix_mode = source_meta.get_shown_mode();
                     outbox_meta.base_version = replaced_file.file_version.to_string();
@@ -1324,6 +1399,29 @@ impl Outbox {
                 outbox_meta.base_version = base_version.to_string();
                 outbox_meta.base_file_length_bytes = base_file_length_bytes;
                 outbox_meta.base_unix_mode = Some(base_unix_mode);
+            },
+        )
+    }
+
+    /// Make the claimed edit `entry_number`, whose file desk does not have, a
+    /// new file made at `name_time_unix_ns`. The edit's log holds each byte of
+    /// the file.
+    pub(crate) fn mark_file_absent(
+        &self,
+        entry_number: u64,
+        name_time_unix_ns: i64,
+    ) -> Result<(), OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
+        self.change_entry_unlocked(
+            &outbox_entry,
+            |_| Ok(()),
+            |outbox_meta| {
+                outbox_meta.entry_kind = OutboxEntryKind::NewFile { name_time_unix_ns };
+                outbox_meta.base_version = NEW_FILE_BASE_VERSION.to_string();
+                outbox_meta.base_file_length_bytes = 0;
+                outbox_meta.moved_from = None;
+                outbox_meta.desk_may_lack = false;
             },
         )
     }

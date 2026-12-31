@@ -1446,3 +1446,145 @@ fn an_app_that_waits_for_change_events_hears_each_change_on_desk() {
         list_entry_names(&mounted_folder)
     });
 }
+
+/// Give the mounted file `file_path` the content `content_bytes` in place.
+fn save_in_place(file_path: &Path, content_bytes: &[u8]) {
+    std::fs::write(file_path, content_bytes).expect("the file is saved");
+}
+
+/// One way a program changes `notes.md` in the mounted folder, the name it
+/// leaves the change in on desk, and the bytes of that name. `None` for a name
+/// that desk no longer has.
+struct MountedChange {
+    change_name: &'static str,
+    run: fn(&Path),
+    desk_name: &'static str,
+    desk_bytes: Option<&'static [u8]>,
+}
+
+const MOUNTED_CHANGES: &[MountedChange] = &[
+    MountedChange {
+        change_name: "append",
+        run: |folder| {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(folder.join("notes.md"))
+                .and_then(|mut opened_file| {
+                    opened_file.write_all(b"!")?;
+                    opened_file.sync_all()
+                })
+                .expect("the bytes are added");
+        },
+        desk_name: "notes.md",
+        desk_bytes: Some(b"notes!"),
+    },
+    MountedChange {
+        change_name: "save by rename",
+        run: |folder| {
+            save_in_place(&folder.join("notes.tmp"), b"renamed over");
+            std::fs::rename(folder.join("notes.tmp"), folder.join("notes.md"))
+                .expect("the file is renamed");
+        },
+        desk_name: "notes.md",
+        desk_bytes: Some(b"renamed over"),
+    },
+    MountedChange {
+        change_name: "vim :wq",
+        run: |folder| {
+            use std::os::unix::fs::PermissionsExt;
+            let file_path = folder.join("notes.md");
+            let backup_path = folder.join("notes.md~");
+            std::fs::rename(&file_path, &backup_path).expect("the backup is made");
+            save_in_place(&file_path, b"saved by vim");
+            std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644))
+                .expect("the mode is set");
+            std::fs::remove_file(&backup_path).expect("the backup is deleted");
+        },
+        desk_name: "notes.md",
+        desk_bytes: Some(b"saved by vim"),
+    },
+    MountedChange {
+        change_name: "sed -i",
+        run: |folder| {
+            let script = std::ffi::OsStr::new("s/saved by vim/saved by sed/");
+            let file_path = folder.join("notes.md");
+            let mut arguments = vec![std::ffi::OsStr::new("-i")];
+            if cfg!(target_os = "macos") {
+                arguments.push(std::ffi::OsStr::new(""));
+            }
+            arguments.extend([script, file_path.as_os_str()]);
+            run_program("sed", &arguments);
+        },
+        desk_name: "notes.md",
+        desk_bytes: Some(b"saved by sed"),
+    },
+    MountedChange {
+        change_name: "new file",
+        run: |folder| save_in_place(&folder.join("new.md"), b"new"),
+        desk_name: "new.md",
+        desk_bytes: Some(b"new"),
+    },
+    MountedChange {
+        change_name: "chmod",
+        run: |folder| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                folder.join("new.md"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .expect("the mode is set");
+        },
+        desk_name: "new.md",
+        desk_bytes: Some(b"new"),
+    },
+    MountedChange {
+        change_name: "delete",
+        run: |folder| {
+            std::fs::remove_file(folder.join("new.md")).expect("the file is deleted");
+        },
+        desk_name: "new.md",
+        desk_bytes: None,
+    },
+];
+
+/// The link passes no byte and closes no connection. Each change of a program in
+/// the mounted folder ends inside 3 seconds, and desk has it after the link
+/// returns.
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn a_program_saves_in_the_mounted_folder_in_three_seconds_on_a_silent_link() {
+    let mut test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    write_file(&subject_folder.join("notes.md"), b"notes");
+    let link_relay = start_link_relay(test_session.listener_address, Duration::ZERO);
+    test_session.listener_address = link_relay.relay_address;
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+
+    for mounted_change in MOUNTED_CHANGES {
+        let change_name = mounted_change.change_name;
+        // The viewer holds the listing and the bytes that the change needs.
+        for entry_name in list_entry_names(&mounted_folder) {
+            std::fs::read(mounted_folder.join(entry_name)).expect("the file reads");
+        }
+
+        link_relay.drop_every_byte();
+        let change_start = Instant::now();
+        (mounted_change.run)(&mounted_folder);
+        let elapsed = change_start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "{change_name} took {elapsed:?}"
+        );
+
+        link_relay.restore_every_byte();
+        wait_for_value(&mounted_change.desk_bytes.map(<[u8]>::to_vec), || {
+            std::fs::read(subject_folder.join(mounted_change.desk_name)).ok()
+        });
+        wait_for_value(&Some(list_entry_names(&subject_folder).len()), || {
+            std::fs::read_dir(&mounted_folder).ok().map(Iterator::count)
+        });
+    }
+}

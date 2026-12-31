@@ -2273,6 +2273,8 @@ fn an_adoption_interrupted_after_the_data_moved_keeps_every_byte() {
         new_unix_mode: None,
         moved_from: None,
         replaced_entry_number: None,
+        desk_may_hold: None,
+        desk_may_lack: false,
         path_names: vec!["notes.txt".to_string()],
         base_version: "version-1".to_string(),
         base_file_length_bytes: 4,
@@ -2360,6 +2362,8 @@ fn an_adoption_interrupted_after_the_meta_was_written_adopts_once() {
         new_unix_mode: None,
         moved_from: None,
         replaced_entry_number: None,
+        desk_may_hold: None,
+        desk_may_lack: false,
         path_names: vec!["notes.txt".to_string()],
         base_version: "version-1".to_string(),
         base_file_length_bytes: 4,
@@ -3257,7 +3261,7 @@ fn a_new_file_whose_mode_desk_refuses_on_the_empty_file_there_waits() {
     folder
         .shared
         .outbox
-        .create_file(&path_names, 0o600, 1)
+        .create_file(&path_names, 0o600, 1, false)
         .expect("the new file lands");
     let entry_number = folder.list_outbox_entries()[0].entry_number;
 
@@ -5080,13 +5084,18 @@ fn a_waiting_name_change_that_desk_reports_before_its_answer_is_no_change_for_th
         (
             "notes.txt",
             |outbox, path_names| {
-                outbox.delete_file(path_names, &make_file_attributes("version-1", 4, ""), 1)
+                outbox.delete_file(
+                    path_names,
+                    &make_file_attributes("version-1", 4, ""),
+                    1,
+                    false,
+                )
             },
             make_name_record("notes.txt", EntryChangeKind::Removed, None),
         ),
         (
             "new.txt",
-            |outbox, path_names| outbox.create_file(path_names, 0o644, 1),
+            |outbox, path_names| outbox.create_file(path_names, 0o644, 1, false),
             make_name_record(
                 "new.txt",
                 EntryChangeKind::Created,

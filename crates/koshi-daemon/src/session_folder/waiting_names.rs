@@ -25,8 +25,8 @@ use koshi_link::file_service_client::FileServiceCallError;
 
 use super::kept_entries::KeptEntryPlan;
 use super::outbox::{
-    MovedFile, OutboxClaim, OutboxEntryKind, OutboxMeta, OutboxSnapshot, ReplacedFile, WaitingName,
-    NEW_FILE_BASE_VERSION,
+    DeskMayHold, MovedFile, OutboxClaim, OutboxEntryKind, OutboxMeta, OutboxSnapshot, ReplacedFile,
+    WaitingName, NEW_FILE_BASE_VERSION,
 };
 use super::write_log::compute_unix_nanoseconds;
 use super::{
@@ -74,7 +74,7 @@ pub(super) enum ChangeRoute<QueuedChange> {
 }
 
 /// The present time in nanoseconds since the Unix epoch.
-fn read_unix_time() -> i64 {
+pub(super) fn read_unix_time() -> i64 {
     compute_unix_nanoseconds(SystemTime::now())
 }
 
@@ -204,7 +204,9 @@ impl SharedSessionFolder {
 impl SessionFolder {
     /// Create the empty file `path_names` with `unix_mode` in the outbox. Gives
     /// its attributes, or `None` with nothing changed when the viewer does not
-    /// know whether the name is free. The caller holds the change of the name.
+    /// know whether the name is free. `is_create_unanswered` is whether a create
+    /// of the path went to desk and got no answer. The caller holds the change
+    /// of the name.
     ///
     /// # Errors
     /// - [`SessionFolderError::Refused`] with `Exists` for a name that an entry
@@ -216,6 +218,7 @@ impl SessionFolder {
         &self,
         path_names: &[String],
         unix_mode: u32,
+        is_create_unanswered: bool,
     ) -> Result<Option<FileServiceAttributes>, SessionFolderError> {
         let shared = &self.shared;
         let _reservation = shared
@@ -236,14 +239,21 @@ impl SessionFolder {
         let _path_guard = shared.spool.path_guard(path_names);
         shared
             .outbox
-            .create_file(path_names, unix_mode, read_unix_time())
+            .create_file(
+                path_names,
+                unix_mode,
+                read_unix_time(),
+                is_create_unanswered,
+            )
             .map_err(outbox_error_to_session)?;
         shared.read_queued_attributes(path_names).map(Some)
     }
 
     /// Delete the file `path_names`, which has the id `entry_id`, in the
     /// outbox. Returns `false` with nothing changed when the viewer does not know
-    /// that a regular file stands there. The caller holds the change of the name.
+    /// that a regular file stands there. `is_delete_unanswered` is whether a
+    /// delete of the path went to desk and got no answer. The caller holds the
+    /// change of the name.
     ///
     /// # Errors
     /// - [`SessionFolderError::Refused`] with `NotFound` for a name that no entry
@@ -253,6 +263,7 @@ impl SessionFolder {
         &self,
         entry_id: u64,
         path_names: &[String],
+        is_delete_unanswered: bool,
     ) -> Result<bool, SessionFolderError> {
         let shared = &self.shared;
         let _reservation = shared
@@ -273,7 +284,12 @@ impl SessionFolder {
             .map_err(SessionFolderError::StateFolder)?;
         shared
             .outbox
-            .delete_file(path_names, &attributes, read_unix_time())
+            .delete_file(
+                path_names,
+                &attributes,
+                read_unix_time(),
+                is_delete_unanswered,
+            )
             .map_err(outbox_error_to_session)?;
         shared.remove_entry_subtree_id(entry_id)?;
         Ok(true)
@@ -322,7 +338,9 @@ impl SessionFolder {
     /// regular file when one stands there. Gives its attributes, or `None` with
     /// nothing changed when the viewer does not know what one of the names holds,
     /// when one of them holds an entry of another kind, and when the viewer does
-    /// not hold each byte of the file. The caller holds the change of both names.
+    /// not hold each byte of the file. `is_rename_unanswered` is whether the
+    /// rename went to desk and got no answer. The caller holds the change of
+    /// both names.
     ///
     /// # Errors
     /// The errors of [`Self::queue_file_creation`].
@@ -331,6 +349,7 @@ impl SessionFolder {
         rename_ids: RenameIds,
         from_path_names: &[String],
         to_path_names: &[String],
+        is_rename_unanswered: bool,
     ) -> Result<Option<FileServiceAttributes>, SessionFolderError> {
         let shared = &self.shared;
         let _reservation = shared
@@ -360,7 +379,8 @@ impl SessionFolder {
             let source_edit = snapshot.outbox_snapshot;
             let desk_file = match shared.outbox.find_entry_meta(to_path_names) {
                 Some((_, outbox_meta))
-                    if matches!(outbox_meta.entry_kind, OutboxEntryKind::NewFile { .. }) =>
+                    if matches!(outbox_meta.entry_kind, OutboxEntryKind::NewFile { .. })
+                        || outbox_meta.base_version == NEW_FILE_BASE_VERSION =>
                 {
                     None
                 }
@@ -409,6 +429,7 @@ impl SessionFolder {
                     &source_attributes,
                     replaced_file.as_ref(),
                     read_unix_time(),
+                    is_rename_unanswered,
                 )
                 .map_err(outbox_error_to_session)?;
             if replaced_file.is_none() {
@@ -507,7 +528,13 @@ pub(super) fn send_new_file(
 ) -> Result<(), SessionFolderError> {
     let path_names = &snapshot.meta.path_names;
     if let Some(moved_file) = &snapshot.meta.moved_from {
-        match move_file_on_desk(shared, moved_file, path_names, call_start)? {
+        match move_file_on_desk(
+            shared,
+            moved_file,
+            path_names,
+            snapshot.meta.desk_may_hold.as_ref(),
+            call_start,
+        )? {
             MoveOutcome::Moved(attributes) => {
                 settle_moved_file(shared, entry_number, snapshot, moved_file, &attributes)?;
             }
@@ -594,8 +621,11 @@ fn create_file_on_desk(
             Err(FileServiceCallError::Refused(FileServiceRefusal::Exists)) => {
                 let standing_attributes = read_standing_attributes(connection, path_names)?;
                 let Some(standing_attributes) = standing_attributes.filter(|attributes| {
-                    attributes.entry_kind == FileEntryKind::RegularFile
-                        && attributes.file_length_bytes == 0
+                    DeskMayHold::CreatedFile.is_held_file(attributes)
+                        || outbox_meta
+                            .desk_may_hold
+                            .as_ref()
+                            .is_some_and(|desk_may_hold| desk_may_hold.is_held_file(attributes))
                 }) else {
                     return Ok(Err(OutboxEntryState::ChangedOnDesk));
                 };
@@ -633,11 +663,13 @@ fn create_file_on_desk(
 
 /// Move `moved_file` to `to_path_names` on desk. Another file at its old path
 /// stays there. A move that took place in an earlier call is one that takes
-/// place now.
+/// place now. The file of `desk_may_hold` at `to_path_names` is one that the
+/// viewer made, and the move replaces it.
 fn move_file_on_desk(
     shared: &Arc<SharedSessionFolder>,
     moved_file: &MovedFile,
     to_path_names: &[String],
+    desk_may_hold: Option<&DeskMayHold>,
     call_start: Instant,
 ) -> Result<MoveOutcome, SessionFolderError> {
     let from_path_names = &moved_file.path_names;
@@ -647,10 +679,17 @@ fn move_file_on_desk(
     );
     run_on_desk(shared, call_start, |live_connection, started| {
         let connection = &live_connection.connection;
+        let replaced_file = match desk_may_hold {
+            Some(desk_may_hold) => read_standing_attributes(connection, to_path_names)?
+                .filter(|attributes| desk_may_hold.is_held_file(attributes)),
+            None => None,
+        };
         let rename_result = connection.rename_entry(
             from_path_names,
             to_path_names,
-            None,
+            replaced_file
+                .as_ref()
+                .map(|attributes| attributes.file_version.as_str()),
             Some(&moved_file.attributes.entry_identity_key),
         );
         let attributes = match rename_result {
@@ -746,7 +785,8 @@ pub(super) fn settle_moved_file(
 /// Delete the file of `snapshot` on desk. The deletion waits while another entry
 /// holds the file under its new name. A file that desk changed since the viewer
 /// read it stays, and so does one that desk refuses to delete: the folder shows it
-/// again, and its router hears why.
+/// again, and its router hears why. The deletion of a new file that desk can hold
+/// deletes that file, and leaves any other entry at the path with no message.
 ///
 /// # Errors
 /// The connection and state folder errors of the module rules.
@@ -762,6 +802,21 @@ pub(super) fn send_deletion(
     }
     let _own_name_change = OwnNameChange::begin(shared, vec![path_names.clone()]);
     let mut deleted_version = snapshot.meta.base_version.clone();
+    if let Some(desk_may_hold) = &snapshot.meta.desk_may_hold {
+        let standing_attributes = run_on_desk(shared, call_start, |live_connection, _| {
+            read_standing_attributes(&live_connection.connection, path_names)
+        })?;
+        let Some(held_attributes) =
+            standing_attributes.filter(|attributes| desk_may_hold.is_held_file(attributes))
+        else {
+            return shared
+                .outbox
+                .remove_claimed_entry(send_claim)
+                .map(|_| ())
+                .map_err(outbox_error_to_session);
+        };
+        deleted_version = held_attributes.file_version;
+    }
     let kept_reason = loop {
         let delete_result =
             run_on_desk(

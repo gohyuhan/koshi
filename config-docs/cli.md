@@ -2552,8 +2552,15 @@ your train enters a tunnel. `notes.md` still opens, lists and saves at once.
 
 These fail with `Host is down` until the server is back: the bytes of a file that
 your machine never read, a new folder, a new link, and the rename or the deletion
-of a folder. The first one after the link went down can wait up to 10 seconds.
-The rename of a file whose bytes your machine does not hold fails too.
+of a folder. The rename of a file whose bytes your machine does not hold fails
+too.
+
+A link can go silent: it passes nothing and closes nothing. The first save or
+read that needs the server then waits about 3 seconds, or longer on a link with
+a long round trip. After that, each one answers at once. Example: `:wq` in vim
+ends after about 3 seconds, and the server gets the file when it is back. If the
+link closes and the server does not answer, the first one can wait up to 10
+seconds.
 
 #### Many small files
 

@@ -21,6 +21,7 @@
 pub mod connect;
 pub mod engine;
 pub mod frame;
+mod link_check;
 pub mod stream_socket;
 
 pub use connect::connect_forward_end;

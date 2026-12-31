@@ -34,7 +34,8 @@ pub const MAX_STREAM_COUNT_PER_CONNECTION: usize = 256;
 pub const FORWARD_KEEPALIVE_INTERVAL_DURATION: Duration = Duration::from_secs(5);
 
 /// How long a forward link may receive no frame, keepalives included, before
-/// the link counts as dropped: 20 s.
+/// the link counts as dropped: 20 s. A link that a call waits on ends sooner,
+/// as `ForwardStreamEngine::check_waiting_link` states.
 pub const FORWARD_LINK_SILENCE_LIMIT_DURATION: Duration = Duration::from_secs(20);
 
 /// One JSON control frame of a forward connection.
@@ -106,6 +107,18 @@ pub enum ForwardControlFrame {
     ResetStream {
         /// The stream to reset.
         stream_id: u32,
+    },
+    /// Ask the peer for a [`ForwardControlFrame::LinkProbeAnswer`]. The peer's
+    /// link reader queues the answer ahead of every queued frame. Both
+    /// directions.
+    LinkProbe {
+        /// The number the answer carries.
+        probe_id: u64,
+    },
+    /// The answer to a [`ForwardControlFrame::LinkProbe`]. Both directions.
+    LinkProbeAnswer {
+        /// The number the probe carried.
+        probe_id: u64,
     },
     /// The viewer ends the connection on purpose. The router ends every
     /// stream and forgets the resume token. Viewer to router only.

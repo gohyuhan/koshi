@@ -35,6 +35,7 @@ use koshi_ipc::remote_wire::{
     is_retryable_refusal, open_remote_connection, OpenedRemoteConnection, RemoteClientFrame,
     RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
+use koshi_ipc::transport::is_io_timeout;
 
 use crate::error::CliError;
 use crate::link_address_watch::start_link_address_watch;
@@ -384,6 +385,8 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
 /// One open call: its client socket end and its running-call slot.
 struct CallStreamSocket {
     socket: StreamSocket,
+    /// The engine of the connection that carries the call.
+    engine: ForwardStreamEngine,
     deadline: Option<Instant>,
     _slot_guard: RunningCallSlotGuard,
 }
@@ -393,17 +396,40 @@ impl CallStreamSocket {
         self.deadline
             .unwrap_or_else(|| Instant::now() + CALL_TIMEOUT_DURATION)
     }
+
+    /// Run `socket_step` until the step deadline. While it waits for the peer,
+    /// the engine checks that the link still answers
+    /// ([`ForwardStreamEngine::check_waiting_link`]).
+    fn run_socket_step(
+        &mut self,
+        mut socket_step: impl FnMut(&StreamSocket, Instant) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let step_deadline = self.step_deadline();
+        let mut seen_read_count = None;
+        let mut check_wait = self.engine.check_waiting_link(&mut seen_read_count);
+        loop {
+            let wake_at = check_wait.map_or(step_deadline, |check_wait| {
+                step_deadline.min(Instant::now() + check_wait)
+            });
+            match socket_step(&self.socket, wake_at) {
+                Err(step_error) if is_io_timeout(&step_error) && wake_at < step_deadline => {
+                    check_wait = self.engine.check_waiting_link(&mut seen_read_count);
+                }
+                step_result => return step_result,
+            }
+        }
+    }
 }
 
 impl Read for CallStreamSocket {
     fn read(&mut self, read_buffer: &mut [u8]) -> io::Result<usize> {
-        self.socket.read_before(read_buffer, self.step_deadline())
+        self.run_socket_step(|socket, deadline| socket.read_before(read_buffer, deadline))
     }
 }
 
 impl Write for CallStreamSocket {
     fn write(&mut self, call_bytes: &[u8]) -> io::Result<usize> {
-        self.socket.write_before(call_bytes, self.step_deadline())
+        self.run_socket_step(|socket, deadline| socket.write_before(call_bytes, deadline))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -476,6 +502,7 @@ pub fn dial_file_service_connection_until(
         maximum_remote_version: REMOTE_PROTOCOL_VERSION,
         connection_token: connection_token.clone(),
     };
+    let dial_start = Instant::now();
     let OpenedRemoteConnection {
         frame_reader,
         frame_writer,
@@ -510,6 +537,7 @@ pub fn dial_file_service_connection_until(
                 engine.close_all();
                 return Err(FileServiceDialError::ConnectionClosed);
             };
+            engine.measure_round_trip(dial_start.elapsed());
             Ok(FileServiceConnection {
                 _link_address_watch: start_link_address_watch(
                     local_address,
@@ -1115,6 +1143,13 @@ impl FileServiceConnection {
         &self.engine
     }
 
+    /// Whether desk went silent on this link, as
+    /// [`ForwardStreamEngine::is_link_silent`] states.
+    #[must_use]
+    pub fn is_link_silent(&self) -> bool {
+        self.engine.is_link_silent()
+    }
+
     /// Wake all callers and close the link without waiting for the peer.
     pub fn close(&self) {
         self.running_call_slots.close();
@@ -1180,6 +1215,7 @@ impl FileServiceConnection {
         }
         let mut call_stream = CallStreamSocket {
             socket: client_end_socket,
+            engine: self.engine.clone(),
             deadline: Some(deadline),
             _slot_guard,
         };

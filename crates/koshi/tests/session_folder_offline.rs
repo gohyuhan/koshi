@@ -240,6 +240,231 @@ fn run_offline_call<Answer>(call_name: &str, folder_call: impl FnOnce() -> Answe
     answer
 }
 
+/// The most time that the first change may take after the link went silent.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SILENT_CHANGE_LIMIT: Duration = Duration::from_secs(3);
+
+/// One way an app changes `notes.md`, and the files of desk after it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct AppChange {
+    change_name: &'static str,
+    run: fn(&OfflineDesk),
+    desk_files: &'static [(&'static str, &'static [u8])],
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl OfflineDesk {
+    fn set_mode(&self, entry_name: &str) {
+        self.folder
+            .set_attributes(
+                self.lookup(entry_name),
+                Some(0o600),
+                EntryTimes::default(),
+                None,
+            )
+            .expect("the mode is set");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const APP_CHANGES: &[AppChange] = &[
+    AppChange {
+        change_name: "append",
+        run: |desk| desk.append("notes.md", b"!"),
+        desk_files: &[("notes.md", b"0123456789!"), ("other.md", b"other")],
+    },
+    AppChange {
+        change_name: "save by rename",
+        run: |desk| {
+            desk.create("notes.md.tmp", b"new notes");
+            desk.rename("notes.md.tmp", "notes.md");
+        },
+        desk_files: &[("notes.md", b"new notes"), ("other.md", b"other")],
+    },
+    AppChange {
+        change_name: "vim :wq",
+        run: |desk| {
+            desk.rename("notes.md", "notes.md~");
+            desk.create("notes.md", b"new notes");
+            desk.set_mode("notes.md");
+            desk.delete("notes.md~");
+        },
+        desk_files: &[("notes.md", b"new notes"), ("other.md", b"other")],
+    },
+    AppChange {
+        change_name: "sed -i",
+        run: |desk| {
+            desk.create("sedAb12", b"new notes");
+            desk.set_mode("sedAb12");
+            desk.rename("sedAb12", "notes.md");
+        },
+        desk_files: &[("notes.md", b"new notes"), ("other.md", b"other")],
+    },
+    AppChange {
+        change_name: "new file",
+        run: |desk| desk.create("new.md", b"new"),
+        desk_files: &[
+            ("new.md", b"new"),
+            ("notes.md", DESK_BYTES),
+            ("other.md", b"other"),
+        ],
+    },
+    AppChange {
+        change_name: "scratch file",
+        run: |desk| {
+            desk.create("scratch", b"scratch");
+            desk.delete("scratch");
+        },
+        desk_files: &[("notes.md", DESK_BYTES), ("other.md", b"other")],
+    },
+    AppChange {
+        change_name: "two renames",
+        run: |desk| {
+            desk.rename("notes.md", "moved.md");
+            desk.rename("moved.md", "last.md");
+        },
+        desk_files: &[("last.md", DESK_BYTES), ("other.md", b"other")],
+    },
+    AppChange {
+        change_name: "delete and make again",
+        run: |desk| {
+            desk.delete("notes.md");
+            desk.create("notes.md", b"again");
+        },
+        desk_files: &[("notes.md", b"again"), ("other.md", b"other")],
+    },
+    AppChange {
+        change_name: "delete",
+        run: |desk| desk.delete("notes.md"),
+        desk_files: &[("other.md", b"other")],
+    },
+    AppChange {
+        change_name: "chmod",
+        run: |desk| desk.set_mode("notes.md"),
+        desk_files: &[("notes.md", DESK_BYTES), ("other.md", b"other")],
+    },
+];
+
+/// The files of desk after `app_change`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn desk_files_after(app_change: &AppChange) -> Vec<(String, Vec<u8>)> {
+    app_change
+        .desk_files
+        .iter()
+        .map(|(entry_name, content_bytes)| (entry_name.to_string(), content_bytes.to_vec()))
+        .collect()
+}
+
+/// Run `check` for each change of an app at once, each on a desk of its own.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_every_app_change(check: impl Fn(&AppChange, &OfflineDesk) + Sync) {
+    let check = &check;
+    thread::scope(|scope| {
+        for app_change in APP_CHANGES {
+            scope.spawn(move || {
+                let desk = OfflineDesk::open();
+                check(app_change, &desk);
+                desk.folder.close();
+            });
+        }
+    });
+}
+
+/// Run `app_change`, which must end inside [`SILENT_CHANGE_LIMIT`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run_silent_change(app_change: &AppChange, desk: &OfflineDesk) {
+    let change_start = Instant::now();
+    (app_change.run)(desk);
+    let elapsed = change_start.elapsed();
+    assert!(
+        elapsed < SILENT_CHANGE_LIMIT,
+        "{} took {elapsed:?}",
+        app_change.change_name
+    );
+}
+
+/// The link passes no byte and closes no connection. Each change of an app ends
+/// inside 3 seconds, however long the link was silent before it, and desk has
+/// it once after the link returns.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn each_change_ends_in_three_seconds_on_a_silent_link_and_reaches_desk_once() {
+    for silent_milliseconds in [500, 3_000, 8_000, 15_000] {
+        check_every_app_change(|app_change, desk| {
+            desk.link_relay.drop_every_byte();
+            thread::sleep(Duration::from_millis(silent_milliseconds));
+            run_silent_change(app_change, desk);
+            desk.link_relay.restore_every_byte();
+            desk.wait_for_states(&[]);
+            assert_eq!(
+                desk.read_desk(),
+                desk_files_after(app_change),
+                "{} after {silent_milliseconds} ms",
+                app_change.change_name
+            );
+        });
+    }
+}
+
+/// Desk gets each change and its answers do not arrive. The change ends inside 3
+/// seconds, and desk does not make it a second time after the link returns.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_change_that_desk_took_before_the_link_went_silent_is_made_once() {
+    check_every_app_change(|app_change, desk| {
+        desk.link_relay.hold_client_bytes();
+        run_silent_change(app_change, desk);
+        desk.link_relay.cut_every_connection();
+        desk.link_relay.release_client_bytes();
+        desk.wait_for_states(&[]);
+        assert_eq!(
+            desk.read_desk(),
+            desk_files_after(app_change),
+            "{}",
+            app_change.change_name
+        );
+    });
+}
+
+/// After the first call found the link silent, a call that only desk can
+/// answer ends at once.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_call_that_needs_desk_ends_at_once_after_the_link_went_silent() {
+    let desk = OfflineDesk::open();
+    desk.link_relay.drop_every_byte();
+    desk.delete("other.md");
+
+    run_offline_call("new folder", || {
+        let folder_error = desk
+            .folder
+            .create_folder(desk.subject_entry_id, "made", 0o750)
+            .expect_err("desk is away");
+        assert!(
+            matches!(folder_error, SessionFolderError::Unreachable),
+            "{folder_error:?}"
+        );
+    });
+    desk.folder.close();
+}
+
+/// A link with a long round trip, and a link that waits between calls, stay up:
+/// the viewer keeps its one connection.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_slow_link_that_answers_keeps_its_connection() {
+    for one_way_delay in [Duration::from_millis(90), Duration::from_millis(1000)] {
+        let desk = OfflineDesk::open_with(&[("unread.bin", &UNREAD_BYTES)], one_way_delay);
+        thread::sleep(Duration::from_secs(3));
+        desk.set_mode("notes.md");
+        desk.rename("other.md", "moved.md");
+        desk.delete("moved.md");
+        assert_eq!(desk.list_waiting_states(), []);
+        assert_eq!(desk.link_relay.count_relayed_connections(), 1);
+        desk.folder.close();
+    }
+}
+
 #[test]
 fn files_read_before_open_list_and_save_at_once_while_the_link_is_down() {
     let desk = OfflineDesk::open();
@@ -282,15 +507,11 @@ fn a_save_by_rename_while_the_link_is_down_reaches_desk_as_one_new_file_content(
     let desk = OfflineDesk::open();
     desk.link_relay.take_link_down();
 
-    run_offline_call("save through a second file", || {
-        desk.create("notes.md.tmp", b"new notes");
-        desk.rename("notes.md.tmp", "notes.md");
-    });
-    run_offline_call("save beside a backup", || {
-        desk.rename("other.md", "other.md~");
-        desk.create("other.md", b"new other");
-        desk.delete("other.md~");
-    });
+    desk.create("notes.md.tmp", b"new notes");
+    desk.rename("notes.md.tmp", "notes.md");
+    desk.rename("other.md", "other.md~");
+    desk.create("other.md", b"new other");
+    desk.delete("other.md~");
     assert_eq!(desk.list_names(), ["notes.md", "other.md"]);
     assert_eq!(desk.read_shown("notes.md"), b"new notes");
     assert_eq!(desk.read_shown("other.md"), b"new other");

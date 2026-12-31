@@ -263,7 +263,8 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 ///   side has seen.
 /// - The frames a forward connection carries after its `ForwardAdmitted`:
 ///   stream open, opened, and refusal frames, window grants, end-of-input
-///   and reset frames, data frames, and the viewer's `Goodbye`.
+///   and reset frames, data frames, `LinkProbe` and its `LinkProbeAnswer`,
+///   and the viewer's `Goodbye`.
 /// - The forward record frames a forward connection carries after its
 ///   `ForwardAdmitted`: register, list and close asks and their answers,
 ///   and the record-ended notice. A stream open carries the id of the

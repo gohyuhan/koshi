@@ -37,6 +37,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsFd, AsRawFd};
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -172,6 +173,7 @@ pub fn split_tls_stream(
             deadline: None,
             idle_timeout: None,
             unsent_encrypted_bytes: Vec::new(),
+            written_byte_count: Arc::default(),
         },
     ))
 }
@@ -346,6 +348,88 @@ pub struct TlsWriter {
     /// Encrypted bytes taken out of `tls_connection` and not yet on the socket.
     /// Empty except after a socket write that failed or ran out of time.
     unsent_encrypted_bytes: Vec<u8>,
+    /// The bytes that the socket took from this half.
+    written_byte_count: Arc<AtomicU64>,
+}
+
+/// How many of the bytes written to a socket the peer acknowledged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SentByteCounts {
+    /// The bytes that the socket took.
+    pub written_byte_count: u64,
+    /// The bytes of them that the peer's TCP acknowledged.
+    pub acknowledged_byte_count: u64,
+}
+
+/// A second handle on the socket of a [`TlsWriter`], which reads how much the
+/// peer acknowledged and shuts the socket down.
+#[derive(Debug)]
+pub struct SendQueueWatch {
+    socket: TcpStream,
+    written_byte_count: Arc<AtomicU64>,
+}
+
+impl SendQueueWatch {
+    /// The written and acknowledged byte counts. `None` when the system does
+    /// not give the unacknowledged byte count of the socket.
+    #[must_use]
+    pub fn read_sent_byte_counts(&self) -> Option<SentByteCounts> {
+        let written_byte_count = self.written_byte_count.load(Ordering::SeqCst);
+        let unacknowledged_byte_count = read_unacknowledged_byte_count(&self.socket)?;
+        Some(SentByteCounts {
+            written_byte_count,
+            acknowledged_byte_count: written_byte_count.saturating_sub(unacknowledged_byte_count),
+        })
+    }
+
+    /// Shut the socket down in both directions. A read or a write that waits
+    /// on it ends.
+    pub fn shut_down(&self) {
+        shut_down_tcp_stream(&self.socket);
+    }
+}
+
+/// The bytes of `socket`'s send queue that the peer has not acknowledged, the
+/// bytes not sent yet included: `SIOCOUTQ` on Linux, `SO_NWRITE` on macOS.
+/// `None` on every other system and when the call fails.
+fn read_unacknowledged_byte_count(socket: &TcpStream) -> Option<u64> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut queued_byte_count: libc::c_int = 0;
+        // SAFETY: `SIOCOUTQ`, the number of `TIOCOUTQ`, writes one `c_int` into
+        // `queued_byte_count`, and `socket` is borrowed, so its descriptor is
+        // open.
+        #[cfg(target_os = "linux")]
+        let call_result = unsafe {
+            libc::ioctl(
+                socket.as_raw_fd(),
+                libc::TIOCOUTQ,
+                std::ptr::addr_of_mut!(queued_byte_count),
+            )
+        };
+        // SAFETY: the option value and its length name `queued_byte_count` and
+        // `value_length`, which live for the call, and `socket` is borrowed.
+        #[cfg(target_os = "macos")]
+        let call_result = unsafe {
+            let mut value_length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NWRITE,
+                std::ptr::addr_of_mut!(queued_byte_count).cast(),
+                &mut value_length,
+            )
+        };
+        if call_result != 0 {
+            return None;
+        }
+        u64::try_from(queued_byte_count).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = socket;
+        None
+    }
 }
 
 impl TlsWriter {
@@ -453,6 +537,8 @@ impl TlsWriter {
                 return Err(io::Error::from(io::ErrorKind::WriteZero));
             }
             self.unsent_encrypted_bytes.drain(..sent_byte_count);
+            self.written_byte_count
+                .fetch_add(sent_byte_count as u64, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -672,6 +758,13 @@ impl crate::transport::Deadlined for TlsWriter {
 
     fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
         TlsWriter::set_idle_timeout(self, idle_timeout);
+    }
+
+    fn watch_send_queue(&self) -> Option<SendQueueWatch> {
+        Some(SendQueueWatch {
+            socket: self.socket.try_clone().ok()?,
+            written_byte_count: Arc::clone(&self.written_byte_count),
+        })
     }
 }
 
