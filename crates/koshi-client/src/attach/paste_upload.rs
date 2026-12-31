@@ -650,7 +650,7 @@ impl Uplink {
                 if is_paste_over_frame_cap(&pasted_text) {
                     client.post_core_notification(
                         NotificationSeverity::Warning,
-                        "The paste is larger than 16 MiB. Nothing was pasted.",
+                        "The paste is larger than 16 MiB. Nothing was pasted. Paste it in smaller parts.",
                         NonZeroU32::MIN,
                         SystemTime::now(),
                     );
@@ -1122,7 +1122,7 @@ impl Uplink {
                 ) {
                     client.post_core_notification(
                         NotificationSeverity::Info,
-                        "The clipboard holds no image",
+                        "The clipboard holds no image. Copy an image, then try again",
                         NonZeroU32::MIN,
                         SystemTime::now(),
                     );

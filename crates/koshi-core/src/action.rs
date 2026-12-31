@@ -356,6 +356,10 @@ pub enum ClientActionKind {
     /// Remove the selected card's entry from the viewer's notification
     /// center, and select the next older card, else the next newer one.
     DismissSelectedNotification,
+    /// Take this client to the pane the notification center's selected card is
+    /// about, and close the center. Does nothing on a card about no pane the
+    /// session holds.
+    OpenSelectedNotification,
     /// Save the download offer the notification center's selected card
     /// asks about. Does nothing on a card about anything else.
     SaveSelectedDownload,
@@ -454,6 +458,7 @@ impl ClientActionKind {
             | Self::SelectNewerNotification
             | Self::SelectOlderNotification
             | Self::DismissSelectedNotification
+            | Self::OpenSelectedNotification
             | Self::ToggleKeybindingHintPopup
             | Self::CloseKeybindingHintPopup
             | Self::ScrollKeybindingHintPopup(_)
@@ -1084,6 +1089,14 @@ pub fn build_core_action_seeds() -> Vec<(ActionReference, ActionMetadata)> {
             Client,
             vec![ClientTarget],
             CoreClient(ClientActionKind::DismissSelectedNotification),
+        ),
+        build_core_action_seed(
+            "open-selected-notification",
+            "Open Selected Notification",
+            "Go to the pane the selected notification card is about",
+            Client,
+            vec![ClientTarget],
+            CoreClient(ClientActionKind::OpenSelectedNotification),
         ),
         build_core_action_seed(
             "save-selected-download",

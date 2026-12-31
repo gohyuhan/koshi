@@ -3,8 +3,9 @@
 //! The popup fits its content: its widest row and its row count, plus one
 //! blank column on each side of the text and the floating chrome, at most 80%
 //! of the viewer's columns and 90% of its rows, centered. It draws the
-//! floating chrome: a border ring, the title `Keybindings` and the close button
-//! `✕` on the titlebar row, a separator, and the body rows.
+//! floating chrome: a border ring with the title `Keybindings` and the close
+//! button `✕` on its top border and the keys on its bottom border, around the
+//! body rows.
 //!
 //! [`build_keybinding_hint_popup_content`] lists the keys of every mode it is
 //! given, the current mode first. Each mode gives one section with the keys
@@ -30,7 +31,7 @@ use koshi_core::geometry::{Rect, Size};
 use koshi_core::key::KeyChord;
 
 use crate::floating_chrome::{
-    compute_floating_content_rect, compute_floating_titlebar, FLOATING_CHROME_SIZE,
+    compute_floating_content_rect, compute_floating_frame_top, FLOATING_CHROME_SIZE,
 };
 use crate::notification::{wrap_text_rows, wrap_word_rows_up_to};
 use crate::render::get_text_width;
@@ -40,7 +41,7 @@ use crate::statusline_hints::{
     list_ribbon_key_text_pieces, HintListing,
 };
 
-/// The title the popup's titlebar shows.
+/// The title the popup's top border shows.
 pub const KEYBINDING_HINT_POPUP_TITLE_TEXT: &str = "Keybindings";
 
 /// The mark after the current mode's heading.
@@ -55,8 +56,8 @@ const POPUP_HEIGHT_PERCENT: u32 = 90;
 /// The fewest columns the popup is drawn in.
 const MIN_POPUP_COLUMN_COUNT: u16 = 10;
 
-/// The fewest rows the popup is drawn in: the floating chrome's four rows and
-/// one body row.
+/// The fewest rows the popup is drawn in: the two border rows and one body
+/// row.
 const MIN_POPUP_ROW_COUNT: u16 = FLOATING_CHROME_SIZE.row_count + 1;
 
 /// The blank cells of a body row around its text: one on each side.
@@ -77,9 +78,9 @@ pub(crate) const CURRENT_MODE_MARK_GAP_COLUMN_COUNT: u16 = 2;
 pub struct KeybindingHintPopupLayout {
     /// The popup's whole box, its border ring included.
     pub popup_rect: Rect,
-    /// The cells the title may take. `None` when the titlebar has no room.
+    /// The cells the title may take. `None` when the top border has no room.
     pub title_rect: Option<Rect>,
-    /// The close button `✕`. `None` when the titlebar has no room.
+    /// The close button `✕`. `None` when the top border has no room.
     pub close_button_rect: Option<Rect>,
     /// The rows the content shows in, at least one row tall.
     pub body_rect: Rect,
@@ -118,13 +119,13 @@ pub fn compute_keybinding_hint_popup_text_column_count(viewport_size: Size) -> O
 /// ([`KeybindingHintPopupContent::get_content_size`]), centered.
 ///
 /// The popup takes the content's columns plus the two blank text columns and
-/// the two border columns, and the content's rows plus the four chrome rows.
-/// It takes at least 10 columns and 5 rows, and at most 80% of the viewer's
+/// the two border columns, and the content's rows plus the two border rows.
+/// It takes at least 10 columns and 3 rows, and at most 80% of the viewer's
 /// columns and 90% of its rows, each rounded down. `None` when that largest box
-/// is narrower than 10 columns or shorter than 5 rows.
+/// is narrower than 10 columns or shorter than 3 rows.
 ///
-/// A `100x30` viewer with `40x12` content gives `popup_rect` `(28, 7)` `44x16`
-/// and `body_rect` `(29, 10)` `42x12`. With `200x80` content it gives
+/// A `100x30` viewer with `40x12` content gives `popup_rect` `(28, 8)` `44x14`
+/// and `body_rect` `(29, 9)` `42x12`. With `200x80` content it gives
 /// `popup_rect` `(10, 1)` `80x27`. A `12x30` viewer gives `None`.
 #[must_use]
 pub fn find_keybinding_hint_popup_layout(
@@ -146,18 +147,18 @@ pub fn find_keybinding_hint_popup_layout(
         viewport_size.compute_centered_origin(popup_size),
         popup_size,
     );
-    let titlebar = compute_floating_titlebar(popup_rect);
+    let frame_top = compute_floating_frame_top(popup_rect);
     Some(KeybindingHintPopupLayout {
         popup_rect,
-        title_rect: titlebar.title_rect,
-        close_button_rect: titlebar.close_button_rect,
+        title_rect: frame_top.title_rect,
+        close_button_rect: frame_top.close_button_rect,
         body_rect: compute_floating_content_rect(popup_rect),
     })
 }
 
 /// The largest popup on a viewer of `viewport_size`: 80% of its columns and 90% of
 /// its rows, each rounded down. `None` when that box is narrower than 10 columns
-/// or shorter than 5 rows.
+/// or shorter than 3 rows.
 fn compute_largest_popup_size(viewport_size: Size) -> Option<Size> {
     let largest_popup_size = Size {
         column_count: scale_cell_count(viewport_size.column_count, POPUP_WIDTH_PERCENT),

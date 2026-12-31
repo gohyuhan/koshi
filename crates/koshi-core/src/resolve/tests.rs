@@ -36,7 +36,7 @@ const CLI_ONLY: [&str; 12] = [
 ];
 
 /// The viewer-local actions: each resolves to [`DispatchPlan::ClientAction`].
-const CLIENT_ACTIONS: [&str; 57] = [
+const CLIENT_ACTIONS: [&str; 58] = [
     "begin-pane-placement",
     "select-pane-target-left",
     "select-pane-target-down",
@@ -78,6 +78,7 @@ const CLIENT_ACTIONS: [&str; 57] = [
     "select-newer-notification",
     "select-older-notification",
     "dismiss-selected-notification",
+    "open-selected-notification",
     "save-selected-download",
     "decline-selected-download",
     "accept-selected-question",

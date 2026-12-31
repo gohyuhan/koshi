@@ -117,7 +117,7 @@ pub(crate) const RECONNECTED_TAG_DURATION: Duration = Duration::from_secs(2);
 /// paste request the session dropped: each one typed against a frame older
 /// than the last move of the viewer's input pane by others.
 pub(crate) const DROPPED_INPUT_NOTIFICATION_TEXT: &str =
-    "Keys not sent: your view changed as you typed";
+    "Keys not sent: your view changed as you typed. Type them again";
 
 /// The viewer-owned state for one placement interaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,9 +346,9 @@ pub(crate) enum PlacementInputAction {
     /// Send `command` under `command_id`, issued by this viewer's key
     /// binding: the `MoveFloatingPane` that floating pane move mode recorded
     /// as sent, the `FocusPane` that focuses the floating pane that floating
-    /// pane move mode selected, or the command of the floating pane tray's
-    /// selected tile: a `ToggleFloatingPaneMinimized`, or the `NewPane` of the
-    /// `+ new` tile.
+    /// pane move mode selected, the command of the floating pane tray's
+    /// selected tile (a `ToggleFloatingPaneMinimized`, or the `NewPane` of the
+    /// `+ new` tile), or the `FocusPane` of the selected notification card.
     SubmitCommand {
         /// The id the command carries.
         command_id: CommandId,

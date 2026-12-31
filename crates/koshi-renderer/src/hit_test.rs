@@ -13,7 +13,7 @@
 //!
 //! - The viewer's open **keybinding hint popup** comes first. It is drawn over
 //!   every other surface, the tabline and the statusline included. Its
-//!   titlebar holds the floating chrome's close button `✕`.
+//!   top border holds the floating chrome's close button `✕`.
 //! - The **tabline** (top row) and the **statusline** (bottom row) are koshi-owned
 //!   chrome painted last, over whatever lies beneath, so a click on those rows
 //!   is chrome, not the pane under it. The statusline's last three cells hold
@@ -23,11 +23,11 @@
 //!   click on them is the cell under the toast.
 //! - The viewer's open **floating pane tray** comes next. It is drawn over the
 //!   notification center and the floating panes, so a click on it is the tray,
-//!   not the pane under it. Its titlebar holds the floating chrome's close
+//!   not the pane under it. Its top border holds the floating chrome's close
 //!   button `✕`.
 //! - The viewer's **notification center** comes next, on the cells its slide
 //!   draws, while it is open and while it slides out. It is drawn over the
-//!   floating panes. Its titlebar holds the floating chrome's close button
+//!   floating panes. Its top border holds the floating chrome's close button
 //!   `✕`.
 //! - **Floating panes** come next, the top of this viewer's draw order first.
 //!   They live in cells of the pane rectangle left by the committed region
@@ -49,8 +49,8 @@ use koshi_core::ids::{PaneId, TabId};
 use ratatui::layout::Rect as RatatuiRect;
 
 use crate::floating_chrome::{
-    compute_floating_content_rect, compute_floating_pane_layout_origin,
-    compute_floating_pane_strip, compute_floating_titlebar,
+    compute_floating_content_rect, compute_floating_frame_top, compute_floating_pane_layout_origin,
+    compute_floating_pane_strip,
 };
 use crate::floating_pane_tray::{
     compute_tray_tile_count, find_drawn_floating_pane_tray_layout, FloatingPaneTrayLayout,
@@ -148,10 +148,10 @@ pub enum HitRegion {
         /// or the index right after the last floating pane for `+ new`.
         tile_index: usize,
     },
-    /// The tray titlebar's `minimize all` or `restore all` label; clicking it
+    /// The tray top border's `minimize all` or `restore all` label; clicking it
     /// runs `core:toggle-minimize-all-floating-panes`.
     FloatingPaneTrayToggleMinimizeAll,
-    /// The close button `✕` on the titlebar of the viewer's open floating
+    /// The close button `✕` on the top border of the viewer's open floating
     /// pane tray; clicking it closes the tray.
     FloatingPaneTrayClose,
     /// A cell of the viewer's open floating pane tray off every tile, the
@@ -161,7 +161,7 @@ pub enum HitRegion {
     /// The tabline's notification button ` ● ` or ` ●3 `; clicking it opens
     /// or closes the viewer's notification center.
     NotificationButton,
-    /// The close button `✕` on the titlebar of the viewer's notification
+    /// The close button `✕` on the top border of the viewer's notification
     /// center; clicking it closes the center.
     NotificationCenterClose,
     /// The label `Clear all` on the last content row of the viewer's
@@ -174,7 +174,7 @@ pub enum HitRegion {
     /// A cell of the viewer's notification center off its close button, its
     /// clear-all label and its body: its border, its title, or a blank cell.
     NotificationCenter,
-    /// The close button `✕` on the titlebar of the viewer's open keybinding
+    /// The close button `✕` on the top border of the viewer's open keybinding
     /// hint popup; clicking it closes the popup.
     KeybindingHintPopupClose,
     /// A cell of the viewer's open keybinding hint popup off its close button.
@@ -444,7 +444,7 @@ fn classify_layout_area_point(
     HitRegion::None
 }
 
-/// The part of the chrome or content of the tray or of the notification
+/// The part of the frame or content of the tray or of the notification
 /// center under one cell of its box, as [`classify_floating_frame_point`]
 /// gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,29 +453,18 @@ pub(crate) enum FloatingFramePart {
     Content,
     /// The close button `✕`.
     CloseButton,
-    /// A cell of the border ring, and which side of it.
-    Border {
-        /// The side the cell lies on. A corner cell resolves to the vertical
-        /// side.
-        side: Direction,
-        /// The horizontal side a corner cell also lies on. `None` on every
-        /// other border cell.
-        corner_horizontal_side: Option<Direction>,
-    },
-    /// A cell of the titlebar or separator row that holds no control: a
-    /// title cell or a blank cell.
-    Titlebar,
+    /// Every other cell of the border ring: the title, the keys, and the plain
+    /// border cells.
+    Border,
 }
 
 /// Classify `point`, a cell inside `outer_rect`, the box of the tray or of
 /// the notification center whose content sits in `content_rect`. The content
-/// wins, then the close button that [`compute_floating_titlebar`] places, then
-/// the border ring. Every other cell is
-/// [`Titlebar`](FloatingFramePart::Titlebar): the titlebar cells with no
-/// control and the separator row.
+/// wins, then the close button that [`compute_floating_frame_top`] places, and
+/// every other cell is [`Border`](FloatingFramePart::Border).
 ///
-/// A `24x22` box at `(0, 0)`: `(20, 1)` is its close button, `(5, 1)` and
-/// `(5, 2)` its titlebar, `(0, 1)` its left border, and `(5, 3)` its content.
+/// A `24x22` box at `(0, 0)`: `(21, 0)` is its close button, `(5, 0)` and
+/// `(0, 1)` its border, and `(5, 3)` its content.
 pub(crate) fn classify_floating_frame_point(
     outer_rect: Rect,
     content_rect: Rect,
@@ -484,19 +473,13 @@ pub(crate) fn classify_floating_frame_point(
     if content_rect.is_point_inside(point) {
         return FloatingFramePart::Content;
     }
-    if compute_floating_titlebar(outer_rect)
+    if compute_floating_frame_top(outer_rect)
         .close_button_rect
         .is_some_and(|close_button_rect| close_button_rect.is_point_inside(point))
     {
         return FloatingFramePart::CloseButton;
     }
-    match resolve_border_side(outer_rect, point) {
-        Some((side, corner_horizontal_side)) => FloatingFramePart::Border {
-            side,
-            corner_horizontal_side,
-        },
-        None => FloatingFramePart::Titlebar,
-    }
+    FloatingFramePart::Border
 }
 
 /// Classify `pane_area_point`, a cell inside the outer rect of
@@ -553,18 +536,18 @@ fn classify_floating_pane_region(
 }
 
 /// Classify `screen_point`, a cell inside `tray_layout`'s tray rect, by the
-/// part of the tray's floating chrome under it
+/// part of the tray's frame under it
 /// ([`classify_floating_frame_point`]): a content
 /// cell in the slot of a tile ([`compute_tray_tile_count`]) is that tile, the
 /// close button is [`FloatingPaneTrayClose`](HitRegion::FloatingPaneTrayClose),
-/// a titlebar cell of the label is the label, and every other cell is
+/// a top border cell of the label is the label, and every other cell is
 /// [`FloatingPaneTray`](HitRegion::FloatingPaneTray).
 ///
 /// With two floating panes on an `80`-column viewport, whose tray holds slot
-/// `1` at `(18, 4)` `10x3`, `(20, 5)` gives
+/// `1` at `(18, 2)` `10x3`, `(20, 3)` gives
 /// `FloatingPaneTrayTile { tile_index: 1 }`, a cell of slot `2`, the `+ new`
 /// tile, gives `FloatingPaneTrayTile { tile_index: 2 }`, a cell of slot `3`
-/// gives `FloatingPaneTray`, and `(70, 2)` gives `FloatingPaneTrayClose`.
+/// gives `FloatingPaneTray`, and `(71, 1)` gives `FloatingPaneTrayClose`.
 fn classify_floating_pane_tray_region(
     frame_layout: FrameLayout<'_>,
     tray_layout: &FloatingPaneTrayLayout,
@@ -589,7 +572,7 @@ fn classify_floating_pane_tray_region(
                 })
         }
         FloatingFramePart::CloseButton => HitRegion::FloatingPaneTrayClose,
-        FloatingFramePart::Titlebar
+        FloatingFramePart::Border
             if tray_layout
                 .toggle_minimize_all_rect
                 .is_some_and(|label_rect| label_rect.is_point_inside(screen_point)) =>
@@ -611,9 +594,9 @@ fn classify_floating_pane_tray_region(
 /// other cell is [`NotificationCenter`](HitRegion::NotificationCenter).
 ///
 /// A center at rest at `(56, 1)` `24x22` gives `NotificationCenterClose` at
-/// `(76, 2)`, `NotificationCenterClearAll` at `(65, 21)`,
+/// `(77, 1)`, `NotificationCenterClearAll` at `(65, 21)`,
 /// `NotificationCenterBody` at `(60, 5)`, and `NotificationCenter` at
-/// `(60, 2)`.
+/// `(60, 1)`.
 fn classify_notification_center_region(
     center_layout: &NotificationCenterLayout,
     resting_point: Point,

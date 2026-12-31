@@ -932,6 +932,10 @@ fn every_mode_keeps_only_the_keybinding_hint_popup_toggle_off_the_hint_bar() {
         BindingModifierFlags::ALT,
         Key::Char('/'),
     ));
+    let question_mark_key_sequence = KeySequence::from(KeyChord::from_parts(
+        BindingModifierFlags::NONE,
+        Key::Char('?'),
+    ));
     for lock_mode in LockMode::ALL {
         let hints = hint_catalog.build_frame_hints(lock_mode, false, false);
         let hidden_key_sequences: Vec<&KeySequence> = hints
@@ -940,9 +944,19 @@ fn every_mode_keeps_only_the_keybinding_hint_popup_toggle_off_the_hint_bar() {
             .filter(|hint_binding| !hint_binding.is_shown_in_hint_bar)
             .map(|hint_binding| &hint_binding.key_sequence)
             .collect();
+        let is_list_mode = matches!(
+            lock_mode,
+            LockMode::FloatingPaneTray
+                | LockMode::NotificationCenter
+                | LockMode::KeybindingHintPopup
+        );
+        let expected_key_sequences: Vec<&KeySequence> = is_list_mode
+            .then_some(&question_mark_key_sequence)
+            .into_iter()
+            .chain([&toggle_key_sequence])
+            .collect();
         assert_eq!(
-            hidden_key_sequences,
-            vec![&toggle_key_sequence],
+            hidden_key_sequences, expected_key_sequences,
             "{lock_mode:?}"
         );
     }

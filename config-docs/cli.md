@@ -1001,7 +1001,8 @@ screen you see. Another client can close that pane, `koshi focus-pane
 --client <id>` can move your focus, and the program in the pane can exit. If
 one of these moves your input after your screen last showed it, koshi drops
 what you typed against the old screen. It shows the warning `Keys not sent:
-your view changed as you typed`, and drops that follow each other show as one
+your view changed as you typed. Type
+them again`, and drops that follow each other show as one
 warning with a count. A keybinding typed against the old screen does not run,
 and shows `<action>: your view changed as you typed`, such as
 `core:close-pane: your view changed as you typed`. A move that your own keys

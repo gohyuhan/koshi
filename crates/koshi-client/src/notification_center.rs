@@ -6,7 +6,7 @@
 //!
 //! The center and the toast are this viewer's alone. Nothing here sends a
 //! request to the session, except the `FocusPane` that a press on a focus
-//! button `↗` returns. The open center holds the viewer's keys
+//! button `↗` returns and that `core:open-selected-notification` sends. The open center holds the viewer's keys
 //! (`LockMode::NotificationCenter`). A press off the open center closes it,
 //! and the press then acts as it does with no center.
 
@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi_core::attention::HeldPane;
+use koshi_core::command::{Command, FocusPaneArgs, FocusTarget};
 use koshi_core::constant::compute_frame_interval;
-use koshi_core::ids::{PaneId, SessionId};
+use koshi_core::ids::{CommandId, PaneId, SessionId};
 use koshi_core::mouse::{MouseButton, MouseInput, MouseKind, ScrollDirection};
 use koshi_core::notification::{
     NotificationEntry, NotificationId, NotificationQueue, NotificationSeverity, WaitingEditQuestion,
@@ -41,7 +42,7 @@ use crate::notification_history::{format_waiting_questions_text, NotificationTak
 use crate::notification_toast::ToastTiming;
 use crate::{
     Client, ClipboardReadAnswer, DownloadAnswer, ForwardStartAnswer, PaintedNotificationCenter,
-    ViewerOpenAnswer, ViewerSocketAnswer,
+    PlacementInputAction, ViewerOpenAnswer, ViewerSocketAnswer,
 };
 
 impl Client {
@@ -377,6 +378,30 @@ impl Client {
         self.notification_history
             .dismiss_merged_entry(selected_notification_id);
         self.reveal_selected_notification(mouse_frame);
+    }
+
+    /// Close the open center and take this client to the pane the selected
+    /// card is about, while the session holds that pane. Does nothing while the
+    /// center is not open, selects no card, or selects a card about no held
+    /// pane. A question stays unanswered.
+    pub(crate) fn open_selected_notification(&mut self) -> PlacementInputAction {
+        let Some(focus_pane_id) =
+            self.find_open_center_selected_notification_id()
+                .and_then(|selected_notification_id| {
+                    self.notification_history
+                        .find_entry_focus_pane_id(selected_notification_id)
+                })
+        else {
+            return PlacementInputAction::Consumed;
+        };
+        self.close_notification_center();
+        PlacementInputAction::SubmitCommand {
+            command_id: CommandId::new(),
+            command: Command::FocusPane(FocusPaneArgs {
+                focus_target: FocusTarget::Pane(focus_pane_id),
+                client_id: None,
+            }),
+        }
     }
 
     /// Answer the download offer the selected card of the open center asks

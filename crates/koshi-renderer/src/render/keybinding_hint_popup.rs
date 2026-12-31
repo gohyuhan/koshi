@@ -3,21 +3,22 @@
 use ratatui::buffer::Buffer;
 use ratatui::style::Style;
 
+use crate::floating_chrome::KEYBINDING_HINT_POPUP_FRAME_KEYS;
 use crate::keybinding_hint_popup::{
     KeybindingHintPopupContent, KeybindingHintPopupLayout, KeybindingHintPopupRow,
     CURRENT_MODE_MARK_GAP_COLUMN_COUNT, KEY_LABEL_GAP_COLUMN_COUNT,
 };
 use crate::notification::build_row_rect;
-use crate::snapshot::KeybindingHintPopup;
+use crate::snapshot::{KeybindingHintPopup, KeymapHints};
 use crate::theme::Theme;
 
-use super::floating::draw_floating_frame;
+use super::floating::{draw_floating_frame, draw_frame_keys, write_frame_label};
 use super::style::{
     compute_focused_border_style, compute_popup_current_mode_mark_style,
     compute_popup_heading_path_style, compute_popup_heading_rule_style, compute_popup_key_style,
     compute_popup_mode_heading_style, compute_popup_prefix_style,
 };
-use super::{get_text_width, place_screen_rect, write_text_clipped, write_text_fitted, DrawnRows};
+use super::{get_text_width, place_screen_rect, write_text_fitted, DrawnRows};
 
 /// The popup's title: `Keybindings · v` followed by koshi's version.
 pub(super) const KEYBINDING_HINT_POPUP_VERSION_TITLE_TEXT: &str =
@@ -44,9 +45,9 @@ pub(super) const KEYBINDING_HINT_POPUP_VERSION_TITLE_TEXT: &str =
 ///      otherwise.
 ///
 ///    Text wider than its cells ends in `…`.
-/// 3. While the content holds more rows than the body, writes the rows shown
-///    and the row count, ` 21–43 of 140 `, on the bottom border, ending two
-///    cells before its right corner, when that text fits between the corners.
+/// 3. Writes [`KEYBINDING_HINT_POPUP_FRAME_KEYS`] on the bottom border
+///    ([`draw_frame_keys`]), and, while the content holds more rows than the
+///    body, the rows shown and the row count, ` 21–43 of 140 `.
 ///
 /// Every step runs only over the rows `drawn_rows` draws. A popup on no drawn
 /// row is not drawn.
@@ -58,6 +59,7 @@ pub(super) fn draw_keybinding_hint_popup(
     popup_layout: &KeybindingHintPopupLayout,
     popup_content: &KeybindingHintPopupContent,
     keybinding_hint_popup: KeybindingHintPopup,
+    keymap_hints: &KeymapHints,
     theme: &Theme,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
@@ -76,7 +78,7 @@ pub(super) fn draw_keybinding_hint_popup(
     );
     if let Some(title_rect) = popup_layout.title_rect {
         if drawn_rows.is_row_drawn(title_rect.origin.row) {
-            write_text_fitted(
+            write_frame_label(
                 screen_buffer,
                 title_rect,
                 KEYBINDING_HINT_POPUP_VERSION_TITLE_TEXT,
@@ -175,28 +177,21 @@ pub(super) fn draw_keybinding_hint_popup(
     }
 
     let row_count = popup_content.rows.len();
-    let bottom_row = popup_area.bottom().saturating_sub(1);
-    if row_count <= body_row_count || !drawn_rows.is_row_drawn(bottom_row) {
-        return;
-    }
-    let first_shown_row_number = keybinding_hint_popup.first_shown_row_index + 1;
-    let last_shown_row_number =
-        (keybinding_hint_popup.first_shown_row_index + body_row_count).min(row_count);
-    let position_text =
-        format!(" {first_shown_row_number}–{last_shown_row_number} of {row_count} ");
-    let position_column_count = get_text_width(&position_text);
-    let position_end_column = popup_area.right().saturating_sub(2);
-    let Some(position_start_column) = position_end_column.checked_sub(position_column_count) else {
-        return;
-    };
-    if position_start_column > popup_area.x {
-        write_text_clipped(
-            screen_buffer,
-            build_row_rect(position_start_column, bottom_row, position_column_count),
-            &position_text,
-            frame_style,
-        );
-    }
+    let position_text = (row_count > body_row_count).then(|| {
+        let first_shown_row_number = keybinding_hint_popup.first_shown_row_index + 1;
+        let last_shown_row_number =
+            (keybinding_hint_popup.first_shown_row_index + body_row_count).min(row_count);
+        format!(" {first_shown_row_number}–{last_shown_row_number} of {row_count} ")
+    });
+    draw_frame_keys(
+        popup_area,
+        KEYBINDING_HINT_POPUP_FRAME_KEYS,
+        keymap_hints,
+        position_text.as_deref(),
+        frame_style,
+        drawn_rows,
+        screen_buffer,
+    );
 }
 
 #[cfg(test)]

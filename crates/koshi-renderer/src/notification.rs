@@ -14,9 +14,7 @@
 //! `┌───── Save Decline ─┐`. A `24`-column center:
 //!
 //! ```text
-//! ┌──────────────────────┐   top border
-//! │ Notifications     ✕  │   titlebar: title and close button
-//! ├──────────────────────┤   separator
+//! ┌ Notifications ──── ✕ ┐   top border: title and close button
 //! │┌──────────────── ✕ ─┐│   a card's top border and its dismiss button
 //! ││ [Koshi] Error ×2   ││   the card's header
 //! ││ pane …a1b2 killed  ││   the entry's text, wrapped
@@ -26,7 +24,7 @@
 //! │ notifications were   │
 //! │ dropped              │
 //! │      Clear all       │   the clear-all label
-//! └──────────────────────┘   bottom border
+//! └ Esc close ───── 1/3 ─┘   bottom border: keys and selected card
 //! ```
 //!
 //! The center slides in from past the pane area's right edge when it opens,
@@ -69,7 +67,7 @@ use ratatui::layout::Rect as RatatuiRect;
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-use crate::floating_chrome::{compute_floating_content_rect, compute_floating_titlebar};
+use crate::floating_chrome::{compute_floating_content_rect, compute_floating_frame_top};
 use crate::hit_test::{compute_frame_pane_area, compute_viewport_area};
 use crate::render::{compute_symbol_display_width, get_text_width};
 use crate::snapshot::{FrameLayout, NotificationButton};
@@ -123,7 +121,7 @@ const CARD_FRAME_ROW_COUNT: usize = 3;
 /// right edge: ` ✕ `, one `─` and the corner sit right of it.
 const CARD_DISMISS_BUTTON_RIGHT_COLUMN_OFFSET: u16 = 4;
 
-/// The center's title on its titlebar.
+/// The center's title on its top border.
 pub(crate) const NOTIFICATION_CENTER_TITLE_TEXT: &str = "Notifications";
 
 /// The close control on the top border of the toast.
@@ -484,7 +482,7 @@ pub(crate) const CARD_PANE_CLOSED_COLUMN_COUNT: u16 = 12;
 pub(crate) const NOTIFICATION_CLEAR_ALL_LABEL_TEXT: &str = "Clear all";
 
 /// The body row of an empty center.
-pub(crate) const NO_NOTIFICATIONS_TEXT: &str = "No notifications";
+pub(crate) const NO_NOTIFICATIONS_TEXT: &str = "Nothing needs you.";
 
 /// The columns of the center and the toast in a pane area
 /// `pane_area_column_count` columns wide: a tenth of it, from 24 to 48
@@ -515,8 +513,8 @@ pub struct NotificationCenterLayout {
     /// right by the columns the slide hides, cut at the pane area's right
     /// edge. Equal to `center_rect` while the center is in place.
     pub drawn_rect: Rect,
-    /// The titlebar cells the title `Notifications` may take. `None` when the
-    /// titlebar has no title cell.
+    /// The top border cells the title `Notifications` may take. `None` when
+    /// the top border has no title cell.
     pub title_rect: Option<Rect>,
     /// The cells the cards and the center's own text take: the content rows
     /// above the clear-all row, between the side borders.
@@ -549,7 +547,7 @@ impl NotificationCenterLayout {
 ///
 /// The center rests on the right side of the pane area: it is
 /// [`compute_notification_panel_column_count`] of the pane area's width wide,
-/// and as tall as the pane area. Its titlebar holds the title cells and the
+/// and as tall as the pane area. Its top border holds the title cells and the
 /// close button of the floating chrome ([`crate::floating_chrome`]). Its
 /// content rows above the last one are the body, and the last content row
 /// holds `Clear all`. Of its width, `hidden_per_mille` thousandths, rounded to
@@ -560,8 +558,8 @@ impl NotificationCenterLayout {
 /// shorter than 6 rows.
 ///
 /// An `80x24` viewport with a pane area at `(0, 1)` `80x22` gives the center
-/// at `(56, 1)` `24x22`, its title at `(58, 2)` `16x1`, its body at
-/// `(57, 4)` `22x17` and `Clear all` at `(63, 21)` `9x1`. Half hidden, it draws its 12 left columns at `(68, 1)`.
+/// at `(56, 1)` `24x22`, its title at `(58, 1)` `17x1`, its body at
+/// `(57, 2)` `22x19` and `Clear all` at `(63, 21)` `9x1`. Half hidden, it draws its 12 left columns at `(68, 1)`.
 #[must_use]
 pub fn find_drawn_notification_center_layout(
     frame_layout: FrameLayout<'_>,
@@ -596,7 +594,7 @@ pub fn find_drawn_notification_center_layout(
             row_count: center_rect.size.row_count,
         },
     );
-    let titlebar = compute_floating_titlebar(center_rect);
+    let frame_top = compute_floating_frame_top(center_rect);
     let content_rect = compute_floating_content_rect(center_rect);
     let clear_all_row = content_rect.origin.row + content_rect.size.row_count - 1;
     let clear_all_column_count =
@@ -604,7 +602,7 @@ pub fn find_drawn_notification_center_layout(
     Some(NotificationCenterLayout {
         center_rect,
         drawn_rect,
-        title_rect: titlebar.title_rect,
+        title_rect: frame_top.title_rect,
         body_rect: Rect::from_origin_and_size(
             content_rect.origin,
             Size {
@@ -1540,6 +1538,24 @@ impl NotificationView<'_> {
         scroll_row_offset.min(center_row_count.saturating_sub(body_row_count))
     }
 
+    /// Where the card of `notification_id` stands among the cards, `1` for the
+    /// newest, and how many cards the center lists. `None` when no card holds
+    /// `notification_id`. With `a`, `b` and `c`, oldest first, `b` gives
+    /// `(2, 3)`.
+    pub(crate) fn find_entry_position(
+        &self,
+        notification_id: NotificationId,
+    ) -> Option<(usize, usize)> {
+        let card_index =
+            self.center_entries
+                .list_center_entries()
+                .rev()
+                .position(|center_entry| {
+                    center_entry.get_notification_entry().notification_id == notification_id
+                })?;
+        Some((card_index + 1, self.center_entries.count_center_entries()))
+    }
+
     /// The rows the center's own text ([`format_center_status_text`]) wraps to
     /// in a body `body_column_count` columns wide. The text is wrapped only
     /// when the last count had another body width or dropped count, or when
@@ -1770,7 +1786,7 @@ pub enum NotificationCenterRow<'a> {
     CardBottomBorder(&'a NotificationEntry),
     /// One row of the center's own text, drawn dim: the count of the entries
     /// the viewer can no longer show ([`format_dropped_notifications_text`]),
-    /// or `No notifications` in a center with no entry and nothing dropped.
+    /// or `Nothing needs you.` in a center with no entry and nothing dropped.
     StatusText(String),
 }
 
@@ -1795,7 +1811,7 @@ pub struct NotificationCenterRowStart {
 /// border. The center's own text follows, wrapped in the body less one blank
 /// column on each side: the dropped-entries text
 /// ([`format_dropped_notifications_text`]) while the view counts a dropped
-/// entry, and `No notifications` with no entry and nothing dropped.
+/// entry, and `Nothing needs you.` with no entry and nothing dropped.
 ///
 /// The rows start after the `row_start` cards and rows. The center's own
 /// text is wrapped only when the iteration reaches it.
@@ -1847,7 +1863,7 @@ pub fn list_notification_center_rows<'a>(
 }
 
 /// The text under the center's cards: the dropped-entries text while
-/// `notification_view` counts a dropped entry, `No notifications` with no
+/// `notification_view` counts a dropped entry, `Nothing needs you.` with no
 /// entry and nothing dropped, and nothing otherwise.
 fn format_center_status_text(notification_view: NotificationView<'_>) -> String {
     if notification_view.dropped_entry_count > 0 {

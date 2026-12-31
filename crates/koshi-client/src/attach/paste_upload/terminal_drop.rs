@@ -259,7 +259,7 @@ impl Uplink {
             self.paste_upload.queue_drop_end(DropOperation::Cancelled);
             client.post_core_notification(
                 NotificationSeverity::Warning,
-                "The drop holds more than 1 MiB of names or text; nothing was pasted",
+                "The drop holds more than 1 MiB of names or text; nothing was pasted. Drop fewer files",
                 NonZeroU32::MIN,
                 SystemTime::now(),
             );
@@ -285,7 +285,7 @@ impl Uplink {
             self.paste_upload.queue_drop_end(DropOperation::Cancelled);
             client.post_core_notification(
                 NotificationSeverity::Warning,
-                "Your terminal handed over a drop that is not base64; nothing was pasted",
+                "Your terminal handed over a drop that is not base64; nothing was pasted. Paste the path instead",
                 NonZeroU32::MIN,
                 SystemTime::now(),
             );

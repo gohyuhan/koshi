@@ -557,13 +557,89 @@ fn the_default_keybindings_hold_the_table_for_their_own_leader() {
     );
 }
 
+/// The modes whose surface is a list.
+const SHARED_LIST_MODE_NAMES: [&str; 3] = [
+    "notification-center",
+    "floating-pane-tray",
+    "keybinding-hint-popup",
+];
+
+/// The key sequence of the one chord `chord_text`.
+fn parse_test_key_sequence(chord_text: &str) -> KeySequence {
+    KeySequence::from(parse_chord(chord_text).expect("the chord text parses"))
+}
+
+#[test]
+fn each_list_mode_binds_the_shared_keys_to_its_own_actions() {
+    let default_mode_bindings = build_default_mode_bindings(Leader::default());
+    // The keys of each list mode: up, down, act and close.
+    for (mode_name, up_action_name, down_action_name, act_action_name, close_action_name) in [
+        (
+            "notification-center",
+            "select-newer-notification",
+            "select-older-notification",
+            Some("open-selected-notification"),
+            "close-notification-center",
+        ),
+        (
+            "floating-pane-tray",
+            "select-tray-tile-up",
+            "select-tray-tile-down",
+            Some("activate-selected-tray-tile"),
+            "close-floating-pane-tray",
+        ),
+        (
+            "keybinding-hint-popup",
+            "scroll-keybinding-hint-popup-up",
+            "scroll-keybinding-hint-popup-down",
+            None,
+            "close-keybinding-hint-popup",
+        ),
+    ] {
+        let mode_bindings = &default_mode_bindings[&ModeName::from_text(mode_name)];
+        let find_action_name = |chord_text: &str| {
+            mode_bindings
+                .bound_action_by_key_sequence
+                .get(&parse_test_key_sequence(chord_text))
+                .map(|bound_action| bound_action.action_reference.to_string())
+        };
+        let build_action_name = |action_name: &str| Some(format!("core:{action_name}"));
+        for (chord_text, action_name) in [
+            ("<Up>", up_action_name),
+            ("k", up_action_name),
+            ("<Down>", down_action_name),
+            ("j", down_action_name),
+            ("<Esc>", close_action_name),
+            ("?", "toggle-keybinding-hint-popup"),
+        ] {
+            assert_eq!(
+                find_action_name(chord_text),
+                build_action_name(action_name),
+                "{mode_name} {chord_text}"
+            );
+        }
+        assert_eq!(
+            find_action_name("<CR>"),
+            act_action_name.and_then(build_action_name),
+            "{mode_name} <CR>"
+        );
+    }
+}
+
 #[test]
 fn each_default_mode_binds_every_action_to_one_key() {
     for (mode_name, mode_bindings) in build_default_mode_bindings(Leader::default()) {
         let mut action_references: Vec<String> = mode_bindings
             .bound_action_by_key_sequence
-            .values()
-            .map(|bound_action| bound_action.action_reference.to_string())
+            .iter()
+            // The list modes also take `k`, `j` and `?` for Up, Down and Alt+/.
+            .filter(|(key_sequence, _)| {
+                !SHARED_LIST_MODE_NAMES.contains(&mode_name.get_name())
+                    || !["k", "j", "?"]
+                        .iter()
+                        .any(|alias_text| **key_sequence == parse_test_key_sequence(alias_text))
+            })
+            .map(|(_, bound_action)| bound_action.action_reference.to_string())
             .collect();
         let bound_key_count = action_references.len();
         action_references.sort();
@@ -1219,8 +1295,62 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
         build_expected_client_binding(
             "notification-center",
             "<CR>",
-            "save-selected-download",
-            ClientActionKind::SaveSelectedDownload,
+            "open-selected-notification",
+            ClientActionKind::OpenSelectedNotification,
+        ),
+        build_expected_client_binding(
+            "notification-center",
+            "k",
+            "select-newer-notification",
+            ClientActionKind::SelectNewerNotification,
+        ),
+        build_expected_client_binding(
+            "notification-center",
+            "j",
+            "select-older-notification",
+            ClientActionKind::SelectOlderNotification,
+        ),
+        build_expected_client_binding(
+            "notification-center",
+            "?",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "floating-pane-tray",
+            "k",
+            "select-tray-tile-up",
+            ClientActionKind::SelectTrayTile(Direction::Up),
+        ),
+        build_expected_client_binding(
+            "floating-pane-tray",
+            "j",
+            "select-tray-tile-down",
+            ClientActionKind::SelectTrayTile(Direction::Down),
+        ),
+        build_expected_client_binding(
+            "floating-pane-tray",
+            "?",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "keybinding-hint-popup",
+            "k",
+            "scroll-keybinding-hint-popup-up",
+            ClientActionKind::ScrollKeybindingHintPopup(KeybindingHintPopupScrollStep::RowUp),
+        ),
+        build_expected_client_binding(
+            "keybinding-hint-popup",
+            "j",
+            "scroll-keybinding-hint-popup-down",
+            ClientActionKind::ScrollKeybindingHintPopup(KeybindingHintPopupScrollStep::RowDown),
+        ),
+        build_expected_client_binding(
+            "keybinding-hint-popup",
+            "?",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
         ),
         build_expected_client_binding(
             "notification-center",

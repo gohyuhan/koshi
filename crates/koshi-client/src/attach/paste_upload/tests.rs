@@ -256,6 +256,33 @@ fn a_path_that_is_no_file_or_folder_classifies_as_text_and_the_held_keys_follow_
 }
 
 #[test]
+fn an_enter_read_with_the_paste_is_no_answer_to_the_question_the_paste_opens() {
+    let mut client = build_test_client();
+    let mut test_paste_upload = TestPasteUpload::new();
+    let pasted_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let pasted_text = format_quoted_path(
+        &pasted_path.to_string_lossy(),
+        WordQuoting::DoubleQuotes,
+        OsFamily::get_own(),
+    );
+
+    test_paste_upload
+        .uplink
+        .submit_paste(&mut client, pasted_text, 0, None);
+
+    // The files are still being classified, so no card holds the keys.
+    let enter_chord = koshi_core::key::KeyChord::from_parts(
+        koshi_core::key::BindingModifierFlags::NONE,
+        koshi_core::key::Key::Named(koshi_core::key::NamedKey::Enter),
+    );
+    assert_eq!(client.find_prompt_card_mode(), None);
+    assert_eq!(
+        client.resolve_key_sequence_mode(enter_chord),
+        koshi_core::lock::LockMode::Normal
+    );
+}
+
+#[test]
 fn a_drop_asks_when_ask_before_upload_is_on_and_counts_on_the_question_card() {
     let mut client = build_test_client();
     client.client_config.file_transfer.should_ask_before_upload = true;
@@ -1255,7 +1282,7 @@ fn the_image_action_with_no_image_posts_a_notice_and_pastes_nothing() {
     );
     assert_eq!(
         list_notice_texts(&client),
-        vec!["The clipboard holds no image".to_string()]
+        vec!["The clipboard holds no image. Copy an image, then try again".to_string()]
     );
 }
 

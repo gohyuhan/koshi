@@ -21,6 +21,13 @@
 //! draft names is placed at the draft's top-left cell, moved inside the pane
 //! area.
 
+use crate::floating_chrome::{
+    FILE_UPLOAD_PROGRESS_FRAME_KEYS, FILE_UPLOAD_QUESTION_FRAME_KEYS,
+    FLOATING_PANE_TRAY_FRAME_KEYS, KEYBINDING_HINT_POPUP_FRAME_KEYS,
+    NOTIFICATION_CENTER_FRAME_KEYS, SEND_ENTER_QUESTION_FRAME_KEYS,
+};
+use koshi_config::hints::KeymapHintCatalog;
+use koshi_core::registry::ActionRegistry;
 use koshi_test_support::fixtures::build_floating_pane_id;
 
 use std::num::{NonZeroU16, NonZeroU32};
@@ -1521,4 +1528,85 @@ fn an_overlay_over_a_linked_cell_clears_the_link_and_leaves_the_rest() {
         );
     }
     assert_eq!(screen_buffer[(1, 0)].symbol(), " ");
+}
+
+/// The hint data of `lock_mode` under the built-in keybindings.
+fn build_default_keymap_hints(lock_mode: LockMode) -> KeymapHints {
+    KeymapHintCatalog::from_registry(&ActionRegistry::new())
+        .build_frame_hints(lock_mode, false, false)
+}
+
+#[test]
+fn every_surface_shows_the_default_keys_of_its_mode() {
+    for (lock_mode, frame_keys, expected_key_text) in [
+        (
+            LockMode::NotificationCenter,
+            NOTIFICATION_CENTER_FRAME_KEYS,
+            "↑↓ move · Enter open · c clear · ? keys · Esc close",
+        ),
+        (
+            LockMode::FloatingPaneTray,
+            FLOATING_PANE_TRAY_FRAME_KEYS,
+            "←↓↑→ move · Enter open · a minimize all · ? keys · Esc close",
+        ),
+        (
+            LockMode::KeybindingHintPopup,
+            KEYBINDING_HINT_POPUP_FRAME_KEYS,
+            "↑↓ scroll · Esc close",
+        ),
+        (
+            LockMode::FileUploadQuestion,
+            FILE_UPLOAD_QUESTION_FRAME_KEYS,
+            "Enter upload · Esc paste text",
+        ),
+        (
+            LockMode::FileUploadProgress,
+            FILE_UPLOAD_PROGRESS_FRAME_KEYS,
+            "Esc stop",
+        ),
+        (
+            LockMode::SendEnterQuestion,
+            SEND_ENTER_QUESTION_FRAME_KEYS,
+            "Ctrl+y send · Esc cancel",
+        ),
+    ] {
+        assert_eq!(
+            format_frame_key_text(frame_keys, &build_default_keymap_hints(lock_mode), u16::MAX),
+            expected_key_text,
+            "{lock_mode:?}"
+        );
+    }
+}
+
+#[test]
+fn a_narrow_border_drops_the_entry_before_the_last_one_first() {
+    let keymap_hints = build_default_keymap_hints(LockMode::NotificationCenter);
+
+    for (column_count, expected_key_text) in [
+        (51, "↑↓ move · Enter open · c clear · ? keys · Esc close"),
+        (50, "↑↓ move · Enter open · c clear · Esc close"),
+        (41, "↑↓ move · Enter open · Esc close"),
+        (20, "↑↓ move · Esc close"),
+        (18, "Esc close"),
+        (8, ""),
+        (0, ""),
+    ] {
+        assert_eq!(
+            format_frame_key_text(NOTIFICATION_CENTER_FRAME_KEYS, &keymap_hints, column_count),
+            expected_key_text,
+            "{column_count} columns"
+        );
+    }
+}
+
+#[test]
+fn a_surface_with_no_bound_key_shows_no_entry() {
+    assert_eq!(
+        format_frame_key_text(
+            NOTIFICATION_CENTER_FRAME_KEYS,
+            &KeymapHints::default(),
+            u16::MAX
+        ),
+        ""
+    );
 }

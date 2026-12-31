@@ -219,8 +219,8 @@ fn an_open_center_on_an_80_by_24_viewport_rests_on_the_right_24_columns_of_the_p
         Some(NotificationCenterLayout {
             center_rect: build_test_rect(56, 1, 24, 22),
             drawn_rect: build_test_rect(56, 1, 24, 22),
-            title_rect: Some(build_test_row_rect(58, 2, 16)),
-            body_rect: build_test_rect(57, 4, 22, 17),
+            title_rect: Some(build_test_row_rect(58, 1, 17)),
+            body_rect: build_test_rect(57, 2, 22, 19),
             clear_all_rect: build_test_row_rect(63, 21, 9),
         })
     );
@@ -237,8 +237,8 @@ fn a_half_hidden_center_draws_its_left_columns_moved_right_and_keeps_its_parts_a
     assert_eq!(center_layout.center_rect, build_test_rect(56, 1, 24, 22));
     assert_eq!(center_layout.drawn_rect, build_test_rect(68, 1, 12, 22));
     assert_eq!(
-        compute_floating_titlebar(center_layout.center_rect).close_button_rect,
-        Some(build_test_row_rect(76, 2, 1))
+        compute_floating_frame_top(center_layout.center_rect).close_button_rect,
+        Some(build_test_row_rect(77, 1, 1))
     );
     assert_eq!(
         center_layout.find_resting_point(Point { column: 70, row: 5 }),
@@ -342,7 +342,7 @@ fn an_open_center_has_no_layout_in_a_pane_area_shorter_than_6_rows() {
     assert_eq!(
         find_test_center_layout(&six_row_pane_area, build_open_center_viewer_chrome())
             .map(|center_layout| center_layout.body_rect),
-        Some(build_test_rect(57, 4, 22, 1))
+        Some(build_test_rect(57, 2, 22, 3))
     );
 }
 
@@ -358,8 +358,8 @@ fn a_10_column_center_cuts_its_clear_all_label_to_the_content_columns() {
         Some(NotificationCenterLayout {
             center_rect: build_test_rect(0, 1, 10, 6),
             drawn_rect: build_test_rect(0, 1, 10, 6),
-            title_rect: Some(build_test_row_rect(2, 2, 2)),
-            body_rect: build_test_rect(1, 4, 8, 1),
+            title_rect: Some(build_test_row_rect(2, 1, 3)),
+            body_rect: build_test_rect(1, 2, 8, 3),
             clear_all_rect: build_test_row_rect(1, 5, 8),
         })
     );
@@ -1171,7 +1171,7 @@ fn an_empty_center_lists_no_notifications_or_only_the_wrapped_dropped_count() {
         )
         .collect::<Vec<_>>(),
         [NotificationCenterRow::StatusText(
-            "No notifications".to_string()
+            "Nothing needs you.".to_string()
         )]
     );
     assert_eq!(
@@ -1472,7 +1472,7 @@ fn the_drawn_center_scroll_counts_only_the_cards_that_fill_the_body_below_it() {
     assert_eq!(
         compute_drawn_scroll(&center_entries, 0, body_rect, 50),
         0,
-        "a cleared center lists `No notifications` and draws from row 0"
+        "a cleared center lists `Nothing needs you.` and draws from row 0"
     );
 }
 
@@ -1571,7 +1571,7 @@ fn center_body_rows_are_reused_until_the_body_size_scroll_dropped_count_or_entri
     assert_eq!(
         *compute_card_rows(&center_entries, 0, body_rect, 0),
         [None],
-        "a clear drops the kept rows: the center lists `No notifications`"
+        "a clear drops the kept rows: the center lists `Nothing needs you.`"
     );
 }
 
@@ -1607,35 +1607,35 @@ fn the_drawn_card_under_a_body_cell_names_its_entry_and_its_dismiss_button() {
         75
     );
     assert_eq!(
-        find_card_at(75, 4),
+        find_card_at(75, 2),
         Some(NotificationCardHit {
             notification_id: newer_notification_id,
             pressed_button: Some(CardButton::Dismiss),
         })
     );
     assert_eq!(
-        find_card_at(74, 4),
+        find_card_at(74, 2),
         Some(NotificationCardHit {
             notification_id: newer_notification_id,
             pressed_button: None,
         })
     );
     assert_eq!(
-        find_card_at(75, 5),
+        find_card_at(75, 3),
         Some(NotificationCardHit {
             notification_id: newer_notification_id,
             pressed_button: None,
         })
     );
     assert_eq!(
-        find_card_at(75, 8),
+        find_card_at(75, 6),
         Some(NotificationCardHit {
             notification_id: older_notification_id,
             pressed_button: Some(CardButton::Dismiss),
         })
     );
-    assert_eq!(find_card_at(60, 9), None, "body row 5 has no item");
-    assert_eq!(find_card_at(60, 2), None, "the titlebar is off the body");
+    assert_eq!(find_card_at(60, 7), None, "body row 5 has no item");
+    assert_eq!(find_card_at(60, 1), None, "the top border is off the body");
 }
 
 #[test]
@@ -2200,37 +2200,37 @@ fn the_drawn_download_card_under_its_words_names_save_and_decline() {
             .pressed_button
     };
 
-    assert_eq!(center_layout.body_rect, build_test_rect(57, 4, 22, 17));
-    assert_eq!(find_pressed_button(63, 4), None, "the space left of Save");
+    assert_eq!(center_layout.body_rect, build_test_rect(57, 2, 22, 19));
+    assert_eq!(find_pressed_button(63, 2), None, "the space left of Save");
     assert_eq!(
-        find_pressed_button(64, 4),
+        find_pressed_button(64, 2),
         Some(CardButton::QuestionAnswer(QuestionAnswer::SaveDownload))
     );
     assert_eq!(
-        find_pressed_button(67, 4),
+        find_pressed_button(67, 2),
         Some(CardButton::QuestionAnswer(QuestionAnswer::SaveDownload))
     );
     assert_eq!(
-        find_pressed_button(68, 4),
+        find_pressed_button(68, 2),
         None,
         "the space between the words"
     );
     assert_eq!(
-        find_pressed_button(69, 4),
+        find_pressed_button(69, 2),
         Some(CardButton::QuestionAnswer(QuestionAnswer::DeclineDownload))
     );
     assert_eq!(
-        find_pressed_button(75, 4),
+        find_pressed_button(75, 2),
         Some(CardButton::QuestionAnswer(QuestionAnswer::DeclineDownload)),
         "a download offer's card has no dismiss button"
     );
     assert_eq!(
-        find_pressed_button(76, 4),
+        find_pressed_button(76, 2),
         None,
         "the space right of Decline"
     );
     assert_eq!(
-        find_pressed_button(64, 5),
+        find_pressed_button(64, 3),
         None,
         "the header row under Save is the card, not the button"
     );
@@ -2337,21 +2337,21 @@ fn the_drawn_card_under_its_focus_button_names_its_pane() {
         73
     );
     assert_eq!(
-        find_card_at(73, 4),
+        find_card_at(73, 2),
         Some(NotificationCardHit {
             notification_id,
             pressed_button: Some(CardButton::FocusPane(pane_id)),
         })
     );
     assert_eq!(
-        find_card_at(75, 4),
+        find_card_at(75, 2),
         Some(NotificationCardHit {
             notification_id,
             pressed_button: Some(CardButton::Dismiss),
         })
     );
     assert_eq!(
-        find_card_at(72, 4),
+        find_card_at(72, 2),
         Some(NotificationCardHit {
             notification_id,
             pressed_button: None,
@@ -2359,7 +2359,7 @@ fn the_drawn_card_under_its_focus_button_names_its_pane() {
         "the space left of `↗` is the card, not the button"
     );
     assert_eq!(
-        find_card_at(73, 5),
+        find_card_at(73, 3),
         Some(NotificationCardHit {
             notification_id,
             pressed_button: None,

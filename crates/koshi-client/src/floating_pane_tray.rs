@@ -417,7 +417,10 @@ impl FloatingPaneTrayAnchor {
                         .position(|floating_pane| {
                             floating_pane.get_floating_pane_id() == floating_pane_id
                         })?;
-                let tile_rect = *tray_layout.slot_rects.get(tile_index)?;
+                let tile_rect = *tray_layout
+                    .slot_rects
+                    .get(tile_index)
+                    .filter(|slot_rect| slot_rect.size.row_count > 0)?;
                 Some(Rect::from_origin_and_size(
                     Point {
                         column: tile_rect

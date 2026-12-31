@@ -29,9 +29,12 @@ pub const CANCEL_BUTTON_TEXT: &str = "[Cancel]";
 /// two buttons.
 const CARD_GAP_COLUMN_COUNT: u16 = 2;
 
-/// The rows the card takes: its top border, its one text row, its bottom
-/// border.
+/// The rows of a card with its buttons beside its text: the top border, one
+/// row, the bottom border.
 const CARD_ROW_COUNT: u16 = 3;
+
+/// The rows of a card with its buttons under its text.
+const STACKED_CARD_ROW_COUNT: u16 = 4;
 
 /// Which prompt card a viewer shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,17 +140,23 @@ impl PromptCardLayout {
 /// The layout of `prompt_card` over `pane_area`, the screen cells of the
 /// pane area.
 ///
-/// The card is 3 rows tall and sits on the last 3 rows of the pane area,
-/// centered across it. Inside the border ring, one blank column on each side
-/// frames the text row: the text, 2 blank columns, then each button with 2
-/// blank columns between buttons. The card is as wide as that row needs for
-/// the whole text, and no wider than the pane area. A narrower card cuts the
-/// text. `None` when the pane area has fewer than 3 rows, or too few columns
-/// for the border, the padding, one cell of text and the buttons.
+/// The card sits on the last rows of the pane area, centered across it, with
+/// its border ring and one blank column on each side inside it. It is as wide
+/// as its content needs, and no wider than the pane area.
+///
+/// - The card is 3 rows tall and holds one row: the text, 2 blank columns,
+///   then each button with 2 blank columns between buttons.
+/// - A pane area too narrow for that row with the whole text, and at least 4
+///   rows tall, gives a card of 4 rows: the text, then the buttons under it.
+///
+/// A card too narrow for its text cuts the text. `None` when the pane area has
+/// fewer than 3 rows, or too few columns for the border, the padding and the
+/// buttons with one cell of text.
 ///
 /// Example: a progress card with 20 columns of text over an 80x24 pane area at
 /// `(0, 1)` is 32 columns wide at `(24, 22)`: text at `(26, 23)`, 20 wide, and
-/// `[Stop]` at `(48, 23)`.
+/// `[Stop]` at `(48, 23)`. Over a 20x10 pane area at `(0, 1)` it is 20 columns
+/// wide at `(0, 7)`: text at `(2, 8)`, 16 wide, and `[Stop]` at `(2, 9)`.
 #[must_use]
 pub fn find_prompt_card_layout(
     prompt_card: PromptCard,
@@ -160,36 +169,63 @@ pub fn find_prompt_card_layout(
         .sum::<u16>()
         + CARD_GAP_COLUMN_COUNT * (card_buttons.len() as u16 - 1);
     let frame_column_count = 4 + CARD_GAP_COLUMN_COUNT + buttons_column_count;
-    let least_card_column_count = frame_column_count + 1;
+    let row_column_count = frame_column_count.saturating_add(prompt_card.text_column_count);
+    let is_stacked = row_column_count > pane_area.width
+        && pane_area.height >= STACKED_CARD_ROW_COUNT
+        && pane_area.width >= 4 + buttons_column_count;
+    let least_card_column_count = if is_stacked {
+        4 + buttons_column_count
+    } else {
+        frame_column_count + 1
+    };
     if pane_area.height < CARD_ROW_COUNT || pane_area.width < least_card_column_count {
         return None;
     }
-    let card_column_count = frame_column_count
-        .saturating_add(prompt_card.text_column_count)
-        .clamp(least_card_column_count, pane_area.width);
+    let (card_column_count, card_row_count) = if is_stacked {
+        let content_column_count = prompt_card.text_column_count.max(buttons_column_count);
+        (
+            content_column_count.saturating_add(4).min(pane_area.width),
+            STACKED_CARD_ROW_COUNT,
+        )
+    } else {
+        (
+            row_column_count.clamp(least_card_column_count, pane_area.width),
+            CARD_ROW_COUNT,
+        )
+    };
     let card_rect = Rect::from_origin_and_size(
         Point {
             column: pane_area.x + (pane_area.width - card_column_count) / 2,
-            row: pane_area.y + pane_area.height - CARD_ROW_COUNT,
+            row: pane_area.y + pane_area.height - card_row_count,
         },
         Size {
             column_count: card_column_count,
-            row_count: CARD_ROW_COUNT,
+            row_count: card_row_count,
         },
     );
-    let text_row = card_rect.origin.row + 1;
+    let text_column_count = if is_stacked {
+        card_column_count - 4
+    } else {
+        card_column_count - frame_column_count
+    };
     let text_rect = Rect::from_origin_and_size(
         Point {
             column: card_rect.origin.column + 2,
-            row: text_row,
+            row: card_rect.origin.row + 1,
         },
         Size {
-            column_count: card_column_count - frame_column_count,
+            column_count: text_column_count,
             row_count: 1,
         },
     );
-    let mut button_column =
-        text_rect.origin.column + text_rect.size.column_count + CARD_GAP_COLUMN_COUNT;
+    let (mut button_column, button_row) = if is_stacked {
+        (text_rect.origin.column, text_rect.origin.row + 1)
+    } else {
+        (
+            text_rect.origin.column + text_rect.size.column_count + CARD_GAP_COLUMN_COUNT,
+            text_rect.origin.row,
+        )
+    };
     let mut button_rects = Vec::with_capacity(card_buttons.len());
     for card_button in card_buttons {
         let button_column_count = button_text_column_count(*card_button);
@@ -198,7 +234,7 @@ pub fn find_prompt_card_layout(
             Rect::from_origin_and_size(
                 Point {
                     column: button_column,
-                    row: text_row,
+                    row: button_row,
                 },
                 Size {
                     column_count: button_column_count,

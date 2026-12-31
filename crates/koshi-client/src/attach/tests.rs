@@ -7947,7 +7947,7 @@ fn a_paste_too_big_for_one_frame_sends_nothing_and_warns() {
     assert_eq!(
         posted_texts,
         vec![String::from(
-            "The paste is larger than 16 MiB. Nothing was pasted."
+            "The paste is larger than 16 MiB. Nothing was pasted. Paste it in smaller parts."
         )]
     );
 }
@@ -19686,15 +19686,15 @@ fn a_minimized_pane_slides_into_its_tile_while_the_tray_is_open() {
         )
         .expect("the slide repaints without a session frame");
 
-    // Tile 0 sits at screen (7, 4), pane-area (7, 3) 10x3.
+    // Tile 0 sits at screen (7, 2), pane-area (7, 1) 10x3.
     assert_eq!(
         screen.shown_animated_floating_pane_slots,
         vec![build_sliding_floating_pane_slot(
             floating_slot_pane_id,
             8,
-            3,
+            1,
             15,
-            4
+            5
         )]
     );
 }
@@ -22390,10 +22390,10 @@ fn a_minimize_slide_whose_tray_opens_goes_on_to_the_tile_from_where_it_stands() 
         .expect("the open tray draws");
 
     assert_eq!(screen.shown_animated_floating_pane_slots, drawn_slots);
-    // Tile 0 sits at pane-area (7, 3) 10x3.
+    // Tile 0 sits at pane-area (7, 1) 10x3.
     assert_eq!(
         screen.floating_pane_minimize_animations[0].to_outer_rect,
-        koshi_test_support::fixtures::build_cell_rect(7, 3, 10, 3)
+        koshi_test_support::fixtures::build_cell_rect(7, 1, 10, 3)
     );
 }
 

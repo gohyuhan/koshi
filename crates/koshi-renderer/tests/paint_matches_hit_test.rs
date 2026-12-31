@@ -614,7 +614,7 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
             .expect("the test viewport fits the popup");
     let close_button_rect = popup_layout
         .close_button_rect
-        .expect("the popup's titlebar has room for its close button");
+        .expect("the popup's top border has room for its close button");
 
     let mut popup_cell_count = 0_u32;
     for row_index in 0..TEST_VIEWPORT_SIZE.row_count {
@@ -645,11 +645,11 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
             }
         }
     }
-    // The 39x5 popup that fits the content's 35 columns and one row at
-    // `(10, 4)` on a 60x14 viewport, less its close button.
-    assert_eq!(popup_cell_count, 39 * 5 - 1);
+    // The 39x3 popup that fits the content's 35 columns and one row at
+    // `(10, 5)` on a 60x14 viewport, less its close button.
+    assert_eq!(popup_cell_count, 39 * 3 - 1);
     assert_eq!(
-        get_row_text(&screen_buffer, 7, 12, 17),
+        get_row_text(&screen_buffer, 6, 12, 17),
         "Alt+/",
         "the popup's first body row"
     );
@@ -991,7 +991,7 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
 
     // ` TRAY ` takes columns 54 to 59 and the button 51 to 53. Four slots per
     // row fit the 54 columns left of the tray's right border: the tray is
-    // 47x13 at (7, 1), slot 0 at (9, 4) and slot 1 at (20, 4).
+    // 47x11 at (7, 1), slot 0 at (9, 2) and slot 1 at (20, 2).
     assert_eq!(get_row_text(&screen_buffer, 0, 51, 54), " ⧉ ");
     for column_index in 51..54 {
         assert_eq!(
@@ -1005,18 +1005,15 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
             HitRegion::FloatingPaneTrayButton
         );
     }
-    // The tray paints, row by row from (7, 1): the top border, the titlebar
-    // with the selected tile's title, the label at columns 36 to 47 and the
-    // close button at column 50, the separator, three rows of four slots,
-    // and the bottom border.
+    // The tray paints, row by row from (7, 1): the top border with the
+    // selected tile's title, the label at columns 37 to 48 and the close
+    // button at column 51, three rows of four slots, and the bottom border.
     let empty_slot_rows = ["╭────────╮", "│        │", "╰────────╯"];
     let expected_tray_rows = vec![
-        format!("╭{}╮", "─".repeat(45)),
-        format!("│ htop{}minimize all  ✕  │", " ".repeat(23)),
-        format!("├{}┤", "─".repeat(45)),
+        format!("╭ htop {} minimize all  ✕ ╮", "─".repeat(22)),
         format!("│ ╭ 1 ─────╮ ╭ 2 ─────╮ {0} {0} │", empty_slot_rows[0]),
         format!(
-            "│ │ htop   │ │ logs   │ │ + new  │ {0} │",
+            "│ │▌htop   │ │ logs   │ │ + new  │ {0} │",
             empty_slot_rows[1]
         ),
         format!("│ ╰────────╯ ╰────────╯ {0} {0} │", empty_slot_rows[2]),
@@ -1028,23 +1025,23 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[2]),
         format!("╰{}╯", "─".repeat(45)),
     ];
-    let painted_tray_rows: Vec<String> = (1..14)
+    let painted_tray_rows: Vec<String> = (1..12)
         .map(|row_index| get_row_text(&screen_buffer, row_index, 7, 54))
         .collect();
     assert_eq!(painted_tray_rows, expected_tray_rows);
 
     // Every cell of the tray hits the region painted there: tile 0's box at
-    // (9, 4) 10x3, tile 1's box at (20, 4) 10x3, the `+ new` tile's box at
-    // (31, 4) 10x3, the label's 12 cells and the close button on row 2, and
+    // (9, 2) 10x3, tile 1's box at (20, 2) 10x3, the `+ new` tile's box at
+    // (31, 2) 10x3, the label's 12 cells and the close button on row 1, and
     // the tray for every other cell, the empty slots included.
     let tile_rects = [
-        build_cell_rect(9, 4, 10, 3),
-        build_cell_rect(20, 4, 10, 3),
-        build_cell_rect(31, 4, 10, 3),
+        build_cell_rect(9, 2, 10, 3),
+        build_cell_rect(20, 2, 10, 3),
+        build_cell_rect(31, 2, 10, 3),
     ];
-    let label_rect = build_cell_rect(36, 2, 12, 1);
-    let close_button_point = Point { column: 50, row: 2 };
-    for row_index in 1..14 {
+    let label_rect = build_cell_rect(37, 1, 12, 1);
+    let close_button_point = Point { column: 51, row: 1 };
+    for row_index in 1..12 {
         for column_index in 7..54 {
             let screen_point = Point {
                 column: column_index,
@@ -1154,17 +1151,17 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
         );
     }
 
-    // The center is 24x12 at (36, 1): its close button at (56, 2), its body
-    // at (37, 4) 22x7 with the entry's card on rows 4 to 7, and `Clear all`
+    // The center is 24x12 at (36, 1): its close button at (57, 1), its body
+    // at (37, 2) 22x9 with the entry's card on rows 2 to 5, and `Clear all`
     // at columns 43 to 51 of row 11.
     let expected_center_rows = vec![
-        format!("╭{}╮", "─".repeat(22)),
-        "│ Notifications     ✕  │".to_string(),
-        format!("├{}┤", "─".repeat(22)),
+        format!("╭ Notifications {} ✕ ╮", "─".repeat(4)),
         format!("│╭{} ✕ ─╮│", "─".repeat(16)),
         format!("││ [Koshi] Error{}││", " ".repeat(6)),
         format!("││ pane exited{}││", " ".repeat(8)),
         format!("│╰{}╯│", "─".repeat(20)),
+        format!("│{}│", " ".repeat(22)),
+        format!("│{}│", " ".repeat(22)),
         format!("│{}│", " ".repeat(22)),
         format!("│{}│", " ".repeat(22)),
         format!("│{}│", " ".repeat(22)),
@@ -1175,8 +1172,8 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
         .map(|row_index| get_row_text(&screen_buffer, row_index, 36, 60))
         .collect();
     assert_eq!(painted_center_rows, expected_center_rows);
-    let center_close_point = Point { column: 56, row: 2 };
-    let center_body_rect = build_cell_rect(37, 4, 22, 7);
+    let center_close_point = Point { column: 57, row: 1 };
+    let center_body_rect = build_cell_rect(37, 2, 22, 9);
     let center_clear_all_rect = build_cell_rect(43, 11, 9, 1);
     for row_index in 1..13 {
         for column_index in 36..60 {

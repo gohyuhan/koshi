@@ -159,9 +159,7 @@ fn an_open_center_draws_one_card_per_entry_newest_first_then_the_wrapped_dropped
     assert_eq!(
         format_right_box_rows(&render_buffer, 1..23),
         [
-            "╭──────────────────────╮",
-            "│ Notifications     ✕  │",
-            "├──────────────────────┤",
+            "╭ Notifications ──── ✕ ╮",
             "│╭──────────────── ✕ ─╮│",
             "││ [Koshi] Error ×2   ││",
             "││ pane …a1b2 killed  ││",
@@ -175,6 +173,8 @@ fn an_open_center_draws_one_card_per_entry_newest_first_then_the_wrapped_dropped
             "│ 3 older              │",
             "│ notifications were   │",
             "│ dropped              │",
+            "│                      │",
+            "│                      │",
             "│                      │",
             "│                      │",
             "│                      │",
@@ -221,7 +221,7 @@ fn a_scrolled_center_draws_its_body_from_the_scrolled_row() {
 
     // Body row 5 is the header of `entry 9`, the second newest card.
     assert_eq!(
-        format_right_box_rows(&render_buffer, 4..8),
+        format_right_box_rows(&render_buffer, 2..6),
         [
             format_card_text_row("[Koshi] Info"),
             format_card_text_row("entry 9"),
@@ -229,11 +229,13 @@ fn a_scrolled_center_draws_its_body_from_the_scrolled_row() {
             "│╭──────────────── ✕ ─╮│".to_string(),
         ]
     );
-    // The last body row, row 20, draws body row 21: the header of `entry 5`.
+    // The last body rows draw body rows 21 to 23: the end of `entry 5`.
     assert_eq!(
-        format_right_box_rows(&render_buffer, 20..22),
+        format_right_box_rows(&render_buffer, 18..22),
         [
             format_card_text_row("[Koshi] Info"),
+            format_card_text_row("entry 5"),
+            "│╰────────────────────╯│".to_string(),
             "│      Clear all       │".to_string(),
         ]
     );
@@ -249,10 +251,10 @@ fn a_center_scrolled_past_its_last_row_draws_its_last_row_on_its_last_body_row()
     };
     let render_snapshot = build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &[]);
 
-    // 44 body rows in 17 body rows: the last row is drawn from row 27.
+    // 44 body rows in 19 body rows: the last row is drawn from row 25.
     let at_the_last_row = render_notification_frame(
         &render_snapshot,
-        build_open_center_viewer_chrome(27),
+        build_open_center_viewer_chrome(25),
         notification_view,
     );
     let past_the_last_row = render_notification_frame(
@@ -277,7 +279,7 @@ fn a_center_scrolled_past_its_last_row_draws_its_last_row_on_its_last_body_row()
 }
 
 #[test]
-fn an_empty_center_reads_no_notifications() {
+fn an_empty_center_says_that_nothing_needs_the_person() {
     let notification_entries = VecDeque::new();
     let render_buffer = render_notification_frame(
         &build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &[]),
@@ -290,8 +292,8 @@ fn an_empty_center_reads_no_notifications() {
     );
 
     assert_eq!(
-        format_right_box_rows(&render_buffer, 4..6),
-        ["│ No notifications     │", "│                      │"]
+        format_right_box_rows(&render_buffer, 2..4),
+        ["│ Nothing needs you.   │", "│                      │"]
     );
 }
 
@@ -316,42 +318,52 @@ fn the_selected_card_takes_the_hover_border_style_and_the_center_the_focused_sty
         (theme.focused_border_color, Modifier::BOLD)
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 76, 2),
+        get_cell_color_and_modifier(&render_buffer, 77, 1),
         (theme.focused_border_color, Modifier::BOLD)
     );
     assert_eq!(
         get_cell_color_and_modifier(&render_buffer, 63, 21),
         (theme.focused_border_color, Modifier::BOLD)
     );
-    // The newest card, rows 4 to 8, is not selected.
+    // The newest card, rows 2 to 6, is not selected.
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 57, 4),
+        get_cell_color_and_modifier(&render_buffer, 57, 2),
         unfocused_border
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 75, 4),
+        get_cell_color_and_modifier(&render_buffer, 75, 2),
         unfocused_border
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 78, 6),
+        get_cell_color_and_modifier(&render_buffer, 78, 4),
         unfocused_border
     );
-    // The selected card, rows 9 to 13.
+    // The selected card, rows 7 to 11.
+    assert_eq!(
+        get_cell_color_and_modifier(&render_buffer, 57, 7),
+        hover_border
+    );
+    assert_eq!(
+        get_cell_color_and_modifier(&render_buffer, 75, 7),
+        hover_border
+    );
     assert_eq!(
         get_cell_color_and_modifier(&render_buffer, 57, 9),
         hover_border
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 75, 9),
+        get_cell_color_and_modifier(&render_buffer, 78, 11),
         hover_border
     );
+    // Only the selected card shows `▌` on its left border and bold text.
+    assert_eq!(render_buffer[(57, 3)].symbol(), "│");
+    assert_eq!(render_buffer[(57, 8)].symbol(), "▌");
+    assert_eq!(render_buffer[(59, 4)].modifier, Modifier::empty());
+    assert_eq!(render_buffer[(59, 9)].modifier, Modifier::BOLD);
+    // The selected card is the second of the two.
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 57, 11),
-        hover_border
-    );
-    assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 78, 13),
-        hover_border
+        format_right_box_rows(&render_buffer, 22..23),
+        ["╰──────────────── 2/2 ─╯"]
     );
 }
 
@@ -374,40 +386,40 @@ fn each_header_takes_its_severity_style_and_the_status_text_is_dim() {
     );
 
     assert_eq!(
-        format_rendered_cells(&render_buffer, 5, 59..72),
+        format_rendered_cells(&render_buffer, 3, 59..72),
         "[Koshi] Error"
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 59, 5),
+        get_cell_color_and_modifier(&render_buffer, 59, 3),
         (theme.accent_color, Modifier::BOLD | Modifier::REVERSED)
     );
-    assert_eq!(format_rendered_cells(&render_buffer, 6, 59..65), "killed");
+    assert_eq!(format_rendered_cells(&render_buffer, 4, 59..65), "killed");
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 59, 6),
+        get_cell_color_and_modifier(&render_buffer, 59, 4),
         (Color::Reset, Modifier::empty())
     );
     assert_eq!(
-        format_rendered_cells(&render_buffer, 9, 59..74),
+        format_rendered_cells(&render_buffer, 7, 59..74),
         "[Koshi] Warning"
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 59, 9),
+        get_cell_color_and_modifier(&render_buffer, 59, 7),
         (theme.hover_border_color, Modifier::BOLD)
     );
     assert_eq!(
-        format_rendered_cells(&render_buffer, 13, 59..71),
+        format_rendered_cells(&render_buffer, 11, 59..71),
         "[Koshi] Info"
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 59, 13),
+        get_cell_color_and_modifier(&render_buffer, 59, 11),
         (theme.focused_border_color, Modifier::BOLD)
     );
     assert_eq!(
-        format_right_box_rows(&render_buffer, 16..18),
+        format_right_box_rows(&render_buffer, 14..16),
         ["│ 1 older notification │", "│ was dropped          │"]
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 58, 16),
+        get_cell_color_and_modifier(&render_buffer, 58, 14),
         (theme.unfocused_border_color, Modifier::empty())
     );
 }
@@ -418,7 +430,7 @@ fn a_narrow_center_ends_its_title_in_an_ellipsis() {
     let render_buffer = render_notification_frame(
         &build_tray_test_render_snapshot(
             Size {
-                column_count: 20,
+                column_count: 18,
                 row_count: 10,
             },
             &[],
@@ -432,8 +444,8 @@ fn a_narrow_center_ends_its_title_in_an_ellipsis() {
     );
 
     assert_eq!(
-        format_rendered_cells(&render_buffer, 2, 0..20),
-        "│ Notificatio…  ✕  │"
+        format_rendered_cells(&render_buffer, 1, 0..18),
+        "╭ Notificati…  ✕ ╮"
     );
 }
 
@@ -458,16 +470,12 @@ fn a_half_hidden_center_draws_its_left_columns_at_the_pane_area_edge() {
     assert_eq!(
         format_rendered_cells(&render_buffer, 1, 56..80),
         format!(
-            "{}╭───────────",
+            "{}╭ Notificati",
             format_rendered_cells(&plain_render_buffer, 1, 56..68)
         )
     );
     assert_eq!(
-        format_rendered_cells(&render_buffer, 2, 68..80),
-        "│ Notificati"
-    );
-    assert_eq!(
-        format_rendered_cells(&render_buffer, 5, 68..80),
+        format_rendered_cells(&render_buffer, 3, 68..80),
         "││ [Koshi] E"
     );
     assert_eq!(
@@ -806,11 +814,11 @@ fn a_card_about_a_held_pane_draws_its_focus_button_left_of_its_dismiss_button() 
     );
 
     assert_eq!(
-        format_right_box_rows(&render_buffer, 4..5),
+        format_right_box_rows(&render_buffer, 2..3),
         ["│╭────────────── ↗ ✕ ─╮│"]
     );
     assert_eq!(
-        format_right_box_rows(&render_buffer, 9..10),
+        format_right_box_rows(&render_buffer, 7..8),
         ["│╭──────────────── ✕ ─╮│"],
         "the card of an entry about no pane draws no focus button"
     );
@@ -833,7 +841,7 @@ fn a_card_about_a_closed_pane_draws_pane_closed_left_of_its_dismiss_button() {
     );
 
     assert_eq!(
-        format_right_box_rows(&render_buffer, 4..5),
+        format_right_box_rows(&render_buffer, 2..3),
         ["│╭──── pane closed ✕ ─╮│"]
     );
 }
@@ -859,7 +867,7 @@ fn a_card_narrower_than_19_columns_draws_no_pane_closed_text() {
     );
 
     assert_eq!(
-        format_rendered_cells(&render_buffer, 4, 0..20),
+        format_rendered_cells(&render_buffer, 2, 0..20),
         "│╭──────────── ✕ ─╮│"
     );
 }
@@ -890,7 +898,7 @@ fn a_download_offer_card_draws_save_and_decline_in_place_of_a_dismiss_button() {
     );
 
     assert_eq!(
-        format_rendered_cells(&render_buffer, 4, 56..80),
+        format_rendered_cells(&render_buffer, 2, 56..80),
         "│╭───── Save Decline ─╮│"
     );
 }
@@ -913,7 +921,7 @@ fn a_download_offer_card_narrower_than_18_columns_draws_neither_word_nor_a_dismi
     );
 
     assert_eq!(
-        format_rendered_cells(&render_buffer, 4, 0..19),
+        format_rendered_cells(&render_buffer, 2, 0..19),
         "│╭───────────────╮│"
     );
 }
@@ -938,7 +946,7 @@ fn an_open_request_card_that_offers_always_draws_its_three_words_on_an_80_column
     );
 
     assert_eq!(
-        format_rendered_cells(&render_buffer, 4, 56..80),
+        format_rendered_cells(&render_buffer, 2, 56..80),
         "│╭─ Open Always Deny ─╮│"
     );
 }

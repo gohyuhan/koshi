@@ -1,30 +1,37 @@
-//! The viewer's open floating pane tray: its floating chrome, its titlebar,
+//! The viewer's open floating pane tray: its floating chrome, its top border,
 //! and one tile per slot, drawn over the floating panes.
 
 use ratatui::buffer::Buffer;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 
 use koshi_core::geometry::{Point, Rect, Size};
 
+use crate::floating_chrome::FLOATING_PANE_TRAY_FRAME_KEYS;
 use crate::floating_pane_tray::{
     compute_tray_tile_count, select_toggle_minimize_all_label_text, FloatingPaneTrayLayout,
 };
 use crate::pane_label::fit_pane_label;
-use crate::snapshot::{FloatingPane, FloatingPaneTray, RenderSnapshot};
+use crate::snapshot::{FloatingPane, FloatingPaneTray, KeymapHints, RenderSnapshot};
 use crate::theme::Theme;
 
-use super::floating::draw_floating_frame;
+use super::floating::{draw_floating_frame, draw_frame_keys, write_frame_label};
 use super::style::{
     compute_attention_border_style, compute_focused_border_style, compute_hover_border_style,
     compute_placement_hover_border_style, compute_unfocused_border_style,
 };
 use super::{
     draw_pane_border, get_text_width, mark_waiting_name, place_screen_rect, write_text_clipped,
-    write_text_fitted, DrawnRows,
+    DrawnRows,
 };
 
 /// The text of the tile that creates a floating pane.
 const NEW_FLOATING_PANE_TILE_TEXT: &str = "+ new";
+
+/// The tray's title while the hovered or selected tile has no name.
+const TRAY_TITLE_TEXT: &str = "Floating panes";
+
+/// The mark before the name of the selected tile.
+pub(super) const SELECTED_MARK_TEXT: &str = "▌";
 
 /// Draw the open tray `tray_layout` over every cell drawn before it, in this
 /// order:
@@ -33,7 +40,7 @@ const NEW_FLOATING_PANE_TILE_TEXT: &str = "+ new";
 ///    border style.
 /// 2. Writes the title of the tile under the pointer
 ///    (`floating_pane_tray.hovered_tile_index`), else of the selected tile
-///    ([`format_floating_pane_label`]), in the titlebar's tile title cells, and
+///    ([`format_floating_pane_label`]), in the top border's tile title cells, and
 ///    the label ([`select_toggle_minimize_all_label_text`]) in the label's
 ///    cells, each fitted to its cells ([`write_text_fitted`]) in the focused
 ///    border style. The `+ new` tile has no title.
@@ -63,14 +70,15 @@ const NEW_FLOATING_PANE_TILE_TEXT: &str = "+ new";
 /// Every step runs only over the rows `drawn_rows` draws. A tray on no drawn
 /// row is not drawn.
 ///
-/// Example: tile `0` of `htop`, lit and selected, at `(7, 4)` reads
-/// `╭ 1 ─────╮`, `│ htop   │` and `╰────────╯`. Tile `1` of `logserver`
+/// Example: tile `0` of `htop`, lit and selected, at `(7, 2)` reads
+/// `╭ 1 ─────╮`, `│▌htop   │` and `╰────────╯`. Tile `1` of `logserver`
 /// reads `╭ 2 ─────╮`, `│ logser…│` and `╰────────╯`, and reads `│log… [3]│`
 /// on its title row while its floating pane holds 3 panes.
 pub(super) fn draw_floating_pane_tray(
     render_snapshot: &RenderSnapshot,
     tray_layout: &FloatingPaneTrayLayout,
     floating_pane_tray: FloatingPaneTray,
+    keymap_hints: &KeymapHints,
     theme: &Theme,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
@@ -88,26 +96,51 @@ pub(super) fn draw_floating_pane_tray(
         drawn_rows,
         screen_buffer,
     );
+    let tile_count = compute_tray_tile_count(session_snapshot.floating_panes.len());
+    // The selected tile's place among the tiles, while a tile does not show.
+    let position_text = tray_layout.slot_rects[..tile_count]
+        .iter()
+        .any(|slot_rect| slot_rect.size.row_count == 0)
+        .then(|| {
+            format!(
+                " {}/{tile_count} ",
+                floating_pane_tray.selected_tile_index + 1
+            )
+        });
+    draw_frame_keys(
+        tray_area,
+        FLOATING_PANE_TRAY_FRAME_KEYS,
+        keymap_hints,
+        position_text.as_deref(),
+        tray_style,
+        drawn_rows,
+        screen_buffer,
+    );
 
-    if drawn_rows.is_row_drawn(tray_area.y.saturating_add(1)) {
+    if drawn_rows.is_row_drawn(tray_area.y) {
         let header_tile_index = floating_pane_tray
             .hovered_tile_index
             .unwrap_or(floating_pane_tray.selected_tile_index);
         if let Some(tile_title_rect) = tray_layout.tile_title_rect {
-            if let Some(floating_pane) = session_snapshot.floating_panes.get(header_tile_index) {
-                let pane_label = format_floating_pane_label(
-                    render_snapshot,
-                    floating_pane,
-                    tile_title_rect.size.column_count,
-                );
-                write_text_fitted(screen_buffer, tile_title_rect, &pane_label, tray_style);
-            }
+            let pane_label = session_snapshot
+                .floating_panes
+                .get(header_tile_index)
+                .map(|floating_pane| {
+                    format_floating_pane_label(
+                        render_snapshot,
+                        floating_pane,
+                        tile_title_rect.size.column_count,
+                    )
+                })
+                .filter(|pane_label| !pane_label.is_empty())
+                .unwrap_or_else(|| TRAY_TITLE_TEXT.to_owned());
+            write_frame_label(screen_buffer, tile_title_rect, &pane_label, tray_style);
         }
         if let (Some(toggle_minimize_all_rect), Some(label_text)) = (
             tray_layout.toggle_minimize_all_rect,
             select_toggle_minimize_all_label_text(session_snapshot),
         ) {
-            write_text_fitted(
+            write_frame_label(
                 screen_buffer,
                 toggle_minimize_all_rect,
                 label_text,
@@ -116,8 +149,10 @@ pub(super) fn draw_floating_pane_tray(
         }
     }
 
-    let tile_count = compute_tray_tile_count(session_snapshot.floating_panes.len());
     for (slot_index, slot_rect) in tray_layout.slot_rects.iter().enumerate() {
+        if slot_rect.size.row_count == 0 {
+            continue;
+        }
         let slot_area = place_screen_rect(*slot_rect);
         if slot_index >= tile_count {
             draw_pane_border(
@@ -222,6 +257,25 @@ pub(super) fn draw_floating_pane_tray(
                 title_row_rect,
                 &format!(" {tile_label} "),
                 tile_text_style,
+            );
+        }
+        if slot_index == floating_pane_tray.selected_tile_index {
+            let title_row_area = place_screen_rect(title_row_rect);
+            screen_buffer.set_style(
+                title_row_area,
+                Style::default().add_modifier(Modifier::BOLD),
+            );
+            write_text_clipped(
+                screen_buffer,
+                Rect::from_origin_and_size(
+                    title_row_rect.origin,
+                    Size {
+                        column_count: 1,
+                        row_count: 1,
+                    },
+                ),
+                SELECTED_MARK_TEXT,
+                tile_border_style,
             );
         }
     }

@@ -1,11 +1,11 @@
-//! Tests for drawing the floating pane tray: its floating chrome and titlebar
-//! over the floating panes, one ring per slot with the tile's number and
+//! Tests for drawing the floating pane tray: its floating chrome and top
+//! border over the floating panes, one ring per slot with the tile's number and
 //! title or the `+ new` text, a title cut with `…` where it does not fit, a
 //! tile of a floating pane that holds two panes or more with its pane count
 //! `[N]` at the right end and its title fitted before it, the
 //! lit, gray, `+ new`, selected and empty styles, the attention style of a
 //! tile whose floating pane waits for a person, the title of the tile under
-//! the pointer in the titlebar, the tabline button in reverse video while the
+//! the pointer on the top border, the tabline button in reverse video while the
 //! tray is open, and no cursor under the tray.
 
 use super::*;
@@ -103,23 +103,21 @@ fn get_style_color_and_modifier(style: Style) -> (Color, Modifier) {
 }
 
 #[test]
-fn the_open_tray_draws_its_titlebar_its_slots_and_each_tiles_number_and_title() {
+fn the_open_tray_draws_its_top_border_its_slots_and_each_tiles_number_and_title() {
     let render_buffer = render_tray_frame(
         &build_htop_and_logs_render_snapshot(),
         build_open_tray_viewer_chrome(0),
     );
 
-    let tray_rows: Vec<String> = (1..11)
+    let tray_rows: Vec<String> = (1..9)
         .map(|row_index| format_rendered_cells(&render_buffer, row_index, 5..74))
         .collect();
     assert_eq!(
         tray_rows,
         [
-            "╭───────────────────────────────────────────────────────────────────╮",
-            "│ htop                                             minimize all  ✕  │",
-            "├───────────────────────────────────────────────────────────────────┤",
+            "╭ htop ──────────────────────────────────────────── minimize all  ✕ ╮",
             "│ ╭ 1 ─────╮ ╭ 2 ─────╮ ╭────────╮ ╭────────╮ ╭────────╮ ╭────────╮ │",
-            "│ │ htop   │ │ logs   │ │ + new  │ │        │ │        │ │        │ │",
+            "│ │▌htop   │ │ logs   │ │ + new  │ │        │ │        │ │        │ │",
             "│ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ │",
             "│ ╭────────╮ ╭────────╮ ╭────────╮ ╭────────╮ ╭────────╮ ╭────────╮ │",
             "│ │        │ │        │ │        │ │        │ │        │ │        │ │",
@@ -162,8 +160,8 @@ fn a_tile_of_a_floating_pane_with_several_panes_reads_its_title_and_its_pane_cou
     let render_buffer = render_tray_frame(&render_snapshot, build_open_tray_viewer_chrome(0));
 
     assert_eq!(
-        format_rendered_cells(&render_buffer, 5, 5..74),
-        "│ │htop [3]│ │log… [3]│ │vim  [3]│ │ zsh    │ │ + new  │ │        │ │"
+        format_rendered_cells(&render_buffer, 3, 5..74),
+        "│ │▌top [3]│ │log… [3]│ │vim  [3]│ │ zsh    │ │ + new  │ │        │ │"
     );
 }
 
@@ -195,17 +193,15 @@ fn a_title_too_long_for_its_cells_ends_in_an_ellipsis_and_every_tile_keeps_its_n
 
     let render_buffer = render_tray_frame(&render_snapshot, build_open_tray_viewer_chrome(0));
 
-    let tray_rows: Vec<String> = (1..11)
+    let tray_rows: Vec<String> = (1..9)
         .map(|row_index| format_rendered_cells(&render_buffer, row_index, 5..74))
         .collect();
     assert_eq!(
         tray_rows,
         [
-            "╭───────────────────────────────────────────────────────────────────╮",
-            "│ abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstu…  restore all  ✕  │",
-            "├───────────────────────────────────────────────────────────────────┤",
+            "╭ abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv…  restore all  ✕ ╮",
             "│ ╭ 1 ─────╮ ╭ 2 ─────╮ ╭ 3 ─────╮ ╭ 4 ─────╮ ╭ 5 ─────╮ ╭ 6 ─────╮ │",
-            "│ │ abcdef…│ │ nginx  │ │ a日 本 … │ │ postgr…│ │ logserv│ │        │ │",
+            "│ │▌abcdef…│ │ nginx  │ │ a日 本 … │ │ postgr…│ │ logserv│ │        │ │",
             "│ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ │",
             "│ ╭ 7 ─────╮ ╭ 8 ─────╮ ╭ 9 ─────╮ ╭ 10 ────╮ ╭ 11 ────╮ ╭ 12 ────╮ │",
             "│ │ 7      │ │ 8      │ │ 9      │ │ 10     │ │ 11     │ │ 12     │ │",
@@ -223,13 +219,13 @@ fn a_closed_tray_draws_nothing_over_the_floating_pane() {
 
     // The `htop` box takes screen rows 5 to 17: its strip on row 5, its pane
     // box's top border on row 6 and its content from row 7. The tray's bottom
-    // border is row 10.
+    // border is row 8.
     assert_eq!(
-        format_rendered_cells(&open_render_buffer, 10, 17..21),
+        format_rendered_cells(&open_render_buffer, 8, 17..21),
         "────"
     );
     assert_eq!(
-        format_rendered_cells(&closed_render_buffer, 10, 17..21),
+        format_rendered_cells(&closed_render_buffer, 8, 17..21),
         "    "
     );
     assert_eq!(
@@ -253,39 +249,39 @@ fn a_lit_tile_a_gray_tile_the_new_pane_tile_the_selected_ring_and_an_empty_slot_
 
     // Tile 0 shows `htop`, which the viewer shows, and is selected.
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 9, 5),
+        get_cell_color_and_modifier(&render_buffer, 9, 3),
         get_style_color_and_modifier(compute_placement_hover_border_style(&theme))
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 7, 4),
+        get_cell_color_and_modifier(&render_buffer, 7, 2),
         get_style_color_and_modifier(compute_hover_border_style(&theme))
     );
     // Tile 1 shows `logs`, which the viewer minimized.
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 20, 5),
+        get_cell_color_and_modifier(&render_buffer, 20, 3),
         get_style_color_and_modifier(compute_unfocused_border_style(&theme))
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 18, 4),
+        get_cell_color_and_modifier(&render_buffer, 18, 2),
         get_style_color_and_modifier(compute_unfocused_border_style(&theme))
     );
     // Slot 2 is the `+ new` tile, lit.
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 31, 5),
+        get_cell_color_and_modifier(&render_buffer, 31, 3),
         get_style_color_and_modifier(compute_placement_hover_border_style(&theme))
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 29, 4),
+        get_cell_color_and_modifier(&render_buffer, 29, 2),
         get_style_color_and_modifier(compute_placement_hover_border_style(&theme))
     );
     // Slot 3 shows no tile.
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 40, 4),
+        get_cell_color_and_modifier(&render_buffer, 40, 2),
         get_style_color_and_modifier(compute_unfocused_border_style(&theme))
     );
-    // The tray's ring, its tile title, its label, its close button and its
-    // separator.
-    for (column, row) in [(5, 1), (7, 2), (60, 2), (70, 2), (30, 3)] {
+    // The tray's top border, its tile title, its label, its close button
+    // and its bottom border.
+    for (column, row) in [(5, 1), (7, 1), (60, 1), (71, 1), (30, 8)] {
         assert_eq!(
             get_cell_color_and_modifier(&render_buffer, column, row),
             get_style_color_and_modifier(compute_focused_border_style(&theme)),
@@ -303,21 +299,21 @@ fn the_selected_ring_moves_with_the_selected_tile() {
     );
 
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 7, 4),
+        get_cell_color_and_modifier(&render_buffer, 7, 2),
         get_style_color_and_modifier(compute_placement_hover_border_style(&theme))
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 18, 4),
+        get_cell_color_and_modifier(&render_buffer, 18, 2),
         get_style_color_and_modifier(compute_hover_border_style(&theme))
     );
     assert_eq!(
-        format_rendered_cells(&render_buffer, 2, 5..15),
-        "│ logs    "
+        format_rendered_cells(&render_buffer, 1, 5..15),
+        "╭ logs ───"
     );
 }
 
 #[test]
-fn the_titlebar_names_the_tile_under_the_pointer_before_the_selected_tile() {
+fn the_top_border_names_the_tile_under_the_pointer_before_the_selected_tile() {
     let mut viewer_chrome = build_open_tray_viewer_chrome(0);
     viewer_chrome.floating_pane_tray = Some(FloatingPaneTray {
         selected_tile_index: 0,
@@ -327,21 +323,21 @@ fn the_titlebar_names_the_tile_under_the_pointer_before_the_selected_tile() {
     let render_buffer = render_tray_frame(&build_htop_and_logs_render_snapshot(), viewer_chrome);
 
     assert_eq!(
-        format_rendered_cells(&render_buffer, 2, 5..15),
-        "│ logs    "
+        format_rendered_cells(&render_buffer, 1, 5..15),
+        "╭ logs ───"
     );
 }
 
 #[test]
-fn every_pane_minimized_reads_restore_all_in_the_titlebar() {
+fn every_pane_minimized_reads_restore_all_on_the_top_border() {
     let render_snapshot =
         build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &["htop", "logs"]);
 
     let render_buffer = render_tray_frame(&render_snapshot, build_open_tray_viewer_chrome(0));
 
     assert_eq!(
-        format_rendered_cells(&render_buffer, 2, 55..74),
-        "  restore all  ✕  │"
+        format_rendered_cells(&render_buffer, 1, 55..74),
+        "── restore all  ✕ ╮"
     );
 }
 
@@ -381,16 +377,15 @@ fn a_session_with_no_floating_pane_draws_both_buttons_and_a_tray_of_only_the_new
         format_rendered_cells(&closed_render_buffer, 0, 68..80),
         " ●  ⧉  LOCK "
     );
-    let tray_rows: Vec<String> = (2..7)
+    let tray_rows: Vec<String> = (1..5)
         .map(|row_index| format_rendered_cells(&open_render_buffer, row_index, 5..74))
         .collect();
     assert_eq!(
         tray_rows,
         [
-            "│                                                                ✕  │",
-            "├───────────────────────────────────────────────────────────────────┤",
+            "╭ Floating panes ──────────────────────────────────────────────── ✕ ╮",
             "│ ╭────────╮ ╭────────╮ ╭────────╮ ╭────────╮ ╭────────╮ ╭────────╮ │",
-            "│ │ + new  │ │        │ │        │ │        │ │        │ │        │ │",
+            "│ │▌+ new  │ │        │ │        │ │        │ │        │ │        │ │",
             "│ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ ╰────────╯ │",
         ]
     );
@@ -448,9 +443,9 @@ fn each_listed_row_draws_the_open_tray_as_a_frame_of_every_row_and_other_rows_ke
         render_buffer.content[row_start..row_start + row_width].to_vec()
     };
 
-    // The tray takes rows 1 to 10: row 2 holds its titlebar, rows 5 and 8
+    // The tray takes rows 1 to 8: row 1 holds its title, rows 3 and 6
     // the tile titles, and row 12 lies below it.
-    for listed_rows in [vec![2], vec![5], vec![3, 4, 10], vec![0, 8, 12], vec![12]] {
+    for listed_rows in [vec![1], vec![3], vec![2, 4, 8], vec![0, 6, 12], vec![12]] {
         let mut listed_row_buffer = Buffer::empty(viewport_area);
         for stale_cell in &mut listed_row_buffer.content {
             stale_cell.set_symbol("Z");
@@ -505,23 +500,23 @@ fn a_tile_whose_floating_pane_waits_draws_its_text_and_its_unselected_ring_in_th
     let attention_color_and_modifier =
         get_style_color_and_modifier(compute_attention_border_style(&theme));
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 9, 5),
+        get_cell_color_and_modifier(&render_buffer, 9, 3),
         attention_color_and_modifier
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 7, 4),
+        get_cell_color_and_modifier(&render_buffer, 7, 2),
         get_style_color_and_modifier(compute_hover_border_style(&theme))
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 20, 5),
+        get_cell_color_and_modifier(&render_buffer, 20, 3),
         attention_color_and_modifier
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 18, 4),
+        get_cell_color_and_modifier(&render_buffer, 18, 2),
         attention_color_and_modifier
     );
     assert_eq!(
-        get_cell_color_and_modifier(&render_buffer, 31, 5),
+        get_cell_color_and_modifier(&render_buffer, 31, 3),
         get_style_color_and_modifier(compute_placement_hover_border_style(&theme))
     );
 }

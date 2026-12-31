@@ -75,7 +75,10 @@ pub enum LockMode {
     /// open.
     ///
     /// - The viewer overlays the mode on Normal or Locked without changing the
-    ///   stored base mode. The center's actions send no command.
+    ///   stored base mode. The center's actions send no command, except
+    ///   `core:open-selected-notification`, which closes the center and
+    ///   focuses the selected card's pane. On a card about no pane the session
+    ///   holds, it does nothing.
     /// - `core:select-newer-notification` and
     ///   `core:select-older-notification` select the card above or below the
     ///   selected one. `core:dismiss-selected-notification` removes the

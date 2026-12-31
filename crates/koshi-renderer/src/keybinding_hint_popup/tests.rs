@@ -131,31 +131,28 @@ fn layout_fits_the_content_and_centers_it() {
         popup_layout,
         KeybindingHintPopupLayout {
             popup_rect: Rect::from_origin_and_size(
-                Point { column: 28, row: 7 },
+                Point { column: 28, row: 8 },
                 Size {
                     column_count: 44,
-                    row_count: 16,
+                    row_count: 14,
                 },
             ),
             title_rect: Some(Rect::from_origin_and_size(
                 Point { column: 30, row: 8 },
                 Size {
-                    column_count: 36,
+                    column_count: 37,
                     row_count: 1,
                 },
             )),
             close_button_rect: Some(Rect::from_origin_and_size(
-                Point { column: 68, row: 8 },
+                Point { column: 69, row: 8 },
                 Size {
                     column_count: 1,
                     row_count: 1,
                 },
             )),
             body_rect: Rect::from_origin_and_size(
-                Point {
-                    column: 29,
-                    row: 10
-                },
+                Point { column: 29, row: 9 },
                 Size {
                     column_count: 42,
                     row_count: 12,
@@ -190,24 +187,24 @@ fn layout_of_oversized_content_takes_eighty_percent_of_the_columns_and_ninety_pe
         KeybindingHintPopupLayout {
             popup_rect,
             title_rect: Some(Rect::from_origin_and_size(
-                Point { column: 12, row: 2 },
+                Point { column: 12, row: 1 },
                 Size {
-                    column_count: 72,
+                    column_count: 73,
                     row_count: 1,
                 },
             )),
             close_button_rect: Some(Rect::from_origin_and_size(
-                Point { column: 86, row: 2 },
+                Point { column: 87, row: 1 },
                 Size {
                     column_count: 1,
                     row_count: 1,
                 },
             )),
             body_rect: Rect::from_origin_and_size(
-                Point { column: 11, row: 4 },
+                Point { column: 11, row: 2 },
                 Size {
                     column_count: 78,
-                    row_count: 23,
+                    row_count: 25,
                 },
             ),
         }
@@ -238,7 +235,7 @@ fn layout_rounds_each_share_down() {
 }
 
 #[test]
-fn the_smallest_layout_is_ten_columns_by_five_rows_with_one_body_row() {
+fn the_smallest_layout_is_ten_columns_by_three_rows_with_one_body_row() {
     let popup_layout = find_keybinding_hint_popup_layout(
         Size {
             column_count: 13,
@@ -249,22 +246,22 @@ fn the_smallest_layout_is_ten_columns_by_five_rows_with_one_body_row() {
             row_count: 0,
         },
     )
-    .expect("a 13x6 viewer fits a 10x5 popup");
+    .expect("a 13x6 viewer fits a 10x3 popup");
 
     assert_eq!(
         popup_layout.popup_rect,
         Rect::from_origin_and_size(
-            Point { column: 1, row: 0 },
+            Point { column: 1, row: 1 },
             Size {
                 column_count: 10,
-                row_count: 5,
+                row_count: 3,
             },
         )
     );
     assert_eq!(
         popup_layout.body_rect,
         Rect::from_origin_and_size(
-            Point { column: 2, row: 3 },
+            Point { column: 2, row: 2 },
             Size {
                 column_count: 8,
                 row_count: 1,
@@ -282,7 +279,7 @@ fn a_viewer_too_narrow_or_too_short_gives_no_layout_and_no_text_width() {
         },
         Size {
             column_count: 100,
-            row_count: 5,
+            row_count: 3,
         },
         Size {
             column_count: 0,

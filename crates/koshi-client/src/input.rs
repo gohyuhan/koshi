@@ -174,6 +174,7 @@ pub(crate) fn resolve_requested_client_action_modes(
         | ClientActionKind::SelectNewerNotification
         | ClientActionKind::SelectOlderNotification
         | ClientActionKind::DismissSelectedNotification
+        | ClientActionKind::OpenSelectedNotification
         | ClientActionKind::SaveSelectedDownload
         | ClientActionKind::DeclineSelectedDownload
         | ClientActionKind::AcceptSelectedQuestion
@@ -693,6 +694,7 @@ impl Client {
                 | ClientActionKind::SelectNewerNotification
                 | ClientActionKind::SelectOlderNotification
                 | ClientActionKind::DismissSelectedNotification
+                | ClientActionKind::OpenSelectedNotification
                 | ClientActionKind::SaveSelectedDownload
                 | ClientActionKind::DeclineSelectedDownload
                 | ClientActionKind::AcceptSelectedQuestion
@@ -810,6 +812,7 @@ impl Client {
                 self.dismiss_selected_notification(mouse_frame);
                 PlacementInputAction::Consumed
             }
+            ClientActionKind::OpenSelectedNotification => self.open_selected_notification(),
             ClientActionKind::SaveSelectedDownload => {
                 self.answer_selected_download(DownloadAnswer::Save, mouse_frame);
                 PlacementInputAction::Consumed

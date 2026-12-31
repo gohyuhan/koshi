@@ -1,6 +1,6 @@
 //! Tests for floating chrome geometry: the content rect inside the chrome of
 //! the tray and of the notification center, never below zero; their
-//! titlebar parts at every width where a part appears or drops out; a floating
+//! top border parts at every width where a part appears or drops out; a floating
 //! pane's titlebar strip parts at every width where a part appears, at a moved
 //! origin, and on a box with no row; and where a floating pane's layout area
 //! starts.
@@ -9,15 +9,15 @@ use super::*;
 
 use koshi_test_support::fixtures::build_cell_rect;
 
-/// The titlebar parts of an `outer_column_count`-column, 12-row outer rect at
+/// The top border parts of an `outer_column_count`-column, 12-row outer rect at
 /// `(0, 0)`.
-fn compute_titlebar_at_width(outer_column_count: u16) -> FloatingTitlebar {
-    compute_floating_titlebar(build_cell_rect(0, 0, outer_column_count, 12))
+fn compute_frame_top_at_width(outer_column_count: u16) -> FloatingFrameTop {
+    compute_floating_frame_top(build_cell_rect(0, 0, outer_column_count, 12))
 }
 
-/// A titlebar with no parts.
-fn build_empty_titlebar() -> FloatingTitlebar {
-    FloatingTitlebar {
+/// A top border with no parts.
+fn build_empty_frame_top() -> FloatingFrameTop {
+    FloatingFrameTop {
         title_rect: None,
         close_button_rect: None,
     }
@@ -40,78 +40,72 @@ fn build_empty_strip() -> FloatingPaneStrip {
 }
 
 #[test]
-fn content_rect_starts_inside_left_border_below_separator() {
+fn content_rect_starts_one_cell_in_from_the_border() {
     assert_eq!(
         compute_floating_content_rect(build_cell_rect(24, 8, 72, 22)),
-        build_cell_rect(25, 11, 70, 18)
+        build_cell_rect(25, 9, 70, 20)
     );
 }
 
 #[test]
 fn content_rect_of_chrome_sized_outer_is_empty() {
     assert_eq!(
-        compute_floating_content_rect(build_cell_rect(3, 2, 2, 4)),
-        build_cell_rect(4, 5, 0, 0)
+        compute_floating_content_rect(build_cell_rect(3, 2, 2, 2)),
+        build_cell_rect(4, 3, 0, 0)
     );
 }
 
 #[test]
 fn content_rect_origin_saturates_at_largest_cell() {
     assert_eq!(
-        compute_floating_content_rect(build_cell_rect(u16::MAX, u16::MAX - 1, 2, 4)),
+        compute_floating_content_rect(build_cell_rect(u16::MAX, u16::MAX, 2, 2)),
         build_cell_rect(u16::MAX, u16::MAX, 0, 0)
     );
 }
 
 #[test]
-fn titlebar_at_width_five_has_one_title_cell_and_no_close_button() {
+fn frame_top_at_width_four_has_no_title_cell_and_no_close_button() {
+    assert_eq!(compute_frame_top_at_width(4), build_empty_frame_top());
+}
+
+#[test]
+fn frame_top_at_width_five_shows_close_button_and_no_title() {
     assert_eq!(
-        compute_titlebar_at_width(5),
-        FloatingTitlebar {
-            title_rect: Some(build_cell_rect(2, 1, 1, 1)),
-            ..build_empty_titlebar()
+        compute_frame_top_at_width(5),
+        FloatingFrameTop {
+            close_button_rect: Some(build_cell_rect(2, 0, 1, 1)),
+            ..build_empty_frame_top()
         }
     );
 }
 
 #[test]
-fn titlebar_at_width_six_shows_close_button_and_no_title() {
+fn frame_top_at_width_eight_shows_one_title_cell_from_column_two() {
     assert_eq!(
-        compute_titlebar_at_width(6),
-        FloatingTitlebar {
-            close_button_rect: Some(build_cell_rect(2, 1, 1, 1)),
-            ..build_empty_titlebar()
+        compute_frame_top_at_width(8),
+        FloatingFrameTop {
+            title_rect: Some(build_cell_rect(2, 0, 1, 1)),
+            close_button_rect: Some(build_cell_rect(5, 0, 1, 1)),
         }
     );
 }
 
 #[test]
-fn titlebar_at_width_nine_shows_one_title_cell_from_column_two() {
+fn frame_top_at_width_twenty_four_matches_documented_layout() {
     assert_eq!(
-        compute_titlebar_at_width(9),
-        FloatingTitlebar {
-            title_rect: Some(build_cell_rect(2, 1, 1, 1)),
-            close_button_rect: Some(build_cell_rect(5, 1, 1, 1)),
+        compute_frame_top_at_width(24),
+        FloatingFrameTop {
+            title_rect: Some(build_cell_rect(2, 0, 17, 1)),
+            close_button_rect: Some(build_cell_rect(21, 0, 1, 1)),
         }
     );
 }
 
 #[test]
-fn titlebar_at_width_twenty_four_matches_documented_layout() {
+fn frame_top_of_outer_shorter_than_two_rows_has_no_parts() {
     assert_eq!(
-        compute_titlebar_at_width(24),
-        FloatingTitlebar {
-            title_rect: Some(build_cell_rect(2, 1, 16, 1)),
-            close_button_rect: Some(build_cell_rect(20, 1, 1, 1)),
-        }
-    );
-}
-
-#[test]
-fn titlebar_of_outer_shorter_than_four_rows_has_no_parts() {
-    assert_eq!(
-        compute_floating_titlebar(build_cell_rect(0, 0, 24, 3)),
-        build_empty_titlebar()
+        compute_floating_frame_top(build_cell_rect(0, 0, 24, 1)),
+        build_empty_frame_top()
     );
 }
 

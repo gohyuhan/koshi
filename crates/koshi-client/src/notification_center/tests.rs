@@ -51,8 +51,8 @@ const CENTER_BODY_CELL: Point = Point {
     row: 18,
 };
 
-/// A cell of the open center's titlebar title.
-const CENTER_TITLE_CELL: Point = Point { column: 60, row: 2 };
+/// A cell of the open center's title.
+const CENTER_TITLE_CELL: Point = Point { column: 60, row: 1 };
 
 /// A cell of the pane's content, left of the open center.
 const PANE_CONTENT_CELL: Point = Point {
@@ -61,7 +61,7 @@ const PANE_CONTENT_CELL: Point = Point {
 };
 
 /// The center's close button `✕`.
-const CENTER_CLOSE_BUTTON_CELL: Point = Point { column: 76, row: 2 };
+const CENTER_CLOSE_BUTTON_CELL: Point = Point { column: 77, row: 1 };
 
 /// A cell of the center's `Clear all`.
 const CLEAR_ALL_CELL: Point = Point {
@@ -70,13 +70,13 @@ const CLEAR_ALL_CELL: Point = Point {
 };
 
 /// The dismiss button `✕` of the newest card, on body row `0`.
-const NEWEST_CARD_DISMISS_BUTTON_CELL: Point = Point { column: 75, row: 4 };
+const NEWEST_CARD_DISMISS_BUTTON_CELL: Point = Point { column: 75, row: 2 };
 
 /// A header cell of the second newest card, on body row `5`.
-const SECOND_CARD_HEADER_CELL: Point = Point { column: 60, row: 9 };
+const SECOND_CARD_HEADER_CELL: Point = Point { column: 60, row: 7 };
 
 /// The dismiss button `✕` of the second newest card, on body row `4`.
-const SECOND_CARD_DISMISS_BUTTON_CELL: Point = Point { column: 75, row: 8 };
+const SECOND_CARD_DISMISS_BUTTON_CELL: Point = Point { column: 75, row: 6 };
 
 /// A cell of a top-right toast's close control ` ✕ `.
 const TOAST_CLOSE_CONTROL_CELL: Point = Point { column: 76, row: 1 };
@@ -89,7 +89,7 @@ const TOP_LEFT_TOAST_CLOSE_CONTROL_CELL: Point = Point { column: 20, row: 1 };
 const TOAST_FOCUS_PANE_CONTROL_CELL: Point = Point { column: 73, row: 1 };
 
 /// The focus button `↗` of the newest card, on body row `0`.
-const NEWEST_CARD_FOCUS_PANE_BUTTON_CELL: Point = Point { column: 73, row: 4 };
+const NEWEST_CARD_FOCUS_PANE_BUTTON_CELL: Point = Point { column: 73, row: 2 };
 
 /// The text of the entry [`take_blocked_pane_post`] posts.
 const BLOCKED_PANE_TEXT: &str = "agents › pane …a1b2 · codex: blocked";
@@ -369,7 +369,7 @@ fn the_select_actions_step_one_card_and_scroll_the_fewest_rows_that_show_it() {
     }
 
     // Card `entry 29 - n` takes body rows `4n..4n + 4`, and the body shows
-    // 17 rows.
+    // 19 rows.
     let build_step =
         |text: &str, scroll_row_offset| (Some(text.to_string()), Some(scroll_row_offset));
     assert_eq!(past_the_newest, build_step("entry 29", 0));
@@ -379,16 +379,16 @@ fn the_select_actions_step_one_card_and_scroll_the_fewest_rows_that_show_it() {
             build_step("entry 28", 0),
             build_step("entry 27", 0),
             build_step("entry 26", 0),
-            build_step("entry 25", 3),
-            build_step("entry 24", 7),
+            build_step("entry 25", 1),
+            build_step("entry 24", 5),
         ]
     );
     assert_eq!(
         newer_steps,
         [
-            build_step("entry 25", 7),
-            build_step("entry 26", 7),
-            build_step("entry 27", 7),
+            build_step("entry 25", 5),
+            build_step("entry 26", 5),
+            build_step("entry 27", 5),
             build_step("entry 28", 4),
             build_step("entry 29", 0),
         ]
@@ -482,10 +482,10 @@ fn the_dismiss_action_brings_the_card_selected_next_into_view() {
     );
 
     // 29 cards take 116 rows: the oldest card, `entry 1`, takes rows 112 to
-    // 115, and the body draws from row 99 at most.
-    assert_eq!(at_the_oldest, (Some("entry 0".to_string()), Some(103)));
+    // 115, and the body draws from row 97 at most.
+    assert_eq!(at_the_oldest, (Some("entry 0".to_string()), Some(101)));
     assert_eq!(find_selected_text(&client), Some("entry 1".to_string()));
-    assert_eq!(find_scroll_row_offset(&client), Some(99));
+    assert_eq!(find_scroll_row_offset(&client), Some(97));
 }
 
 #[test]
@@ -520,10 +520,10 @@ fn a_wheel_tick_over_the_center_scrolls_it_by_the_scroll_line_count_and_stops_at
     assert_eq!(above_the_top, Some(0));
     assert_eq!(down_answer, Some(Vec::new()));
     assert_eq!(after_the_down_tick, Some(3));
-    assert_eq!(at_the_bottom, Some(103));
-    assert_eq!(below_the_bottom, Some(103));
+    assert_eq!(at_the_bottom, Some(101));
+    assert_eq!(below_the_bottom, Some(101));
     assert_eq!(sideways_answer, Some(Vec::new()));
-    assert_eq!(find_scroll_row_offset(&client), Some(103));
+    assert_eq!(find_scroll_row_offset(&client), Some(101));
 }
 
 #[test]
@@ -542,8 +542,8 @@ fn a_scroll_from_past_the_last_row_starts_from_the_row_the_center_draws() {
         .set_notification_center_scroll_row_offset(150);
     client.scroll_notification_center(false, 1, Some(&mouse_frame));
 
-    assert_eq!(after_the_up_scroll, Some(102));
-    assert_eq!(find_scroll_row_offset(&client), Some(103));
+    assert_eq!(after_the_up_scroll, Some(100));
+    assert_eq!(find_scroll_row_offset(&client), Some(101));
 }
 
 #[test]
@@ -2368,7 +2368,7 @@ fn a_left_press_on_always_on_an_open_request_card_queues_always_and_removes_the_
     let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
 
     let press_answer = client.handle_notification_center_mouse(
-        build_left_mouse_press(Point { column: 66, row: 4 }),
+        build_left_mouse_press(Point { column: 66, row: 2 }),
         &painted_mouse_frame,
     );
 
@@ -2762,7 +2762,7 @@ fn a_press_on_the_last_answer_of_a_card_closes_the_center_that_opened_for_it() {
     let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
 
     client.handle_notification_center_mouse(
-        build_left_mouse_press(Point { column: 66, row: 4 }),
+        build_left_mouse_press(Point { column: 66, row: 2 }),
         &painted_mouse_frame,
     );
 
@@ -2974,7 +2974,7 @@ fn the_center_opens_with_its_newest_question_selected_and_in_view() {
         find_selected_text(&client),
         Some(REMOTE_ACTION_QUESTION_TEXT.to_string())
     );
-    assert_eq!(find_scroll_row_offset(&client), Some(15));
+    assert_eq!(find_scroll_row_offset(&client), Some(13));
 
     client.close_notification_center();
     post_test_open_request(&mut client);
@@ -3054,4 +3054,85 @@ fn a_remote_action_answer_on_a_download_offer_changes_nothing() {
         list_test_download_offer_ids(&client),
         vec![TransferId::from_bytes([1; 32])]
     );
+}
+
+#[test]
+fn a_question_that_arrives_while_the_center_is_open_takes_no_key_already_on_its_way() {
+    for own_entry_count in [0, 1] {
+        let (mut client, mouse_frame) = build_center_client();
+        post_own_entries(&mut client, own_entry_count);
+        open_center(&mut client, &mouse_frame);
+
+        post_test_remote_action_request(&mut client);
+        for client_action_kind in [
+            ClientActionKind::AcceptSelectedQuestion,
+            ClientActionKind::DeclineSelectedQuestion,
+            ClientActionKind::OpenSelectedNotification,
+        ] {
+            client.apply_client_action(client_action_kind, Some(&mouse_frame));
+        }
+
+        assert_eq!(
+            client.answered_can_server_act_on_viewer, None,
+            "{own_entry_count} entries under the question"
+        );
+        assert!(client
+            .get_notification_history()
+            .is_notification_center_open());
+    }
+}
+
+#[test]
+fn opening_the_selected_card_goes_to_its_pane_and_closes_the_center() {
+    let (mut client, mouse_frame) = build_center_client();
+    let pane_id = PaneId::new();
+    take_blocked_pane_post(&mut client, pane_id);
+    open_center(&mut client, &mouse_frame);
+
+    let open_answer = client.apply_client_action(
+        ClientActionKind::OpenSelectedNotification,
+        Some(&mouse_frame),
+    );
+
+    let PlacementInputAction::SubmitCommand { command, .. } = open_answer else {
+        panic!("the card's pane takes a command: {open_answer:?}");
+    };
+    assert_eq!(
+        command,
+        Command::FocusPane(FocusPaneArgs {
+            focus_target: FocusTarget::Pane(pane_id),
+            client_id: None,
+        })
+    );
+    assert!(!client
+        .get_notification_history()
+        .is_notification_center_open());
+}
+
+#[test]
+fn opening_a_question_card_or_a_card_about_no_pane_answers_nothing_and_keeps_the_center_open() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_test_remote_action_request(&mut client);
+    post_own_entries(&mut client, 1);
+    open_center(&mut client, &mouse_frame);
+
+    let on_the_question = client.apply_client_action(
+        ClientActionKind::OpenSelectedNotification,
+        Some(&mouse_frame),
+    );
+    client.apply_client_action(
+        ClientActionKind::SelectNewerNotification,
+        Some(&mouse_frame),
+    );
+    let on_the_plain_card = client.apply_client_action(
+        ClientActionKind::OpenSelectedNotification,
+        Some(&mouse_frame),
+    );
+
+    assert_eq!(on_the_question, PlacementInputAction::Consumed);
+    assert_eq!(on_the_plain_card, PlacementInputAction::Consumed);
+    assert_eq!(client.answered_can_server_act_on_viewer, None);
+    assert!(client
+        .get_notification_history()
+        .is_notification_center_open());
 }

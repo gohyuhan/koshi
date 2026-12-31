@@ -3,10 +3,11 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect as RatatuiRect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 
 use koshi_core::geometry::Rect;
 
+use crate::floating_chrome::NOTIFICATION_CENTER_FRAME_KEYS;
 use crate::notification::{
     build_row_rect, compute_card_dismiss_button_column, compute_card_focus_pane_button_column,
     compute_card_text_column_count, compute_toast_close_rect, compute_toast_focus_pane_rect,
@@ -17,10 +18,13 @@ use crate::notification::{
     NOTIFICATION_CLEAR_ALL_LABEL_TEXT, NOTIFICATION_TOAST_CLOSE_CONTROL_TEXT,
     NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT,
 };
-use crate::snapshot::NotificationCenter;
+use crate::snapshot::{KeymapHints, NotificationCenter};
 use crate::theme::Theme;
 
-use super::floating::{clear_overlay_area, draw_floating_frame, CLOSE_BUTTON_TEXT};
+use super::floating::{
+    clear_overlay_area, draw_floating_frame, draw_frame_keys, write_frame_label, CLOSE_BUTTON_TEXT,
+};
+use super::floating_pane_tray::SELECTED_MARK_TEXT;
 use super::style::{
     compute_focused_border_style, compute_hover_border_style, compute_notification_severity_style,
     compute_unfocused_border_style,
@@ -43,6 +47,7 @@ pub(super) fn draw_notification_center(
     center_layout: &NotificationCenterLayout,
     notification_center: NotificationCenter,
     notification_view: NotificationView<'_>,
+    keymap_hints: &KeymapHints,
     theme: &Theme,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
@@ -56,6 +61,7 @@ pub(super) fn draw_notification_center(
             center_layout,
             notification_center,
             notification_view,
+            keymap_hints,
             theme,
             drawn_rows,
             screen_buffer,
@@ -67,6 +73,7 @@ pub(super) fn draw_notification_center(
         center_layout,
         notification_center,
         notification_view,
+        keymap_hints,
         theme,
         DrawnRows::Every,
         &mut box_buffer,
@@ -79,12 +86,15 @@ pub(super) fn draw_notification_center(
 ///
 /// 1. Draws the floating chrome ([`draw_floating_frame`]) in the focused
 ///    border style, and writes `Notifications`
-///    in the title cells ([`write_text_fitted`]).
+///    in the title cells ([`write_frame_label`]).
 /// 2. Writes `Clear all` in its cells on the last content row.
-/// 3. Writes the body rows ([`list_notification_center_rows`]) from where
+/// 3. Writes the keys on the bottom border ([`draw_frame_keys`]), with the
+///    selected card's place among the entries, such as `1/3`.
+/// 4. Writes the body rows ([`list_notification_center_rows`]) from where
 ///    the body starts at scroll `notification_center.scroll_row_offset`
 ///    ([`NotificationView::compute_center_body_rows`]), one per body row
-///    ([`draw_notification_center_row`]).
+///    ([`draw_notification_center_row`]). The selected card shows `▌` on its
+///    left border and bold text.
 ///
 /// Every step runs only over the rows `drawn_rows` draws.
 ///
@@ -97,6 +107,7 @@ fn draw_notification_center_box(
     center_layout: &NotificationCenterLayout,
     notification_center: NotificationCenter,
     notification_view: NotificationView<'_>,
+    keymap_hints: &KeymapHints,
     theme: &Theme,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
@@ -111,7 +122,7 @@ fn draw_notification_center_box(
     );
     if let Some(title_rect) = center_layout.title_rect {
         if drawn_rows.is_row_drawn(title_rect.origin.row) {
-            write_text_fitted(
+            write_frame_label(
                 screen_buffer,
                 title_rect,
                 NOTIFICATION_CENTER_TITLE_TEXT,
@@ -128,6 +139,22 @@ fn draw_notification_center_box(
             frame_style,
         );
     }
+
+    let position_text = notification_center
+        .selected_notification_id
+        .and_then(|selected_notification_id| {
+            notification_view.find_entry_position(selected_notification_id)
+        })
+        .map(|(position, entry_count)| format!(" {position}/{entry_count} "));
+    draw_frame_keys(
+        place_screen_rect(center_layout.center_rect),
+        NOTIFICATION_CENTER_FRAME_KEYS,
+        keymap_hints,
+        position_text.as_deref(),
+        frame_style,
+        drawn_rows,
+        screen_buffer,
+    );
 
     let body_rect = center_layout.body_rect;
     let row_start = notification_view
@@ -199,6 +226,8 @@ fn draw_notification_center_row(
             compute_unfocused_border_style(theme)
         }
     };
+    let is_selected =
+        |notification_id| notification_center.selected_notification_id == Some(notification_id);
     match center_row {
         NotificationCenterRow::CardTopBorder(center_entry) => {
             let border_style =
@@ -279,6 +308,9 @@ fn draw_notification_center_row(
                 &format_notification_header(notification_entry),
                 compute_notification_severity_style(theme, notification_entry.severity),
             );
+            if is_selected(notification_entry.notification_id) {
+                mark_selected_card_row(screen_buffer, row_rect, theme);
+            }
         }
         NotificationCenterRow::CardText {
             center_entry,
@@ -292,6 +324,9 @@ fn draw_notification_center_row(
             let text_rows = center_entry.list_text_rows(text_rect.size.column_count);
             if let Some(text_row) = text_rows.get(*text_row_index) {
                 write_text_clipped(screen_buffer, text_rect, text_row, Style::default());
+            }
+            if is_selected(center_entry.get_notification_entry().notification_id) {
+                mark_selected_card_row(screen_buffer, row_rect, theme);
             }
         }
         NotificationCenterRow::CardBottomBorder(notification_entry) => {
@@ -317,6 +352,24 @@ fn draw_notification_center_row(
             );
         }
     }
+}
+
+/// Draw `▌` over the left border of the one-row `row_rect` of the selected
+/// card, in the hover border style, and set every cell between its borders to
+/// bold.
+fn mark_selected_card_row(screen_buffer: &mut Buffer, row_rect: Rect, theme: &Theme) {
+    let inner_area = place_screen_rect(build_row_rect(
+        row_rect.origin.column + 1,
+        row_rect.origin.row,
+        row_rect.size.column_count - 2,
+    ));
+    screen_buffer.set_style(inner_area, Style::default().add_modifier(Modifier::BOLD));
+    write_text_clipped(
+        screen_buffer,
+        build_row_rect(row_rect.origin.column, row_rect.origin.row, 1),
+        SELECTED_MARK_TEXT,
+        compute_hover_border_style(theme),
+    );
 }
 
 /// Write the side borders `│` of a card on the first and the last cell of

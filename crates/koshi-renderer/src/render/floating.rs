@@ -1,32 +1,36 @@
-//! The chrome of the floating pane tray and of the notification center, and
-//! the floating panes over the tiled layer: where each one this viewer draws
+//! The frame of the floating pane tray, the notification center, the
+//! keybinding hint popup and the prompt card, and the floating panes over the
+//! tiled layer: where each one this viewer draws
 //! sits in the frame, and how one is drawn.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect as RatatuiRect;
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
 
+use koshi_core::action::ActionReference;
 use koshi_core::geometry::{Point, Rect};
 use koshi_core::ids::PaneId;
+use koshi_core::key::Key;
 
 use crate::border_glyphs::BorderGlyphSet;
 use crate::floating_chrome::{
-    compute_floating_pane_layout_origin, compute_floating_pane_strip, compute_floating_titlebar,
-    FloatingTitlebar, FLOATING_CHROME_SIZE,
+    compute_floating_frame_top, compute_floating_pane_layout_origin, compute_floating_pane_strip,
+    FloatingFrameTop, FrameKey, FLOATING_CHROME_SIZE,
 };
+use crate::keybinding_hint_popup::format_chord_sequence_text;
+use crate::notification::build_row_rect;
 use crate::snapshot::{
-    DrawnFloatingPaneSlot, FrameLayout, PaneSnapshot, PlacementHandleHover, RenderSnapshot,
-    ViewerChrome,
+    DrawnFloatingPaneSlot, FrameLayout, KeymapHints, PaneSnapshot, PlacementHandleHover,
+    RenderSnapshot, ViewerChrome,
 };
 
 use super::{
     clear_drawn_rows, compute_pane_area, compute_pane_border_style, compute_symbol_display_width,
     draw_pane_border, draw_pane_contents, draw_panes, draw_peer_cursor_markers,
     draw_placement_hover_tints, draw_stack_headers, draw_too_small_overlay, get_area_origin,
-    get_area_rect, list_visible_layout_area_panes, place_cell_rect, place_screen_rect,
-    set_line_clipped, split_linked_cell_symbol, write_text_clipped, DrawnRows, FrameGeometry,
-    FrameLayer, LayoutAreaSurface, PlacedLayoutArea,
+    get_area_rect, get_text_width, list_visible_layout_area_panes, place_cell_rect,
+    place_screen_rect, split_linked_cell_symbol, write_text_clipped, write_text_fitted, DrawnRows,
+    FrameGeometry, FrameLayer, LayoutAreaSurface, PlacedLayoutArea,
 };
 
 /// The grab handle a floating pane draws on its titlebar strip.
@@ -290,30 +294,30 @@ pub(super) fn draw_floating_pane(
     );
 }
 
-/// Draw the chrome of the tray or of the notification center whose box is
-/// `outer_area` over every cell drawn before it, in `chrome_style`, and return
-/// where its titlebar parts sit ([`compute_floating_titlebar`]). In this
-/// order:
+/// Draw the frame of the box `outer_area` over every cell drawn before it, in
+/// `chrome_style`, and return where its top border parts sit
+/// ([`compute_floating_frame_top`]). In this order:
 ///
 /// 1. Blanks the box and the glyph that reaches into it from the left
 ///    ([`clear_overlay_area`]).
 /// 2. Draws the border ring.
-/// 3. On a box of 4 rows or more, draws the separator `├──┤` on the third row
-///    and the close button `✕` on the titlebar row.
+/// 3. Draws the close button `✕` on the top border, one blank cell on each
+///    side of it.
 ///
-/// The component writes its title and its own controls into the returned
-/// rects. Every step runs only over the rows `drawn_rows` draws.
+/// The component writes its title into the returned title cells
+/// ([`write_frame_label`]) and its keys into the bottom border
+/// ([`draw_frame_keys`]). Every step runs
+/// only over the rows `drawn_rows` draws.
 ///
 /// Example: a `24`-column box at `(0, 0)` reads
-/// `╭──────────────────────╮`, `│                   ✕  │` and
-/// `├──────────────────────┤` on its first three rows.
+/// `╭─────────────────── ✕ ╮` on its first row.
 pub(super) fn draw_floating_frame(
     outer_area: RatatuiRect,
     chrome_style: Style,
     border_glyph_set: BorderGlyphSet,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
-) -> FloatingTitlebar {
+) -> FloatingFrameTop {
     clear_overlay_area(outer_area, drawn_rows, screen_buffer);
     draw_pane_border(
         outer_area,
@@ -322,29 +326,10 @@ pub(super) fn draw_floating_frame(
         drawn_rows,
         screen_buffer,
     );
-    if outer_area.width >= 2
-        && outer_area.height >= FLOATING_CHROME_SIZE.row_count
-        && drawn_rows.is_row_drawn(outer_area.y.saturating_add(2))
-    {
-        let glyphs = border_glyph_set.get_border_glyphs();
-        let separator_text = format!(
-            "{}{}{}",
-            glyphs.left_tee,
-            glyphs.horizontal.repeat(usize::from(outer_area.width - 2)),
-            glyphs.right_tee
-        );
-        set_line_clipped(
-            screen_buffer,
-            outer_area.x,
-            outer_area.y.saturating_add(2),
-            &Line::from(Span::styled(separator_text, chrome_style)),
-            outer_area.width,
-        );
-    }
-    let titlebar = compute_floating_titlebar(get_area_rect(outer_area));
-    if let Some(close_button_rect) = titlebar.close_button_rect {
+    let frame_top = compute_floating_frame_top(get_area_rect(outer_area));
+    if let Some(close_button_rect) = frame_top.close_button_rect {
         if drawn_rows.is_row_drawn(close_button_rect.origin.row) {
-            write_text_clipped(
+            write_frame_label(
                 screen_buffer,
                 close_button_rect,
                 CLOSE_BUTTON_TEXT,
@@ -352,7 +337,137 @@ pub(super) fn draw_floating_frame(
             );
         }
     }
-    titlebar
+    frame_top
+}
+
+/// Write `label_text` in the one-row `label_rect` of a border, in
+/// `label_style`: whole when it fits, and ending in `…` when it is wider. The
+/// cell before the rect and the cell after the text are blank. An empty text
+/// writes nothing.
+pub(super) fn write_frame_label(
+    screen_buffer: &mut Buffer,
+    label_rect: Rect,
+    label_text: &str,
+    label_style: Style,
+) {
+    if label_text.is_empty() {
+        return;
+    }
+    let shown_column_count = get_text_width(label_text).min(label_rect.size.column_count);
+    let row = label_rect.origin.row;
+    let blank_columns = [
+        label_rect.origin.column.checked_sub(1),
+        Some(label_rect.origin.column + shown_column_count),
+    ];
+    for blank_column in blank_columns.into_iter().flatten() {
+        write_text_clipped(
+            screen_buffer,
+            build_row_rect(blank_column, row, 1),
+            " ",
+            label_style,
+        );
+    }
+    write_text_fitted(screen_buffer, label_rect, label_text, label_style);
+}
+
+/// The cells between two entries of the keys on a bottom border.
+const FRAME_KEY_SEPARATOR_TEXT: &str = " · ";
+
+/// The text of `frame_keys` on a bottom border, at most `column_count` cells
+/// wide: `↑↓ move · Esc close`. Each entry shows one key of each of its
+/// actions, as `keymap_hints` binds them, then its verb. A named key wins over
+/// a character, and a shorter sequence over a longer one. An entry whose
+/// actions have no key is left out. While the text is too wide, the entry
+/// before the last one goes, and the last entry goes when it alone does not
+/// fit.
+pub(super) fn format_frame_key_text(
+    frame_keys: &[FrameKey],
+    keymap_hints: &KeymapHints,
+    column_count: u16,
+) -> String {
+    let find_key_text = |action_name: &str| {
+        let action_reference = ActionReference::from_core_action_name(action_name).ok()?;
+        keymap_hints
+            .hint_bindings
+            .iter()
+            .filter(|hint_binding| hint_binding.action_reference == action_reference)
+            .map(|hint_binding| hint_binding.key_sequence.list_chords())
+            .min_by_key(|key_chords| {
+                let is_character = matches!(key_chords[0].key, Key::Char(_));
+                (key_chords.len(), is_character)
+            })
+            .map(format_chord_sequence_text)
+    };
+    let mut entry_texts: Vec<String> = frame_keys
+        .iter()
+        .filter_map(|frame_key| {
+            let key_text: String = frame_key
+                .action_names
+                .iter()
+                .filter_map(|action_name| find_key_text(action_name))
+                .collect();
+            (!key_text.is_empty()).then(|| format!("{key_text} {}", frame_key.verb))
+        })
+        .collect();
+    loop {
+        let frame_key_text = entry_texts.join(FRAME_KEY_SEPARATOR_TEXT);
+        if get_text_width(&frame_key_text) <= column_count {
+            return frame_key_text;
+        }
+        let dropped_entry_index = entry_texts.len().saturating_sub(2);
+        entry_texts.remove(dropped_entry_index);
+    }
+}
+
+/// Write `frame_keys` on the bottom border of the box `outer_area`, one blank
+/// cell on each side, from column 2 ([`format_frame_key_text`]). With
+/// `position_text`, such as ` 3/12 `, that text ends two cells before the
+/// right corner and the keys take the cells before it. A position text that
+/// does not fit between the corners is left out. Writes nothing on a row
+/// `drawn_rows` does not draw, and on a box of fewer than 2 rows.
+pub(super) fn draw_frame_keys(
+    outer_area: RatatuiRect,
+    frame_keys: &[FrameKey],
+    keymap_hints: &KeymapHints,
+    position_text: Option<&str>,
+    chrome_style: Style,
+    drawn_rows: DrawnRows<'_>,
+    screen_buffer: &mut Buffer,
+) {
+    let bottom_row = outer_area.bottom().saturating_sub(1);
+    if outer_area.height < FLOATING_CHROME_SIZE.row_count || !drawn_rows.is_row_drawn(bottom_row) {
+        return;
+    }
+    // The corner and one blank cell on each side.
+    let mut key_column_count = outer_area.width.saturating_sub(4);
+    if let Some(position_text) = position_text {
+        let position_column_count = get_text_width(position_text);
+        let position_start_column = outer_area
+            .right()
+            .saturating_sub(2)
+            .checked_sub(position_column_count);
+        if let Some(position_start_column) = position_start_column {
+            if position_start_column > outer_area.x {
+                write_text_clipped(
+                    screen_buffer,
+                    build_row_rect(position_start_column, bottom_row, position_column_count),
+                    position_text,
+                    chrome_style,
+                );
+                key_column_count = key_column_count.saturating_sub(position_column_count);
+            }
+        }
+    }
+    let frame_key_text = format_frame_key_text(frame_keys, keymap_hints, key_column_count);
+    if frame_key_text.is_empty() {
+        return;
+    }
+    write_frame_label(
+        screen_buffer,
+        build_row_rect(outer_area.x + 2, bottom_row, key_column_count),
+        &frame_key_text,
+        chrome_style,
+    );
 }
 
 /// Blank every cell of `overlay_area` on each row `drawn_rows` draws, and the

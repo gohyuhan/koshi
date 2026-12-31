@@ -51,7 +51,7 @@ const POPUP_BUTTON_CELL: Point = Point {
 const PANE_CELL_LEFT_OF_POPUP: Point = Point { column: 2, row: 12 };
 
 /// The rows the popup's body shows on an `80x24` viewport.
-const BODY_ROW_COUNT: usize = 17;
+const BODY_ROW_COUNT: usize = 19;
 
 /// A frame of one focused tiled pane.
 fn build_one_pane_frame() -> MouseFrame {
@@ -150,7 +150,7 @@ fn build_binding_row(key_text: &str, action_label: &str) -> KeybindingHintPopupR
     }
 }
 
-/// A short viewport: the popup takes rows 0 to 6, and its body 3 rows.
+/// A short viewport: the popup takes rows 0 to 6, and its body 5 rows.
 const SHORT_VIEWPORT_SIZE: Size = Size {
     column_count: 80,
     row_count: 8,
@@ -245,7 +245,7 @@ fn scroll_steps_move_by_one_row_or_one_body_and_stop_at_each_end() {
     let mouse_frame = build_one_pane_frame();
     let mut client = build_client_with_open_popup(&mouse_frame);
     client.set_viewport_size(SHORT_VIEWPORT_SIZE);
-    let body_row_count = 3;
+    let body_row_count = 5;
     let row_count = count_popup_rows(&client);
     let last_first_row_index = row_count - body_row_count;
     assert!(

@@ -1159,6 +1159,18 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
 
     let floating_pane_tray_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
         (
+            parse_default_key_sequence("j"),
+            build_bound_action("select-tray-tile-down"),
+        ),
+        (
+            parse_default_key_sequence("k"),
+            build_bound_action("select-tray-tile-up"),
+        ),
+        (
+            parse_default_key_sequence("?"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+        (
             parse_default_key_sequence("<Left>"),
             build_bound_action("select-tray-tile-left"),
         ),
@@ -1201,6 +1213,18 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
 
     let notification_center_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
         (
+            parse_default_key_sequence("k"),
+            build_bound_action("select-newer-notification"),
+        ),
+        (
+            parse_default_key_sequence("j"),
+            build_bound_action("select-older-notification"),
+        ),
+        (
+            parse_default_key_sequence("?"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+        (
             parse_default_key_sequence("<Up>"),
             build_bound_action("select-newer-notification"),
         ),
@@ -1214,7 +1238,7 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
         ),
         (
             parse_default_key_sequence("<CR>"),
-            build_bound_action("save-selected-download"),
+            build_bound_action("open-selected-notification"),
         ),
         (
             parse_default_key_sequence("<Del>"),
@@ -1309,6 +1333,18 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
     // The keybinding hint popup holds the keys that scroll and close it. Every
     // other key only closes the popup, and no pane gets it.
     let keybinding_hint_popup_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
+        (
+            parse_default_key_sequence("k"),
+            build_bound_action("scroll-keybinding-hint-popup-up"),
+        ),
+        (
+            parse_default_key_sequence("j"),
+            build_bound_action("scroll-keybinding-hint-popup-down"),
+        ),
+        (
+            parse_default_key_sequence("?"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
         (
             parse_default_key_sequence("<Up>"),
             build_bound_action("scroll-keybinding-hint-popup-up"),

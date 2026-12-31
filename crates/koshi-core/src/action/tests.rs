@@ -1007,6 +1007,12 @@ fn core_action_seed_order_kind_scope_and_targets_are_stable() {
             vec![ClientTarget],
         ),
         (
+            "core:open-selected-notification".to_string(),
+            ClientActionKind::OpenSelectedNotification,
+            Client,
+            vec![ClientTarget],
+        ),
+        (
             "core:save-selected-download".to_string(),
             ClientActionKind::SaveSelectedDownload,
             Client,
@@ -1443,6 +1449,7 @@ fn core_action_seed_name_snapshot_is_stable() {
         "core:new-pane-up",
         "core:new-tab",
         "core:next-tab",
+        "core:open-selected-notification",
         "core:paste-pasted-text",
         "core:pin-pane",
         "core:place-pane",

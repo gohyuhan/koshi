@@ -2228,7 +2228,7 @@ fn an_open_tray_hits_its_tiles_its_label_its_close_button_and_its_body_over_the_
     let mut render_snapshot =
         build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &["htop", "logs"]);
     // Outer box at screen (16, 5) 48x13: its content runs from screen row 8
-    // to row 16, past the tray's bottom border at row 10.
+    // to row 16, past the tray's bottom border at row 8.
     let htop_pane_id =
         show_tray_test_floating_pane(&mut render_snapshot, 0, build_cell_rect(16, 4, 48, 13));
     let committed_regions = CommittedRegions::build_core(EIGHTY_BY_TWENTY_FOUR_SIZE, 0);
@@ -2237,41 +2237,41 @@ fn an_open_tray_hits_its_tiles_its_label_its_close_button_and_its_body_over_the_
 
     for (screen_point, expected_hit_region) in [
         (
-            build_screen_point(10, 5),
+            build_screen_point(10, 3),
             HitRegion::FloatingPaneTrayTile { tile_index: 0 },
         ),
         (
-            build_screen_point(25, 6),
+            build_screen_point(25, 4),
             HitRegion::FloatingPaneTrayTile { tile_index: 1 },
         ),
         (
-            build_screen_point(37, 5),
+            build_screen_point(37, 3),
             HitRegion::FloatingPaneTrayTile { tile_index: 2 },
         ),
-        (build_screen_point(44, 5), HitRegion::FloatingPaneTray),
-        (build_screen_point(20, 8), HitRegion::FloatingPaneTray),
-        (build_screen_point(17, 5), HitRegion::FloatingPaneTray),
+        (build_screen_point(44, 3), HitRegion::FloatingPaneTray),
+        (build_screen_point(20, 6), HitRegion::FloatingPaneTray),
+        (build_screen_point(17, 3), HitRegion::FloatingPaneTray),
         (
-            build_screen_point(56, 2),
+            build_screen_point(57, 1),
             HitRegion::FloatingPaneTrayToggleMinimizeAll,
         ),
         (
-            build_screen_point(67, 2),
+            build_screen_point(68, 1),
             HitRegion::FloatingPaneTrayToggleMinimizeAll,
         ),
-        (build_screen_point(55, 2), HitRegion::FloatingPaneTray),
-        (build_screen_point(68, 2), HitRegion::FloatingPaneTray),
-        (build_screen_point(70, 2), HitRegion::FloatingPaneTrayClose),
-        (build_screen_point(69, 2), HitRegion::FloatingPaneTray),
-        (build_screen_point(71, 2), HitRegion::FloatingPaneTray),
-        (build_screen_point(10, 2), HitRegion::FloatingPaneTray),
-        (build_screen_point(20, 3), HitRegion::FloatingPaneTray),
+        (build_screen_point(56, 1), HitRegion::FloatingPaneTray),
+        (build_screen_point(69, 1), HitRegion::FloatingPaneTray),
+        (build_screen_point(71, 1), HitRegion::FloatingPaneTrayClose),
+        (build_screen_point(70, 1), HitRegion::FloatingPaneTray),
+        (build_screen_point(72, 1), HitRegion::FloatingPaneTray),
+        (build_screen_point(10, 1), HitRegion::FloatingPaneTray),
+        (build_screen_point(10, 8), HitRegion::FloatingPaneTray),
         (build_screen_point(5, 1), HitRegion::FloatingPaneTray),
-        (build_screen_point(20, 10), HitRegion::FloatingPaneTray),
-        (build_screen_point(73, 10), HitRegion::FloatingPaneTray),
+        (build_screen_point(20, 8), HitRegion::FloatingPaneTray),
+        (build_screen_point(73, 8), HitRegion::FloatingPaneTray),
         (build_screen_point(72, 0), HitRegion::FloatingPaneTrayButton),
         (
-            build_screen_point(20, 11),
+            build_screen_point(20, 9),
             HitRegion::PaneContent {
                 pane_id: htop_pane_id,
             },
@@ -2380,13 +2380,13 @@ fn an_open_notification_center_hits_its_close_button_its_clear_all_label_and_its
 
     for (screen_point, expected_hit_region) in [
         (
-            build_screen_point(76, 2),
+            build_screen_point(77, 1),
             HitRegion::NotificationCenterClose,
         ),
-        (build_screen_point(75, 2), HitRegion::NotificationCenter),
-        (build_screen_point(77, 2), HitRegion::NotificationCenter),
-        (build_screen_point(60, 2), HitRegion::NotificationCenter),
-        (build_screen_point(60, 3), HitRegion::NotificationCenter),
+        (build_screen_point(76, 1), HitRegion::NotificationCenter),
+        (build_screen_point(78, 1), HitRegion::NotificationCenter),
+        (build_screen_point(60, 1), HitRegion::NotificationCenter),
+        (build_screen_point(60, 22), HitRegion::NotificationCenter),
         (
             build_screen_point(63, 21),
             HitRegion::NotificationCenterClearAll,
@@ -2397,7 +2397,7 @@ fn an_open_notification_center_hits_its_close_button_its_clear_all_label_and_its
         ),
         (build_screen_point(62, 21), HitRegion::NotificationCenter),
         (build_screen_point(72, 21), HitRegion::NotificationCenter),
-        (build_screen_point(57, 4), HitRegion::NotificationCenterBody),
+        (build_screen_point(57, 2), HitRegion::NotificationCenterBody),
         (
             build_screen_point(78, 20),
             HitRegion::NotificationCenterBody,
@@ -2408,7 +2408,6 @@ fn an_open_notification_center_hits_its_close_button_its_clear_all_label_and_its
         ),
         (build_screen_point(56, 10), HitRegion::NotificationCenter),
         (build_screen_point(79, 10), HitRegion::NotificationCenter),
-        (build_screen_point(60, 22), HitRegion::NotificationCenter),
         (
             build_screen_point(55, 10),
             HitRegion::PaneContent {
@@ -2467,7 +2466,7 @@ fn a_sliding_notification_center_hits_the_cells_it_draws_as_the_cells_of_the_cen
             HitRegion::NotificationCenterClearAll,
         ),
         (build_screen_point(74, 21), HitRegion::NotificationCenter),
-        (build_screen_point(79, 2), HitRegion::NotificationCenter),
+        (build_screen_point(79, 1), HitRegion::NotificationCenter),
         (
             build_screen_point(67, 10),
             HitRegion::PaneContent {
@@ -2492,7 +2491,7 @@ fn an_open_tray_hits_over_a_notification_center_that_slides_out() {
 
     let render_snapshot = build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &["htop"]);
     let committed_regions = CommittedRegions::build_core(EIGHTY_BY_TWENTY_FOUR_SIZE, 0);
-    // The tray covers (5, 1) 69x10, and the half hidden center covers
+    // The tray covers (5, 1) 69x8, and the half hidden center covers
     // (68, 1) 12x22.
     let viewer_chrome = ViewerChrome {
         notification_center: Some(NotificationCenter {
@@ -2506,7 +2505,7 @@ fn an_open_tray_hits_over_a_notification_center_that_slides_out() {
         render_snapshot.build_painted_frame_layout(viewer_chrome, &committed_regions);
 
     assert_eq!(
-        resolve_hit_region(frame_layout.clone(), build_screen_point(70, 2)),
+        resolve_hit_region(frame_layout.clone(), build_screen_point(71, 1)),
         HitRegion::FloatingPaneTrayClose
     );
     assert_eq!(
@@ -2514,7 +2513,7 @@ fn an_open_tray_hits_over_a_notification_center_that_slides_out() {
         HitRegion::FloatingPaneTray
     );
     assert_eq!(
-        resolve_hit_region(frame_layout.clone(), build_screen_point(76, 2)),
+        resolve_hit_region(frame_layout.clone(), build_screen_point(76, 1)),
         HitRegion::NotificationCenter
     );
     assert_eq!(
@@ -2768,7 +2767,7 @@ fn an_open_keybinding_hint_popup_wins_every_cell_it_covers() {
         (HitRegion::KeybindingHintPopup, HitRegion::Tabline)
     );
     assert_eq!(
-        resolve_hit_regions(&render_snapshot, build_screen_point(32, 1)).0,
+        resolve_hit_regions(&render_snapshot, build_screen_point(33, 0)).0,
         HitRegion::KeybindingHintPopupClose
     );
     assert_eq!(
