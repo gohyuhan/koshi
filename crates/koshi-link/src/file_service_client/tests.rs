@@ -9,6 +9,102 @@ use koshi_ipc::file_service::{FileEntryKind, FileServiceAnswer};
 
 use super::*;
 
+/// A viewer engine linked to a router engine, and one open call stream on it:
+/// the viewer engine, the router engine, the call's client end, the router's
+/// end that its call handler took, the stream id, and the call's delivery.
+fn open_linked_call_stream() -> (
+    ForwardStreamEngine,
+    ForwardStreamEngine,
+    StreamSocket,
+    StreamSocket,
+    u32,
+    CallDelivery,
+) {
+    let (
+        viewer_engine,
+        router_engine,
+        client_end_socket,
+        router_end_socket,
+        stream_id,
+        call_delivery,
+    ) = open_linked_call_stream_with_handler(true);
+    (
+        viewer_engine,
+        router_engine,
+        client_end_socket,
+        router_end_socket.unwrap(),
+        stream_id,
+        call_delivery,
+    )
+}
+
+/// [`open_linked_call_stream`] with a router call handler that takes the
+/// call when `should_take_call` stands, and refuses it otherwise. The router's
+/// end is `None` for a refused call.
+fn open_linked_call_stream_with_handler(
+    should_take_call: bool,
+) -> (
+    ForwardStreamEngine,
+    ForwardStreamEngine,
+    StreamSocket,
+    Option<StreamSocket>,
+    u32,
+    CallDelivery,
+) {
+    let (handler_socket_sender, handler_socket_receiver) = std::sync::mpsc::channel();
+    let handler_socket_sender = Mutex::new(handler_socket_sender);
+    let call_handler: koshi_ipc::forward_stream::CallStreamHandler =
+        Arc::new(move |stream_socket: StreamSocket, _stream_kind| {
+            should_take_call
+                && handler_socket_sender
+                    .lock()
+                    .unwrap()
+                    .send(stream_socket)
+                    .is_ok()
+        });
+    let viewer_engine =
+        ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None).unwrap();
+    let router_engine =
+        ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Router, Some(call_handler))
+            .unwrap();
+    let viewer_link_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let router_link_stream =
+        std::net::TcpStream::connect(viewer_link_listener.local_addr().unwrap()).unwrap();
+    let (viewer_link_stream, _) = viewer_link_listener.accept().unwrap();
+    for (engine, link_stream) in [
+        (&viewer_engine, &viewer_link_stream),
+        (&router_engine, &router_link_stream),
+    ] {
+        let claimed_link_generation = engine.claim_link_generation().unwrap();
+        let (frame_reader, frame_writer) =
+            koshi_test_support::tcp_link::build_tcp_link_halves(link_stream);
+        engine
+            .attach_link(claimed_link_generation, frame_reader, frame_writer)
+            .unwrap();
+    }
+    let (engine_end_socket, client_end_socket) = create_client_socket_pair().unwrap();
+    let (stream_id, call_delivery) = viewer_engine
+        .open_call_stream(
+            split_stream_socket(engine_end_socket).unwrap(),
+            StreamUrgency::Foreground,
+            FileServiceCall::ListRoots,
+        )
+        .unwrap();
+    let router_end_socket = should_take_call.then(|| {
+        handler_socket_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+    });
+    (
+        viewer_engine,
+        router_engine,
+        client_end_socket,
+        router_end_socket,
+        stream_id,
+        call_delivery,
+    )
+}
+
 /// The 17th slot waits until a held guard drops.
 #[test]
 fn call_record_accepts_the_exact_cap_and_rejects_one_extra_byte() {
@@ -26,16 +122,12 @@ fn call_record_accepts_the_exact_cap_and_rejects_one_extra_byte() {
     if let FileServiceCall::WriteSessionFile { base_version, .. } = &mut call {
         *base_version = "v".repeat(padding);
     }
-    let record = encode_call_record(&call).unwrap();
-    assert_eq!(
-        read_file_service_record::<FileServiceCall>(&mut record.as_slice()).unwrap(),
-        call
-    );
+    assert_eq!(check_call_record_length(&call), Ok(()));
     if let FileServiceCall::WriteSessionFile { base_version, .. } = &mut call {
         base_version.push('v');
     }
     assert_eq!(
-        encode_call_record(&call),
+        check_call_record_length(&call),
         Err(FileServiceCallError::Refused(
             FileServiceRefusal::InvalidWrittenRanges
         ))
@@ -175,13 +267,16 @@ fn unexpected_saved_answer_names_saved_variant() {
 
 #[test]
 fn a_closed_peer_leaves_its_complete_answer_readable() {
-    let (mut peer, socket) = create_client_socket_pair().unwrap();
+    let (viewer_engine, _router_engine, socket, mut peer, stream_id, call_delivery) =
+        open_linked_call_stream();
     #[cfg(unix)]
     socket.set_non_blocking(true).unwrap();
     let deadline = Instant::now() + CALL_TIMEOUT_DURATION;
     let mut stream = CallStreamSocket {
         socket,
-        engine: ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None).unwrap(),
+        engine: viewer_engine,
+        stream_id,
+        call_delivery,
         deadline: Some(deadline),
         call_urgency: CallUrgency::FOREGROUND,
         _slot_guard: Arc::new(RunningCallSlots::new()).acquire(deadline).unwrap(),
@@ -662,16 +757,17 @@ fn a_raise_makes_a_background_call_and_each_of_its_clones_foreground() {
 
 #[test]
 fn the_end_of_a_call_stream_forgets_the_stream_of_its_background_call() {
-    let (_peer, socket) = create_client_socket_pair().unwrap();
-    let engine =
-        ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None).unwrap();
+    let (engine, _router_engine, socket, _peer, stream_id, call_delivery) =
+        open_linked_call_stream();
     let call_urgency = CallUrgency::background();
     let background_call = call_urgency.background_call.clone().unwrap();
-    lock_background_call(&background_call).open_stream = Some((engine.clone(), 1));
+    lock_background_call(&background_call).open_stream = Some((engine.clone(), stream_id));
     let deadline = Instant::now() + CALL_TIMEOUT_DURATION;
     let stream = CallStreamSocket {
         socket,
         engine,
+        stream_id,
+        call_delivery,
         deadline: Some(deadline),
         call_urgency,
         _slot_guard: Arc::new(RunningCallSlots::new()).acquire(deadline).unwrap(),
@@ -680,4 +776,44 @@ fn the_end_of_a_call_stream_forgets_the_stream_of_its_background_call() {
     drop(stream);
 
     assert!(lock_background_call(&background_call).open_stream.is_none());
+}
+
+#[test]
+fn a_call_desk_refuses_before_it_runs_ends_as_a_call_desk_never_got() {
+    let (viewer_engine, _router_engine, socket, _router_end, stream_id, call_delivery) =
+        open_linked_call_stream_with_handler(false);
+    #[cfg(unix)]
+    socket.set_non_blocking(true).unwrap();
+    let deadline = Instant::now() + CALL_TIMEOUT_DURATION;
+    let mut stream = CallStreamSocket {
+        socket,
+        engine: viewer_engine,
+        stream_id,
+        call_delivery,
+        deadline: Some(deadline),
+        call_urgency: CallUrgency::FOREGROUND,
+        _slot_guard: Arc::new(RunningCallSlots::new()).acquire(deadline).unwrap(),
+    };
+
+    let call_error = read_answer(&mut stream, &AtomicU64::new(0)).unwrap_err();
+
+    assert_eq!(
+        call_error,
+        FileServiceCallError::NotSent(CallNotSentReason::StreamRefused(
+            StreamRefusal::ConnectFailed
+        ))
+    );
+    assert!(call_error.is_unsent());
+}
+
+#[test]
+fn a_step_error_that_carries_a_not_sent_reason_reads_as_not_sent() {
+    let read_error = io::Error::other(CallNotSentError {
+        not_sent_reason: CallNotSentReason::SendWaitTimedOut,
+    });
+
+    assert_eq!(
+        call_read_error(&read_error),
+        FileServiceCallError::NotSent(CallNotSentReason::SendWaitTimedOut)
+    );
 }

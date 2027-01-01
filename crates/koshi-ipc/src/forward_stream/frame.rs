@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::file_service::FileServiceCall;
+
 /// The kind byte of a binary frame that holds forward stream data: 4.
 /// Kind 1 is a painted update, kind 2 is an image chunk, and kind 3 is a
 /// file transfer chunk.
@@ -64,6 +66,10 @@ pub enum ForwardControlFrame {
         /// When the receiving side sends the bytes of the stream, beside
         /// those of the other streams.
         stream_urgency: StreamUrgency,
+        /// The call the stream serves. The stream's bytes from the viewer
+        /// are the range bytes of a `WriteSessionFile` call, and no bytes
+        /// for every other call.
+        call: FileServiceCall,
     },
     /// Makes one call stream that the viewer opened as
     /// [`StreamUrgency::Background`] a [`StreamUrgency::Foreground`] stream.

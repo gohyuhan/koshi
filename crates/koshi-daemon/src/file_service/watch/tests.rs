@@ -13,8 +13,8 @@ use crate::file_service::tests::{connected_pair, path_names_of, read_answer_reco
 #[cfg(target_os = "macos")]
 use koshi_ipc::file_service::MAX_SUBFOLDER_ENTRY_COUNT;
 use koshi_ipc::file_service::{
-    read_file_service_record, write_file_service_record, EntryChangeKind, EntryTime, EntryTimes,
-    FileEntryKind, FileServiceAnswer, FileServiceCall, FileServiceRefusal, FileServiceWatchRecord,
+    read_file_service_record, EntryChangeKind, EntryTime, EntryTimes, FileEntryKind,
+    FileServiceAnswer, FileServiceCall, FileServiceRefusal, FileServiceWatchRecord,
     FolderWatchState, NumberedAnswer,
 };
 use koshi_test_support::timed_stream_socket::TimedStreamSocket;
@@ -67,18 +67,14 @@ fn list_folder_watch_number(
     let (mut client_end, server_end) = connected_pair();
     let served_server = Arc::clone(server);
     let served_names = path_names.to_vec();
+    let served_call = FileServiceCall::ListFolder {
+        path_names: served_names,
+        maximum_entry_count: None,
+        should_include_subfolders: false,
+    };
     let server_thread = std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
+        serve_one_call(&served_server, &served_call, server_end);
     });
-    write_file_service_record(
-        &mut client_end,
-        &FileServiceCall::ListFolder {
-            path_names: served_names,
-            maximum_entry_count: None,
-            should_include_subfolders: false,
-        },
-    )
-    .expect("the listing call writes");
     let _ = client_end.shutdown_write();
     let mut found_number: Option<u64> = None;
     loop {
@@ -367,18 +363,14 @@ fn list_folder_watch_numbers(
     let (mut client_end, server_end) = connected_pair();
     let served_server = Arc::clone(server);
     let served_names = path_names.to_vec();
+    let served_call = FileServiceCall::ListFolder {
+        path_names: served_names,
+        maximum_entry_count: None,
+        should_include_subfolders: false,
+    };
     let server_thread = std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
+        serve_one_call(&served_server, &served_call, server_end);
     });
-    write_file_service_record(
-        &mut client_end,
-        &FileServiceCall::ListFolder {
-            path_names: served_names,
-            maximum_entry_count: None,
-            should_include_subfolders: false,
-        },
-    )
-    .expect("the listing writes");
     let _ = client_end.shutdown_write();
     let mut watch_numbers: Vec<Option<u64>> = Vec::new();
     loop {
@@ -1129,16 +1121,12 @@ fn read_attributes_answer(
 ) -> FileServiceAnswer {
     let (mut client_end, server_end) = connected_pair();
     let served_server = Arc::clone(server);
+    let served_call = FileServiceCall::ReadAttributes {
+        path_names: path_names.to_vec(),
+    };
     let server_thread = std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
+        serve_one_call(&served_server, &served_call, server_end);
     });
-    write_file_service_record(
-        &mut client_end,
-        &FileServiceCall::ReadAttributes {
-            path_names: path_names.to_vec(),
-        },
-    )
-    .expect("the attributes call writes");
     let _ = client_end.shutdown_write();
     let answer = read_answer_record(&mut client_end).expect("the answer reads");
     server_thread.join().expect("the call thread ends");
@@ -1255,18 +1243,14 @@ fn a_folder_with_more_entries_than_the_limit_is_refused_with_no_watch() {
     let list_with_limit = |maximum_entry_count| {
         let (mut client_end, server_end) = connected_pair();
         let served_server = Arc::clone(&server);
+        let served_call = FileServiceCall::ListFolder {
+            path_names: folder_names.clone(),
+            maximum_entry_count: Some(maximum_entry_count),
+            should_include_subfolders: false,
+        };
         let server_thread = std::thread::spawn(move || {
-            serve_one_call(&served_server, server_end);
+            serve_one_call(&served_server, &served_call, server_end);
         });
-        write_file_service_record(
-            &mut client_end,
-            &FileServiceCall::ListFolder {
-                path_names: folder_names.clone(),
-                maximum_entry_count: Some(maximum_entry_count),
-                should_include_subfolders: false,
-            },
-        )
-        .expect("the listing call writes");
         let _ = client_end.shutdown_write();
         let first_answer = read_answer_record(&mut client_end).expect("the first record reads");
         while read_answer_record(&mut client_end).is_ok() {}
@@ -1790,22 +1774,19 @@ fn each_record_of_a_file_with_new_attributes_names_the_answer_that_gave_them() {
     for change_number in 0..200_i64 {
         let (mut client_end, server_end) = connected_pair();
         let served_server = Arc::clone(&server);
-        let server_thread = std::thread::spawn(move || serve_one_call(&served_server, server_end));
-        write_file_service_record(
-            &mut client_end,
-            &FileServiceCall::SetAttributes {
-                path_names: file_names.clone(),
-                known_version: None,
-                unix_mode: cfg!(unix).then_some(if change_number % 2 == 0 { 0o600 } else { 0o640 }),
-                entry_times: EntryTimes {
-                    accessed_time: None,
-                    modified_time: Some(EntryTime::UnixNanoseconds(
-                        1_700_000_000_000_000_000 + change_number * 1_000_000_000,
-                    )),
-                },
+        let served_call = FileServiceCall::SetAttributes {
+            path_names: file_names.clone(),
+            known_version: None,
+            unix_mode: cfg!(unix).then_some(if change_number % 2 == 0 { 0o600 } else { 0o640 }),
+            entry_times: EntryTimes {
+                accessed_time: None,
+                modified_time: Some(EntryTime::UnixNanoseconds(
+                    1_700_000_000_000_000_000 + change_number * 1_000_000_000,
+                )),
             },
-        )
-        .expect("the call writes");
+        };
+        let server_thread =
+            std::thread::spawn(move || serve_one_call(&served_server, &served_call, server_end));
         let _ = client_end.shutdown_write();
         let numbered_answer: NumberedAnswer =
             read_file_service_record(&mut client_end).expect("the answer reads");

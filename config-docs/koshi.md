@@ -617,11 +617,11 @@ ignores the key with a warning.
    `localhost:8080` or `127.0.0.1:8080`, when a program of the account that
    runs the session listens on it. A container or a background service is such
    a program. A printed port that no listener answers is forgotten after 30
-   seconds of looking. A session looks for at most 64 printed ports. The
-   session reads its panes for printed ports only while a terminal with
-   `auto-forward-ports` on is attached. When the first such terminal attaches,
-   the session also reads the text that each pane shows, its scrollback
-   included.
+   seconds of looking. A session looks for at most 64 printed ports: a new
+   port takes the place of the port printed first. The session reads its
+   panes for printed ports only while a terminal with `auto-forward-ports` on
+   is attached. A port printed before that terminal attached is not looked
+   for.
 
 A port of another account is never forwarded. A program in a pane can print any
 port, so with this key on it can bring any loopback service of the session's

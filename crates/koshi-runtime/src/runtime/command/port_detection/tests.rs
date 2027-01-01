@@ -736,7 +736,7 @@ fn a_session_that_no_eligible_client_reads_reads_no_printed_port() {
 }
 
 #[test]
-fn the_first_eligible_client_looks_for_the_ports_that_the_panes_show() {
+fn the_first_eligible_client_looks_only_for_ports_printed_after_it_attached() {
     let (mut runtime, session_id, pane_id, tab_id) = build_runtime_with_session();
     runtime.handle_pty_output(
         pane_id,
@@ -744,11 +744,20 @@ fn the_first_eligible_client_looks_for_the_ports_that_the_panes_show() {
         SystemTime::UNIX_EPOCH,
         Instant::now(),
     );
+    let attach_time = Instant::now();
 
     let (_client_id, _delivery_receiver) = attach_eligible_client(&mut runtime, session_id, tab_id);
+    runtime.handle_pty_output(
+        pane_id,
+        b"localhost:3000  1\r\n",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
 
-    assert_eq!(runtime.port_hints.list_ports(), BTreeSet::from([5173]));
-    assert_eq!(runtime.port_hints.find_pane_id(5173), Some(pane_id));
+    assert_eq!(runtime.port_hints.list_ports(), BTreeSet::from([3000]));
+    assert_eq!(runtime.port_hints.find_pane_id(3000), Some(pane_id));
+    let next_port_scan_deadline = runtime.next_port_scan_deadline.expect("a scan is due");
+    assert!(attach_time <= next_port_scan_deadline && next_port_scan_deadline <= Instant::now());
 }
 
 #[test]
@@ -780,6 +789,7 @@ fn the_last_eligible_client_leaving_stops_the_reading_of_printed_ports() {
     );
 
     assert_eq!(runtime.port_hints.list_ports(), BTreeSet::new());
+    assert_eq!(runtime.next_port_scan_deadline, None);
 }
 
 #[test]

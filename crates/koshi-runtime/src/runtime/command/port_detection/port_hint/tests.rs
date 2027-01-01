@@ -132,14 +132,38 @@ fn a_port_printed_after_the_scan_was_ordered_loses_no_scan() {
 }
 
 #[test]
-fn shown_text_is_read_as_earlier_output_and_the_next_output_starts_fresh() {
+fn a_port_past_the_limit_with_no_scan_yet_takes_the_place_of_the_port_printed_first() {
     let pane_id = PaneId::new();
     let mut port_hints = PortHints::default();
-    port_hints.read_pane_output(pane_id, b"localhost:");
+    for port in 60000..=60062 {
+        port_hints.read_pane_output(pane_id, format!("localhost:{port}\n").as_bytes());
+    }
+    port_hints.read_pane_output(pane_id, b"localhost:3000\n");
 
-    port_hints.read_shown_pane_text(pane_id, "ready on 127.0.0.1:4000\nlocalhost:");
-    port_hints.read_pane_output(pane_id, b"5000\n");
+    port_hints.read_pane_output(pane_id, b"localhost:9000\n");
 
-    assert_eq!(port_hints.list_ports(), BTreeSet::from([4000]));
-    assert_eq!(port_hints.find_pane_id(4000), Some(pane_id));
+    let mut expected_ports: BTreeSet<u16> = (60001..=60062).collect();
+    expected_ports.extend([3000, 9000]);
+    assert_eq!(port_hints.list_ports(), expected_ports);
+}
+
+#[test]
+fn a_port_printed_again_counts_as_printed_last() {
+    let pane_id = PaneId::new();
+    let mut port_hints = PortHints::default();
+    for port in 1..=64 {
+        port_hints.read_pane_output(pane_id, format!("localhost:{port}\n").as_bytes());
+    }
+    port_hints.read_pane_output(pane_id, b"localhost:1\n");
+
+    port_hints.read_pane_output(pane_id, b"localhost:9000\n");
+
+    let mut expected_ports: BTreeSet<u16> = (1..=64).filter(|&port| port != 2).collect();
+    expected_ports.insert(9000);
+    assert_eq!(port_hints.list_ports(), expected_ports);
+}
+
+#[test]
+fn spaces_before_a_line_end_keep_the_port_apart_from_the_next_text() {
+    assert_eq!(read_ports(&[b"localhost:3000  1\r\n"]), vec![3000]);
 }

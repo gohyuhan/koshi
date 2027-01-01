@@ -6,8 +6,7 @@
 //! alone compares it with the set it holds. This process serves one session (genesis
 //! seeds exactly one), and every send filters the set to the panes of
 //! the receiving client's session. Pane output is read for printed ports only
-//! while an eligible client reads the session. The first such client starts one
-//! read of the text that each pane shows.
+//! while an eligible client reads the session.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
@@ -311,7 +310,6 @@ impl Server {
             }
             if self.next_port_scan_deadline.is_none() {
                 self.next_port_scan_deadline = Some(Instant::now());
-                self.read_shown_port_hints();
             }
         }
         if is_port_detection_eligible_before_change && !is_now_eligible {
@@ -336,25 +334,6 @@ impl Server {
         self.next_port_scan_deadline = None;
         self.port_scan_sender = None;
         self.port_hints = PortHints::default();
-    }
-
-    /// Read the text that each pane shows, its history included, for printed
-    /// loopback addresses, as output that the panes wrote before this call.
-    ///
-    /// Example: a pane that printed `Local: http://localhost:5173/` before the
-    /// first eligible client attached looks for port 5173.
-    fn read_shown_port_hints(&mut self) {
-        for (pane_id, terminal_engine) in &self.terminal_engine_by_pane_id {
-            let text_view = terminal_engine.get_terminal_state().get_text_view();
-            let mut shown_text = String::new();
-            for row_index in text_view.get_first_row_index()..=text_view.get_last_row_index() {
-                shown_text.push_str(&text_view.read_row_text(row_index));
-                if !text_view.is_soft_wrapped(row_index) {
-                    shown_text.push('\n');
-                }
-            }
-            self.port_hints.read_shown_pane_text(*pane_id, &shown_text);
-        }
     }
 
     /// Send one scan order at its due time. A missing or future due

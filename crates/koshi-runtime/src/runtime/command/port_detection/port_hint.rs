@@ -41,10 +41,12 @@ impl PortHintReader {
         let head_count = output_bytes.len().min(CARRIED_BYTE_COUNT);
         if carried_count > 0 {
             // The addresses that start in the earlier output and end in this.
-            let mut joined_bytes = self.carried_bytes.clone();
-            joined_bytes.extend_from_slice(&output_bytes[..head_count]);
+            let mut joined_bytes = [0u8; 2 * CARRIED_BYTE_COUNT];
+            let joined_count = carried_count + head_count;
+            joined_bytes[..carried_count].copy_from_slice(&self.carried_bytes);
+            joined_bytes[carried_count..joined_count].copy_from_slice(&output_bytes[..head_count]);
             note_printed_ports(
-                &joined_bytes,
+                &joined_bytes[..joined_count],
                 |start, end| start <= carried_count && end >= carried_count,
                 &mut note_port,
             );
@@ -141,40 +143,34 @@ struct PortHint {
     pane_id: PaneId,
     /// How many more scans look for the port while no listener answers.
     remaining_scan_count: u8,
+    /// The place of the port's last print in the session's prints, counted
+    /// from 0 in print order.
+    print_sequence_number: u64,
 }
 
 /// The printed ports a session looks for, at most
 /// [`MAXIMUM_PORT_HINT_COUNT`]. A new port beyond that takes the place of the
-/// port with the fewest scans left.
+/// port with the fewest scans left, and of the port printed first among those.
 #[derive(Debug, Default)]
 pub(crate) struct PortHints {
     reader_by_pane_id: HashMap<PaneId, PortHintReader>,
     hint_by_port: BTreeMap<u16, PortHint>,
+    /// The sequence number the next print takes.
+    next_print_sequence_number: u64,
 }
 
 impl PortHints {
     /// Read one chunk of the output of `pane_id`.
     pub(crate) fn read_pane_output(&mut self, pane_id: PaneId, output_bytes: &[u8]) {
         let hint_by_port = &mut self.hint_by_port;
+        let next_print_sequence_number = &mut self.next_print_sequence_number;
         self.reader_by_pane_id
             .entry(pane_id)
             .or_default()
             .read_pane_output(output_bytes, |port| {
-                insert_port_hint(hint_by_port, port, pane_id)
+                insert_port_hint(hint_by_port, port, pane_id, *next_print_sequence_number);
+                *next_print_sequence_number += 1;
             });
-    }
-
-    /// Read `shown_text`, the text that the pane `pane_id` shows, as output that
-    /// the pane wrote before any other. The next output of the pane is read with
-    /// no earlier bytes.
-    ///
-    /// Example: `Local: http://localhost:5173/\n` looks for port 5173.
-    pub(crate) fn read_shown_pane_text(&mut self, pane_id: PaneId, shown_text: &str) {
-        let hint_by_port = &mut self.hint_by_port;
-        PortHintReader::default().read_pane_output(shown_text.as_bytes(), |port| {
-            insert_port_hint(hint_by_port, port, pane_id)
-        });
-        self.reader_by_pane_id.remove(&pane_id);
     }
 
     /// Forget the reader of `pane_id` and the ports it printed.
@@ -212,11 +208,20 @@ impl PortHints {
     }
 }
 
-fn insert_port_hint(hint_by_port: &mut BTreeMap<u16, PortHint>, port: u16, pane_id: PaneId) {
+/// Hold `port` as printed last by `pane_id` at `print_sequence_number`, with
+/// every scan left. A new port over [`MAXIMUM_PORT_HINT_COUNT`] takes the place
+/// of the port with the fewest scans left, and of the port printed first among
+/// those.
+fn insert_port_hint(
+    hint_by_port: &mut BTreeMap<u16, PortHint>,
+    port: u16,
+    pane_id: PaneId,
+    print_sequence_number: u64,
+) {
     if hint_by_port.len() >= MAXIMUM_PORT_HINT_COUNT && !hint_by_port.contains_key(&port) {
         let oldest_port = hint_by_port
             .iter()
-            .min_by_key(|(_, hint)| hint.remaining_scan_count)
+            .min_by_key(|(_, hint)| (hint.remaining_scan_count, hint.print_sequence_number))
             .map(|(&port, _)| port);
         if let Some(oldest_port) = oldest_port {
             hint_by_port.remove(&oldest_port);
@@ -227,6 +232,7 @@ fn insert_port_hint(hint_by_port: &mut BTreeMap<u16, PortHint>, port: u16, pane_
         PortHint {
             pane_id,
             remaining_scan_count: UNCONFIRMED_SCAN_COUNT,
+            print_sequence_number,
         },
     );
 }

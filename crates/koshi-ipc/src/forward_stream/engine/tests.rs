@@ -53,6 +53,7 @@ fn a_call_stream_whose_answer_ended_leaves_its_running_call_place() {
             ForwardControlFrame::OpenCallStream {
                 stream_id: 33,
                 stream_urgency: StreamUrgency::Foreground,
+                call: FileServiceCall::ListRoots,
             },
         ),
         ControlApplyOutcome::Applied
@@ -74,6 +75,7 @@ fn answered_calls_awaiting_the_peer_still_count_toward_the_stream_limit() {
             ForwardControlFrame::OpenCallStream {
                 stream_id: 513,
                 stream_urgency: StreamUrgency::Foreground,
+                call: FileServiceCall::ListRoots,
             },
         ),
         ControlApplyOutcome::Applied
@@ -103,6 +105,7 @@ fn a_call_stream_still_answering_holds_its_running_call_place() {
             ForwardControlFrame::OpenCallStream {
                 stream_id: 33,
                 stream_urgency: StreamUrgency::Foreground,
+                call: FileServiceCall::ListRoots,
             },
         ),
         ControlApplyOutcome::Applied
@@ -139,6 +142,9 @@ fn a_call_stream_its_handler_refuses_is_refused_and_never_opened() {
             ForwardControlFrame::OpenCallStream {
                 stream_id: 1,
                 stream_urgency: StreamUrgency::Foreground,
+                call: FileServiceCall::ReadAttributes {
+                    path_names: vec!["notes.txt".to_string()],
+                },
             },
         ),
         ControlApplyOutcome::Applied
@@ -147,7 +153,11 @@ fn a_call_stream_its_handler_refuses_is_refused_and_never_opened() {
         handler_call_receiver
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the connect worker calls the handler"),
-        FileServiceStreamKind::Call
+        FileServiceStreamKind::Call {
+            call: FileServiceCall::ReadAttributes {
+                path_names: vec!["notes.txt".to_string()],
+            },
+        }
     );
     let refusal_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while list_refusals_of(&router_engine, 1).is_empty()
@@ -268,6 +278,7 @@ fn a_call_stream_opened_as_background_is_background_on_the_router() {
             ForwardControlFrame::OpenCallStream {
                 stream_id: 1,
                 stream_urgency: StreamUrgency::Background,
+                call: FileServiceCall::ListRoots,
             },
         ),
         ControlApplyOutcome::Applied
@@ -385,5 +396,96 @@ fn a_viewer_raises_a_background_call_stream_once_and_no_other_stream() {
         StreamUrgency::Foreground
     );
     drop(table);
+    viewer_engine.close_all();
+}
+
+/// A viewer engine whose link stands in generation 1 with no link writer, and
+/// one call stream that it opened for `call`: the engine, the stream id, the
+/// call's delivery, and the call's client end.
+fn open_call_stream_with_no_link_writer(
+    call: FileServiceCall,
+) -> (ForwardStreamEngine, u32, CallDelivery, std::net::TcpStream) {
+    let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
+        .expect("the viewer engine is created");
+    lock_stream_table(&viewer_engine.shared_table).link_state = LinkState::Live(1);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("the listener binds");
+    let client_end =
+        std::net::TcpStream::connect(listener.local_addr().expect("the address reads"))
+            .expect("the client end connects");
+    let (engine_end, _) = listener.accept().expect("the engine end accepts");
+    let split_socket =
+        split_stream_socket(StreamSocket::from_tcp_stream(engine_end)).expect("the socket splits");
+    let (stream_id, call_delivery) = viewer_engine
+        .open_call_stream(split_socket, StreamUrgency::Foreground, call)
+        .expect("the call stream opens");
+    (viewer_engine, stream_id, call_delivery, client_end)
+}
+
+#[test]
+fn a_call_open_frame_that_never_left_settles_unsent_and_leaves_the_queue() {
+    let call = FileServiceCall::ReadAttributes {
+        path_names: vec!["notes.txt".to_string()],
+    };
+    let (viewer_engine, stream_id, call_delivery, _client_end) =
+        open_call_stream_with_no_link_writer(call.clone());
+    assert_eq!(call_delivery.get_state(), CallDeliveryState::Unsent);
+    assert_eq!(
+        lock_stream_table(&viewer_engine.shared_table)
+            .pending_control_frames
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![ForwardControlFrame::OpenCallStream {
+            stream_id,
+            stream_urgency: StreamUrgency::Foreground,
+            call,
+        }]
+    );
+
+    let delivery_state = viewer_engine.settle_unanswered_call_stream(stream_id, &call_delivery);
+
+    assert_eq!(delivery_state, CallDeliveryState::Unsent);
+    let table = lock_stream_table(&viewer_engine.shared_table);
+    assert_eq!(
+        table
+            .pending_control_frames
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        Vec::new()
+    );
+    assert_eq!(
+        table.stream_by_id.keys().copied().collect::<Vec<u32>>(),
+        Vec::<u32>::new()
+    );
+    drop(table);
+    viewer_engine.close_all();
+}
+
+#[test]
+fn a_call_stream_the_peer_refuses_settles_refused_with_that_refusal() {
+    let (viewer_engine, stream_id, call_delivery, _client_end) =
+        open_call_stream_with_no_link_writer(FileServiceCall::ListRoots);
+
+    assert!(matches!(
+        apply_control_frame(
+            &viewer_engine.shared_table,
+            1,
+            ForwardControlFrame::StreamRefused {
+                stream_id,
+                stream_refusal: StreamRefusal::TooManyRunningCalls,
+            },
+        ),
+        ControlApplyOutcome::Applied
+    ));
+
+    assert_eq!(
+        call_delivery.get_state(),
+        CallDeliveryState::Refused(StreamRefusal::TooManyRunningCalls)
+    );
+    assert_eq!(
+        viewer_engine.settle_unanswered_call_stream(stream_id, &call_delivery),
+        CallDeliveryState::Refused(StreamRefusal::TooManyRunningCalls)
+    );
     viewer_engine.close_all();
 }

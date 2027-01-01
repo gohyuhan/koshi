@@ -41,9 +41,11 @@
 //! A dropped link ends the connection and every call on it. The viewer
 //! dials again and asks again.
 //!
-//! A `WriteSessionFile` call carries raw bytes after its record,
-//! one range after another, in range order. The 32 KiB record cap
-//! and the 2 second deadline cover the record only.
+//! A call travels in the frame that opens its stream
+//! (`OpenCallStream`), so the serving side holds the whole call when the
+//! stream opens. A `WriteSessionFile` call's stream carries raw bytes, one
+//! range after another, in range order. The viewer refuses a call whose
+//! record form is longer than 32 KiB before it opens a stream.
 //!
 //! A watch stream opens with `OpenWatchStream`, carries
 //! [`FileServiceWatchRecord`](crate::file_service::FileServiceWatchRecord) records from the serving side only,
@@ -637,10 +639,13 @@ pub enum EntryChangeKind {
 }
 
 /// Which kind of stream a call stream handler serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileServiceStreamKind {
-    /// A call stream.
-    Call,
+    /// A call stream, with the call that its open frame carried.
+    Call {
+        /// The call the stream serves.
+        call: FileServiceCall,
+    },
     /// The watch stream of the connection.
     Watch,
 }

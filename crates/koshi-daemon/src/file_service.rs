@@ -1,9 +1,9 @@
 //! The call server of a file service connection: one handler thread per
 //! call stream, serving the calls of `koshi_ipc::file_service`.
 //!
-//! Each call writes one record and ends its write direction. The handler
-//! reads that record, dispatches on it, writes the answer records, and
-//! ends its write direction. A byte range answer streams the file's
+//! The frame that opens a call stream carries the call. The handler
+//! dispatches on it, writes the answer records, and ends its write
+//! direction. A byte range answer streams the file's
 //! bytes between its head and trailer records. A folder listing answer
 //! streams one folder at a time: the requested folder as it is read,
 //! each subfolder whole or not at all.
@@ -11,8 +11,8 @@
 //! The stream engine holds at most
 //! [`MAX_RUNNING_CALL_COUNT`](koshi_ipc::file_service::MAX_RUNNING_CALL_COUNT)
 //! calls still answering on one connection. An open over that count is
-//! refused at once. The handler reads the call record under its own
-//! byte cap and read deadline.
+//! refused at once. A handler waits on its stream's bytes for as long as
+//! the connection stands.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -23,11 +23,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use koshi_ipc::file_service::{
-    read_file_service_record_with_cap, validate_one_path_name, validate_path_names,
-    write_file_service_record, FileEntryKind, FileServiceAnswer, FileServiceAttributes,
-    FileServiceCall, FileServiceEntry, FileServiceRefusal, FileServiceStreamKind, FolderWatchState,
-    NumberedAnswer, SmallFilesOfFolder, MAX_CALL_RECORD_BYTE_COUNT,
-    MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_SMALL_FILE_BYTE_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
+    validate_one_path_name, validate_path_names, write_file_service_record, FileEntryKind,
+    FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
+    FileServiceRefusal, FileServiceStreamKind, FolderWatchState, NumberedAnswer,
+    SmallFilesOfFolder, MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_SMALL_FILE_BYTE_COUNT,
+    MAX_SUBFOLDER_ENTRY_COUNT,
 };
 
 #[cfg(target_os = "macos")]
@@ -43,9 +43,6 @@ use macos_entry_attributes::{stat_held_entry, stat_named_entry, BulkFolderEntrie
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
 };
-
-/// How long the call record read waits for the whole record: 2 seconds.
-const CALL_RECORD_READ_TIMEOUT_DURATION: Duration = Duration::from_secs(2);
 
 /// The state one file service connection's calls share.
 ///
@@ -137,11 +134,11 @@ pub(crate) fn call_stream_handler_for(server: &Arc<FileServiceCallServer>) -> Ca
     let served_server = Arc::clone(server);
     Arc::new(
         move |stream_socket: StreamSocket, stream_kind| match stream_kind {
-            FileServiceStreamKind::Call => {
+            FileServiceStreamKind::Call { call } => {
                 let call_server = Arc::clone(&served_server);
                 std::thread::Builder::new()
                     .name("koshi-file-service-call".to_string())
-                    .spawn(move || serve_one_call(&call_server, stream_socket))
+                    .spawn(move || serve_one_call(&call_server, &call, stream_socket))
                     .is_ok()
             }
             FileServiceStreamKind::Watch => {
@@ -151,42 +148,17 @@ pub(crate) fn call_stream_handler_for(server: &Arc<FileServiceCallServer>) -> Ca
     )
 }
 
-/// The length and payload of one call share a single deadline.
-struct CallRecordReader<'a> {
-    stream_socket: &'a StreamSocket,
-    read_deadline: Instant,
-}
-
-impl Read for CallRecordReader<'_> {
-    fn read(&mut self, call_bytes: &mut [u8]) -> io::Result<usize> {
-        self.stream_socket
-            .read_before(call_bytes, self.read_deadline)
-    }
-}
-
-/// Serve one call stream. The call record reads under
-/// [`MAX_CALL_RECORD_BYTE_COUNT`] and
-/// [`CALL_RECORD_READ_TIMEOUT_DURATION`]. A record past the cap or past
-/// the deadline ends the stream with no answer. Every exit shuts the
-/// write half down. After the answer, the stream reads and drops
-/// incoming bytes until the client ends its write direction: at most
-/// the range byte count the call announces, each read under
-/// [`CALL_RECORD_READ_TIMEOUT_DURATION`]. The stream engine refuses an
-/// open over the running-call count before any handler thread starts.
-pub(crate) fn serve_one_call(server: &Arc<FileServiceCallServer>, mut stream_socket: StreamSocket) {
-    let mut call_reader = CallRecordReader {
-        stream_socket: &stream_socket,
-        read_deadline: Instant::now() + CALL_RECORD_READ_TIMEOUT_DURATION,
-    };
-    let call = match read_file_service_record_with_cap(&mut call_reader, MAX_CALL_RECORD_BYTE_COUNT)
-    {
-        Ok(call) if Instant::now() < call_reader.read_deadline => call,
-        _ => {
-            let _ = stream_socket.shutdown_write();
-            return;
-        }
-    };
-    if let Err(refusal) = dispatch_call(server, &call, &mut stream_socket) {
+/// Serve `call` on its stream. Every exit shuts the write half down. After
+/// the answer, the stream reads and drops incoming bytes until the client ends
+/// its write direction: at most the range byte count the call announces. The
+/// stream engine refuses an open over the running-call count before any
+/// handler thread starts.
+pub(crate) fn serve_one_call(
+    server: &Arc<FileServiceCallServer>,
+    call: &FileServiceCall,
+    mut stream_socket: StreamSocket,
+) {
+    if let Err(refusal) = dispatch_call(server, call, &mut stream_socket) {
         let _ = write_answer(
             server,
             &mut stream_socket,
@@ -194,7 +166,7 @@ pub(crate) fn serve_one_call(server: &Arc<FileServiceCallServer>, mut stream_soc
         );
     }
     let _ = stream_socket.shutdown_write();
-    drain_unread_call_bytes(&stream_socket, compute_announced_range_byte_count(&call));
+    drain_unread_call_bytes(&mut stream_socket, compute_announced_range_byte_count(call));
 }
 
 /// The range byte count one call announces after its record: the sum
@@ -211,20 +183,17 @@ fn compute_announced_range_byte_count(call: &FileServiceCall) -> u64 {
     }
 }
 
-/// Read and drop incoming bytes until the client ends its write
-/// direction, a read fails or waits past
-/// [`CALL_RECORD_READ_TIMEOUT_DURATION`], or more than
-/// `announced_byte_count` bytes arrive. Reads nothing when
-/// `announced_byte_count` is 0.
-fn drain_unread_call_bytes(stream_socket: &StreamSocket, announced_byte_count: u64) {
+/// Read and drop incoming bytes until the client ends its write direction, a
+/// read fails, or more than `announced_byte_count` bytes arrive. Reads nothing
+/// when `announced_byte_count` is 0. A closed connection ends the read.
+fn drain_unread_call_bytes(stream_socket: &mut StreamSocket, announced_byte_count: u64) {
     if announced_byte_count == 0 {
         return;
     }
     let mut dropped_bytes = vec![0u8; 64 * 1024];
     let mut dropped_byte_count: u64 = 0;
     while dropped_byte_count <= announced_byte_count {
-        let read_deadline = Instant::now() + CALL_RECORD_READ_TIMEOUT_DURATION;
-        match stream_socket.read_before(&mut dropped_bytes, read_deadline) {
+        match stream_socket.read(&mut dropped_bytes) {
             Ok(0) => return,
             Ok(read_byte_count) => dropped_byte_count += read_byte_count as u64,
             Err(read_error) if read_error.kind() == io::ErrorKind::Interrupted => {}

@@ -13,8 +13,8 @@ use tempfile::TempDir;
 
 use super::*;
 use koshi_ipc::file_service::{
-    read_file_service_record, write_file_service_record, FileServiceAnswer, FileServiceCall,
-    FileServiceRefusal, NumberedAnswer,
+    read_file_service_record, FileServiceAnswer, FileServiceCall, FileServiceRefusal,
+    NumberedAnswer,
 };
 
 /// One call server for tests, with no write journal and no watches.
@@ -67,13 +67,12 @@ fn start_call(
     server: &Arc<FileServiceCallServer>,
     call: &FileServiceCall,
 ) -> (StreamSocket, std::thread::JoinHandle<()>) {
-    let (mut client_end, server_end) = connected_pair();
+    let (client_end, server_end) = connected_pair();
     let served_server = Arc::clone(server);
     let served_call = call.clone();
     let server_thread = std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
+        serve_one_call(&served_server, &served_call, server_end);
     });
-    write_file_service_record(&mut client_end, &served_call).expect("the call record writes");
     let _ = client_end.shutdown_write();
     (client_end, server_thread)
 }
@@ -1800,77 +1799,6 @@ fn list_folder_reports_entries_it_cannot_stat_as_unrepresentable() {
         listed_folders[0].unrepresentable_entry_names,
         ["inside.txt".to_string()]
     );
-}
-
-#[test]
-fn a_call_record_past_the_call_cap_ends_the_stream_with_no_answer() {
-    let server = create_test_call_server();
-    let (mut client_end, server_end) = connected_pair();
-    let served_server = Arc::clone(&server);
-    let (done_sender, done_receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
-        let _ = done_sender.send(());
-    });
-    let oversized_length_bytes =
-        (koshi_ipc::file_service::MAX_CALL_RECORD_BYTE_COUNT + 1).to_be_bytes();
-    client_end
-        .write_all(&oversized_length_bytes)
-        .expect("the length prefix writes");
-    done_receiver
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the call ends at the cap");
-    let mut end_buffer = [0u8; 1];
-    assert_eq!(client_end.read(&mut end_buffer).expect("the end reads"), 0);
-}
-
-#[test]
-fn partial_progress_never_renews_the_call_record_deadline() {
-    let (mut client_end, mut server_end) = connected_pair();
-    client_end
-        .write_all(&[0, 0, 0, 1, 42])
-        .expect("the call writes");
-    let read_deadline = Instant::now() + CALL_RECORD_READ_TIMEOUT_DURATION;
-    let mut call_reader = CallRecordReader {
-        stream_socket: &mut server_end,
-        read_deadline,
-    };
-    let mut length_bytes = [0; 4];
-    call_reader
-        .read_exact(&mut length_bytes)
-        .expect("the length reads");
-    assert_eq!(length_bytes, [0, 0, 0, 1]);
-    assert_eq!(call_reader.read_deadline, read_deadline);
-    call_reader.read_deadline = Instant::now();
-    let mut payload_byte = [0];
-    let read_error = call_reader
-        .read(&mut payload_byte)
-        .expect_err("the payload is past the deadline");
-    assert_eq!(read_error.kind(), io::ErrorKind::TimedOut);
-    server_end
-        .read_exact(&mut payload_byte)
-        .expect("the payload remains unread");
-    assert_eq!(payload_byte, [42]);
-}
-
-#[test]
-fn a_stalled_call_record_ends_at_the_read_deadline() {
-    let server = create_test_call_server();
-    let (mut client_end, server_end) = connected_pair();
-    let served_server = Arc::clone(&server);
-    let (done_sender, done_receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
-        let _ = done_sender.send(());
-    });
-    client_end
-        .write_all(&[0u8, 0u8])
-        .expect("the partial length writes");
-    done_receiver
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the stalled call ends at the deadline");
-    let mut end_buffer = [0u8; 1];
-    assert_eq!(client_end.read(&mut end_buffer).expect("the end reads"), 0);
 }
 
 fn relative_target(names: &[&str]) -> RawLinkTarget {

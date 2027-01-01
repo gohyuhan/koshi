@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use koshi_core::ids::SessionId;
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::file_service::{
-    read_file_service_record, CreatedLinkTarget, EntryChangeKind, FileEntryKind, FileServiceEntry,
-    FileServiceRefusal, FileServiceWatchRecord, WrittenRange,
+    read_file_service_record, CreatedLinkTarget, EntryChangeKind, EntryTimes, FileEntryKind,
+    FileServiceCall, FileServiceEntry, FileServiceRefusal, FileServiceWatchRecord, WrittenRange,
 };
 use koshi_ipc::forward_stream::{
     split_stream_socket, StreamOpenRefusal, StreamSocket, StreamUrgency,
@@ -83,11 +83,12 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
     }
 }
 
-/// Open one call stream on `connection` and write no record on it:
-/// the call waits. Test-only: built on the connection's public
-/// engine.
+/// Open one call stream on `connection` for `call` and write none of its
+/// range bytes: a `WriteSessionFile` call waits for them. Built on the
+/// connection's public engine.
 fn open_idle_call_stream(
     connection: &FileServiceConnection,
+    call: FileServiceCall,
 ) -> Result<TimedStreamSocket, FileServiceCallError> {
     let build_connection_ended =
         |_| FileServiceCallError::NotSent(CallNotSentReason::ConnectionEnded);
@@ -96,7 +97,7 @@ fn open_idle_call_stream(
     let split_socket = split_stream_socket(engine_end_socket).map_err(build_connection_ended)?;
     match connection
         .get_engine()
-        .open_call_stream(split_socket, StreamUrgency::Foreground)
+        .open_call_stream(split_socket, StreamUrgency::Foreground, call)
     {
         Ok(_) => {}
         Err(StreamOpenRefusal::StreamLimitReached) => {
@@ -950,7 +951,23 @@ fn a_revoked_grant_ends_the_watch_stream_and_every_call() {
         .expect("the watch stream opens");
     let mut watch_client =
         TimedStreamSocket::from_stream_socket(watch_client, Duration::from_secs(15));
-    let mut waiting_call = open_idle_call_stream(&connection).expect("the waiting call opens");
+    let file_version = connection
+        .read_entry_attributes(&path_names_of(&file_path))
+        .expect("the attributes read")
+        .attributes
+        .file_version;
+    let waiting_write = FileServiceCall::WriteSessionFile {
+        path_names: path_names_of(&file_path),
+        base_version: file_version,
+        file_length_bytes: 5,
+        written_ranges: vec![WrittenRange {
+            start_offset_byte_count: 0,
+            byte_count: 4,
+        }],
+        entry_times: EntryTimes::default(),
+    };
+    let mut waiting_call =
+        open_idle_call_stream(&connection, waiting_write).expect("the waiting call opens");
     let revoke_answer = send_router_request(
         &mut test_session.router_connection,
         RouterRequestKind::RevokeToken {

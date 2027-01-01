@@ -2314,7 +2314,10 @@ fn classify_call_failure(call_error: FileServiceCallError) -> CallFailure {
         }
         FileServiceCallError::CallTimedOut
         | FileServiceCallError::NotSent(
-            CallNotSentReason::SlotWaitTimedOut | CallNotSentReason::StreamLimitReached,
+            CallNotSentReason::SlotWaitTimedOut
+            | CallNotSentReason::StreamLimitReached
+            | CallNotSentReason::SendWaitTimedOut
+            | CallNotSentReason::StreamRefused(_),
         ) => CallFailure::FailCall(SessionFolderError::Unreachable),
         FileServiceCallError::ConnectionEnded
         | FileServiceCallError::NotSent(CallNotSentReason::ConnectionEnded) => {
@@ -2345,7 +2348,10 @@ fn classify_root_kind_failure(call_error: &FileServiceCallError) -> RootKindFail
         }
         FileServiceCallError::CallTimedOut
         | FileServiceCallError::NotSent(
-            CallNotSentReason::SlotWaitTimedOut | CallNotSentReason::StreamLimitReached,
+            CallNotSentReason::SlotWaitTimedOut
+            | CallNotSentReason::StreamLimitReached
+            | CallNotSentReason::SendWaitTimedOut
+            | CallNotSentReason::StreamRefused(_),
         ) => RootKindFailure::EndDial(SessionFolderError::Unreachable),
         FileServiceCallError::ConnectionEnded
         | FileServiceCallError::NotSent(CallNotSentReason::ConnectionEnded) => {

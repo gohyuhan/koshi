@@ -5409,7 +5409,11 @@ fn ending_a_file_service_connection_ends_its_running_call_handler_and_reports_th
     let split_call_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_call_stream))
         .expect("the call socket splits");
     viewer_engine
-        .open_call_stream(split_call_socket, StreamUrgency::Foreground)
+        .open_call_stream(
+            split_call_socket,
+            StreamUrgency::Foreground,
+            koshi_ipc::file_service::FileServiceCall::ListRoots,
+        )
         .expect("the call stream opens");
     client_stream.write_all(b"x").expect("the call byte writes");
     let start_deadline = Instant::now() + wait_duration;

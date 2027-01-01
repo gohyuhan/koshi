@@ -10,9 +10,8 @@ use std::sync::mpsc;
 use std::time::SystemTime;
 
 use koshi_ipc::file_service::{
-    read_file_service_record, write_file_service_record, EntryChangeKind, EntryTime,
-    FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceStreamKind,
-    NumberedAnswer,
+    write_file_service_record, EntryChangeKind, EntryTime, FileServiceAnswer,
+    FileServiceAttributes, FileServiceCall, FileServiceStreamKind, NumberedAnswer,
 };
 use koshi_ipc::forward_stream::{
     CallStreamHandler, ForwardStreamEngine, ForwardStreamRole, StreamSocket, StreamUrgency,
@@ -431,17 +430,13 @@ fn serve_fake_desk_connection(
     }
     let call_stream_handler: CallStreamHandler = Arc::new(
         move |mut stream_socket: StreamSocket, stream_kind| match stream_kind {
-            FileServiceStreamKind::Call => {
+            FileServiceStreamKind::Call { call } => {
                 let call_range_read_count = Arc::clone(&range_read_count);
                 let call_range_version = Arc::clone(&range_version);
                 let call_path_attributes = Arc::clone(&path_attributes);
                 let call_file_changes = Arc::clone(&file_changes);
                 let call_link_socket = Arc::clone(&link_socket);
                 std::thread::spawn(move || {
-                    let Ok(call) = read_file_service_record::<FileServiceCall>(&mut stream_socket)
-                    else {
-                        return;
-                    };
                     match call {
                         FileServiceCall::ListRoots => {
                             write_answer_record(
