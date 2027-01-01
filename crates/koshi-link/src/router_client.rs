@@ -34,7 +34,7 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use koshi_core::ids::SessionId;
@@ -153,43 +153,50 @@ pub fn submit_router_request(
     runtime_directory: &Path,
     request_kind: RouterRequestKind,
 ) -> Result<RouterResult, CliError> {
-    submit_router_exchange(
-        runtime_directory,
-        |connection, router_endpoint| {
-            exchange_router_request_on_connection(connection, router_endpoint, &request_kind, None)
-        },
-        || Ok(()),
-    )
+    submit_router_exchange(runtime_directory, None, |connection, router_endpoint| {
+        exchange_router_request_on_connection(connection, router_endpoint, &request_kind, None)
+    })
 }
 
 /// [`submit_router_request`], with each exchange on an open connection run
 /// by `exchange_on_connection`, which writes the Hello and the request and
 /// reads both answers, as [`exchange_router_request_on_connection`] does.
 ///
-/// `check_before_router_start` runs before a router is started. Its error is
-/// handed back, and no router is started.
+/// With `request_stop`, each connection is registered with it
+/// ([`TransferStop::register_attempt_connection_closer`]), and once it is
+/// stopped, no connect runs, no router is started, and every wait for a router
+/// ends within [`RESTART_POLL_INTERVAL_DURATION`]. What comes after the stop
+/// is the error [`check_request_stop`] gives.
 fn submit_router_exchange(
     runtime_directory: &Path,
+    request_stop: Option<&TransferStop>,
     mut exchange_on_connection: impl FnMut(
         Connection,
         &EndpointFile,
     ) -> Result<Option<RouterResult>, CliError>,
-    check_before_router_start: impl FnOnce() -> Result<(), CliError>,
 ) -> Result<RouterResult, CliError> {
-    let mut run_request_exchange =
-        || run_router_exchange(runtime_directory, None, &mut exchange_on_connection);
+    let mut run_request_exchange = || {
+        run_router_exchange(
+            runtime_directory,
+            None,
+            request_stop,
+            &mut exchange_on_connection,
+        )
+    };
     let mut request_exchange = run_request_exchange()?;
     if let Some((router_endpoint, exchange_result)) = &request_exchange {
-        if wait_for_refusing_router(runtime_directory, router_endpoint, exchange_result) {
+        if wait_for_refusing_router(
+            runtime_directory,
+            router_endpoint,
+            exchange_result,
+            request_stop.map(TransferStop::get_stop_flag),
+        ) {
             request_exchange = run_request_exchange()?;
         }
     }
     let (router_endpoint, exchange_result) = match request_exchange {
         Some(request_exchange) => request_exchange,
-        None => {
-            check_before_router_start()?;
-            start_router_and_exchange(runtime_directory, run_request_exchange)?
-        }
+        None => start_router_and_exchange(runtime_directory, request_stop, run_request_exchange)?,
     };
     name_refusing_router_build(runtime_directory, &router_endpoint, exchange_result)
 }
@@ -207,12 +214,13 @@ fn submit_router_exchange(
 /// - Every other result: `false`, with no wait.
 ///
 /// Each wait is [`wait_for_router_restart`], which goes on past its limit while
-/// a `koshi update` restarts the servers. No router ran the request of an
-/// exchange this gives `true` for.
+/// a `koshi update` restarts the servers, and ends once `stop_flag` is set. No
+/// router ran the request of an exchange this gives `true` for.
 fn wait_for_refusing_router(
     runtime_directory: &Path,
     router_endpoint: &EndpointFile,
     exchange_result: &Result<RouterResult, CliError>,
+    stop_flag: Option<&AtomicBool>,
 ) -> bool {
     let is_refused_for_build = match exchange_result {
         Err(CliError::ProtocolVersionRefused { .. }) => true,
@@ -221,6 +229,7 @@ fn wait_for_refusing_router(
                 runtime_directory,
                 &router_endpoint.connection_token,
                 Instant::now() + RESTART_WINDOW_DURATION,
+                stop_flag,
             );
             return true;
         }
@@ -233,6 +242,7 @@ fn wait_for_refusing_router(
             runtime_directory,
             &router_endpoint.connection_token,
             Instant::now() + REFUSED_SERVER_RESTART_START_WAIT_DURATION,
+            stop_flag,
         )
 }
 
@@ -354,8 +364,11 @@ pub fn follow_session_folder(
     let follow_request_kind = RouterRequestKind::FollowSessionFolder {
         server_reference: server_reference.to_string(),
     };
-    let follow_exchange =
-        run_router_exchange(runtime_directory, None, |connection, router_endpoint| {
+    let follow_exchange = run_router_exchange(
+        runtime_directory,
+        None,
+        None,
+        |connection, router_endpoint| {
             let connection_closer = connection
                 .create_connection_closer()
                 .map_err(build_ipc_unavailable_error)?;
@@ -401,7 +414,8 @@ pub fn follow_session_folder(
                     }
                 }
             }
-        })?;
+        },
+    )?;
     match follow_exchange {
         Some((_, follow_result)) => follow_result,
         None => Ok(()),
@@ -423,7 +437,7 @@ pub fn start_router(runtime_directory: &Path) -> Result<String, CliError> {
     if let Some(router_version) = find_running_router_version(runtime_directory, None)? {
         return Ok(router_version);
     }
-    start_router_and_exchange(runtime_directory, || {
+    start_router_and_exchange(runtime_directory, None, || {
         find_running_router_version(runtime_directory, None)
     })
 }
@@ -484,14 +498,19 @@ pub fn start_router_through_helper(runtime_directory: &Path) -> std::io::Result<
 /// router started first finds the lock held and ends, and the second one takes
 /// the lock once the idle router lets it go.
 ///
+/// Once `request_stop` is stopped, no router is started.
+///
 /// # Errors
 /// The failure of a start, the first failure `router_exchange` gives, and
 /// [`CliError::IpcUnavailable`] reading `the router did not start` once
-/// [`ROUTER_START_TIMEOUT_DURATION`] passes with no answer.
+/// [`ROUTER_START_TIMEOUT_DURATION`] passes with no answer. What
+/// [`check_request_stop`] gives before a start.
 fn start_router_and_exchange<RouterAnswer>(
     runtime_directory: &Path,
+    request_stop: Option<&TransferStop>,
     mut router_exchange: impl FnMut() -> Result<Option<RouterAnswer>, CliError>,
 ) -> Result<RouterAnswer, CliError> {
+    check_request_stop(request_stop)?;
     let mut started_router = spawn_router_detached(runtime_directory, false)?;
     let mut is_lock_waiting_router_started = false;
 
@@ -507,6 +526,7 @@ fn start_router_and_exchange<RouterAnswer>(
         }
         let has_started_router_ended = matches!(started_router.try_wait(), Ok(Some(_)));
         if has_started_router_ended && !is_lock_waiting_router_started {
+            check_request_stop(request_stop)?;
             started_router = spawn_router_detached(runtime_directory, true)?;
             is_lock_waiting_router_started = true;
         }
@@ -564,6 +584,7 @@ pub fn restart_running_router(
     let restart_exchange = run_router_exchange(
         runtime_directory,
         Some(answer_deadline),
+        None,
         |connection, router_endpoint| {
             exchange_router_restart_on_connection(connection, router_endpoint, answer_deadline)
         },
@@ -733,6 +754,7 @@ pub fn find_running_router_hello_answer(
     match run_router_exchange(
         runtime_directory,
         answer_deadline,
+        None,
         |connection, router_endpoint| {
             let Some((mut response_reader, _request_writer)) = send_router_hello(
                 connection,
@@ -934,7 +956,8 @@ fn find_failure_before_hello_answer<RouterAnswer>(
 /// Wait until the router's endpoint file in `runtime_directory` no longer
 /// carries `router_connection_token_before_restart`, and return `true`. Return
 /// `false` once `restart_deadline` has passed while no `koshi update` holds the
-/// update lock in `runtime_directory` ([`is_update_restarting_servers`]).
+/// update lock in `runtime_directory` ([`is_update_restarting_servers`]), and
+/// once `stop_flag` is set.
 ///
 /// A file with another token ends the wait, and so does a file this build
 /// cannot read. A missing file and a file with the same token are read again
@@ -950,16 +973,18 @@ pub fn wait_for_router_restart(
     runtime_directory: &Path,
     router_connection_token_before_restart: &ConnectionToken,
     restart_deadline: Instant,
+    stop_flag: Option<&AtomicBool>,
 ) -> bool {
     loop {
         if wait_for_router_endpoint_change(
             runtime_directory,
             router_connection_token_before_restart,
             restart_deadline,
+            stop_flag,
         ) {
             return true;
         }
-        if !is_update_restarting_servers(runtime_directory) {
+        if is_stop_flag_set(stop_flag) || !is_update_restarting_servers(runtime_directory) {
             return false;
         }
         std::thread::sleep(RESTART_POLL_INTERVAL_DURATION);
@@ -969,11 +994,13 @@ pub fn wait_for_router_restart(
 /// Wait until the router's endpoint file in `runtime_directory` no longer
 /// carries `connection_token`, and return `true`. Return `false` once
 /// `wait_deadline` has passed, whether or not a `koshi update` holds the
-/// update lock. The file is read as [`wait_for_router_restart`] states.
+/// update lock, and once `stop_flag` is set. The file is read as
+/// [`wait_for_router_restart`] states.
 fn wait_for_router_endpoint_change(
     runtime_directory: &Path,
     connection_token: &ConnectionToken,
     wait_deadline: Instant,
+    stop_flag: Option<&AtomicBool>,
 ) -> bool {
     let router_endpoint_path = resolve_router_endpoint_path(runtime_directory);
     loop {
@@ -987,11 +1014,30 @@ fn wait_for_router_endpoint_change(
             ) => return true,
             Ok(_) | Err(_) => {}
         }
-        if Instant::now() >= wait_deadline {
+        if Instant::now() >= wait_deadline || is_stop_flag_set(stop_flag) {
             return false;
         }
         std::thread::sleep(compute_poll_pause_duration(wait_deadline));
     }
+}
+
+/// Whether `stop_flag` is set. `None` is never set.
+fn is_stop_flag_set(stop_flag: Option<&AtomicBool>) -> bool {
+    stop_flag.is_some_and(|stop_flag| stop_flag.load(Ordering::SeqCst))
+}
+
+/// `Ok` while `request_stop` is `None` or not stopped.
+///
+/// # Errors
+/// [`CliError::Runtime`] reading `the request was stopped before it was
+/// sent` once `request_stop` is stopped.
+fn check_request_stop(request_stop: Option<&TransferStop>) -> Result<(), CliError> {
+    if is_stop_flag_set(request_stop.map(TransferStop::get_stop_flag)) {
+        return Err(CliError::Runtime {
+            detail: "the request was stopped before it was sent".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Read the router's endpoint file in `runtime_directory`, connect to the
@@ -1018,19 +1064,24 @@ fn wait_for_router_endpoint_change(
 /// second connect. Each connect waits no longer than the time left, as
 /// [`connect_to_running_router`] states.
 ///
+/// With `request_stop`, each connection is registered with it as
+/// [`connect_to_running_router`] states, and the wait ends once it is stopped.
+///
 /// # Errors
-/// The endpoint file exists and cannot be read, or the connect fails for a
-/// reason other than nothing listening.
+/// The endpoint file exists and cannot be read, the connect fails for a
+/// reason other than nothing listening, or `request_stop` is stopped before a
+/// connect ([`check_request_stop`]).
 fn run_router_exchange<RouterAnswer, RouterExchange>(
     runtime_directory: &Path,
     answer_deadline: Option<Instant>,
+    request_stop: Option<&TransferStop>,
     mut router_exchange: RouterExchange,
 ) -> Result<Option<RouterExchangeOutcome<RouterAnswer>>, CliError>
 where
     RouterExchange: FnMut(Connection, &EndpointFile) -> Result<Option<RouterAnswer>, CliError>,
 {
     let Some((connection, router_endpoint)) =
-        connect_to_running_router(runtime_directory, answer_deadline)?
+        connect_to_running_router(runtime_directory, answer_deadline, request_stop)?
     else {
         return Ok(None);
     };
@@ -1050,12 +1101,13 @@ where
             Instant::now() + REFUSED_TOKEN_ADVERTISE_WAIT_DURATION,
             answer_deadline,
         ),
+        request_stop.map(TransferStop::get_stop_flag),
     );
     if is_answer_deadline_reached(answer_deadline) {
         return Ok(Some((router_endpoint, exchange_result)));
     }
     let Some((connection, router_endpoint)) =
-        connect_to_running_router(runtime_directory, answer_deadline)?
+        connect_to_running_router(runtime_directory, answer_deadline, request_stop)?
     else {
         return Ok(None);
     };
@@ -1073,15 +1125,23 @@ where
 /// the time left until it. The connection is kept only when this OS user
 /// serves the address, as [`Connection::connect_to_own_server_within`] checks.
 ///
+/// With `request_stop`, nothing is read once it is stopped, and the
+/// connection is registered with it
+/// ([`TransferStop::register_attempt_connection_closer`]): a stop closes the
+/// connection, at once when the stop came first.
+///
 /// # Errors
 /// The endpoint file exists and cannot be read, the connect fails for a reason
-/// other than nothing listening, another OS user serves the address, or less
-/// than 1 ms is left until `answer_deadline`: [`CliError::IpcUnavailable`] for
-/// each.
+/// other than nothing listening, another OS user serves the address, less
+/// than 1 ms is left until `answer_deadline`, or no closer can be made for the
+/// connection: [`CliError::IpcUnavailable`] for each. What
+/// [`check_request_stop`] gives before the read.
 fn connect_to_running_router(
     runtime_directory: &Path,
     answer_deadline: Option<Instant>,
+    request_stop: Option<&TransferStop>,
 ) -> Result<Option<(Connection, EndpointFile)>, CliError> {
+    check_request_stop(request_stop)?;
     let endpoint =
         match EndpointFile::load_from_path(&resolve_router_endpoint_path(runtime_directory)) {
             Ok(endpoint) => endpoint,
@@ -1098,12 +1158,21 @@ fn connect_to_running_router(
             .min(CONNECT_WAIT_DURATION),
         None => CONNECT_WAIT_DURATION,
     };
-    match Connection::connect_to_own_server_within(&endpoint.socket_address, connect_wait_duration)
-    {
-        Ok(connection) => Ok(Some((connection, endpoint))),
-        Err(IpcError::NoListener { .. }) => Ok(None),
-        Err(ipc_error) => Err(build_ipc_unavailable_error(ipc_error)),
+    let connection = match Connection::connect_to_own_server_within(
+        &endpoint.socket_address,
+        connect_wait_duration,
+    ) {
+        Ok(connection) => connection,
+        Err(IpcError::NoListener { .. }) => return Ok(None),
+        Err(ipc_error) => return Err(build_ipc_unavailable_error(ipc_error)),
+    };
+    if let Some(request_stop) = request_stop {
+        let connection_closer = connection
+            .create_connection_closer()
+            .map_err(build_ipc_unavailable_error)?;
+        request_stop.register_attempt_connection_closer(connection_closer);
     }
+    Ok(Some((connection, endpoint)))
 }
 
 /// One exchange with a running router: [`exchange_router_request_on_connection`]
@@ -1120,6 +1189,7 @@ fn exchange_router_request(
     match run_router_exchange(
         runtime_directory,
         answer_deadline,
+        None,
         |connection, router_endpoint| {
             exchange_router_request_on_connection(
                 connection,
@@ -1328,9 +1398,10 @@ const CLAIMED_SESSION_PROTOCOL_VERSION: u32 = 4;
 /// build, or the `koshi restart-servers` hint.
 ///
 /// `request_stop` holds the connection of each attempt. Once it is stopped,
-/// no attempt writes the create and no router is started, and the connection
-/// of a running attempt closes. The router then ends the session it started
-/// for the create, as [`SessionClaim`] states.
+/// no attempt writes the create, no router is started, each wait for a router
+/// ends within [`RESTART_POLL_INTERVAL_DURATION`], and the connection of a
+/// running attempt closes. The router then ends the session it started for
+/// the create, as [`SessionClaim`] states.
 ///
 /// # Errors
 /// What [`request_new_session`] gives. [`CliError::Runtime`] reading `the
@@ -1350,23 +1421,11 @@ pub fn request_claimed_session(
         )?),
         is_claim_required: Some(true),
     };
-    let check_request_stop = || {
-        if request_stop.get_stop_flag().load(Ordering::SeqCst) {
-            return Err(CliError::Runtime {
-                detail: "the request was stopped before it was sent".to_string(),
-            });
-        }
-        Ok(())
-    };
     let mut answered_connection: Option<(FrameReader, FrameWriter)> = None;
     let router_result = submit_router_exchange(
         runtime_directory,
+        Some(request_stop),
         |connection, router_endpoint| {
-            check_request_stop()?;
-            let connection_closer = connection
-                .create_connection_closer()
-                .map_err(build_ipc_unavailable_error)?;
-            request_stop.register_attempt_connection_closer(connection_closer);
             let Some((mut response_reader, mut request_writer)) = send_router_hello(
                 connection,
                 router_endpoint,
@@ -1388,7 +1447,6 @@ pub fn request_claimed_session(
             answered_connection = Some((response_reader, request_writer));
             Ok(Some(router_result))
         },
-        check_request_stop,
     )?;
     let session_id = read_created_session_id(router_result)?;
     let (response_reader, request_writer) =

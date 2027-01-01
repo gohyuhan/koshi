@@ -33,10 +33,11 @@ use common::terminal_client::{start_terminal_koshi_command, TerminalKoshiCommand
 use common::{
     build_koshi_command_under_home, build_saved_server, build_short_test_directory,
     connect_to_router, create_session, resolve_data_directory_under_home,
-    resolve_runtime_directory_under_home, run_koshi_under_home, spawn_scripted_remote_server,
-    wait_for_client_count, write_saved_server_store, write_test_config, KoshiRunOutput,
-    RouterStartedByClient, RunningSessions,
+    resolve_runtime_directory_under_home, run_koshi_under_home, wait_for_client_count,
+    write_saved_server_store, write_test_config, KoshiRunOutput, RouterStartedByClient,
+    RunningSessions,
 };
+use koshi_test_support::stand_in_remote_server::spawn_scripted_remote_server;
 
 /// How many free ports a scene tries before it gives up.
 const MAX_ADDRESS_ATTEMPT_COUNT: usize = 8;

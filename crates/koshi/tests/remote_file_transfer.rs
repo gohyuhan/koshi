@@ -47,9 +47,10 @@ use common::session_connection::{
 use common::{
     build_koshi_command_under_home, build_saved_server, build_short_test_directory, create_session,
     grant_device_access, resolve_data_directory_under_home, resolve_runtime_directory_under_home,
-    send_router_request, spawn_stand_in_remote_server, start_router_with_remote_access,
-    write_saved_server_store, RunningRouter, RunningSessions,
+    send_router_request, start_router_with_remote_access, write_saved_server_store, RunningRouter,
+    RunningSessions,
 };
+use koshi_test_support::stand_in_remote_server::spawn_stand_in_remote_server;
 
 /// One router with remote access on and one running session.
 struct SharedSession {

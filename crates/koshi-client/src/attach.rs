@@ -7671,7 +7671,8 @@ fn validate_attach_prepare_answer(prepare_response: IncomingResponse) -> Result<
 /// [`AttachmentEnding::RestartedIntoIncompatibleBuild`] returns only after
 /// [`wait_for_router_restart`](router_client::wait_for_router_restart) sees another token, or after
 /// [`RESTART_WINDOW_DURATION`] passes with no `koshi update` holding the update
-/// lock. No router endpoint file means no wait.
+/// lock, or once `is_superseded` is `true`. No router endpoint file means no
+/// wait.
 #[allow(clippy::too_many_arguments)]
 fn reconnect_after_restart(
     home: &Home,
@@ -7726,6 +7727,7 @@ fn reconnect_after_restart(
                         runtime_directory,
                         router_connection_token_before_restart,
                         Instant::now() + RESTART_WINDOW_DURATION,
+                        Some(is_superseded),
                     );
                     if !has_router_restarted {
                         tracing::warn!(

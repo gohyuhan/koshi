@@ -159,7 +159,12 @@ pub(crate) fn wait_for_router_end(
                     continue;
                 };
                 let restart_deadline = Instant::now() + RESTART_WINDOW_DURATION;
-                if wait_for_router_restart(runtime_directory, last_router_token, restart_deadline) {
+                if wait_for_router_restart(
+                    runtime_directory,
+                    last_router_token,
+                    restart_deadline,
+                    None,
+                ) {
                     continue;
                 }
                 return Ok(None);
@@ -198,7 +203,7 @@ pub(crate) fn wait_for_router_end(
                 }
             }
         }
-        if !wait_for_router_restart(runtime_directory, &router_token, Instant::now()) {
+        if !wait_for_router_restart(runtime_directory, &router_token, Instant::now(), None) {
             return Ok(Some(router_token));
         }
     }

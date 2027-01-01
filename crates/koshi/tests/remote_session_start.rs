@@ -31,9 +31,10 @@ use common::terminal_client::{start_terminal_koshi_command, TerminalKoshiCommand
 use common::{
     build_saved_server, build_short_test_directory, create_session, grant_device_access,
     resolve_config_directory_under_home, resolve_runtime_directory_under_home,
-    run_koshi_under_home, spawn_recording_remote_server, start_router_with_remote_access,
-    write_saved_server_store, KoshiRunOutput, RunningRouter, POLL_INTERVAL_DURATION, WAIT_DURATION,
+    run_koshi_under_home, start_router_with_remote_access, write_saved_server_store,
+    KoshiRunOutput, RunningRouter, POLL_INTERVAL_DURATION, WAIT_DURATION,
 };
+use koshi_test_support::stand_in_remote_server::spawn_recording_remote_server;
 
 /// A machine saved as `desk` that runs no session until a test starts one.
 /// Dropping it ends every session, then the relay, the router and the home.

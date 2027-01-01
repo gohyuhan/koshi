@@ -40,7 +40,6 @@ use koshi_link::error::CliError;
 use koshi_link::progress_line::ProgressLine;
 use koshi_link::remote_client::{self, RemoteLink};
 use koshi_link::router_client;
-use koshi_link::session_end;
 
 use super::link_check::LinkCheck;
 use super::paint::ImageCache;
@@ -254,61 +253,49 @@ pub(super) struct MovedSession {
 
 /// A session that a move started and that this terminal has not shown.
 /// [`UnshownStartedSession::mark_shown`] keeps it running. A drop before that
-/// returns at once and ends the session:
-///
-/// - a session on this machine: the drop closes the connection that asked for
-///   it ([`router_client::SessionClaim`]), and the router ends it;
-/// - a session on a server: on a thread that `session_ends` holds
-///   ([`StartedSessionEnds::start_session_end`]).
-pub(super) struct UnshownStartedSession {
-    /// Where the session runs, and its id. `None` once it is shown.
-    started_session: Option<(Home, SessionId)>,
-    /// The connection that asked the router of this machine for the session,
-    /// or `None` for a session on a server.
-    session_claim: Option<router_client::SessionClaim>,
+/// returns at once and ends the session.
+pub(super) enum UnshownStartedSession {
+    /// A session on this machine. The drop closes the connection that asked
+    /// the router for it ([`router_client::SessionClaim`]), and the router ends
+    /// it.
+    Local(router_client::SessionClaim),
+    /// A session on a server, ended as [`UnshownRemoteSession`] states.
+    Remote(UnshownRemoteSession),
+}
+
+impl UnshownStartedSession {
+    /// Keep the session running: this terminal shows it. A session on this
+    /// machine is claimed from its router ([`router_client::SessionClaim::claim`]).
+    /// A claim that cannot be written is logged at warn level.
+    pub(super) fn mark_shown(self) {
+        match self {
+            UnshownStartedSession::Local(session_claim) => {
+                if let Err(claim_error) = session_claim.claim() {
+                    tracing::warn!(%claim_error, "a session that a move started could not be claimed");
+                }
+            }
+            UnshownStartedSession::Remote(mut unshown_remote_session) => {
+                unshown_remote_session.started_session = None;
+            }
+        }
+    }
+}
+
+/// A session that a move started on a server and that this terminal has not
+/// shown. A drop that still holds `started_session` ends the session on a
+/// thread that `session_ends` holds ([`StartedSessionEnds::start_session_end`]).
+pub(super) struct UnshownRemoteSession {
+    /// The server the session runs on, and its id. `None` once it is shown.
+    started_session: Option<(SavedServerHandle, SessionId)>,
     /// The threads of this terminal that end started sessions.
     session_ends: StartedSessionEnds,
 }
 
-impl UnshownStartedSession {
-    /// The session `session_id` that a move started in `home`, asked for over
-    /// `session_claim` on this machine, and ended as [`UnshownStartedSession`]
-    /// states if this terminal never shows it.
-    fn from_started_session(
-        home: Home,
-        session_id: SessionId,
-        session_claim: Option<router_client::SessionClaim>,
-        session_ends: StartedSessionEnds,
-    ) -> Self {
-        UnshownStartedSession {
-            started_session: Some((home, session_id)),
-            session_claim,
-            session_ends,
-        }
-    }
-
-    /// Keep the session running: this terminal shows it. A session on this
-    /// machine is claimed from its router ([`router_client::SessionClaim::claim`]).
-    /// A claim that cannot be written is logged at warn level.
-    pub(super) fn mark_shown(mut self) {
-        self.started_session = None;
-        let Some(session_claim) = self.session_claim.take() else {
-            return;
-        };
-        if let Err(claim_error) = session_claim.claim() {
-            tracing::warn!(%claim_error, "a session that a move started could not be claimed");
-        }
-    }
-}
-
-impl Drop for UnshownStartedSession {
+impl Drop for UnshownRemoteSession {
     fn drop(&mut self) {
-        let Some((home, session_id)) = self.started_session.take() else {
-            return;
-        };
-        match self.session_claim.take() {
-            Some(session_claim) => drop(session_claim),
-            None => self.session_ends.start_session_end(home, session_id),
+        if let Some((saved_server_handle, session_id)) = self.started_session.take() {
+            self.session_ends
+                .start_session_end(saved_server_handle, session_id);
         }
     }
 }
@@ -348,15 +335,15 @@ impl StartedSessionEnds {
         end_work.thread_handles.push(thread_handle);
     }
 
-    /// End the session `session_id` of `home` on a thread this holds
-    /// ([`Self::end_session`]). A thread that does not start leaves the end to
-    /// this thread.
-    fn start_session_end(&self, home: Home, session_id: SessionId) {
+    /// End the session `session_id` on the server `saved_server_handle` names,
+    /// on a thread this holds ([`Self::end_session`]). A thread that does not
+    /// start leaves the end to this thread.
+    fn start_session_end(&self, saved_server_handle: SavedServerHandle, session_id: SessionId) {
         let session_ends = self.clone();
-        let thread_home = home.clone();
+        let thread_saved_server_handle = saved_server_handle.clone();
         let end_spawn = thread::Builder::new()
             .name("koshi-attach-session-end".to_string())
-            .spawn(move || session_ends.end_session(&thread_home, session_id));
+            .spawn(move || session_ends.end_session(&thread_saved_server_handle, session_id));
         match end_spawn {
             Ok(end_thread_handle) => self.hold_thread(end_thread_handle),
             Err(spawn_error) => {
@@ -364,27 +351,25 @@ impl StartedSessionEnds {
                     %spawn_error,
                     "a session that a move started is ended on the thread that dropped it"
                 );
-                self.end_session(&home, session_id);
+                self.end_session(&saved_server_handle, session_id);
             }
         }
     }
 
-    /// End the session `session_id` of `home` ([`end_unshown_started_session`]).
-    /// A session that no longer runs counts as ended. Any other failure is
-    /// logged and kept as one sentence that names the command that ends the
-    /// session. Example: `Session session-<uuid> was started by a move and never
-    /// shown, and koshi could not end it: <error>. End it with \`koshi
+    /// End the session `session_id` on the server `saved_server_handle` names
+    /// ([`end_unshown_remote_session`]). A session that no longer runs counts
+    /// as ended. Any other failure is logged and kept as one sentence that
+    /// names the command that ends the session. Example: `Session
+    /// session-<uuid> was started by a move and never shown, and koshi could
+    /// not end it: <error>. End it with \`koshi --remote 192.0.2.7:7654
     /// kill-session session-<uuid>\`.`
-    fn end_session(&self, home: &Home, session_id: SessionId) {
-        let end_error = match end_unshown_started_session(home, session_id) {
+    fn end_session(&self, saved_server_handle: &SavedServerHandle, session_id: SessionId) {
+        let end_error = match end_unshown_remote_session(saved_server_handle, session_id) {
             Ok(())
-            | Err(
-                CliError::SessionNotFound { .. }
-                | CliError::RemoteRequestFailed {
-                    exit_code: CliExitCode::SessionNotFound,
-                    ..
-                },
-            ) => return,
+            | Err(CliError::RemoteRequestFailed {
+                exit_code: CliExitCode::SessionNotFound,
+                ..
+            }) => return,
             Err(end_error) => end_error,
         };
         tracing::warn!(
@@ -392,17 +377,12 @@ impl StartedSessionEnds {
             %end_error,
             "a session that a move started and never showed was not ended"
         );
-        let kill_command = match home {
-            Home::Local { .. } => format!("koshi kill-session {session_id}"),
-            Home::Remote {
-                saved_server_handle,
-            } => format!(
-                "koshi --remote {} kill-session {session_id}",
-                saved_server_handle
-                    .list_known_addresses()
-                    .get_first_address()
-            ),
-        };
+        let kill_command = format!(
+            "koshi --remote {} kill-session {session_id}",
+            saved_server_handle
+                .list_known_addresses()
+                .get_first_address()
+        );
         let end_failure = format!(
             "{} End it with `{kill_command}`.",
             end_sentence(&format!(
@@ -436,36 +416,23 @@ impl StartedSessionEnds {
     }
 }
 
-/// End the session `session_id` of `home`, which a move started and this
-/// terminal never showed: on this machine as `koshi kill-session` ends one
-/// ([`session_end::end_session`]), and on a server with
+/// End the session `session_id`, which a move started on the server
+/// `saved_server_handle` names and this terminal never showed, with
 /// [`RemoteRequest::KillSession`].
 ///
 /// # Errors
-/// What ending the session gives.
-fn end_unshown_started_session(home: &Home, session_id: SessionId) -> Result<(), CliError> {
-    match home {
-        Home::Local {
-            runtime_directory, ..
-        } => session_end::end_session(runtime_directory, None, session_id, None)
-            .map(|_session_end_report| ()),
-        Home::Remote {
-            saved_server_handle,
-        } => saved_server_handle
-            .refresh_saved_server()
-            .map_err(CliError::from)
-            .and_then(|saved_server| {
-                let kill_session_request = RemoteRequest::KillSession {
-                    session_reference: Some(SessionReference::SessionId(session_id)),
-                };
-                let (_gap_notes, request_result) = remote_client::submit_remote_request_to_server(
-                    &saved_server,
-                    kill_session_request,
-                )?;
-                remote_client::read_session_ended_answer(request_result?)
-                    .map(|_session_end_report| ())
-            }),
-    }
+/// What reading the saved server, the request, and its answer give.
+fn end_unshown_remote_session(
+    saved_server_handle: &SavedServerHandle,
+    session_id: SessionId,
+) -> Result<(), CliError> {
+    let saved_server = saved_server_handle.refresh_saved_server()?;
+    let kill_session_request = RemoteRequest::KillSession {
+        session_reference: Some(SessionReference::SessionId(session_id)),
+    };
+    let (_gap_notes, request_result) =
+        remote_client::submit_remote_request_to_server(&saved_server, kill_session_request)?;
+    remote_client::read_session_ended_answer(request_result?).map(|_session_end_report| ())
 }
 
 impl fmt::Debug for MovedSession {
@@ -642,9 +609,10 @@ fn find_only_session(
 
 /// Join the target of `move_request` and read its first frame. `dial_stop`
 /// ends each wait on its connection, and leaves the wait for the answer to a
-/// start that was sent running. A session this starts ends through
-/// `session_ends` when the join fails after it, or when this terminal never
-/// shows it ([`UnshownStartedSession`]).
+/// start that was sent running. A session this starts ends when the join fails
+/// after it, or when this terminal never shows it ([`UnshownStartedSession`]):
+/// on this machine through its router, and on a server through
+/// `session_ends`.
 ///
 /// # Errors
 /// Why, and what the person does next.
@@ -683,27 +651,11 @@ fn join_target(
                 })
             }
             (MoveTarget::NewSession, home) => {
-                let (started_session_id, opened_connection, session_claim) =
-                    match start_session(home, dial_stop)? {
-                        StartedSession::Local {
-                            session_id,
-                            session_claim,
-                        } => (session_id, None, Some(session_claim)),
-                        StartedSession::Remote {
-                            session_id,
-                            remote_link,
-                            saved_server,
-                        } => (session_id, Some((*remote_link, saved_server)), None),
-                    };
+                let started_session = start_session(home, dial_stop, session_ends)?;
                 (
-                    SessionSelector::SessionId(started_session_id),
-                    opened_connection,
-                    Some(UnshownStartedSession::from_started_session(
-                        home.clone(),
-                        started_session_id,
-                        session_claim,
-                        session_ends.clone(),
-                    )),
+                    SessionSelector::SessionId(started_session.session_id),
+                    started_session.remote_start_link,
+                    Some(started_session.unshown_started_session),
                 )
             }
         };
@@ -749,22 +701,13 @@ fn join_target(
 }
 
 /// A session that [`start_session`] started.
-enum StartedSession {
-    /// A session on this machine.
-    Local {
-        session_id: SessionId,
-        /// The connection that asked the router for the session
-        /// ([`router_client::request_claimed_session`]).
-        session_claim: router_client::SessionClaim,
-    },
-    /// A session on a server.
-    Remote {
-        session_id: SessionId,
-        /// The connection that started the session. The attach goes over it.
-        remote_link: Box<RemoteLink>,
-        /// The server record that the start read.
-        saved_server: SavedServer,
-    },
+struct StartedSession {
+    session_id: SessionId,
+    /// The connection that started a session on a server, with the server
+    /// record the start read. The attach goes over it. `None` on this machine.
+    remote_start_link: Option<(RemoteLink, SavedServer)>,
+    /// Ends the session unless this terminal shows it.
+    unshown_started_session: UnshownStartedSession,
 }
 
 /// Start a session on the machine of `home`, as `koshi` and
@@ -773,11 +716,16 @@ enum StartedSession {
 /// request left closes its connection, and the router ends the session it
 /// started. On a server, a stop after the request left leaves the wait for its
 /// answer running, so the started session is known
-/// ([`remote_client::start_remote_session`]).
+/// ([`remote_client::start_remote_session`]). A session on a server ends
+/// through `session_ends`, as [`UnshownRemoteSession`] states.
 ///
 /// # Errors
 /// Why no session started, and what the person does next.
-fn start_session(home: &Home, dial_stop: &TransferStop) -> Result<StartedSession, MoveFailure> {
+fn start_session(
+    home: &Home,
+    dial_stop: &TransferStop,
+    session_ends: &StartedSessionEnds,
+) -> Result<StartedSession, MoveFailure> {
     let build_failure = |start_error: CliError| build_move_failure(&start_error, home);
     match home {
         Home::Local {
@@ -786,9 +734,10 @@ fn start_session(home: &Home, dial_stop: &TransferStop) -> Result<StartedSession
             let (session_id, session_claim) =
                 router_client::request_claimed_session(runtime_directory, dial_stop)
                     .map_err(build_failure)?;
-            Ok(StartedSession::Local {
+            Ok(StartedSession {
                 session_id,
-                session_claim,
+                remote_start_link: None,
+                unshown_started_session: UnshownStartedSession::Local(session_claim),
             })
         }
         Home::Remote {
@@ -804,10 +753,17 @@ fn start_session(home: &Home, dial_stop: &TransferStop) -> Result<StartedSession
                 Some(dial_stop),
             )
             .map_err(|dial_error| build_failure(dial_error.into()))?;
-            Ok(StartedSession::Remote {
-                session_id: remote_session_start.started_session.session_id,
-                remote_link: Box::new(remote_session_start.remote_link),
-                saved_server: remote_session_start.saved_server,
+            let session_id = remote_session_start.started_session.session_id;
+            Ok(StartedSession {
+                session_id,
+                remote_start_link: Some((
+                    remote_session_start.remote_link,
+                    remote_session_start.saved_server,
+                )),
+                unshown_started_session: UnshownStartedSession::Remote(UnshownRemoteSession {
+                    started_session: Some((saved_server_handle.clone(), session_id)),
+                    session_ends: session_ends.clone(),
+                }),
             })
         }
     }

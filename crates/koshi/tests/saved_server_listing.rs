@@ -16,8 +16,7 @@ use std::process::Output;
 
 use common::{
     build_koshi_command_under_home, build_saved_server, build_short_test_directory,
-    list_saved_server_records, resolve_data_directory_under_home, spawn_stand_in_remote_server,
-    write_saved_server_store,
+    list_saved_server_records, resolve_data_directory_under_home, write_saved_server_store,
 };
 use koshi_core::command::CliExitCode;
 use koshi_core::ids::SessionId;
@@ -29,6 +28,7 @@ use koshi_ipc::remote_wire::{
     REMOTE_REFUSED,
 };
 use koshi_link::discovery::SessionRow;
+use koshi_test_support::stand_in_remote_server::spawn_stand_in_remote_server;
 
 /// Run `koshi list-sessions` under a new temporary home directory whose
 /// saved-server store holds `saved_servers`, and return what it printed.

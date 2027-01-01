@@ -636,6 +636,7 @@ fn a_token_retry_hands_back_the_endpoint_file_its_second_run_used() {
     let (exchanged_router_endpoint, router_result) = run_router_exchange(
         runtime_directory.path(),
         None,
+        None,
         |connection, router_endpoint| {
             exchange_router_request_on_connection(
                 connection,
@@ -1494,16 +1495,18 @@ fn a_claimed_create_the_router_refused_is_not_sent_again_after_a_stop() {
 
     let (router_request_kind, _router_listener) =
         router_thread.join().expect("the stand-in router exits");
+    let stopped_at = Instant::now();
     assert_eq!(
         router_request_kind,
         build_expected_create_session_request(runtime_directory.path(), None, None, Some(true))
     );
-    // The router advertises another token, which ends the caller's wait for one.
-    write_router_endpoint_file(runtime_directory.path(), "another secret");
+    // The endpoint file keeps the refused token, so only the stop ends the
+    // caller's wait for another one.
     let Err(CliError::Runtime { detail }) = caller_thread.join().expect("the caller ends") else {
         panic!("a stopped create is not sent again");
     };
     assert_eq!(detail, "the request was stopped before it was sent");
+    assert!(stopped_at.elapsed() < REFUSED_TOKEN_ADVERTISE_WAIT_DURATION / 2);
 }
 
 /// Bind the router's address in `runtime_directory`, write the endpoint file
@@ -1732,6 +1735,7 @@ fn wait_for_router_restart_ends_on_a_router_advertising_another_token() {
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     ));
 }
 
@@ -1746,6 +1750,7 @@ fn wait_for_router_restart_ends_on_a_router_file_this_build_cannot_read() {
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     ));
 }
 
@@ -1757,12 +1762,14 @@ fn wait_for_router_restart_gives_up_at_the_deadline_on_the_same_token_or_no_file
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     ));
     write_router_endpoint_file(runtime_directory.path(), OLD_CONNECTION_TOKEN);
     assert!(!wait_for_router_restart(
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     ));
 }
 
@@ -1784,6 +1791,7 @@ fn wait_for_router_restart_outlasts_its_deadline_while_an_update_holds_the_lock(
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     );
     let wait_duration = wait_started_at.elapsed();
 
@@ -1812,12 +1820,83 @@ fn wait_for_router_restart_gives_up_past_its_deadline_once_the_update_releases_t
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     );
     let wait_duration = wait_started_at.elapsed();
 
     finishing_update.join().expect("the update thread ends");
     assert!(!has_router_restarted);
     assert!(wait_duration >= Duration::from_millis(200));
+}
+
+#[test]
+fn wait_for_router_restart_ends_at_once_on_a_set_stop_flag_before_its_deadline() {
+    let runtime_directory = build_test_runtime_directory();
+    write_router_endpoint_file(runtime_directory.path(), OLD_CONNECTION_TOKEN);
+    let stop_flag = AtomicBool::new(true);
+    let wait_started_at = Instant::now();
+
+    let has_router_restarted = wait_for_router_restart(
+        runtime_directory.path(),
+        &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
+        wait_started_at + RESTART_WINDOW_DURATION,
+        Some(&stop_flag),
+    );
+
+    assert!(!has_router_restarted);
+    assert!(wait_started_at.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn wait_for_router_restart_ends_at_once_on_a_set_stop_flag_while_an_update_holds_the_lock() {
+    // The deadline has passed and the router keeps its token. The update lock
+    // is released 2 s after the wait starts.
+    let runtime_directory = build_test_runtime_directory();
+    write_router_endpoint_file(runtime_directory.path(), OLD_CONNECTION_TOKEN);
+    let update_lock_file = hold_update_lock(runtime_directory.path());
+    let stop_flag = AtomicBool::new(true);
+    let wait_started_at = Instant::now();
+    let finishing_update = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        drop(update_lock_file);
+    });
+
+    let has_router_restarted = wait_for_router_restart(
+        runtime_directory.path(),
+        &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
+        wait_started_at,
+        Some(&stop_flag),
+    );
+    let wait_duration = wait_started_at.elapsed();
+
+    finishing_update.join().expect("the update thread ends");
+    assert!(!has_router_restarted);
+    assert!(wait_duration < Duration::from_secs(1));
+}
+
+#[test]
+fn a_router_refusing_as_restarting_is_not_waited_for_once_the_stop_flag_is_set() {
+    let runtime_directory = build_test_runtime_directory();
+    write_router_endpoint_file(runtime_directory.path(), OLD_CONNECTION_TOKEN);
+    let router_endpoint =
+        EndpointFile::load_from_path(&resolve_router_endpoint_path(runtime_directory.path()))
+            .expect("read the router endpoint file");
+    let restarting_refusal = Ok(RouterResult::Error(IpcErrorPayload {
+        code: IpcErrorCode::RequestFailed,
+        message: ROUTER_RESTARTING_MESSAGE.to_string(),
+    }));
+    let stop_flag = AtomicBool::new(true);
+    let wait_started_at = Instant::now();
+
+    let should_ask_again = wait_for_refusing_router(
+        runtime_directory.path(),
+        &router_endpoint,
+        &restarting_refusal,
+        Some(&stop_flag),
+    );
+
+    assert!(should_ask_again);
+    assert!(wait_started_at.elapsed() < Duration::from_secs(1));
 }
 
 /// The sentence a stand-in router refuses this build's protocol version with.
@@ -2149,6 +2228,7 @@ fn wait_for_router_endpoint_change_gives_up_at_its_deadline_while_an_update_hold
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     );
     let wait_duration = wait_started_at.elapsed();
 

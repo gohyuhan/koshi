@@ -16,8 +16,7 @@ use std::process::{Output, Stdio};
 
 use common::{
     build_koshi_command_under_home, build_saved_server, build_short_test_directory,
-    list_saved_server_records, resolve_data_directory_under_home, spawn_stand_in_remote_server,
-    write_saved_server_store,
+    list_saved_server_records, resolve_data_directory_under_home, write_saved_server_store,
 };
 use koshi_core::command::CliExitCode;
 use koshi_ipc::protocol::ConnectionToken;
@@ -26,6 +25,7 @@ use koshi_ipc::remote_servers::{
     ServerStore,
 };
 use koshi_ipc::remote_wire::{RemoteServerFrame, REMOTE_PROTOCOL_VERSION};
+use koshi_test_support::stand_in_remote_server::spawn_stand_in_remote_server;
 
 /// The first line `koshi remote edit` prints on standard output.
 const EDIT_OPENING_LINE: &str =

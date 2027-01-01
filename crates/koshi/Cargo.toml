@@ -49,7 +49,6 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 koshi-terminal.workspace = true
 koshi-test-support.workspace = true
 notify = "9.0.0"
-rcgen.workspace = true
 rustls.workspace = true
 rxing = { version = "0.9.4", default-features = false, features = ["decoders", "qrcode", "encoding_rs"] }
 uuid.workspace = true

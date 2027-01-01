@@ -1,22 +1,29 @@
 //! Tests for a move of this terminal to another session.
 
+use std::net::TcpListener;
 use std::time::Instant;
 
-use koshi_core::command::{Command, CommandResult};
+use koshi_core::command::SessionEndReport;
 use koshi_core::ids::ClientId;
 use koshi_ipc::endpoint::compute_socket_address;
 use koshi_ipc::event::SessionEvent;
 use koshi_ipc::protocol::{IpcRequest, IpcRequestKind, IpcResponse, IpcResult};
+use koshi_ipc::remote_servers::{resolve_server_store_path, ServerStore};
+use koshi_ipc::remote_wire::{
+    RemoteClientFrame, RemoteRequestAnswer, RemoteRequestFailure, RemoteServerFrame,
+    REMOTE_PROTOCOL_VERSION,
+};
 use koshi_ipc::router::{RouterResult, SessionAddress};
 use koshi_ipc::transport::Listener;
 use koshi_test_support::fixtures::build_accepted_hello_result;
 use koshi_test_support::fixtures::build_test_runtime_directory;
-use koshi_test_support::fixtures::spawn_stand_in_session;
 use koshi_test_support::fixtures::write_session_endpoint_file;
+use koshi_test_support::stand_in_remote_server::spawn_recording_remote_server;
 
 use super::super::tests::{
-    build_input_incoming, build_joined_session, build_local_home, build_test_screen,
-    build_test_uplink, serve_stand_in_router, spawn_restarted_session, TEXT_ONLY_ATTACH_SETTINGS,
+    build_input_incoming, build_joined_session, build_local_home, build_test_saved_server,
+    build_test_screen, build_test_uplink, serve_stand_in_router, spawn_restarted_session,
+    TEXT_ONLY_ATTACH_SETTINGS,
 };
 use super::*;
 use crate::attach::clipboard_read_request::tests::refuse_every_host_read;
@@ -906,203 +913,243 @@ fn a_move_cancelled_after_its_commit_and_before_a_frame_says_it_leaves() {
     );
 }
 
-/// A stand-in session `session_id` in `runtime_directory` that applies each
-/// command it gets and sends it on the returned channel.
-fn start_session_recording_commands(
-    runtime_directory: &std::path::Path,
-    session_id: SessionId,
-) -> mpsc::Receiver<Command> {
-    let (command_sender, command_receiver) = mpsc::channel();
-    spawn_stand_in_session(runtime_directory, session_id, move |_, request_kind| {
-        let IpcRequestKind::SubmitCommand {
-            command_envelope, ..
-        } = request_kind
-        else {
-            return None;
-        };
-        let _ = command_sender.send(command_envelope.command.clone());
-        Some(IpcResult::CommandResult(CommandResult::Ok {
-            command_id: command_envelope.command_id,
-            emitted_events: Vec::new(),
-        }))
-    });
-    command_receiver
-}
-
-/// This machine, with `runtime_directory` as its runtime directory.
-fn build_home_in_runtime_directory(runtime_directory: &std::path::Path) -> Home {
-    Home::Local {
-        runtime_directory: runtime_directory.to_path_buf(),
-        owner_user_id: None,
+/// A saved server at `server_address` that presents `certificate_fingerprint`,
+/// with the data directory whose store holds it.
+fn build_stand_in_server_handle(
+    server_address: &str,
+    certificate_fingerprint: &str,
+) -> (SavedServerHandle, tempfile::TempDir) {
+    let data_directory = tempfile::tempdir().expect("create the data directory");
+    let saved_server = SavedServer {
+        certificate_fingerprint: Some(certificate_fingerprint.to_string()),
+        ..build_test_saved_server(None, &[server_address])
+    };
+    let server_addresses = saved_server.server_addresses.clone();
+    ServerStore {
+        saved_servers: vec![saved_server],
+        ..ServerStore::new()
     }
+    .write_server_store_to_path(&resolve_server_store_path(data_directory.path()))
+    .expect("the saved servers are written");
+    let saved_server_handle = SavedServerHandle::from_store_directory(
+        data_directory.path().to_path_buf(),
+        server_addresses,
+        Some(certificate_fingerprint.to_string()),
+    );
+    (saved_server_handle, data_directory)
 }
 
-/// A stand-in session `session_id` in `runtime_directory` that holds each
-/// command it gets until `release_receiver` gets a value or closes, then
-/// applies it and sends it on the returned channel.
-fn start_session_holding_commands(
-    runtime_directory: &std::path::Path,
+/// A stand-in server that answers one request with `request_result`, the
+/// handle of its saved record, the data directory that holds the record, and
+/// the receiver of each frame the server reads.
+fn start_server_answering_request(
+    request_result: Result<Box<RemoteRequestAnswer>, RemoteRequestFailure>,
+) -> (
+    SavedServerHandle,
+    tempfile::TempDir,
+    mpsc::Receiver<RemoteClientFrame>,
+) {
+    let (client_frames_sender, client_frames_receiver) = mpsc::channel();
+    let (server_address, certificate_fingerprint) = spawn_recording_remote_server(
+        std::iter::once(vec![
+            RemoteServerFrame::Welcome {
+                remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
+            },
+            RemoteServerFrame::RequestAnswer {
+                gap_notes: Vec::new(),
+                request_result,
+            },
+        ]),
+        client_frames_sender,
+    );
+    let (saved_server_handle, data_directory) =
+        build_stand_in_server_handle(&server_address, &certificate_fingerprint);
+    (saved_server_handle, data_directory, client_frames_receiver)
+}
+
+/// The session a move started on the server `saved_server_handle` names, not
+/// shown, ended through `session_ends`.
+fn build_unshown_remote_session(
+    saved_server_handle: &SavedServerHandle,
     session_id: SessionId,
-    release_receiver: mpsc::Receiver<()>,
-) -> mpsc::Receiver<Command> {
-    let (command_sender, command_receiver) = mpsc::channel();
-    let release_receiver = Mutex::new(release_receiver);
-    spawn_stand_in_session(runtime_directory, session_id, move |_, request_kind| {
-        let IpcRequestKind::SubmitCommand {
-            command_envelope, ..
-        } = request_kind
-        else {
-            return None;
-        };
-        let _ = release_receiver
-            .lock()
-            .expect("the release channel outlives every panic")
-            .recv();
-        let _ = command_sender.send(command_envelope.command.clone());
-        Some(IpcResult::CommandResult(CommandResult::Ok {
-            command_id: command_envelope.command_id,
-            emitted_events: Vec::new(),
-        }))
-    });
-    command_receiver
+    session_ends: &StartedSessionEnds,
+) -> UnshownStartedSession {
+    UnshownStartedSession::Remote(UnshownRemoteSession {
+        started_session: Some((saved_server_handle.clone(), session_id)),
+        session_ends: session_ends.clone(),
+    })
+}
+
+/// Whether `client_frames` asked the server to end the session `session_id`,
+/// after the Hello.
+fn assert_kill_session_sent(
+    client_frames_receiver: &mpsc::Receiver<RemoteClientFrame>,
+    session_id: SessionId,
+) {
+    let Ok(RemoteClientFrame::Hello { .. }) = client_frames_receiver.try_recv() else {
+        panic!("the server reads the Hello first");
+    };
+    let Ok(RemoteClientFrame::Request(remote_request)) = client_frames_receiver.try_recv() else {
+        panic!("the server reads the request second");
+    };
+    let RemoteRequest::KillSession {
+        session_reference: Some(SessionReference::SessionId(killed_session_id)),
+    } = *remote_request
+    else {
+        panic!("the request ends a session by its id");
+    };
+    assert_eq!(killed_session_id, session_id);
 }
 
 #[test]
-fn a_started_session_the_terminal_never_showed_is_ended() {
-    let runtime_directory = build_test_runtime_directory();
+fn a_started_session_on_a_server_the_terminal_never_showed_is_ended_there() {
+    let (saved_server_handle, _data_directory, client_frames_receiver) =
+        start_server_answering_request(Ok(Box::new(RemoteRequestAnswer::SessionEnded(
+            SessionEndReport::Quit {
+                stopped_process_count: 0,
+            },
+        ))));
     let session_id = SessionId::new();
-    let command_receiver = start_session_recording_commands(runtime_directory.path(), session_id);
     let session_ends = StartedSessionEnds::default();
 
-    drop(UnshownStartedSession::from_started_session(
-        build_home_in_runtime_directory(runtime_directory.path()),
+    drop(build_unshown_remote_session(
+        &saved_server_handle,
         session_id,
-        None,
-        session_ends.clone(),
+        &session_ends,
     ));
 
     assert_eq!(session_ends.wait_for_session_ends(), Vec::<String>::new());
-    assert_eq!(command_receiver.try_recv(), Ok(Command::KillSession));
-    assert_eq!(command_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_kill_session_sent(&client_frames_receiver, session_id);
 }
 
 #[test]
-fn dropping_a_started_session_returns_before_its_end_finishes() {
-    let runtime_directory = build_test_runtime_directory();
+fn a_started_session_on_a_server_that_already_ended_counts_as_ended() {
+    let (saved_server_handle, _data_directory, client_frames_receiver) =
+        start_server_answering_request(Err(RemoteRequestFailure {
+            exit_code: CliExitCode::SessionNotFound,
+            message: "no session matches the given session reference".to_string(),
+        }));
     let session_id = SessionId::new();
-    let (release_sender, release_receiver) = mpsc::channel();
-    let command_receiver =
-        start_session_holding_commands(runtime_directory.path(), session_id, release_receiver);
     let session_ends = StartedSessionEnds::default();
 
-    drop(UnshownStartedSession::from_started_session(
-        build_home_in_runtime_directory(runtime_directory.path()),
+    drop(build_unshown_remote_session(
+        &saved_server_handle,
         session_id,
-        None,
-        session_ends.clone(),
+        &session_ends,
+    ));
+
+    assert_eq!(session_ends.wait_for_session_ends(), Vec::<String>::new());
+    assert_kill_session_sent(&client_frames_receiver, session_id);
+}
+
+#[test]
+fn an_end_on_a_server_that_fails_hands_back_the_command_that_ends_the_session() {
+    let (saved_server_handle, _data_directory, client_frames_receiver) =
+        start_server_answering_request(Err(RemoteRequestFailure {
+            exit_code: CliExitCode::RuntimeAction,
+            message: "the session did not answer".to_string(),
+        }));
+    let session_id = SessionId::new();
+    let session_ends = StartedSessionEnds::default();
+
+    drop(build_unshown_remote_session(
+        &saved_server_handle,
+        session_id,
+        &session_ends,
+    ));
+
+    let end_failures = session_ends.wait_for_session_ends();
+    assert_kill_session_sent(&client_frames_receiver, session_id);
+    let server_address = saved_server_handle
+        .list_known_addresses()
+        .get_first_address()
+        .to_string();
+    assert_eq!(
+        end_failures,
+        vec![format!(
+            "Session {session_id} was started by a move and never shown, and koshi could not end it: {server_address}: the session did not answer. End it with `koshi --remote {server_address} kill-session {session_id}`."
+        )]
+    );
+}
+
+#[test]
+fn dropping_a_started_session_on_a_server_returns_before_its_end_finishes() {
+    let server_listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    let server_address = server_listener
+        .local_addr()
+        .expect("the bound loopback address")
+        .to_string();
+    let (saved_server_handle, _data_directory) =
+        build_stand_in_server_handle(&server_address, &"ab".repeat(32));
+    let (release_sender, release_receiver) = mpsc::channel::<()>();
+    let silent_server = thread::spawn(move || {
+        let accepted_connection = server_listener.accept();
+        let _ = release_receiver.recv();
+        drop(accepted_connection);
+    });
+    let session_ends = StartedSessionEnds::default();
+
+    drop(build_unshown_remote_session(
+        &saved_server_handle,
+        SessionId::new(),
+        &session_ends,
     ));
 
     assert!(session_ends.has_running_thread());
-    assert_eq!(command_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
-    release_sender.send(()).expect("the stand-in session waits");
-    assert_eq!(session_ends.wait_for_session_ends(), Vec::<String>::new());
+    drop(release_sender);
+    silent_server.join().expect("the silent server ends");
+    assert_eq!(session_ends.wait_for_session_ends().len(), 1);
     assert!(!session_ends.has_running_thread());
-    assert_eq!(command_receiver.try_recv(), Ok(Command::KillSession));
 }
 
 #[test]
 fn waiting_for_session_ends_waits_for_an_end_that_a_held_thread_starts() {
-    let runtime_directory = build_test_runtime_directory();
+    let (saved_server_handle, _data_directory, client_frames_receiver) =
+        start_server_answering_request(Ok(Box::new(RemoteRequestAnswer::SessionEnded(
+            SessionEndReport::Quit {
+                stopped_process_count: 0,
+            },
+        ))));
     let session_id = SessionId::new();
-    let command_receiver = start_session_recording_commands(runtime_directory.path(), session_id);
     let session_ends = StartedSessionEnds::default();
     let (release_sender, release_receiver) = mpsc::channel::<()>();
+    let thread_saved_server_handle = saved_server_handle.clone();
     let thread_session_ends = session_ends.clone();
-    let thread_home = build_home_in_runtime_directory(runtime_directory.path());
     let move_thread_handle = thread::spawn(move || {
         let _ = release_receiver.recv();
-        drop(UnshownStartedSession::from_started_session(
-            thread_home,
+        drop(build_unshown_remote_session(
+            &thread_saved_server_handle,
             session_id,
-            None,
-            thread_session_ends,
+            &thread_session_ends,
         ));
     });
     session_ends.hold_thread(move_thread_handle);
     drop(release_sender);
 
     assert_eq!(session_ends.wait_for_session_ends(), Vec::<String>::new());
-    assert_eq!(command_receiver.try_recv(), Ok(Command::KillSession));
+    assert_kill_session_sent(&client_frames_receiver, session_id);
 }
 
 #[test]
-fn a_started_session_that_already_ended_counts_as_ended() {
-    let runtime_directory = build_test_runtime_directory();
+fn a_started_session_on_a_server_the_terminal_shows_keeps_running() {
+    let (saved_server_handle, _data_directory, client_frames_receiver) =
+        start_server_answering_request(Ok(Box::new(RemoteRequestAnswer::SessionEnded(
+            SessionEndReport::Quit {
+                stopped_process_count: 0,
+            },
+        ))));
     let session_ends = StartedSessionEnds::default();
 
-    drop(UnshownStartedSession::from_started_session(
-        build_home_in_runtime_directory(runtime_directory.path()),
-        SessionId::new(),
-        None,
-        session_ends.clone(),
-    ));
+    build_unshown_remote_session(&saved_server_handle, SessionId::new(), &session_ends)
+        .mark_shown();
 
+    assert!(!session_ends.has_running_thread());
     assert_eq!(session_ends.wait_for_session_ends(), Vec::<String>::new());
-}
-
-#[test]
-fn an_end_that_fails_hands_back_the_command_that_ends_the_session() {
-    let runtime_directory = build_test_runtime_directory();
-    let session_id = SessionId::new();
-    std::fs::write(
-        koshi_ipc::endpoint::EndpointFile::resolve_endpoint_file_path(
-            runtime_directory.path(),
-            session_id,
-        ),
-        "not an endpoint file",
-    )
-    .expect("write the endpoint file");
-    let home = build_home_in_runtime_directory(runtime_directory.path());
-    let Err(end_error) = end_unshown_started_session(&home, session_id) else {
-        panic!("an endpoint file that does not read ends nothing");
-    };
-    let session_ends = StartedSessionEnds::default();
-
-    drop(UnshownStartedSession::from_started_session(
-        home,
-        session_id,
-        None,
-        session_ends.clone(),
-    ));
-
     assert_eq!(
-        session_ends.wait_for_session_ends(),
-        vec![format!(
-            "{} End it with `koshi kill-session {session_id}`.",
-            end_sentence(&format!(
-                "Session {session_id} was started by a move and never shown, and koshi could not end it: {end_error}"
-            ))
-        )]
+        client_frames_receiver.try_recv().map(|_| ()),
+        Err(mpsc::TryRecvError::Empty)
     );
-}
-
-#[test]
-fn a_started_session_the_terminal_shows_keeps_running() {
-    let runtime_directory = build_test_runtime_directory();
-    let session_id = SessionId::new();
-    let command_receiver = start_session_recording_commands(runtime_directory.path(), session_id);
-    let session_ends = StartedSessionEnds::default();
-
-    UnshownStartedSession::from_started_session(
-        build_home_in_runtime_directory(runtime_directory.path()),
-        session_id,
-        None,
-        session_ends.clone(),
-    )
-    .mark_shown();
-
-    assert_eq!(session_ends.wait_for_session_ends(), Vec::<String>::new());
-    assert_eq!(command_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
 }
 
 /// A session `session_id` that a stand-in router of `runtime_directory`
@@ -1130,22 +1177,11 @@ fn start_claimed_session(
 #[test]
 fn a_started_session_on_this_machine_the_terminal_never_showed_is_left_to_its_router() {
     let runtime_directory = build_test_runtime_directory();
-    let session_id = SessionId::new();
-    let command_receiver = start_session_recording_commands(runtime_directory.path(), session_id);
     let (session_claim, request_kind_names) =
-        start_claimed_session(runtime_directory.path(), session_id);
-    let session_ends = StartedSessionEnds::default();
+        start_claimed_session(runtime_directory.path(), SessionId::new());
 
-    drop(UnshownStartedSession::from_started_session(
-        build_home_in_runtime_directory(runtime_directory.path()),
-        session_id,
-        Some(session_claim),
-        session_ends.clone(),
-    ));
+    drop(UnshownStartedSession::Local(session_claim));
 
-    assert!(!session_ends.has_running_thread());
-    assert_eq!(session_ends.wait_for_session_ends(), Vec::<String>::new());
-    assert_eq!(command_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
     assert_eq!(
         *request_kind_names
             .lock()
@@ -1160,15 +1196,8 @@ fn a_started_session_on_this_machine_the_terminal_shows_is_claimed() {
     let session_id = SessionId::new();
     let (session_claim, request_kind_names) =
         start_claimed_session(runtime_directory.path(), session_id);
-    let session_ends = StartedSessionEnds::default();
 
-    UnshownStartedSession::from_started_session(
-        build_home_in_runtime_directory(runtime_directory.path()),
-        session_id,
-        Some(session_claim),
-        session_ends.clone(),
-    )
-    .mark_shown();
+    UnshownStartedSession::Local(session_claim).mark_shown();
 
     let wait_deadline = Instant::now() + TEST_WAIT_DURATION;
     while request_kind_names
@@ -1186,7 +1215,6 @@ fn a_started_session_on_this_machine_the_terminal_shows_is_claimed() {
             .expect("the list outlives every panic"),
         vec!["Hello", "CreateSession", "ClaimSession"]
     );
-    assert!(!session_ends.has_running_thread());
 }
 
 #[test]
@@ -1201,6 +1229,7 @@ fn a_stopped_start_on_this_machine_asks_the_router_for_nothing() {
             owner_user_id: None,
         },
         &dial_stop,
+        &StartedSessionEnds::default(),
     ) else {
         panic!("a stopped start starts no session");
     };

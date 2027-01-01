@@ -14,8 +14,7 @@ use std::process::Stdio;
 
 use common::{
     build_koshi_command_under_home, build_saved_server, build_short_test_directory,
-    list_saved_server_records, run_koshi_under_home, spawn_scripted_remote_server,
-    spawn_stand_in_remote_server, write_saved_server_store, KoshiRunOutput,
+    list_saved_server_records, run_koshi_under_home, write_saved_server_store, KoshiRunOutput,
 };
 use koshi_core::command::{CliExitCode, CommandResult};
 use koshi_core::ids::{CommandId, SessionId};
@@ -25,6 +24,9 @@ use koshi_ipc::remote_wire::{
     RemoteSessionRow, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
 };
 use koshi_ipc::router::ROUTER_RESTARTING_MESSAGE;
+use koshi_test_support::stand_in_remote_server::{
+    spawn_scripted_remote_server, spawn_stand_in_remote_server,
+};
 
 /// The answers of a server that admits the secret and lists `session_rows`.
 fn build_listing_answer_frames(session_rows: Vec<RemoteSessionRow>) -> Vec<RemoteServerFrame> {
