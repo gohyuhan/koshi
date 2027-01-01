@@ -180,8 +180,9 @@ columns wide, drawn at column `13`.
 
 ### Opening a link, a file or a folder with Ctrl+click
 
-Ctrl+click in the focused pane to open what is under the pointer. It opens on the
-machine of your terminal. koshi reads three things, in this order:
+Ctrl+click in the focused pane of a session of another machine to open what is
+under the pointer. It opens on the machine of your terminal. koshi reads three
+things, in this order:
 
 1. a link that a program prints with `OSC 8`;
 2. a plain address that starts with `http://`, `https://` or `file://`;
@@ -190,8 +191,8 @@ machine of your terminal. koshi reads three things, in this order:
 Example: you are on your laptop, and a pane of `desk` shows
 `src/main.rs:42: error`. Ctrl+click `src/main.rs`, and `src/main.rs` of `desk`
 opens on your laptop, through the [session folder](cli.md#the-session-folder).
-The app opens the file at its start, not at line 42. On a session of your own
-machine, the file opens with no session folder.
+The app opens the file at its start, not at line 42. In a session of your own
+machine, a Ctrl+click goes to the program in the pane, as every other click does.
 
 **Addresses.** A plain address ends before a blank, a quote, `<`, `>` or any
 character that is not plain ASCII. A `.`, `,`, `:`, `;`, `!` or `?` at its end is
@@ -616,7 +617,11 @@ ignores the key with a warning.
    `localhost:8080` or `127.0.0.1:8080`, when a program of the account that
    runs the session listens on it. A container or a background service is such
    a program. A printed port that no listener answers is forgotten after 30
-   seconds of looking. A session looks for at most 64 printed ports.
+   seconds of looking. A session looks for at most 64 printed ports. The
+   session reads its panes for printed ports only while a terminal with
+   `auto-forward-ports` on is attached. When the first such terminal attaches,
+   the session also reads the text that each pane shows, its scrollback
+   included.
 
 A port of another account is never forwarded. A program in a pane can print any
 port, so with this key on it can bring any loopback service of the session's

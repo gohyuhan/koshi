@@ -224,6 +224,7 @@ fn build_source_clicked_target(pane_id: PaneId, is_named_on_screen: bool) -> Cli
             ],
         },
         facts: ClickedTargetFacts {
+            server_reference: "desk".to_string(),
             is_named_on_screen,
             session_path: Some("/home/user/main.rs".to_string()),
         },
@@ -237,7 +238,7 @@ fn take_clicked_target(
     request_id: u64,
     pane_link: PaneLink,
 ) -> Option<ClickedTarget> {
-    match uplink.take_click_answer(request_id, pane_link) {
+    match uplink.take_click_answer(request_id, pane_link, "desk") {
         Some(ClickAnswer::Open(clicked_target)) => Some(clicked_target),
         Some(ClickAnswer::NothingThere(_)) | None => None,
     }
@@ -730,7 +731,7 @@ fn each_refusal_of_a_clicked_target_has_its_own_text() {
         ),
     ] {
         assert_eq!(
-            format_clicked_failure_text(&clicked_target, Some("desk"), &refusal),
+            format_clicked_failure_text(&clicked_target, &refusal),
             expected_text
         );
     }
@@ -744,6 +745,7 @@ fn a_failure_text_holds_no_control_character_and_quotes_a_path_for_its_machine()
             path_names: vec![file_name.to_string()],
         },
         facts: ClickedTargetFacts {
+            server_reference: "desk".to_string(),
             is_named_on_screen: false,
             session_path: Some(session_path.to_string()),
         },
@@ -751,7 +753,6 @@ fn a_failure_text_holds_no_control_character_and_quotes_a_path_for_its_machine()
     assert_eq!(
         format_clicked_failure_text(
             &build_target("\u{1b}[31mred.txt", "/\u{1b}[31mred.txt"),
-            None,
             &ViewerOpenRefusal::OpenFailed
         ),
         "Could not open [31mred.txt: no app on this machine opened it."
@@ -763,7 +764,6 @@ fn a_failure_text_holds_no_control_character_and_quotes_a_path_for_its_machine()
         assert_eq!(
             format_clicked_failure_text(
                 &build_target("x.txt", session_path),
-                Some("desk"),
                 &ViewerOpenRefusal::WrongTargetKind
             ),
             format!(
@@ -1174,7 +1174,8 @@ fn the_failure_of_a_clicked_file_posts_one_warning() {
 
 #[test]
 fn a_new_connection_sets_its_own_grant_and_session_system() {
-    // The new connection is a client of this user on the session machine.
+    // The new connection is a client of this user on the session machine, which
+    // looks no click up.
     let (joined_answer, _session_connection) = build_joined_answer(ClientId::new());
     let (_, uplink) = run_attachment_with_pane(
         false,
@@ -1196,7 +1197,7 @@ fn a_new_connection_sets_its_own_grant_and_session_system() {
                 .expect("the loop takes the new connection");
         },
     );
-    assert!(uplink.can_find_pane_links);
+    assert!(!uplink.can_find_pane_links);
     assert_eq!(uplink.session_os_family, OsFamily::Windows);
 }
 
@@ -1233,25 +1234,19 @@ fn a_missing_path_posts_one_line_only_while_the_program_takes_no_mouse() {
                 request_id,
                 PaneLink::MissingPath {
                     path_text: "src/gone.rs".to_string()
-                }
+                },
+                "desk"
             ),
             expected_answer
         );
     }
 
     let mut client = build_test_client();
-    post_missing_path(&mut client, "src/gone.rs", Some("desk"));
-    post_missing_path(&mut client, "a.rs", None);
+    post_missing_path(&mut client, "src/gone.rs", "desk");
     let entry_texts: Vec<String> = client
         .get_notification_history()
         .list_merged_entries()
         .map(|merged_entry| merged_entry.text.clone())
         .collect();
-    assert_eq!(
-        entry_texts,
-        vec![
-            "No file or folder src/gone.rs on desk.",
-            "No file or folder a.rs."
-        ]
-    );
+    assert_eq!(entry_texts, vec!["No file or folder src/gone.rs on desk."]);
 }

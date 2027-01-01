@@ -5,7 +5,9 @@
 //! the [`ListeningPortScanner`] and posts every finished scan; the loop
 //! alone compares it with the set it holds. This process serves one session (genesis
 //! seeds exactly one), and every send filters the set to the panes of
-//! the receiving client's session.
+//! the receiving client's session. Pane output is read for printed ports only
+//! while an eligible client reads the session. The first such client starts one
+//! read of the text that each pane shows.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
@@ -18,6 +20,7 @@ use koshi_core::ids::{ClientId, PaneId};
 use koshi_host::process_tree::{list_process_records, ProcessTreeIndex};
 use koshi_host::socket_table::ListeningPortScanner;
 
+use crate::runtime::command::port_detection::port_hint::PortHints;
 use crate::runtime::event::RuntimeEvent;
 use crate::server::Server;
 
@@ -308,6 +311,7 @@ impl Server {
             }
             if self.next_port_scan_deadline.is_none() {
                 self.next_port_scan_deadline = Some(Instant::now());
+                self.read_shown_port_hints();
             }
         }
         if is_port_detection_eligible_before_change && !is_now_eligible {
@@ -321,8 +325,35 @@ impl Server {
     pub(crate) fn note_port_detection_eligible_client_lost(&mut self) {
         if self.list_port_detection_eligible_client_ids().is_empty() {
             self.pane_listening_ports = None;
-            self.next_port_scan_deadline = None;
-            self.port_scan_sender = None;
+            self.stop_port_detection();
+        }
+    }
+
+    /// Stop the scans: no due time, no scan thread, and no printed port
+    /// looked for. Pane output is not read for printed ports until a client
+    /// becomes eligible again.
+    fn stop_port_detection(&mut self) {
+        self.next_port_scan_deadline = None;
+        self.port_scan_sender = None;
+        self.port_hints = PortHints::default();
+    }
+
+    /// Read the text that each pane shows, its history included, for printed
+    /// loopback addresses, as output that the panes wrote before this call.
+    ///
+    /// Example: a pane that printed `Local: http://localhost:5173/` before the
+    /// first eligible client attached looks for port 5173.
+    fn read_shown_port_hints(&mut self) {
+        for (pane_id, terminal_engine) in &self.terminal_engine_by_pane_id {
+            let text_view = terminal_engine.get_terminal_state().get_text_view();
+            let mut shown_text = String::new();
+            for row_index in text_view.get_first_row_index()..=text_view.get_last_row_index() {
+                shown_text.push_str(&text_view.read_row_text(row_index));
+                if !text_view.is_soft_wrapped(row_index) {
+                    shown_text.push('\n');
+                }
+            }
+            self.port_hints.read_shown_pane_text(*pane_id, &shown_text);
         }
     }
 
@@ -338,13 +369,12 @@ impl Server {
             return;
         }
         if self.list_port_detection_eligible_client_ids().is_empty() {
-            self.next_port_scan_deadline = None;
-            self.port_scan_sender = None;
+            self.stop_port_detection();
             return;
         }
         self.ensure_port_scan_thread();
         let Some(scan_sender) = &self.port_scan_sender else {
-            self.next_port_scan_deadline = None;
+            self.stop_port_detection();
             return;
         };
         let pane_roots: Vec<(PaneId, u32)> = self
@@ -400,8 +430,7 @@ impl Server {
     ) {
         self.is_port_scan_in_flight = false;
         if self.list_port_detection_eligible_client_ids().is_empty() {
-            self.next_port_scan_deadline = None;
-            self.port_scan_sender = None;
+            self.stop_port_detection();
             return;
         }
         self.next_port_scan_deadline = Some(Instant::now() + PORT_SCAN_INTERVAL_DURATION);

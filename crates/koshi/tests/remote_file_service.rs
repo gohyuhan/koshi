@@ -20,7 +20,9 @@ use koshi_ipc::file_service::{
     read_file_service_record, CreatedLinkTarget, EntryChangeKind, FileEntryKind, FileServiceEntry,
     FileServiceRefusal, FileServiceWatchRecord, WrittenRange,
 };
-use koshi_ipc::forward_stream::{split_stream_socket, StreamOpenRefusal, StreamSocket};
+use koshi_ipc::forward_stream::{
+    split_stream_socket, StreamOpenRefusal, StreamSocket, StreamUrgency,
+};
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::remote_wire::{
@@ -92,7 +94,10 @@ fn open_idle_call_stream(
     let (engine_end_socket, client_end_socket) =
         create_client_socket_pair().map_err(build_connection_ended)?;
     let split_socket = split_stream_socket(engine_end_socket).map_err(build_connection_ended)?;
-    match connection.get_engine().open_call_stream(split_socket) {
+    match connection
+        .get_engine()
+        .open_call_stream(split_socket, StreamUrgency::Foreground)
+    {
         Ok(_) => {}
         Err(StreamOpenRefusal::StreamLimitReached) => {
             return Err(FileServiceCallError::NotSent(

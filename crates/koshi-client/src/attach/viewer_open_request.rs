@@ -468,13 +468,14 @@ impl ViewerOpenRequests {
     }
 
     /// Open `clicked_target`, which the person clicked on the connection
-    /// `connection_index` of the attachment to `home`, as the module's steps 2
-    /// to 5 state. It takes the place of the clicked target that waits.
+    /// `connection_index` of the attachment to the saved server
+    /// `saved_server_handle` follows, as the module's steps 2 to 5 state. It
+    /// takes the place of the clicked target that waits.
     pub(super) fn open_clicked_target(
         &mut self,
         uplink: &mut Uplink,
         client: &mut Client,
-        home: &Home,
+        saved_server_handle: &SavedServerHandle,
         connection_index: u64,
         clicked_target: ClickedTarget,
     ) {
@@ -486,22 +487,11 @@ impl ViewerOpenRequests {
         {
             client.remove_open_request_notification(waiting_request_id);
         }
-        let saved_server_handle = match home {
-            Home::Local { .. } => None,
-            Home::Remote {
-                saved_server_handle,
-            } => Some(saved_server_handle.clone()),
-        };
-        let server_reference = saved_server_handle
-            .as_ref()
-            .map(SavedServerHandle::refresh_server_reference);
         let open_situation = ViewerOpenSituation {
             pane_id: clicked_target.pane_id,
-            server_reference: server_reference.as_deref(),
+            server_reference: Some(&clicked_target.facts.server_reference),
             open_url_schemes: &client.get_client_config().open_url_schemes,
-            is_port_forwarded: &|port| {
-                server_reference.is_none() || uplink.find_localhost_port(port).is_some()
-            },
+            is_port_forwarded: &|port| uplink.find_localhost_port(port).is_some(),
             recent_open_count: self.count_recent_opens(Instant::now()),
             clicked_target: Some(&clicked_target.facts),
         };
@@ -515,11 +505,7 @@ impl ViewerOpenRequests {
             Err(ViewerOpenOutcome::Refused { refusal, .. }) => {
                 post_clicked_failure(
                     client,
-                    &format_clicked_failure_text(
-                        &clicked_target,
-                        server_reference.as_deref(),
-                        &refusal,
-                    ),
+                    &format_clicked_failure_text(&clicked_target, &refusal),
                 );
                 return;
             }
@@ -533,7 +519,7 @@ impl ViewerOpenRequests {
             pane_id: clicked_target.pane_id,
             targets,
             options,
-            saved_server_handle,
+            saved_server_handle: Some(saved_server_handle.clone()),
             url_scheme_to_trust: None,
             approved_program_paths: Vec::new(),
             access_ticket: self.build_access_ticket(false),
@@ -1071,15 +1057,7 @@ fn start_viewer_open_workers(
                         failure_text: match outcome {
                             ViewerOpenOutcome::Opened => None,
                             ViewerOpenOutcome::Refused { refusal, .. } => {
-                                Some(format_clicked_failure_text(
-                                    clicked_target,
-                                    viewer_open_job
-                                        .saved_server_handle
-                                        .as_ref()
-                                        .map(SavedServerHandle::refresh_server_reference)
-                                        .as_deref(),
-                                    &refusal,
-                                ))
+                                Some(format_clicked_failure_text(clicked_target, &refusal))
                             }
                         },
                         trust_failure_detail,
@@ -1140,13 +1118,9 @@ fn refuse_viewer_open_job(
     if refusal == ViewerOpenRefusal::DeclinedByViewer {
         return;
     }
-    let server_reference = viewer_open_job
-        .saved_server_handle
-        .as_ref()
-        .map(SavedServerHandle::refresh_server_reference);
     post_clicked_failure(
         client,
-        &format_clicked_failure_text(clicked_target, server_reference.as_deref(), &refusal),
+        &format_clicked_failure_text(clicked_target, &refusal),
     );
 }
 

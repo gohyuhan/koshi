@@ -272,7 +272,7 @@ impl Uplink {
     /// End the offer `download_id`, which the session withdrew: the `koshi
     /// download` that made it ended. An offer that asks loses its entry, an
     /// offer that waits for the link deletes its partial files, and either
-    /// posts `desk stopped sending r.eport.pdf`. An offer that a worker
+    /// posts `desk stopped sending report.pdf.` An offer that a worker
     /// receives posts the same notice, and the worker's end deletes its partial
     /// files. An offer whose decline waits for the link goes with no notice. An
     /// offer this viewer does not hold changes nothing.

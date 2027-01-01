@@ -5345,7 +5345,7 @@ fn ending_a_file_service_connection_ends_its_running_call_handler_and_reports_th
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use koshi_ipc::forward_stream::{
-        split_stream_socket, CallStreamHandler, ForwardStreamRole, StreamSocket,
+        split_stream_socket, CallStreamHandler, ForwardStreamRole, StreamSocket, StreamUrgency,
     };
     use koshi_test_support::tcp_link::build_tcp_link_halves;
 
@@ -5409,7 +5409,7 @@ fn ending_a_file_service_connection_ends_its_running_call_handler_and_reports_th
     let split_call_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_call_stream))
         .expect("the call socket splits");
     viewer_engine
-        .open_call_stream(split_call_socket)
+        .open_call_stream(split_call_socket, StreamUrgency::Foreground)
         .expect("the call stream opens");
     client_stream.write_all(b"x").expect("the call byte writes");
     let start_deadline = Instant::now() + wait_duration;

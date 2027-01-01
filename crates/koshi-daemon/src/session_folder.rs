@@ -29,12 +29,22 @@
 //!
 //! Changes of one entry run one after the other, as the `running_changes`
 //! module states.
+//!
+//! A call for blocks, small files or a listing that no app asked for yet is a
+//! background call: desk sends its answer only while no foreground answer has
+//! bytes to send. A read that waits for a block that such a call fetches raises
+//! that call to foreground. One such call brings the blocks that the last one
+//! moved in 500 ms, as the `read_ahead` module states. A read whose block has
+//! fewer bytes than the blocks that come before it in the answer of the call
+//! that fetches it fetches that block alone, on a foreground call. Example: on
+//! a link of 16 KiB/s, a read of a 4-byte file behind 200 KiB of other files in
+//! one call fetches its 4 bytes alone, in one round trip.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -56,8 +66,9 @@ use koshi_ipc::session_folder::{
 use koshi_ipc::transfer::{format_copy_name, format_marked_name};
 use koshi_link::error::CliError;
 use koshi_link::file_service_client::{
-    dial_file_service_connection_until, CallNotSentReason, FileRangeAnswer, FileServiceCallError,
-    FileServiceConnection, FileServiceDialError, FileServiceStreamWriteError, ListedFolder,
+    dial_file_service_connection_until, CallNotSentReason, CallUrgency, FileRangeAnswer,
+    FileServiceCallError, FileServiceConnection, FileServiceDialError, FileServiceStreamWriteError,
+    ListedFolder,
 };
 use koshi_link::remote_client::{prepare_saved_server, SavedServerHandle};
 use koshi_paths::file_lock::LockedFile;
@@ -572,18 +583,47 @@ struct RangeFetchKey {
     block_index: u64,
 }
 
+/// The claim of one block by the call that fetches it.
+#[derive(Debug, Clone)]
+struct RangeFetchClaim {
+    /// The number of the call, from `next_range_fetch_call_number`. Every block
+    /// of one call has the same number.
+    call_number: u64,
+    call_urgency: CallUrgency,
+    /// The offset of the block's bytes in the answer of the call.
+    answer_byte_offset: u64,
+    /// The file bytes of the block.
+    block_byte_count: u64,
+}
+
+/// What a read of a block that another call fetches does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimedBlockWait {
+    /// The read fetches the block alone, on a foreground call.
+    FetchAlone,
+    /// The wait ended. The read looks for the block again.
+    Ended,
+}
+
 /// One call to desk for things that no app asked for yet. Each block of the call
-/// is claimed in `in_flight_range_fetches`.
-#[derive(Debug, PartialEq, Eq)]
+/// is claimed in `in_flight_range_fetches` with the call's `call_urgency`, a
+/// background urgency that a read of one of its blocks raises. The answer of a
+/// call brings at most [`ReadAhead::get_call_block_count`] blocks of file
+/// bytes.
+#[derive(Debug)]
 enum ReadAheadCall {
     /// Blocks in a row of one file version.
     FileBlocks {
         fetch_keys: Vec<RangeFetchKey>,
         byte_count: u64,
+        call_urgency: CallUrgency,
     },
     /// Whole small files, in the order of the call.
-    SmallFiles { small_files: Vec<SmallFile> },
-    /// The listing of one folder with its subfolders.
+    SmallFiles {
+        small_files: Vec<SmallFile>,
+        call_urgency: CallUrgency,
+    },
+    /// The listing of one folder with its subfolders, as a background call.
     FolderListing { folder_path_names: Vec<String> },
 }
 
@@ -592,7 +632,7 @@ impl ReadAheadCall {
     fn list_fetch_keys(&self) -> Vec<RangeFetchKey> {
         match self {
             ReadAheadCall::FileBlocks { fetch_keys, .. } => fetch_keys.clone(),
-            ReadAheadCall::SmallFiles { small_files } => {
+            ReadAheadCall::SmallFiles { small_files, .. } => {
                 small_files.iter().map(build_small_file_key).collect()
             }
             ReadAheadCall::FolderListing { .. } => Vec::new(),
@@ -609,14 +649,20 @@ fn build_small_file_key(small_file: &SmallFile) -> RangeFetchKey {
     }
 }
 
-/// Split `small_files` into calls, in the same order. One call holds at most
-/// [`MAX_SMALL_FILE_CALL_BYTE_COUNT`] bytes of the cache, and its record fits
+/// Split `small_files` into calls, in the same order, each with its own
+/// background urgency. One call holds at most `max_answer_byte_count` file
+/// bytes, or one file when that file alone holds more, and
+/// [`MAX_SMALL_FILE_CALL_BYTE_COUNT`] bytes of the cache. Its record fits
 /// [`MAX_CALL_RECORD_BYTE_COUNT`].
-fn split_small_files_into_calls(small_files: Vec<SmallFile>) -> Vec<ReadAheadCall> {
+fn split_small_files_into_calls(
+    small_files: Vec<SmallFile>,
+    max_answer_byte_count: u64,
+) -> Vec<ReadAheadCall> {
     let measure_json_byte_count = |names: &[String]| {
         serde_json::to_vec(names).map_or(usize::MAX / 4, |json_bytes| json_bytes.len())
     };
     let mut calls: Vec<Vec<SmallFile>> = Vec::new();
+    let mut answer_byte_count = 0;
     let mut cache_byte_count = 0;
     let mut record_byte_count = 0;
     for small_file in small_files {
@@ -636,13 +682,16 @@ fn split_small_files_into_calls(small_files: Vec<SmallFile>) -> Vec<ReadAheadCal
             file_name_byte_count + folder_byte_count
         };
         let should_extend_last_call = !calls.is_empty()
+            && answer_byte_count + small_file.byte_count <= max_answer_byte_count
             && cache_byte_count + small_file.get_cache_byte_count()
                 <= MAX_SMALL_FILE_CALL_BYTE_COUNT
             && record_byte_count + added_record_byte_count <= MAX_CALL_RECORD_BYTE_COUNT as usize;
         if should_extend_last_call {
+            answer_byte_count += small_file.byte_count;
             cache_byte_count += small_file.get_cache_byte_count();
             record_byte_count += added_record_byte_count;
         } else {
+            answer_byte_count = small_file.byte_count;
             cache_byte_count = small_file.get_cache_byte_count();
             record_byte_count =
                 SMALL_FILES_RECORD_FRAME_BYTE_COUNT + folder_byte_count + file_name_byte_count;
@@ -654,7 +703,10 @@ fn split_small_files_into_calls(small_files: Vec<SmallFile>) -> Vec<ReadAheadCal
     }
     calls
         .into_iter()
-        .map(|small_files| ReadAheadCall::SmallFiles { small_files })
+        .map(|small_files| ReadAheadCall::SmallFiles {
+            small_files,
+            call_urgency: CallUrgency::background(),
+        })
         .collect()
 }
 
@@ -705,7 +757,10 @@ struct SharedSessionFolder {
     ids_file_path: PathBuf,
     id_state_error: Mutex<Option<String>>,
     range_cache: RangeCache,
-    in_flight_range_fetches: Mutex<HashSet<RangeFetchKey>>,
+    /// Each block that a call fetches, with the claim of that call.
+    in_flight_range_fetches: Mutex<HashMap<RangeFetchKey, RangeFetchClaim>>,
+    /// The number of the next call that claims blocks.
+    next_range_fetch_call_number: AtomicU64,
     in_flight_range_fetches_changed: Condvar,
     read_ahead: Mutex<ReadAhead>,
     small_file_walks: Mutex<SmallFileWalks>,
@@ -1605,7 +1660,9 @@ impl SharedSessionFolder {
         self.in_flight_range_fetches_changed.notify_all();
     }
 
-    /// Fetch `count` bytes at the first key's block. A lost link
+    /// Fetch `count` bytes at the first key's block with one call at
+    /// `call_urgency`. With `call_deadline`, the call ends at that time; with
+    /// `None`, each read of the call has a separate idle timeout. A lost link
     /// generation or a changed path stamp returns `LinkChanged`. A
     /// different file version or an incomplete range returns
     /// `VersionChanged`.
@@ -1614,6 +1671,8 @@ impl SharedSessionFolder {
         first: &RangeFetchKey,
         count: u64,
         call_start: Instant,
+        call_deadline: Option<Instant>,
+        call_urgency: &CallUrgency,
     ) -> Result<RangeFetchOutcome, SessionFolderError> {
         let LiveConnection {
             connection,
@@ -1626,7 +1685,8 @@ impl SharedSessionFolder {
             first.block_index * RANGE_CACHE_BLOCK_BYTE_COUNT,
             count,
             &mut bytes,
-            Some(call_start + UNREACHABLE_READ_WAIT_DURATION),
+            call_deadline,
+            call_urgency,
         );
         if !lock(&self.kept_entries).can_apply(
             &first.path_names,
@@ -1667,40 +1727,64 @@ impl SharedSessionFolder {
         file_length_bytes: u64,
         read_blocks: std::ops::Range<u64>,
     ) {
-        let window = lock(&self.read_ahead).note_read(
-            path_names,
-            file_version,
-            read_blocks,
-            file_length_bytes.div_ceil(RANGE_CACHE_BLOCK_BYTE_COUNT),
-        );
+        let (window, call_block_count) = {
+            let mut read_ahead = lock(&self.read_ahead);
+            let window = read_ahead.note_read(
+                path_names,
+                file_version,
+                read_blocks,
+                file_length_bytes.div_ceil(RANGE_CACHE_BLOCK_BYTE_COUNT),
+            );
+            (window, read_ahead.get_call_block_count())
+        };
         let mut new_calls: Vec<ReadAheadCall> = Vec::new();
+        let mut call_number = 0;
         for block_index in window {
             let fetch_key = RangeFetchKey {
                 path_names: path_names.to_vec(),
                 file_version: file_version.to_string(),
                 block_index,
             };
-            if !self.claim_block_ahead(&fetch_key) {
-                continue;
-            }
             let block_byte_count = RANGE_CACHE_BLOCK_BYTE_COUNT
                 .min(file_length_bytes - block_index * RANGE_CACHE_BLOCK_BYTE_COUNT);
             match new_calls.last_mut() {
                 Some(ReadAheadCall::FileBlocks {
                     fetch_keys,
                     byte_count,
-                }) if (fetch_keys.len() as u64) < MAX_CALL_BLOCK_COUNT
+                    call_urgency,
+                }) if (fetch_keys.len() as u64) < call_block_count
                     && fetch_keys
                         .last()
                         .is_some_and(|last_key| last_key.block_index + 1 == block_index) =>
                 {
-                    fetch_keys.push(fetch_key);
-                    *byte_count += block_byte_count;
+                    let claim = RangeFetchClaim {
+                        call_number,
+                        call_urgency: call_urgency.clone(),
+                        answer_byte_offset: *byte_count,
+                        block_byte_count,
+                    };
+                    if self.claim_block_ahead(&fetch_key, claim) {
+                        fetch_keys.push(fetch_key);
+                        *byte_count += block_byte_count;
+                    }
                 }
-                _ => new_calls.push(ReadAheadCall::FileBlocks {
-                    fetch_keys: vec![fetch_key],
-                    byte_count: block_byte_count,
-                }),
+                _ => {
+                    let call_urgency = CallUrgency::background();
+                    call_number = self.take_range_fetch_call_number();
+                    let claim = RangeFetchClaim {
+                        call_number,
+                        call_urgency: call_urgency.clone(),
+                        answer_byte_offset: 0,
+                        block_byte_count,
+                    };
+                    if self.claim_block_ahead(&fetch_key, claim) {
+                        new_calls.push(ReadAheadCall::FileBlocks {
+                            fetch_keys: vec![fetch_key],
+                            byte_count: block_byte_count,
+                            call_urgency,
+                        });
+                    }
+                }
             }
         }
         self.queue_read_ahead_calls(new_calls);
@@ -1714,17 +1798,48 @@ impl SharedSessionFolder {
         if self.is_link_down() {
             return;
         }
-        let is_link_slow = lock(&self.read_ahead).is_link_slow();
+        let (is_link_slow, call_block_count) = {
+            let read_ahead = lock(&self.read_ahead);
+            (read_ahead.is_link_slow(), read_ahead.get_call_block_count())
+        };
         let window_files = {
             let mut small_file_walks = lock(&self.small_file_walks);
             let kept_entries = lock(&self.kept_entries);
             small_file_walks.note_read(&kept_entries, path_names, is_link_slow)
         };
-        let unclaimed_files = window_files
-            .into_iter()
-            .filter(|small_file| self.claim_block_ahead(&build_small_file_key(small_file)))
-            .collect();
-        self.queue_read_ahead_calls(split_small_files_into_calls(unclaimed_files));
+        let mut new_calls = split_small_files_into_calls(
+            window_files,
+            call_block_count * RANGE_CACHE_BLOCK_BYTE_COUNT,
+        );
+        for read_ahead_call in &mut new_calls {
+            if let ReadAheadCall::SmallFiles {
+                small_files,
+                call_urgency,
+            } = read_ahead_call
+            {
+                let call_number = self.take_range_fetch_call_number();
+                let mut answer_byte_offset = 0;
+                small_files.retain(|small_file| {
+                    let claim = RangeFetchClaim {
+                        call_number,
+                        call_urgency: call_urgency.clone(),
+                        answer_byte_offset,
+                        block_byte_count: small_file.byte_count,
+                    };
+                    let is_claimed =
+                        self.claim_block_ahead(&build_small_file_key(small_file), claim);
+                    if is_claimed {
+                        answer_byte_offset += small_file.byte_count;
+                    }
+                    is_claimed
+                });
+            }
+        }
+        new_calls.retain(|read_ahead_call| match read_ahead_call {
+            ReadAheadCall::SmallFiles { small_files, .. } => !small_files.is_empty(),
+            ReadAheadCall::FileBlocks { .. } | ReadAheadCall::FolderListing { .. } => true,
+        });
+        self.queue_read_ahead_calls(new_calls);
     }
 
     /// Note that an app looks into the folder at `folder_path_names`, and start the
@@ -1745,12 +1860,18 @@ impl SharedSessionFolder {
         }
     }
 
-    /// Claim the block `fetch_key` for a read-ahead call. Returns `false` for a
-    /// block that the cache holds or that another call fetches. A block that the
-    /// cache holds is then the last one to leave it.
-    fn claim_block_ahead(&self, fetch_key: &RangeFetchKey) -> bool {
+    /// Return a new call number for [`RangeFetchClaim::call_number`].
+    fn take_range_fetch_call_number(&self) -> u64 {
+        self.next_range_fetch_call_number
+            .fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Claim the block `fetch_key` for the read-ahead call of `claim`.
+    /// Returns `false` for a block that the cache holds or that another call
+    /// fetches. A block that the cache holds is then the last one to leave it.
+    fn claim_block_ahead(&self, fetch_key: &RangeFetchKey, claim: RangeFetchClaim) -> bool {
         let mut claims = lock(&self.in_flight_range_fetches);
-        if claims.contains(fetch_key)
+        if claims.contains_key(fetch_key)
             || self.range_cache.mark_block_used(
                 &fetch_key.path_names,
                 &fetch_key.file_version,
@@ -1759,7 +1880,7 @@ impl SharedSessionFolder {
         {
             return false;
         }
-        claims.insert(fetch_key.clone());
+        claims.insert(fetch_key.clone(), claim);
         true
     }
 
@@ -1827,47 +1948,74 @@ impl SharedSessionFolder {
         }
     }
 
-    /// Fetch what `read_ahead_call` names, inside the wait window that began at
-    /// `call_start`. The call runs only while a connection stands and the folder is
-    /// open. A failed call leaves its blocks for the read that needs them.
+    /// Fetch what `read_ahead_call` names at its urgency. A connection that
+    /// does not stand is dialed inside the wait window that began at
+    /// `call_start`. The call runs only while a connection stands and the
+    /// folder is open. Each read of a block or small files call has a separate
+    /// idle timeout, and a folder listing ends with the wait window. A failed
+    /// call leaves its blocks for the read that needs them.
     fn run_read_ahead_call(self: &Arc<Self>, read_ahead_call: &ReadAheadCall, call_start: Instant) {
         if !self.is_link_down() && !self.is_closed.load(Ordering::SeqCst) {
             let fetch_start = Instant::now();
-            match read_ahead_call {
+            let answer_byte_count = match read_ahead_call {
                 ReadAheadCall::FileBlocks {
                     fetch_keys,
                     byte_count,
+                    call_urgency,
                 } => {
-                    let _ = self.fetch_missing_run(&fetch_keys[0], *byte_count, call_start);
+                    let fetch_outcome = self.fetch_missing_run(
+                        &fetch_keys[0],
+                        *byte_count,
+                        call_start,
+                        None,
+                        call_urgency,
+                    );
+                    match fetch_outcome {
+                        Ok(RangeFetchOutcome::Fetched(fetched_bytes)) => {
+                            Some(fetched_bytes.len() as u64)
+                        }
+                        _ => Some(0),
+                    }
                 }
-                ReadAheadCall::SmallFiles { small_files } => {
-                    self.fetch_small_files(small_files, call_start);
-                }
+                ReadAheadCall::SmallFiles {
+                    small_files,
+                    call_urgency,
+                } => Some(self.fetch_small_files(small_files, call_start, call_urgency)),
                 ReadAheadCall::FolderListing { folder_path_names } => {
                     self.list_folder_ahead(folder_path_names, call_start);
+                    None
                 }
-            }
-            if !matches!(read_ahead_call, ReadAheadCall::FolderListing { .. }) {
-                lock(&self.read_ahead).note_call_duration(fetch_start.elapsed());
+            };
+            if let Some(answer_byte_count) = answer_byte_count {
+                lock(&self.read_ahead).note_call(answer_byte_count, fetch_start.elapsed());
             }
         }
         self.finish_range_fetch_blocks(&read_ahead_call.list_fetch_keys());
     }
 
-    /// Fetch `small_files` with one call. Each file that arrives whole at its
-    /// version goes into the cache, and its block is free at once.
-    fn fetch_small_files(self: &Arc<Self>, small_files: &[SmallFile], call_start: Instant) {
+    /// Fetch `small_files` with one call at `call_urgency`. Each file that
+    /// arrives whole at its version goes into the cache, and its block is free
+    /// at once. Returns the file bytes that the answer brought, 0 when no
+    /// connection stands.
+    fn fetch_small_files(
+        self: &Arc<Self>,
+        small_files: &[SmallFile],
+        call_start: Instant,
+        call_urgency: &CallUrgency,
+    ) -> u64 {
         let Ok(LiveConnection {
             connection,
             connection_generation,
         }) = self.ensure_live_connection(call_start)
         else {
-            return;
+            return 0;
         };
         let start_stamp = lock(&self.kept_entries).read_stamp();
         let mut remaining_files = small_files.iter();
+        let mut answer_byte_count = 0;
         let call_result = connection.read_small_files(
             &group_small_files_by_folder(small_files),
+            call_urgency,
             |path_names, file_answer| {
                 let Some(small_file) = remaining_files.next() else {
                     return;
@@ -1877,6 +2025,9 @@ impl SharedSessionFolder {
                     connection_generation,
                     start_stamp,
                 );
+                if let Ok((_, file_bytes)) = &file_answer {
+                    answer_byte_count += file_bytes.len() as u64;
+                }
                 if let (true, Ok((range_answer, file_bytes))) = (can_apply, file_answer) {
                     self.cache_fetched_range_if_whole(
                         path_names,
@@ -1893,6 +2044,7 @@ impl SharedSessionFolder {
         if let Err(call_error) = call_result {
             let _ = self.handle_call_error(call_error, connection_generation);
         }
+        answer_byte_count
     }
 
     /// List the folder at `folder_path_names` with its subfolders, and keep the
@@ -1913,6 +2065,7 @@ impl SharedSessionFolder {
             Some(MAX_SUBFOLDER_ENTRY_COUNT as u64),
             true,
             call_start + UNREACHABLE_READ_WAIT_DURATION,
+            &CallUrgency::background(),
         );
         match answer {
             Ok(listed_folders) => lock(&self.kept_entries).store_listing_answer(
@@ -1945,7 +2098,7 @@ impl SharedSessionFolder {
                 return false;
             };
             match &mut read_ahead_calls.waiting_calls[call_index] {
-                ReadAheadCall::SmallFiles { small_files } => {
+                ReadAheadCall::SmallFiles { small_files, .. } => {
                     small_files.retain(|small_file| build_small_file_key(small_file) != *fetch_key);
                     if small_files.is_empty() {
                         read_ahead_calls.waiting_calls.remove(call_index);
@@ -2540,7 +2693,8 @@ impl SessionFolder {
             ids_file_path,
             id_state_error: Mutex::new(None),
             range_cache,
-            in_flight_range_fetches: Mutex::new(HashSet::new()),
+            in_flight_range_fetches: Mutex::new(HashMap::new()),
+            next_range_fetch_call_number: AtomicU64::new(0),
             in_flight_range_fetches_changed: Condvar::new(),
             read_ahead: Mutex::new(ReadAhead::default()),
             small_file_walks: Mutex::new(SmallFileWalks::default()),
@@ -2940,6 +3094,7 @@ impl SessionFolder {
                 None,
                 false,
                 call_start + UNREACHABLE_READ_WAIT_DURATION,
+                &CallUrgency::FOREGROUND,
             );
             match answer {
                 Ok(mut listed_folders) => {
@@ -5368,6 +5523,8 @@ impl SharedSessionFolder {
                 self.range_cache
                     .has_block(path_names, file_version, block_index);
             let mut fetch_keys = Vec::new();
+            let call_number = self.take_range_fetch_call_number();
+            let mut answer_byte_offset = 0;
             let mut claims = lock(&self.in_flight_range_fetches);
             for fetch_block_index in
                 block_index..end_block_index.min(block_index + MAX_CALL_BLOCK_COUNT)
@@ -5378,7 +5535,7 @@ impl SharedSessionFolder {
                     covered_ranges,
                     fetch_wanted_range.start,
                     fetch_wanted_range.end,
-                ) || claims.contains(&fetch_key)
+                ) || claims.contains_key(&fetch_key)
                     || ((fetch_block_index != block_index || !is_cached_block_unreadable)
                         && self
                             .range_cache
@@ -5386,21 +5543,40 @@ impl SharedSessionFolder {
                 {
                     break;
                 }
-                claims.insert(fetch_key.clone());
+                let fetch_block_range = block_byte_range(fetch_block_index);
+                let block_byte_count = fetch_block_range.end - fetch_block_range.start;
+                claims.insert(
+                    fetch_key.clone(),
+                    RangeFetchClaim {
+                        call_number,
+                        call_urgency: CallUrgency::FOREGROUND,
+                        answer_byte_offset,
+                        block_byte_count,
+                    },
+                );
+                answer_byte_offset += block_byte_count;
                 fetch_keys.push(fetch_key);
             }
             drop(claims);
-            if fetch_keys.is_empty() {
-                self.wait_for_claimed_block(&build_fetch_key(block_index), call_start);
-                continue;
-            }
-            let last_block_range = block_byte_range(block_index + fetch_keys.len() as u64 - 1);
+            let fetched_block_count = if fetch_keys.is_empty() {
+                match self.wait_for_claimed_block(&build_fetch_key(block_index), call_start) {
+                    ClaimedBlockWait::FetchAlone => 1,
+                    ClaimedBlockWait::Ended => continue,
+                }
+            } else {
+                fetch_keys.len() as u64
+            };
+            let last_block_range = block_byte_range(block_index + fetched_block_count - 1);
             let fetch_outcome = self.fetch_missing_run(
-                &fetch_keys[0],
+                &build_fetch_key(block_index),
                 last_block_range.end - block_range.start,
                 call_start,
+                Some(call_start + UNREACHABLE_READ_WAIT_DURATION),
+                &CallUrgency::FOREGROUND,
             );
-            self.finish_range_fetch_blocks(&fetch_keys);
+            if !fetch_keys.is_empty() {
+                self.finish_range_fetch_blocks(&fetch_keys);
+            }
             let fetched_bytes = match fetch_outcome? {
                 RangeFetchOutcome::Fetched(fetched_bytes) => fetched_bytes,
                 RangeFetchOutcome::LinkChanged => return Ok(VersionReadOutcome::LinkChanged),
@@ -5414,31 +5590,61 @@ impl SharedSessionFolder {
                 byte_range.start,
                 byte_range.end,
             );
-            block_index += fetch_keys.len() as u64;
+            block_index += fetched_block_count;
         }
         Ok(VersionReadOutcome::Read { skipped_ranges })
     }
 
-    /// Wait until the call that fetches the block `fetch_key` ends, until the
-    /// wait window that began at `call_start` ends at most. A read-ahead call
-    /// that still waits for a thread runs on this thread instead, or gives the
-    /// block up when it is a small file. A running call keeps its claim, the
-    /// claim of a small file behind other files of its call included. Returns
-    /// at once for a block that no call fetches, and in a closed folder.
-    fn wait_for_claimed_block(self: &Arc<Self>, fetch_key: &RangeFetchKey, call_start: Instant) {
-        let is_claimed = lock(&self.in_flight_range_fetches).contains(fetch_key);
-        if !is_claimed || self.take_from_waiting_read_ahead_call(fetch_key, call_start) {
-            return;
+    /// Choose how a read gets the block `fetch_key` that another call claims.
+    /// Returns `FetchAlone` when the block has fewer bytes than the claimed
+    /// blocks before it in the answer of that call. Otherwise raises that call to
+    /// foreground, then waits until a call ends, until the wait window that
+    /// began at `call_start` ends at most, and returns `Ended`. A read-ahead
+    /// call that still waits for a thread runs on this thread instead, or gives
+    /// the block up when it is a small file. A running call keeps its claim.
+    /// Returns `Ended` at once for a block that no call fetches, and in a closed
+    /// folder.
+    ///
+    /// Example: a call of small files claims `a` of 200 KiB, then `b` of 4
+    /// bytes. A read of `b` returns `FetchAlone`. After `a` arrives, a read of
+    /// `b` raises the call and waits.
+    fn wait_for_claimed_block(
+        self: &Arc<Self>,
+        fetch_key: &RangeFetchKey,
+        call_start: Instant,
+    ) -> ClaimedBlockWait {
+        let call_urgency = {
+            let claims = lock(&self.in_flight_range_fetches);
+            let Some(claim) = claims.get(fetch_key) else {
+                return ClaimedBlockWait::Ended;
+            };
+            let byte_count_before_block: u64 = claims
+                .values()
+                .filter(|other_claim| {
+                    other_claim.call_number == claim.call_number
+                        && other_claim.answer_byte_offset < claim.answer_byte_offset
+                })
+                .map(|other_claim| other_claim.block_byte_count)
+                .sum();
+            if claim.block_byte_count < byte_count_before_block {
+                return ClaimedBlockWait::FetchAlone;
+            }
+            claim.call_urgency.clone()
+        };
+        call_urgency.raise();
+        if self.take_from_waiting_read_ahead_call(fetch_key, call_start) {
+            return ClaimedBlockWait::Ended;
         }
         let claims = lock(&self.in_flight_range_fetches);
-        if !claims.contains(fetch_key) || self.is_closed.load(Ordering::SeqCst) {
-            return;
+        if !claims.contains_key(fetch_key) || self.is_closed.load(Ordering::SeqCst) {
+            return ClaimedBlockWait::Ended;
         }
         drop(
             self.in_flight_range_fetches_changed
                 .wait_timeout(claims, self.remaining_wait(call_start))
                 .unwrap_or_else(|poison| poison.into_inner()),
         );
+        ClaimedBlockWait::Ended
     }
 
     /// End each pending rename of an earlier run that is in the outbox already, and
@@ -6524,6 +6730,7 @@ impl SessionFolder {
             Some(MAX_LISTED_ENTRY_COUNT_ON_MISS),
             false,
             call_start + UNREACHABLE_READ_WAIT_DURATION,
+            &CallUrgency::FOREGROUND,
         );
         match answer {
             Ok(listed_folders) => {
@@ -6924,6 +7131,7 @@ impl SessionFolder {
                 byte_count,
                 output_bytes,
                 Some(call_start + UNREACHABLE_READ_WAIT_DURATION),
+                &CallUrgency::FOREGROUND,
             );
             let call_error = match answer {
                 Ok(range_answer) => {
@@ -8189,6 +8397,7 @@ fn compare_rebased_write_content(
             range.byte_count,
             &mut comparison,
             None,
+            &CallUrgency::FOREGROUND,
         );
         if let Some(local_error) = comparison.local_error.take() {
             return Err(SessionFolderError::StateFolder(local_error));

@@ -1776,7 +1776,6 @@ fn build_empty_carried_state(session_start: &SessionStart) -> (ResumeHeader, Res
         download_offers: Vec::new(),
         last_operator_by_pane_id: HashMap::new(),
         last_typist_client_id_by_pane_id: HashMap::new(),
-        port_hint_pane_id_by_port: std::collections::BTreeMap::new(),
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),
     };

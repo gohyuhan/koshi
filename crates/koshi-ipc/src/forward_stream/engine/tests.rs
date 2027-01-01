@@ -1,6 +1,7 @@
 //! Tests for how a file service engine counts running calls when the
 //! viewer opens one more call stream, refuses a call stream its handler does
-//! not take, and copies queued bytes.
+//! not take, and copies queued bytes. Also which call stream sends next by
+//! its urgency, and how a raise changes that urgency.
 
 use super::*;
 
@@ -49,7 +50,10 @@ fn a_call_stream_whose_answer_ended_leaves_its_running_call_place() {
         apply_control_frame(
             &router_engine.shared_table,
             1,
-            ForwardControlFrame::OpenCallStream { stream_id: 33 },
+            ForwardControlFrame::OpenCallStream {
+                stream_id: 33,
+                stream_urgency: StreamUrgency::Foreground,
+            },
         ),
         ControlApplyOutcome::Applied
     ));
@@ -67,7 +71,10 @@ fn answered_calls_awaiting_the_peer_still_count_toward_the_stream_limit() {
         apply_control_frame(
             &router_engine.shared_table,
             1,
-            ForwardControlFrame::OpenCallStream { stream_id: 513 },
+            ForwardControlFrame::OpenCallStream {
+                stream_id: 513,
+                stream_urgency: StreamUrgency::Foreground,
+            },
         ),
         ControlApplyOutcome::Applied
     ));
@@ -93,7 +100,10 @@ fn a_call_stream_still_answering_holds_its_running_call_place() {
         apply_control_frame(
             &router_engine.shared_table,
             1,
-            ForwardControlFrame::OpenCallStream { stream_id: 33 },
+            ForwardControlFrame::OpenCallStream {
+                stream_id: 33,
+                stream_urgency: StreamUrgency::Foreground,
+            },
         ),
         ControlApplyOutcome::Applied
     ));
@@ -126,7 +136,10 @@ fn a_call_stream_its_handler_refuses_is_refused_and_never_opened() {
         apply_control_frame(
             &router_engine.shared_table,
             1,
-            ForwardControlFrame::OpenCallStream { stream_id: 1 },
+            ForwardControlFrame::OpenCallStream {
+                stream_id: 1,
+                stream_urgency: StreamUrgency::Foreground,
+            },
         ),
         ControlApplyOutcome::Applied
     ));
@@ -178,4 +191,199 @@ fn a_byte_range_is_copied_from_both_halves_of_a_wrapped_queue() {
     ] {
         assert_eq!(copy_byte_range(&queued_bytes, byte_range), copied_bytes);
     }
+}
+
+/// A router in generation 1 with the open call streams 1 and 3, each with 4
+/// bytes to send: stream 1 at `stream_urgencies[0]`, stream 3 at
+/// `stream_urgencies[1]`.
+fn build_router_engine_with_sendable_calls(
+    stream_urgencies: [StreamUrgency; 2],
+) -> ForwardStreamEngine {
+    let router_engine = build_router_engine_with_calls(0, false);
+    let mut table = lock_stream_table(&router_engine.shared_table);
+    for (stream_id, stream_urgency) in [1, 3].into_iter().zip(stream_urgencies) {
+        let mut stream = StreamEntry::new(stream_id, StreamOpenState::Open);
+        stream.stream_urgency = stream_urgency;
+        stream.outgoing.kept_bytes.extend(b"abcd");
+        stream.outgoing.read_byte_count = 4;
+        table.stream_by_id.insert(stream_id, stream);
+        table.highest_viewer_open_stream_id = stream_id;
+    }
+    drop(table);
+    router_engine
+}
+
+/// The stream of the data chunk the link writer sends next, or `None`.
+fn find_next_data_stream_id(engine: &ForwardStreamEngine) -> Option<u32> {
+    match take_next_data_chunk_locked(&mut lock_stream_table(&engine.shared_table)) {
+        Some(LinkWriterStep::Data { stream_id, .. }) => Some(stream_id),
+        _ => None,
+    }
+}
+
+/// Mark every byte of `stream_id` as sent.
+fn mark_stream_sent(engine: &ForwardStreamEngine, stream_id: u32) {
+    let mut table = lock_stream_table(&engine.shared_table);
+    let stream = table
+        .stream_by_id
+        .get_mut(&stream_id)
+        .expect("the stream stands");
+    stream.outgoing.sent_byte_count = stream.outgoing.read_byte_count;
+}
+
+#[test]
+fn a_background_call_stream_sends_only_while_no_foreground_stream_has_bytes() {
+    let router_engine = build_router_engine_with_sendable_calls([
+        StreamUrgency::Background,
+        StreamUrgency::Foreground,
+    ]);
+    assert_eq!(find_next_data_stream_id(&router_engine), Some(3));
+    mark_stream_sent(&router_engine, 3);
+    assert_eq!(find_next_data_stream_id(&router_engine), Some(1));
+    mark_stream_sent(&router_engine, 1);
+    assert_eq!(find_next_data_stream_id(&router_engine), None);
+    router_engine.close_all();
+}
+
+#[test]
+fn streams_of_one_urgency_send_in_turn() {
+    for stream_urgency in [StreamUrgency::Foreground, StreamUrgency::Background] {
+        let router_engine = build_router_engine_with_sendable_calls([stream_urgency; 2]);
+        assert_eq!(find_next_data_stream_id(&router_engine), Some(1));
+        lock_stream_table(&router_engine.shared_table).last_data_stream_id = 1;
+        assert_eq!(find_next_data_stream_id(&router_engine), Some(3));
+        lock_stream_table(&router_engine.shared_table).last_data_stream_id = 3;
+        assert_eq!(find_next_data_stream_id(&router_engine), Some(1));
+        router_engine.close_all();
+    }
+}
+
+#[test]
+fn a_call_stream_opened_as_background_is_background_on_the_router() {
+    let router_engine = build_router_engine_with_calls(0, false);
+    assert!(matches!(
+        apply_control_frame(
+            &router_engine.shared_table,
+            1,
+            ForwardControlFrame::OpenCallStream {
+                stream_id: 1,
+                stream_urgency: StreamUrgency::Background,
+            },
+        ),
+        ControlApplyOutcome::Applied
+    ));
+    assert_eq!(
+        lock_stream_table(&router_engine.shared_table).stream_by_id[&1].stream_urgency,
+        StreamUrgency::Background
+    );
+    router_engine.close_all();
+}
+
+#[test]
+fn a_raise_makes_a_background_call_stream_foreground_on_the_router() {
+    let router_engine = build_router_engine_with_sendable_calls([
+        StreamUrgency::Background,
+        StreamUrgency::Background,
+    ]);
+    assert!(matches!(
+        apply_control_frame(
+            &router_engine.shared_table,
+            1,
+            ForwardControlFrame::RaiseStreamUrgency { stream_id: 3 },
+        ),
+        ControlApplyOutcome::Applied
+    ));
+    let table = lock_stream_table(&router_engine.shared_table);
+    assert_eq!(
+        [1, 3].map(|stream_id| table.stream_by_id[&stream_id].stream_urgency),
+        [StreamUrgency::Background, StreamUrgency::Foreground]
+    );
+    drop(table);
+    assert_eq!(find_next_data_stream_id(&router_engine), Some(3));
+    router_engine.close_all();
+}
+
+#[test]
+fn a_raise_of_a_stream_that_ended_changes_nothing() {
+    let router_engine = build_router_engine_with_sendable_calls([
+        StreamUrgency::Background,
+        StreamUrgency::Background,
+    ]);
+    assert!(matches!(
+        apply_control_frame(
+            &router_engine.shared_table,
+            1,
+            ForwardControlFrame::RaiseStreamUrgency { stream_id: 5 },
+        ),
+        ControlApplyOutcome::Applied
+    ));
+    let table = lock_stream_table(&router_engine.shared_table);
+    assert_eq!(
+        [1, 3].map(|stream_id| table.stream_by_id[&stream_id].stream_urgency),
+        [StreamUrgency::Background; 2]
+    );
+    drop(table);
+    router_engine.close_all();
+}
+
+#[test]
+fn a_raise_that_a_viewer_gets_or_that_names_a_router_stream_breaks_the_protocol() {
+    let router_engine = build_router_engine_with_calls(0, false);
+    assert!(matches!(
+        apply_control_frame(
+            &router_engine.shared_table,
+            1,
+            ForwardControlFrame::RaiseStreamUrgency { stream_id: 2 },
+        ),
+        ControlApplyOutcome::ProtocolViolation
+    ));
+    router_engine.close_all();
+    let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
+        .expect("the viewer engine is created");
+    lock_stream_table(&viewer_engine.shared_table).link_state = LinkState::Live(1);
+    assert!(matches!(
+        apply_control_frame(
+            &viewer_engine.shared_table,
+            1,
+            ForwardControlFrame::RaiseStreamUrgency { stream_id: 2 },
+        ),
+        ControlApplyOutcome::ProtocolViolation
+    ));
+    viewer_engine.close_all();
+}
+
+#[test]
+fn a_viewer_raises_a_background_call_stream_once_and_no_other_stream() {
+    let viewer_engine = ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
+        .expect("the viewer engine is created");
+    {
+        let mut table = lock_stream_table(&viewer_engine.shared_table);
+        table.link_state = LinkState::Live(1);
+        for (stream_id, stream_urgency) in [
+            (1, StreamUrgency::Background),
+            (3, StreamUrgency::Foreground),
+        ] {
+            let mut stream = StreamEntry::new(stream_id, StreamOpenState::Open);
+            stream.stream_urgency = stream_urgency;
+            table.stream_by_id.insert(stream_id, stream);
+        }
+    }
+    for stream_id in [1, 1, 3, 5] {
+        viewer_engine.raise_stream_urgency(stream_id);
+    }
+    let table = lock_stream_table(&viewer_engine.shared_table);
+    assert_eq!(
+        table
+            .pending_control_frames
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        [ForwardControlFrame::RaiseStreamUrgency { stream_id: 1 }]
+    );
+    assert_eq!(
+        table.stream_by_id[&1].stream_urgency,
+        StreamUrgency::Foreground
+    );
+    drop(table);
+    viewer_engine.close_all();
 }

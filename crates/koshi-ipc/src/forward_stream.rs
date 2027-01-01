@@ -36,10 +36,10 @@ pub use frame::{
     build_forward_data_frame_head, classify_connect_error, decode_forward_data_frame,
     ForwardConnectEnd, ForwardControlFrame, ForwardDataFrame, ForwardDataFrameDecodeError,
     ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRecordState,
-    ForwardRegisterRefusal, PaneListeningPort, StreamRefusal, FORWARD_DATA_FRAME_HEAD_BYTE_COUNT,
-    FORWARD_DATA_FRAME_KIND, FORWARD_KEEPALIVE_INTERVAL_DURATION,
-    FORWARD_LINK_SILENCE_LIMIT_DURATION, MAX_FORWARD_DATA_BYTE_COUNT,
-    MAX_STREAM_COUNT_PER_CONNECTION, STREAM_RECEIVE_WINDOW_BYTE_COUNT,
+    ForwardRegisterRefusal, PaneListeningPort, StreamRefusal, StreamUrgency,
+    FORWARD_DATA_FRAME_HEAD_BYTE_COUNT, FORWARD_DATA_FRAME_KIND,
+    FORWARD_KEEPALIVE_INTERVAL_DURATION, FORWARD_LINK_SILENCE_LIMIT_DURATION,
+    MAX_FORWARD_DATA_BYTE_COUNT, MAX_STREAM_COUNT_PER_CONNECTION, STREAM_RECEIVE_WINDOW_BYTE_COUNT,
 };
 pub use stream_socket::{
     carried_socket_from_stream_socket, close_carried_socket, CarriedSocket, StreamHalvesCloser,

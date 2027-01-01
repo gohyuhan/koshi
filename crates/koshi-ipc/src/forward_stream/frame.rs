@@ -61,6 +61,16 @@ pub enum ForwardControlFrame {
         /// The stream identifier the opening side chose. Never reused
         /// on one connection.
         stream_id: u32,
+        /// When the receiving side sends the bytes of the stream, beside
+        /// those of the other streams.
+        stream_urgency: StreamUrgency,
+    },
+    /// Makes one call stream that the viewer opened as
+    /// [`StreamUrgency::Background`] a [`StreamUrgency::Foreground`] stream.
+    /// A stream that already ended is left as it is. Viewer to router only.
+    RaiseStreamUrgency {
+        /// The call stream to raise.
+        stream_id: u32,
     },
     /// Opens the watch stream of a file service connection. Sent by
     /// the viewer side. The frame is not counted toward the running
@@ -185,6 +195,18 @@ pub enum ForwardControlFrame {
         /// The record that ended.
         forward_id: u64,
     },
+}
+
+/// When a side sends the bytes of one call stream, beside those of the other
+/// streams of its connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamUrgency {
+    /// Sent before the bytes of every background stream, in turn with the
+    /// other foreground streams, 64 KiB at a time.
+    Foreground,
+    /// Sent only while no foreground stream has bytes to send, in turn with
+    /// the other background streams.
+    Background,
 }
 
 pub use koshi_core::forward::{

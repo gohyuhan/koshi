@@ -132,19 +132,14 @@ fn a_port_printed_after_the_scan_was_ordered_loses_no_scan() {
 }
 
 #[test]
-fn carried_ports_come_back_for_live_panes_only() {
-    let live_pane_id = PaneId::new();
-    let closed_pane_id = PaneId::new();
+fn shown_text_is_read_as_earlier_output_and_the_next_output_starts_fresh() {
+    let pane_id = PaneId::new();
     let mut port_hints = PortHints::default();
-    port_hints.read_pane_output(live_pane_id, b"localhost:3000\n");
-    port_hints.read_pane_output(closed_pane_id, b"localhost:3001\n");
-    let carried_ports = port_hints.list_pane_id_by_port();
+    port_hints.read_pane_output(pane_id, b"localhost:");
 
-    let mut restored_port_hints = PortHints::default();
-    restored_port_hints.restore(carried_ports, |pane_id| pane_id == live_pane_id);
+    port_hints.read_shown_pane_text(pane_id, "ready on 127.0.0.1:4000\nlocalhost:");
+    port_hints.read_pane_output(pane_id, b"5000\n");
 
-    assert_eq!(
-        restored_port_hints.list_pane_id_by_port(),
-        BTreeMap::from([(3000, live_pane_id)])
-    );
+    assert_eq!(port_hints.list_ports(), BTreeSet::from([4000]));
+    assert_eq!(port_hints.find_pane_id(4000), Some(pane_id));
 }

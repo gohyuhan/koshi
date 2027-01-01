@@ -5041,7 +5041,7 @@ fn attach_terminal(
                 matches!(&home, Home::Remote { .. }),
                 client.get_client_config().local_echo,
             ),
-            can_find_pane_links: client_origin.has_session_account_access(),
+            can_find_pane_links: client_origin.has_whole_machine_grant(),
             session_os_family,
             waiting_link_click: None,
             session_folder_follow: session_folder_follow::start_session_folder_follow(
@@ -6112,37 +6112,45 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                             );
                         }
                         // The session looked a Ctrl+click up. A file opens on
-                        // this machine, and the program gets no click.
+                        // this machine, and the program gets no click. Only a
+                        // terminal of another machine looks a click up.
                         Ok(SessionEvent::PaneLinkFound {
                             request_id,
                             pane_link,
-                        }) => match uplink.take_click_answer(request_id, pane_link) {
-                            Some(pane_link_click::ClickAnswer::Open(clicked_target)) => {
-                                pending_mouse_actions.clear();
-                                client.forget_left_press();
-                                viewer_open_requests.open_clicked_target(
-                                    uplink,
-                                    client,
-                                    home,
-                                    current_connection_index,
-                                    clicked_target,
-                                );
+                        }) => {
+                            if let Home::Remote {
+                                saved_server_handle,
+                            } = home
+                            {
+                                let server_reference =
+                                    saved_server_handle.refresh_server_reference();
+                                match uplink.take_click_answer(
+                                    request_id,
+                                    pane_link,
+                                    &server_reference,
+                                ) {
+                                    Some(pane_link_click::ClickAnswer::Open(clicked_target)) => {
+                                        pending_mouse_actions.clear();
+                                        client.forget_left_press();
+                                        viewer_open_requests.open_clicked_target(
+                                            uplink,
+                                            client,
+                                            saved_server_handle,
+                                            current_connection_index,
+                                            clicked_target,
+                                        );
+                                    }
+                                    Some(pane_link_click::ClickAnswer::NothingThere(path_text)) => {
+                                        pane_link_click::post_missing_path(
+                                            client,
+                                            &path_text,
+                                            &server_reference,
+                                        );
+                                    }
+                                    None => {}
+                                }
                             }
-                            Some(pane_link_click::ClickAnswer::NothingThere(path_text)) => {
-                                let server_reference = match home {
-                                    Home::Local { .. } => None,
-                                    Home::Remote {
-                                        saved_server_handle,
-                                    } => Some(saved_server_handle.refresh_server_reference()),
-                                };
-                                pane_link_click::post_missing_path(
-                                    client,
-                                    &path_text,
-                                    server_reference.as_deref(),
-                                );
-                            }
-                            None => {}
-                        },
+                        }
                         // A pane asked this terminal to read its clipboard.
                         Ok(SessionEvent::ClipboardReadRequested {
                             clipboard_read_request_id,
@@ -6476,7 +6484,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 );
             }
             client_id = attach_answer.client_id;
-            uplink.can_find_pane_links = attach_answer.client_origin.has_session_account_access();
+            uplink.can_find_pane_links = attach_answer.client_origin.has_whole_machine_grant();
             uplink.session_os_family = attach_answer.session_os_family;
             connection_token = joined_session.connection_token;
             resume_token = attach_answer.resume_token;

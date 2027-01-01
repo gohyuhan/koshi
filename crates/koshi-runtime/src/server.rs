@@ -450,7 +450,7 @@ pub struct Server {
     /// event waits in the inbox.
     pub(crate) is_port_scan_in_flight: bool,
     /// The ports panes printed with a loopback address, which every scan
-    /// looks for.
+    /// looks for. Empty while no scan runs.
     pub(crate) port_hints: PortHints,
 }
 
@@ -560,10 +560,11 @@ impl Server {
     /// 1. A driven pane that a session holds and the body carries a state for comes back with
     ///    that screen.
     /// 2. A driven pane that a session holds and the body carries no state for
-    ///    comes back with a blank screen showing [`SCREEN_NOT_RThe screen of
-    ///    ESTORED_NOTICE_BYTES`]. Its child keeps running, and that session
-    ///    posts the `Warning` notification `pane …a1b2 could not be restored
-    ///    after the restart. Its program is still running.`.
+    ///    comes back with a blank screen showing
+    ///    [`SCREEN_NOT_RESTORED_NOTICE_BYTES`]. Its child keeps running, and
+    ///    that session posts the `Warning` notification `The screen of pane
+    ///    …a1b2 could not be restored after the restart. Its program is still
+    ///    running.`
     /// 3. A driven pane that no session holds has its child ended with [`KillPolicy::Tree`] and
     ///    is not recorded.
     /// 4. A pane a session holds that the backend does not drive is closed with
@@ -610,11 +611,6 @@ impl Server {
             .into_iter()
             .filter(|(pane_id, _)| server.get_session_for_pane(*pane_id).is_some())
             .collect();
-        let mut port_hints = PortHints::default();
-        port_hints.restore(body.port_hint_pane_id_by_port, |pane_id| {
-            server.get_session_for_pane(pane_id).is_some()
-        });
-        server.port_hints = port_hints;
         server.last_typist_client_id_by_pane_id = body
             .last_typist_client_id_by_pane_id
             .into_iter()
@@ -833,7 +829,6 @@ impl Server {
             saved_view_store: std::mem::take(&mut self.saved_view_store),
             left_running_child_process_ids: Vec::new(),
             download_offers: self.list_carried_download_offers(),
-            port_hint_pane_id_by_port: self.port_hints.list_pane_id_by_port(),
             last_operator_by_pane_id: std::mem::take(&mut self.last_operator_by_pane_id),
             last_typist_client_id_by_pane_id: std::mem::take(
                 &mut self.last_typist_client_id_by_pane_id,

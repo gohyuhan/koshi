@@ -1063,28 +1063,45 @@ fn a_restarted_remote_session_that_refuses_for_another_reason_is_dialed_again() 
 
 #[test]
 fn a_restarted_remote_session_of_an_older_server_is_dialed_at_a_doubling_pause() {
-    let mut dial_count = 0_u32;
-    let build_older_release_refusal = || CliError::OutdatedServer {
-        detail: "the koshi on host:7654 runs an older release".to_string(),
-    };
+    let joined_client_id = ClientId::new();
+    let redial_start = Instant::now();
+    let mut dial_instants: Vec<Instant> = Vec::new();
+    let mut kept_connections = Vec::new();
     let redial_result = redial_restarted_remote_session_with(
         || {
-            dial_count += 1;
-            Err(DialError::Refused(build_older_release_refusal()))
+            dial_instants.push(Instant::now());
+            if dial_instants.len() < 4 {
+                return Err(DialError::Refused(CliError::OutdatedServer {
+                    detail: "the koshi on host:7654 runs an older release".to_string(),
+                }));
+            }
+            let (joined_session, connection) = build_joined_session(joined_client_id);
+            kept_connections.push(connection);
+            Ok(joined_session)
         },
-        Instant::now() + Duration::from_secs(1),
+        Instant::now() + RESTART_WINDOW_DURATION,
         ClientId::new(),
         None,
     );
 
     assert_eq!(
         redial_result.map(|joined_session| joined_session.attach_answer.client_id),
-        Err(AttachmentEnding::RefusedAfterRestart(Box::new(
-            build_older_release_refusal()
-        )))
+        Ok(joined_client_id)
     );
-    // Dials at 250 ms, 750 ms and 1750 ms.
-    assert_eq!(dial_count, 3);
+    // Each dial comes at least its pause after the one before: 250 ms, 500 ms,
+    // 1 s, then 2 s.
+    let pauses: Vec<Duration> = std::iter::once(redial_start)
+        .chain(dial_instants.iter().copied())
+        .zip(dial_instants.iter().copied())
+        .map(|(earlier_instant, dial_instant)| dial_instant - earlier_instant)
+        .collect();
+    assert_eq!(pauses.len(), 4);
+    for (pause, shortest_pause_ms) in pauses.iter().zip([250, 500, 1000, 2000]) {
+        assert!(
+            *pause >= Duration::from_millis(shortest_pause_ms),
+            "{pauses:?}"
+        );
+    }
 }
 
 #[test]

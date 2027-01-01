@@ -164,6 +164,19 @@ impl PortHints {
             });
     }
 
+    /// Read `shown_text`, the text that the pane `pane_id` shows, as output that
+    /// the pane wrote before any other. The next output of the pane is read with
+    /// no earlier bytes.
+    ///
+    /// Example: `Local: http://localhost:5173/\n` looks for port 5173.
+    pub(crate) fn read_shown_pane_text(&mut self, pane_id: PaneId, shown_text: &str) {
+        let hint_by_port = &mut self.hint_by_port;
+        PortHintReader::default().read_pane_output(shown_text.as_bytes(), |port| {
+            insert_port_hint(hint_by_port, port, pane_id)
+        });
+        self.reader_by_pane_id.remove(&pane_id);
+    }
+
     /// Forget the reader of `pane_id` and the ports it printed.
     pub(crate) fn remove_pane(&mut self, pane_id: PaneId) {
         self.reader_by_pane_id.remove(&pane_id);
@@ -196,27 +209,6 @@ impl PortHints {
             }
             hint.remaining_scan_count > 0
         });
-    }
-
-    /// Each looked-for port with its pane, as the resume file carries them.
-    pub(crate) fn list_pane_id_by_port(&self) -> BTreeMap<u16, PaneId> {
-        self.hint_by_port
-            .iter()
-            .map(|(&port, hint)| (port, hint.pane_id))
-            .collect()
-    }
-
-    /// Look for each carried port again, for the panes `is_live_pane` names.
-    pub(crate) fn restore(
-        &mut self,
-        pane_id_by_port: BTreeMap<u16, PaneId>,
-        is_live_pane: impl Fn(PaneId) -> bool,
-    ) {
-        for (port, pane_id) in pane_id_by_port {
-            if is_live_pane(pane_id) {
-                insert_port_hint(&mut self.hint_by_port, port, pane_id);
-            }
-        }
     }
 }
 

@@ -16,8 +16,8 @@
 //!    that arrives after that changes nothing. Another press with Ctrl then asks
 //!    the session by itself.
 //!
-//! A client of this user on the session machine looks a click up, and so does a
-//! terminal of another machine with a grant for the whole session machine.
+//! Only a terminal attached from another machine with a grant for the whole
+//! session machine looks a click up.
 //!
 //! Example: a pane of `desk` shows `src/main.rs:42: error`. A Ctrl+click on it
 //! opens `src/main.rs` of `desk` in the app that this machine opens it with.
@@ -144,12 +144,14 @@ impl Uplink {
     }
 
     /// End the wait that `request_id` answers, and return what `pane_link`
-    /// asks of this terminal. An answer that no click waits for changes nothing
+    /// asks of this terminal, for a session of the saved server
+    /// `server_reference`. An answer that no click waits for changes nothing
     /// and returns `None`.
     pub(super) fn take_click_answer(
         &mut self,
         request_id: u64,
         pane_link: PaneLink,
+        server_reference: &str,
     ) -> Option<ClickAnswer> {
         let waiting_link_click = self
             .waiting_link_click
@@ -163,6 +165,7 @@ impl Uplink {
                 .then_some(ClickAnswer::NothingThere(path_text)),
             PaneLink::Uri { uri } => {
                 let facts = ClickedTargetFacts {
+                    server_reference: server_reference.to_string(),
                     is_named_on_screen: clicked_text.is_some_and(|clicked_text| {
                         clicked_text.is_url_shown(&uri, has_windows_paths)
                     }),
@@ -188,6 +191,7 @@ impl Uplink {
                             clicked_text.is_file_shown(&link_text, file_name, has_windows_paths)
                         });
                 let facts = ClickedTargetFacts {
+                    server_reference: server_reference.to_string(),
                     is_named_on_screen,
                     session_path: parse_session_path(&file_uri)
                         .map(|(session_path, _)| session_path),
@@ -234,27 +238,22 @@ pub(super) fn post_clicked_failure(client: &mut Client, failure_text: &str) {
 }
 
 /// Post the line that the clicked path `path_text` names nothing on
-/// `server_reference`, or on this machine for `None`.
+/// `server_reference`.
 ///
-/// Example: `No file or folder sr.c/gone.rs on desk`.
-pub(super) fn post_missing_path(
-    client: &mut Client,
-    path_text: &str,
-    server_reference: Option<&str>,
-) {
-    let machine_words = server_reference
-        .map(|server_reference| format!(" on {server_reference}"))
-        .unwrap_or_default();
+/// Example: `No file or folder src/gone.rs on desk.`
+pub(super) fn post_missing_path(client: &mut Client, path_text: &str, server_reference: &str) {
     client.post_core_notification(
         NotificationSeverity::Info,
-        &sanitize_reported_text(&format!("No file or folder {path_text}{machine_words}.")),
+        &sanitize_reported_text(&format!(
+            "No file or folder {path_text} on {server_reference}."
+        )),
         NonZeroU32::MIN,
         SystemTime::now(),
     );
 }
 
-/// The sentence for `refusal` of the clicked `clicked_target` of the server
-/// `server_reference`, or of this machine for `None`:
+/// The sentence for `refusal` of the clicked `clicked_target` of its saved
+/// server:
 ///
 /// | Refusal | Text |
 /// |---|---|
@@ -266,7 +265,6 @@ pub(super) fn post_missing_path(
 /// | any other | `Could not open main.rs: no app on this machine opened it.` |
 pub(super) fn format_clicked_failure_text(
     clicked_target: &ClickedTarget,
-    server_reference: Option<&str>,
     refusal: &ViewerOpenRefusal,
 ) -> String {
     let target_name = match &clicked_target.open_target {
@@ -275,7 +273,7 @@ pub(super) fn format_clicked_failure_text(
             path_names.last().map_or("the folder", String::as_str)
         }
     };
-    let server_name = server_reference.unwrap_or("this machine");
+    let server_name = clicked_target.facts.server_reference.as_str();
     let failure_text = match refusal {
         ViewerOpenRefusal::WrongTargetKind => {
             let session_path = clicked_target.facts.session_path.as_deref().map_or_else(

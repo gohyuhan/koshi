@@ -578,7 +578,6 @@ pub(super) fn migrate_resume_body(
         download_offers: Vec::new(),
         last_operator_by_pane_id: HashMap::new(),
         last_typist_client_id_by_pane_id: HashMap::new(),
-        port_hint_pane_id_by_port: BTreeMap::new(),
         has_resize_offsets_in_cells,
         saved_tab_size_by_tab_id,
     })

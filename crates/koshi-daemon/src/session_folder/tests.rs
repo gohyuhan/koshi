@@ -15,7 +15,7 @@ use koshi_ipc::file_service::{
     NumberedAnswer,
 };
 use koshi_ipc::forward_stream::{
-    CallStreamHandler, ForwardStreamEngine, ForwardStreamRole, StreamSocket,
+    CallStreamHandler, ForwardStreamEngine, ForwardStreamRole, StreamSocket, StreamUrgency,
 };
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_servers::{
@@ -3810,6 +3810,22 @@ fn open_removes_the_whole_edit_logs_that_a_killed_process_left() {
     folder.close();
 }
 
+/// The claim of a block of `block_byte_count` bytes at `answer_byte_offset` in
+/// the answer of the call `call_number` of `call_urgency`.
+fn build_claim(
+    call_urgency: &CallUrgency,
+    call_number: u64,
+    answer_byte_offset: u64,
+    block_byte_count: u64,
+) -> RangeFetchClaim {
+    RangeFetchClaim {
+        call_number,
+        call_urgency: call_urgency.clone(),
+        answer_byte_offset,
+        block_byte_count,
+    }
+}
+
 /// Queue one read-ahead call for the block `block_index` of `path_names` at
 /// `version-1`, with its claim. No thread takes it: every thread place counts
 /// as taken.
@@ -3821,12 +3837,17 @@ fn queue_read_ahead_call(folder: &SessionFolder, path_names: &[String], block_in
     };
     let mut read_ahead_calls = lock(&folder.shared.read_ahead_calls);
     read_ahead_calls.running_thread_count = MAX_READ_AHEAD_CALL_COUNT;
-    lock(&folder.shared.in_flight_range_fetches).insert(fetch_key.clone());
+    let call_urgency = CallUrgency::background();
+    lock(&folder.shared.in_flight_range_fetches).insert(
+        fetch_key.clone(),
+        build_claim(&call_urgency, block_index, 0, RANGE_CACHE_BLOCK_BYTE_COUNT),
+    );
     read_ahead_calls
         .waiting_calls
         .push_back(ReadAheadCall::FileBlocks {
             fetch_keys: vec![fetch_key],
             byte_count: RANGE_CACHE_BLOCK_BYTE_COUNT,
+            call_urgency,
         });
 }
 
@@ -3845,6 +3866,9 @@ fn a_full_read_ahead_queue_drops_its_oldest_call_and_frees_the_blocks() {
 
     let new_path = vec!["new.txt".to_string()];
     let file_length_bytes = 100 * RANGE_CACHE_BLOCK_BYTE_COUNT;
+    // The new blocks go into one call: a link that moves 7 blocks in 500 ms.
+    lock(&folder.shared.read_ahead)
+        .note_call(7 * RANGE_CACHE_BLOCK_BYTE_COUNT, Duration::from_millis(500));
     for read_block_index in 0..2 {
         folder.shared.start_read_ahead(
             &new_path,
@@ -3866,7 +3890,7 @@ fn a_full_read_ahead_queue_drops_its_oldest_call_and_frees_the_blocks() {
         .collect();
     assert_eq!(waiting_blocks, expected_blocks);
     let mut claimed_blocks: Vec<(String, u64)> = lock(&folder.shared.in_flight_range_fetches)
-        .iter()
+        .keys()
         .map(|fetch_key| (fetch_key.path_names[0].clone(), fetch_key.block_index))
         .collect();
     claimed_blocks.sort();
@@ -3913,6 +3937,7 @@ fn a_waiting_read_ahead_call_gets_a_thread_while_the_running_ones_fetch() {
                     block_index: 0,
                 }],
                 byte_count: RANGE_CACHE_BLOCK_BYTE_COUNT,
+                call_urgency: CallUrgency::background(),
             }]);
 
         assert_eq!(
@@ -3941,11 +3966,14 @@ fn a_held_block_of_the_read_window_stays_in_the_cache_longer_than_other_blocks()
         Some((read_path.clone(), 0))
     );
 
-    let is_claimed = folder.shared.claim_block_ahead(&RangeFetchKey {
-        path_names: read_path,
-        file_version: "version-1".to_string(),
-        block_index: 0,
-    });
+    let is_claimed = folder.shared.claim_block_ahead(
+        &RangeFetchKey {
+            path_names: read_path,
+            file_version: "version-1".to_string(),
+            block_index: 0,
+        },
+        build_claim(&CallUrgency::background(), 0, 0, 4),
+    );
 
     assert!(!is_claimed);
     assert_eq!(
@@ -4308,8 +4336,10 @@ fn a_read_takes_its_small_file_out_of_a_call_that_waits_for_a_thread() {
         make_small_file(&["src", "b"], 4),
     ];
     let fetch_keys: Vec<RangeFetchKey> = small_files.iter().map(build_small_file_key).collect();
-    for fetch_key in &fetch_keys {
-        assert!(folder.shared.claim_block_ahead(fetch_key));
+    let call_urgency = CallUrgency::background();
+    for (file_index, fetch_key) in fetch_keys.iter().enumerate() {
+        let claim = build_claim(&call_urgency, 0, 4 * file_index as u64, 4);
+        assert!(folder.shared.claim_block_ahead(fetch_key, claim));
     }
     {
         let mut read_ahead_calls = lock(&folder.shared.read_ahead_calls);
@@ -4318,57 +4348,189 @@ fn a_read_takes_its_small_file_out_of_a_call_that_waits_for_a_thread() {
             .waiting_calls
             .push_back(ReadAheadCall::SmallFiles {
                 small_files: small_files.clone(),
+                call_urgency: call_urgency.clone(),
             });
     }
+    let list_waiting_keys = || -> Vec<Vec<RangeFetchKey>> {
+        lock(&folder.shared.read_ahead_calls)
+            .waiting_calls
+            .iter()
+            .map(ReadAheadCall::list_fetch_keys)
+            .collect()
+    };
+    let list_claimed_keys = || -> Vec<RangeFetchKey> {
+        lock(&folder.shared.in_flight_range_fetches)
+            .keys()
+            .cloned()
+            .collect()
+    };
 
-    folder
-        .shared
-        .wait_for_claimed_block(&fetch_keys[0], Instant::now());
     assert_eq!(
-        lock(&folder.shared.read_ahead_calls).waiting_calls,
-        [ReadAheadCall::SmallFiles {
-            small_files: vec![small_files[1].clone()],
-        }]
+        folder
+            .shared
+            .wait_for_claimed_block(&fetch_keys[0], Instant::now()),
+        ClaimedBlockWait::Ended
     );
-    assert_eq!(
-        *lock(&folder.shared.in_flight_range_fetches),
-        HashSet::from([fetch_keys[1].clone()])
-    );
+    assert_eq!(list_waiting_keys(), [vec![fetch_keys[1].clone()]]);
+    assert_eq!(list_claimed_keys(), [fetch_keys[1].clone()]);
 
-    folder
-        .shared
-        .wait_for_claimed_block(&fetch_keys[1], Instant::now());
     assert_eq!(
-        lock(&folder.shared.read_ahead_calls).waiting_calls,
-        VecDeque::new()
+        folder
+            .shared
+            .wait_for_claimed_block(&fetch_keys[1], Instant::now()),
+        ClaimedBlockWait::Ended
     );
+    assert_eq!(list_waiting_keys(), Vec::<Vec<RangeFetchKey>>::new());
+    assert_eq!(list_claimed_keys(), Vec::<RangeFetchKey>::new());
     folder.close();
 }
 
 #[test]
-fn a_read_leaves_the_claim_of_a_small_file_that_a_running_call_brings_after_other_files() {
+fn a_read_raises_the_running_call_that_fetches_its_block_and_leaves_its_claim() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let folder = SessionFolder::open(
         state_directory.path(),
         &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
     )
     .expect("the folder opens");
-    let queued_key = build_small_file_key(&make_small_file(&["src", "b"], 4));
-    assert!(folder.shared.claim_block_ahead(&queued_key));
+    let claimed_key = build_small_file_key(&make_small_file(&["src", "b"], 4));
+    let other_key = build_small_file_key(&make_small_file(&["src", "c"], 4));
+    let claimed_call_urgency = CallUrgency::background();
+    let other_call_urgency = CallUrgency::background();
+    assert!(folder
+        .shared
+        .claim_block_ahead(&claimed_key, build_claim(&claimed_call_urgency, 0, 0, 4)));
+    assert!(folder
+        .shared
+        .claim_block_ahead(&other_key, build_claim(&other_call_urgency, 1, 0, 4)));
     // A read that started 10 seconds ago has no wait left, and returns at once.
+    let read_start = Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .expect("this clock reaches back 10 seconds");
+
+    let claimed_block_wait = folder
+        .shared
+        .wait_for_claimed_block(&claimed_key, read_start);
+
+    assert_eq!(claimed_block_wait, ClaimedBlockWait::Ended);
+    assert_eq!(
+        [&claimed_call_urgency, &other_call_urgency].map(CallUrgency::get_stream_urgency),
+        [StreamUrgency::Foreground, StreamUrgency::Background]
+    );
+    let mut claimed_keys: Vec<RangeFetchKey> = lock(&folder.shared.in_flight_range_fetches)
+        .keys()
+        .cloned()
+        .collect();
+    claimed_keys.sort_by_key(|fetch_key| fetch_key.path_names.clone());
+    assert_eq!(claimed_keys, [claimed_key, other_key]);
+    folder.close();
+}
+
+#[test]
+fn a_read_fetches_its_block_alone_only_while_more_bytes_come_before_it_in_the_call() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    let [first_key, second_key, third_key] =
+        ["a", "b", "c"].map(|name| build_small_file_key(&make_small_file(&["src", name], 4)));
+    let call_urgency = CallUrgency::background();
+    // One call: `a` of 8 bytes, `b` of 4 bytes, then `c` of 12 bytes.
+    for (fetch_key, answer_byte_offset, block_byte_count) in [
+        (&first_key, 0, 8),
+        (&second_key, 8, 4),
+        (&third_key, 12, 12),
+    ] {
+        let claim = build_claim(&call_urgency, 0, answer_byte_offset, block_byte_count);
+        assert!(folder.shared.claim_block_ahead(fetch_key, claim));
+    }
+    // A read that started 10 seconds ago has no wait left.
+    let read_start = Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .expect("this clock reaches back 10 seconds");
+
+    assert_eq!(
+        folder
+            .shared
+            .wait_for_claimed_block(&second_key, read_start),
+        ClaimedBlockWait::FetchAlone
+    );
+    assert_eq!(call_urgency.get_stream_urgency(), StreamUrgency::Background);
+    // 12 bytes of `c` against 12 bytes before it: not fewer, so the read waits.
+    assert_eq!(
+        folder.shared.wait_for_claimed_block(&third_key, read_start),
+        ClaimedBlockWait::Ended
+    );
+    assert_eq!(call_urgency.get_stream_urgency(), StreamUrgency::Foreground);
+    assert_eq!(lock(&folder.shared.in_flight_range_fetches).len(), 3);
+    folder.close();
+}
+
+#[test]
+fn a_read_waits_once_the_answer_brought_the_bytes_before_its_block() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    let [first_key, second_key] =
+        ["a", "b"].map(|name| build_small_file_key(&make_small_file(&["src", name], 4)));
+    let call_urgency = CallUrgency::background();
+    assert!(folder
+        .shared
+        .claim_block_ahead(&first_key, build_claim(&call_urgency, 0, 0, 8)));
+    assert!(folder
+        .shared
+        .claim_block_ahead(&second_key, build_claim(&call_urgency, 0, 8, 4)));
     let read_start = Instant::now()
         .checked_sub(Duration::from_secs(10))
         .expect("this clock reaches back 10 seconds");
 
     folder
         .shared
-        .wait_for_claimed_block(&queued_key, read_start);
+        .finish_range_fetch_blocks(std::slice::from_ref(&first_key));
 
     assert_eq!(
-        *lock(&folder.shared.in_flight_range_fetches),
-        HashSet::from([queued_key])
+        folder
+            .shared
+            .wait_for_claimed_block(&second_key, read_start),
+        ClaimedBlockWait::Ended
     );
+    assert_eq!(call_urgency.get_stream_urgency(), StreamUrgency::Foreground);
     folder.close();
+}
+
+#[test]
+fn a_read_of_a_small_file_behind_more_bytes_in_a_call_gets_it_with_its_own_call() {
+    let fixture = SmallFileFixture::new(&make_names(&["src"]), &make_names(&["a", "b"]), None);
+    let [first_key, second_key] =
+        ["a", "b"].map(|name| build_small_file_key(&make_small_file(&["src", name], 4)));
+    let call_urgency = CallUrgency::background();
+    // A call that no thread runs claims `a` as 8 bytes, then `b`.
+    assert!(fixture
+        .folder
+        .shared
+        .claim_block_ahead(&first_key, build_claim(&call_urgency, 0, 0, 8)));
+    assert!(fixture
+        .folder
+        .shared
+        .claim_block_ahead(&second_key, build_claim(&call_urgency, 0, 8, 4)));
+
+    assert_eq!(fixture.read_file(0, "b"), b"bbbb");
+
+    assert_eq!(fixture.get_range_read_count(), 1);
+    assert_eq!(call_urgency.get_stream_urgency(), StreamUrgency::Background);
+    let mut claimed_keys: Vec<RangeFetchKey> = lock(&fixture.folder.shared.in_flight_range_fetches)
+        .keys()
+        .cloned()
+        .collect();
+    claimed_keys.sort_by_key(|fetch_key| fetch_key.path_names.clone());
+    assert_eq!(claimed_keys, [first_key, second_key]);
+    lock(&fixture.folder.shared.in_flight_range_fetches).clear();
+    fixture.folder.close();
 }
 
 #[test]
@@ -4377,32 +4539,126 @@ fn a_small_files_call_frees_the_block_of_each_file_that_its_answer_brought() {
     *lock(&fixture.fake_desk.file_changes.answered_small_file_count) = Some(1);
     let small_files = ["a", "b", "c"].map(|name| make_small_file(&["src", name], 4));
     let fetch_keys = small_files.each_ref().map(build_small_file_key);
-    for fetch_key in &fetch_keys {
-        assert!(fixture.folder.shared.claim_block_ahead(fetch_key));
+    let call_urgency = CallUrgency::background();
+    for (file_index, fetch_key) in fetch_keys.iter().enumerate() {
+        let claim = build_claim(&call_urgency, 0, 4 * file_index as u64, 4);
+        assert!(fixture.folder.shared.claim_block_ahead(fetch_key, claim));
     }
 
-    fixture
-        .folder
-        .shared
-        .fetch_small_files(&small_files, Instant::now());
+    let answer_byte_count =
+        fixture
+            .folder
+            .shared
+            .fetch_small_files(&small_files, Instant::now(), &call_urgency);
 
-    assert_eq!(
-        *lock(&fixture.folder.shared.in_flight_range_fetches),
-        HashSet::from([fetch_keys[1].clone(), fetch_keys[2].clone()])
-    );
+    assert_eq!(answer_byte_count, 4);
+    let mut claimed_keys: Vec<RangeFetchKey> = lock(&fixture.folder.shared.in_flight_range_fetches)
+        .keys()
+        .cloned()
+        .collect();
+    claimed_keys.sort_by_key(|fetch_key| fetch_key.path_names.clone());
+    assert_eq!(claimed_keys, [fetch_keys[1].clone(), fetch_keys[2].clone()]);
     fixture.folder.close();
 }
 
 #[test]
-fn small_files_split_into_calls_by_cache_bytes_and_by_record_length() {
-    let list_call_lengths = |small_files: &[SmallFile]| -> Vec<usize> {
-        let calls = split_small_files_into_calls(small_files.to_vec());
+fn read_ahead_blocks_go_into_calls_of_the_blocks_that_the_link_moves_in_half_a_second() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let folder = SessionFolder::open(
+        state_directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .expect("the folder opens");
+    lock(&folder.shared.read_ahead_calls).running_thread_count = MAX_READ_AHEAD_CALL_COUNT;
+    // 256 KiB in 250 ms is 512 KiB in 500 ms: calls of 2 blocks.
+    lock(&folder.shared.read_ahead)
+        .note_call(RANGE_CACHE_BLOCK_BYTE_COUNT, Duration::from_millis(250));
+    let path_names = vec!["big.bin".to_string()];
+    let file_length_bytes = 100 * RANGE_CACHE_BLOCK_BYTE_COUNT;
+
+    for read_block_index in 0..2 {
+        folder.shared.start_read_ahead(
+            &path_names,
+            "version-1",
+            file_length_bytes,
+            read_block_index..read_block_index + 1,
+        );
+    }
+
+    let read_ahead_calls = lock(&folder.shared.read_ahead_calls);
+    let call_block_indexes: Vec<Vec<u64>> = read_ahead_calls
+        .waiting_calls
+        .iter()
+        .map(|waiting_call| {
+            waiting_call
+                .list_fetch_keys()
+                .iter()
+                .map(|fetch_key| fetch_key.block_index)
+                .collect()
+        })
+        .collect();
+    assert_eq!(call_block_indexes, [vec![2, 3], vec![4, 5]]);
+    let ReadAheadCall::FileBlocks {
+        fetch_keys: first_call_keys,
+        call_urgency: first_call_urgency,
+        ..
+    } = &read_ahead_calls.waiting_calls[0]
+    else {
+        panic!("{:?}", read_ahead_calls.waiting_calls[0]);
+    };
+    let first_call_keys = first_call_keys.clone();
+    let first_call_urgency = first_call_urgency.clone();
+    drop(read_ahead_calls);
+    // Each block holds the urgency of its own call: a raise through the claim
+    // of block 3 reaches the call of blocks 2 and 3 alone.
+    lock(&folder.shared.in_flight_range_fetches)[&first_call_keys[1]]
+        .call_urgency
+        .raise();
+    let claimed_urgencies: Vec<(u64, StreamUrgency)> = {
+        let claims = lock(&folder.shared.in_flight_range_fetches);
+        let mut claimed_urgencies: Vec<(u64, StreamUrgency)> = claims
+            .iter()
+            .map(|(fetch_key, claim)| {
+                (
+                    fetch_key.block_index,
+                    claim.call_urgency.get_stream_urgency(),
+                )
+            })
+            .collect();
+        claimed_urgencies.sort_by_key(|(block_index, _)| *block_index);
+        claimed_urgencies
+    };
+    assert_eq!(
+        claimed_urgencies,
+        [
+            (2, StreamUrgency::Foreground),
+            (3, StreamUrgency::Foreground),
+            (4, StreamUrgency::Background),
+            (5, StreamUrgency::Background),
+        ]
+    );
+    assert_eq!(
+        first_call_urgency.get_stream_urgency(),
+        StreamUrgency::Foreground
+    );
+    folder.close();
+}
+
+#[test]
+fn small_files_split_into_calls_by_answer_bytes_cache_bytes_and_record_length() {
+    let list_call_lengths = |small_files: &[SmallFile], max_answer_byte_count: u64| -> Vec<usize> {
+        let calls = split_small_files_into_calls(small_files.to_vec(), max_answer_byte_count);
         let mut split_files = Vec::new();
         let mut call_lengths = Vec::new();
         for call in calls {
-            let ReadAheadCall::SmallFiles { small_files } = call else {
+            let ReadAheadCall::SmallFiles {
+                small_files,
+                call_urgency,
+            } = call
+            else {
                 panic!("{call:?}");
             };
+            assert_eq!(call_urgency.get_stream_urgency(), StreamUrgency::Background);
             let mut record_bytes = Vec::new();
             write_file_service_record(
                 &mut record_bytes,
@@ -4428,20 +4684,44 @@ fn small_files_split_into_calls_by_cache_bytes_and_by_record_length() {
             })
             .collect()
     };
-    assert_eq!(list_call_lengths(&[]), Vec::<usize>::new());
-    assert_eq!(list_call_lengths(&make_files(513, "", 1)), [512, 1]);
+    let seven_blocks = 7 * RANGE_CACHE_BLOCK_BYTE_COUNT;
+    assert_eq!(list_call_lengths(&[], seven_blocks), Vec::<usize>::new());
     assert_eq!(
-        list_call_lengths(&make_files(9, "", RANGE_CACHE_BLOCK_BYTE_COUNT)),
-        [8, 1]
+        list_call_lengths(&make_files(513, "", 1), seven_blocks),
+        [512, 1]
+    );
+    assert_eq!(
+        list_call_lengths(
+            &make_files(9, "", RANGE_CACHE_BLOCK_BYTE_COUNT),
+            seven_blocks
+        ),
+        [7, 2]
+    );
+    assert_eq!(
+        list_call_lengths(
+            &make_files(3, "", RANGE_CACHE_BLOCK_BYTE_COUNT),
+            RANGE_CACHE_BLOCK_BYTE_COUNT
+        ),
+        [1, 1, 1]
+    );
+    // Two files of 100 KiB fit 256 KiB, and a third does not.
+    assert_eq!(
+        list_call_lengths(&make_files(5, "", 100 * 1024), RANGE_CACHE_BLOCK_BYTE_COUNT),
+        [2, 2, 1]
+    );
+    // A file larger than the answer bytes of a call goes into a call alone.
+    assert_eq!(
+        list_call_lengths(&make_files(2, "", RANGE_CACHE_BLOCK_BYTE_COUNT), 1024),
+        [1, 1]
     );
     // A name of 1 003 bytes takes 1 007 bytes of the record.
     assert_eq!(
-        list_call_lengths(&make_files(40, &"n".repeat(1000), 1)),
+        list_call_lengths(&make_files(40, &"n".repeat(1000), 1), seven_blocks),
         [32, 8]
     );
     // Each `\u{1}` takes 6 bytes of the record.
     assert_eq!(
-        list_call_lengths(&make_files(20, &"\u{1}".repeat(300), 1)),
+        list_call_lengths(&make_files(20, &"\u{1}".repeat(300), 1), seven_blocks),
         [17, 3]
     );
 }

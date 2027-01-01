@@ -254,6 +254,8 @@ fn is_program_name(file_name: &str) -> bool {
 /// What this terminal knows about a target that the person clicked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClickedTargetFacts {
+    /// The saved server of the session, such as `desk`.
+    pub(crate) server_reference: String,
     /// Whether the text that this terminal showed at the click names the
     /// target.
     pub(crate) is_named_on_screen: bool,
@@ -323,8 +325,8 @@ pub(crate) struct ViewerOpenQuestion {
 /// # Errors
 /// The refusal of the first target that cannot open:
 /// [`ViewerOpenRefusal::InvalidUrl`] for a URL that [`check_url`] refuses,
-/// [`ViewerOpenRefusal::WrongTargetKind`] for a file or a folder of a saved
-/// server on a Windows viewer, which shows no session folder, and
+/// [`ViewerOpenRefusal::WrongTargetKind`] for a file or a folder on a Windows
+/// viewer, which shows no session folder, and
 /// [`ViewerOpenRefusal::UnsupportedOption`] when an open option cannot apply
 /// on this platform.
 pub(crate) fn build_viewer_open_plan(
@@ -365,7 +367,7 @@ pub(crate) fn build_viewer_open_plan(
             ViewerOpenTarget::File { path_names } => ("file", path_names),
             ViewerOpenTarget::Folder { path_names } => ("folder", path_names),
         };
-        if cfg!(windows) && open_situation.server_reference.is_some() {
+        if cfg!(windows) {
             return Err(build_viewer_open_refusal_outcome(
                 target,
                 ViewerOpenRefusal::WrongTargetKind,
@@ -466,12 +468,9 @@ fn format_path_target_text(
 
 /// The name of a clicked file or folder as its question shows it, such as
 /// `run.sh of desk`.
-fn format_clicked_subject(server_reference: Option<&str>, path_names: &[String]) -> String {
+fn format_clicked_subject(server_reference: &str, path_names: &[String]) -> String {
     let name = path_names.last().map_or("/", String::as_str);
-    match server_reference {
-        Some(server_reference) => format_visible_text(&format!("{name} of {server_reference}")),
-        None => format_visible_text(name),
-    }
+    format_visible_text(&format!("{name} of {server_reference}"))
 }
 
 /// The loopback ports `url` names ([`find_loopback_url_port`]): its own, and
@@ -572,7 +571,7 @@ fn format_clicked_question_text(
             };
             (
                 kind,
-                format_clicked_subject(open_situation.server_reference, path_names),
+                format_clicked_subject(&clicked_target.server_reference, path_names),
             )
         }
     };
@@ -652,7 +651,9 @@ pub(crate) fn format_program_question_text(
         clicked_kind = path_kind;
         target_texts.push(match clicked_target {
             None => format_path_target_text(server_reference, path_kind, path_names),
-            Some(_) => format_clicked_subject(server_reference, path_names),
+            Some(clicked_target) => {
+                format_clicked_subject(&clicked_target.server_reference, path_names)
+            }
         });
         let real_name = program.real_path.file_name().map(OsStr::to_string_lossy);
         if real_name.as_deref() != path_names.last().map(String::as_str) {
@@ -695,8 +696,8 @@ pub(crate) fn format_program_question_text(
 /// Open `targets` in order on this terminal.
 ///
 /// A file or folder target resolves under the session-folder mount of the saved
-/// server `saved_server_handle` follows. With no `saved_server_handle` it is a
-/// path of this machine.
+/// server `saved_server_handle` follows. With no `saved_server_handle` it is
+/// refused with [`ViewerOpenRefusal::SessionFolderUnavailable`].
 ///
 /// Unless `options` reveals it, each file and folder is read on this terminal
 /// first, links followed. It can run a program when its name or the name it
@@ -749,7 +750,7 @@ fn open_on_viewer_with_path(
             ViewerOpenTarget::Url { url } => Ok(SystemViewerTarget::Url(url.clone())),
             ViewerOpenTarget::File { path_names } | ViewerOpenTarget::Folder { path_names } => {
                 let named_path = match saved_server_handle {
-                    None => Ok(build_local_path(path_names)),
+                    None => Err(ViewerOpenRefusal::SessionFolderUnavailable),
                     Some(saved_server_handle) => match &resolved_mount_path {
                         Some(mount_path) => Ok(build_viewer_path(mount_path, path_names)),
                         None => resolve_mount_path(saved_server_handle)
@@ -889,17 +890,6 @@ fn build_viewer_path(mount_path: &Path, path_names: &[String]) -> PathBuf {
         path.push(path_name);
     }
     path
-}
-
-/// The path of this machine that `path_names` states, root excluded. On Windows
-/// the first name is the drive letter.
-fn build_local_path(path_names: &[String]) -> PathBuf {
-    match path_names.split_first() {
-        Some((drive_letter, names)) if cfg!(windows) => {
-            build_viewer_path(Path::new(&format!("{drive_letter}:\\")), names)
-        }
-        _ => build_viewer_path(Path::new("/"), path_names),
-    }
 }
 
 fn resolve_viewer_session_folder_mount_path(

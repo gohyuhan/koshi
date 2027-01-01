@@ -698,11 +698,16 @@ fn build_hinted_scan_result(
     }
 }
 
-#[test]
-fn a_printed_port_that_this_user_listens_on_joins_the_set_with_its_pane() {
-    let (mut runtime, session_id, pane_id, tab_id) = build_runtime_with_session();
-    let (_client_id, _delivery_receiver) = attach_client(
-        &mut runtime,
+/// Attach one whole-machine remote client that allows automatic forwards, and
+/// note its eligibility as the attach does. Returns the client id and its
+/// delivery queue.
+fn attach_eligible_client(
+    runtime: &mut Server,
+    session_id: koshi_core::ids::SessionId,
+    tab_id: koshi_core::ids::TabId,
+) -> (ClientId, crate::runtime::delivery_queue::DeliveryReceiver) {
+    let (client_id, delivery_receiver) = attach_client(
+        runtime,
         session_id,
         tab_id,
         ClientOrigin::Remote {
@@ -711,6 +716,76 @@ fn a_printed_port_that_this_user_listens_on_joins_the_set_with_its_pane() {
         true,
         true,
     );
+    runtime.note_client_port_detection_eligibility_change(client_id, false);
+    (client_id, delivery_receiver)
+}
+
+#[test]
+fn a_session_that_no_eligible_client_reads_reads_no_printed_port() {
+    let (mut runtime, _session_id, pane_id, _tab_id) = build_runtime_with_session();
+
+    runtime.handle_pty_output(
+        pane_id,
+        b"http://localhost:8080/ ready\r\n",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+
+    assert_eq!(runtime.port_hints.list_ports(), BTreeSet::new());
+    assert_eq!(runtime.next_port_scan_deadline, None);
+}
+
+#[test]
+fn the_first_eligible_client_looks_for_the_ports_that_the_panes_show() {
+    let (mut runtime, session_id, pane_id, tab_id) = build_runtime_with_session();
+    runtime.handle_pty_output(
+        pane_id,
+        b"Local: http://localhost:5173/\r\n",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+
+    let (_client_id, _delivery_receiver) = attach_eligible_client(&mut runtime, session_id, tab_id);
+
+    assert_eq!(runtime.port_hints.list_ports(), BTreeSet::from([5173]));
+    assert_eq!(runtime.port_hints.find_pane_id(5173), Some(pane_id));
+}
+
+#[test]
+fn the_last_eligible_client_leaving_stops_the_reading_of_printed_ports() {
+    let (mut runtime, session_id, pane_id, tab_id) = build_runtime_with_session();
+    let (client_id, _delivery_receiver) = attach_eligible_client(&mut runtime, session_id, tab_id);
+    runtime.handle_pty_output(
+        pane_id,
+        b"localhost:8080\r\n",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+    assert_eq!(runtime.port_hints.list_ports(), BTreeSet::from([8080]));
+
+    runtime.set_viewer_consent(
+        client_id,
+        ViewerConsent {
+            can_server_act_on_viewer: true,
+            should_auto_forward_ports: false,
+            can_server_write_clipboard: true,
+            should_show_system_notifications: false,
+        },
+    );
+    runtime.handle_pty_output(
+        pane_id,
+        b"localhost:9000\r\n",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+
+    assert_eq!(runtime.port_hints.list_ports(), BTreeSet::new());
+}
+
+#[test]
+fn a_printed_port_that_this_user_listens_on_joins_the_set_with_its_pane() {
+    let (mut runtime, session_id, pane_id, tab_id) = build_runtime_with_session();
+    let (_client_id, _delivery_receiver) = attach_eligible_client(&mut runtime, session_id, tab_id);
     runtime.handle_pty_output(
         pane_id,
         b"http://localhost:8080/ and 127.0.0.1:9000 ready\r\n",

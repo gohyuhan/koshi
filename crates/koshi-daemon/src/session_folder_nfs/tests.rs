@@ -145,11 +145,15 @@ fn a_program_of_this_account_gets_no_answer_and_the_socket_file_goes_with_the_se
 
     let mut client_stream = UnixStream::connect(&socket_path).expect("the program connects");
     let _ = client_stream.write_all(&build_null_call_record(1));
-    client_stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("the read timeout is set");
-    let mut reply_bytes = Vec::new();
-    let _ = client_stream.read_to_end(&mut reply_bytes);
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reply_bytes = Vec::new();
+        let _ = client_stream.read_to_end(&mut reply_bytes);
+        let _ = reply_sender.send(reply_bytes);
+    });
+    let reply_bytes = reply_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the server closes the connection");
     assert_eq!(reply_bytes, Vec::<u8>::new());
 
     drop(server);

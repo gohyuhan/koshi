@@ -14,7 +14,7 @@ use koshi_host::open_file_limit::raise_open_file_limit;
 use super::frame::{
     build_forward_data_frame_head, decode_forward_data_frame, ForwardConnectEnd,
     ForwardControlFrame, ForwardDataFrame, ForwardDirection, ForwardListenEnd,
-    ForwardRegisterRefusal, StreamRefusal, FORWARD_KEEPALIVE_INTERVAL_DURATION,
+    ForwardRegisterRefusal, StreamRefusal, StreamUrgency, FORWARD_KEEPALIVE_INTERVAL_DURATION,
     FORWARD_LINK_SILENCE_LIMIT_DURATION, MAX_FORWARD_DATA_BYTE_COUNT,
     MAX_STREAM_COUNT_PER_CONNECTION, STREAM_RECEIVE_WINDOW_BYTE_COUNT,
 };
@@ -281,8 +281,9 @@ pub(super) struct IncomingDirection {
 enum OutgoingStreamKind {
     /// A forward stream of one forward record.
     Forward { forward_id: u64 },
-    /// A call stream of a file service connection.
-    Call,
+    /// A call stream of a file service connection, sent by the peer at
+    /// `stream_urgency`.
+    Call { stream_urgency: StreamUrgency },
     /// The watch stream of a file service connection.
     Watch,
 }
@@ -303,6 +304,10 @@ pub(super) struct StreamEntry {
     has_announced_reset_on_current_link: bool,
     /// Whether this stream is the watch stream of the connection.
     pub(super) is_watch_stream: bool,
+    /// When the link writer sends this stream's bytes. Every stream but a
+    /// call stream opened as [`StreamUrgency::Background`] and not raised is
+    /// [`StreamUrgency::Foreground`].
+    pub(super) stream_urgency: StreamUrgency,
     /// Woken when the peer grant opens window space for the reader.
     reader_condvar: Arc<Condvar>,
     /// Woken when bytes arrive for the writer.
@@ -326,6 +331,7 @@ impl StreamEntry {
             outgoing: OutgoingDirection::default(),
             incoming: IncomingDirection::default(),
             is_watch_stream: false,
+            stream_urgency: StreamUrgency::Foreground,
             needs_reset_announcement: false,
             has_announced_reset_on_current_link: false,
             reader_condvar: Arc::new(Condvar::new()),
@@ -1094,8 +1100,35 @@ impl ForwardStreamEngine {
     pub fn open_call_stream(
         &self,
         split_socket: SplitStreamSocket,
+        stream_urgency: StreamUrgency,
     ) -> Result<u32, StreamOpenRefusal> {
-        self.open_outgoing_stream(split_socket, OutgoingStreamKind::Call)
+        self.open_outgoing_stream(split_socket, OutgoingStreamKind::Call { stream_urgency })
+    }
+
+    /// Make the call stream `stream_id` that this viewer engine opened a
+    /// [`StreamUrgency::Foreground`] stream on both sides: the
+    /// [`ForwardControlFrame::RaiseStreamUrgency`] frame queues. Does nothing
+    /// for a foreground stream, for a stream that already left the table, and
+    /// on a router engine.
+    pub fn raise_stream_urgency(&self, stream_id: u32) {
+        {
+            let mut table = lock_stream_table(&self.shared_table);
+            if table.role != ForwardStreamRole::Viewer {
+                return;
+            }
+            let Some(stream) = table.stream_by_id.get_mut(&stream_id) else {
+                return;
+            };
+            if stream.stream_urgency == StreamUrgency::Foreground {
+                return;
+            }
+            stream.stream_urgency = StreamUrgency::Foreground;
+            enqueue_control_frame_locked(
+                &mut table,
+                ForwardControlFrame::RaiseStreamUrgency { stream_id },
+            );
+        }
+        self.shared_table.notify_link_writer();
     }
 
     /// Open the watch stream on `split_socket`. The same rules as
@@ -1145,7 +1178,7 @@ impl ForwardStreamEngine {
                             && table.held_forward_by_id.get(&forward_id)
                                 == Some(&HeldForward::Listens)
                     }
-                    OutgoingStreamKind::Call | OutgoingStreamKind::Watch => {
+                    OutgoingStreamKind::Call { .. } | OutgoingStreamKind::Watch => {
                         table.stream_service.is_file_service()
                     }
                 };
@@ -1179,8 +1212,12 @@ impl ForwardStreamEngine {
             if let OutgoingStreamKind::Forward { forward_id } = outgoing_stream_kind {
                 stream.forward_id = forward_id;
             }
-            if matches!(outgoing_stream_kind, OutgoingStreamKind::Watch) {
-                stream.is_watch_stream = true;
+            match outgoing_stream_kind {
+                OutgoingStreamKind::Watch => stream.is_watch_stream = true,
+                OutgoingStreamKind::Call { stream_urgency } => {
+                    stream.stream_urgency = stream_urgency;
+                }
+                OutgoingStreamKind::Forward { .. } => {}
             }
             table.stream_by_id.insert(stream_id, stream);
             enqueue_control_frame_locked(
@@ -1190,7 +1227,12 @@ impl ForwardStreamEngine {
                         stream_id,
                         forward_id,
                     },
-                    OutgoingStreamKind::Call => ForwardControlFrame::OpenCallStream { stream_id },
+                    OutgoingStreamKind::Call { stream_urgency } => {
+                        ForwardControlFrame::OpenCallStream {
+                            stream_id,
+                            stream_urgency,
+                        }
+                    }
                     OutgoingStreamKind::Watch => ForwardControlFrame::OpenWatchStream { stream_id },
                 },
             );
@@ -3265,12 +3307,13 @@ fn copy_byte_range(queued_bytes: &VecDeque<u8>, byte_range: Range<usize>) -> Vec
     [&front_bytes[front_range], &back_bytes[back_range]].concat()
 }
 
-/// Copy the next data chunk out of the kept bytes, round-robin across
-/// streams. A stream that this side opened sends behind its open frame, before
-/// the peer's answer: the peer queues the bytes until its own end connects,
-/// and ignores the bytes of a stream that it refused.
+/// Copy the next data chunk out of the kept bytes, round-robin across the
+/// foreground streams that have bytes to send, or, while none has, across the
+/// background ones. A stream that this side opened sends behind its open frame,
+/// before the peer's answer: the peer queues the bytes until its own end
+/// connects, and ignores the bytes of a stream that it refused.
 fn take_next_data_chunk_locked(table: &mut StreamTable) -> Option<LinkWriterStep> {
-    let stream_ids: Vec<u32> = table
+    let sendable_streams: Vec<(u32, StreamUrgency)> = table
         .stream_by_id
         .values()
         .filter(|stream| {
@@ -3278,7 +3321,20 @@ fn take_next_data_chunk_locked(table: &mut StreamTable) -> Option<LinkWriterStep
                 && !stream.needs_reset_announcement
                 && stream.outgoing.sent_byte_count < stream.outgoing.read_byte_count
         })
-        .map(|stream| stream.stream_id)
+        .map(|stream| (stream.stream_id, stream.stream_urgency))
+        .collect();
+    let has_foreground_stream = sendable_streams
+        .iter()
+        .any(|(_, stream_urgency)| *stream_urgency == StreamUrgency::Foreground);
+    let sent_urgency = if has_foreground_stream {
+        StreamUrgency::Foreground
+    } else {
+        StreamUrgency::Background
+    };
+    let stream_ids: Vec<u32> = sendable_streams
+        .into_iter()
+        .filter(|(_, stream_urgency)| *stream_urgency == sent_urgency)
+        .map(|(stream_id, _)| stream_id)
         .collect();
     if stream_ids.is_empty() {
         return None;
@@ -3717,7 +3773,10 @@ fn apply_control_frame(
             }
             ControlApplyOutcome::Applied
         }
-        ForwardControlFrame::OpenCallStream { stream_id } => {
+        ForwardControlFrame::OpenCallStream {
+            stream_id,
+            stream_urgency,
+        } => {
             let should_spawn_connect_worker = {
                 let mut table = lock_stream_table(shared_table);
                 let is_peer_stream_id = !is_stream_opened_by_role(table.role, stream_id);
@@ -3770,13 +3829,32 @@ fn apply_control_frame(
                     shared_table.notify_link_writer();
                     return ControlApplyOutcome::Applied;
                 }
-                let stream = StreamEntry::new(stream_id, StreamOpenState::Connecting);
+                let mut stream = StreamEntry::new(stream_id, StreamOpenState::Connecting);
+                stream.stream_urgency = stream_urgency;
                 table.stream_by_id.insert(stream_id, stream);
                 queue_stream_connect_locked(&mut table, stream_id)
             };
             if should_spawn_connect_worker {
                 start_counted_connect_worker(shared_table);
             }
+            ControlApplyOutcome::Applied
+        }
+        ForwardControlFrame::RaiseStreamUrgency { stream_id } => {
+            let mut table = lock_stream_table(shared_table);
+            if !is_link_generation_live_locked(&table, generation) {
+                return ControlApplyOutcome::Applied;
+            }
+            if matches!(table.role, ForwardStreamRole::Viewer)
+                || is_stream_opened_by_role(table.role, stream_id)
+            {
+                return ControlApplyOutcome::ProtocolViolation;
+            }
+            let Some(stream) = table.stream_by_id.get_mut(&stream_id) else {
+                return ControlApplyOutcome::Applied;
+            };
+            stream.stream_urgency = StreamUrgency::Foreground;
+            drop(table);
+            shared_table.notify_link_writer();
             ControlApplyOutcome::Applied
         }
         ForwardControlFrame::StreamOpened { stream_id } => {

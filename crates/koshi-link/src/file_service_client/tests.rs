@@ -1,5 +1,5 @@
-//! Tests for the viewer file service client: the running-call gate
-//! and the answer-error mapping.
+//! Tests for the viewer file service client: the running-call gate,
+//! the answer-error mapping, and the urgency of a call.
 
 use std::io;
 use std::sync::Arc;
@@ -183,6 +183,7 @@ fn a_closed_peer_leaves_its_complete_answer_readable() {
         socket,
         engine: ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None).unwrap(),
         deadline: Some(deadline),
+        call_urgency: CallUrgency::FOREGROUND,
         _slot_guard: Arc::new(RunningCallSlots::new()).acquire(deadline).unwrap(),
     };
     stream.socket.shutdown_write().unwrap();
@@ -632,4 +633,51 @@ fn an_answer_with_a_lower_number_does_not_lower_the_last_answer_number() {
             expected_last_number
         );
     }
+}
+
+#[test]
+fn a_raise_makes_a_background_call_and_each_of_its_clones_foreground() {
+    let call_urgency = CallUrgency::background();
+    let call_urgency_clone = call_urgency.clone();
+    let other_call_urgency = CallUrgency::background();
+    assert_eq!(call_urgency.get_stream_urgency(), StreamUrgency::Background);
+
+    call_urgency_clone.raise();
+
+    assert_eq!(
+        [&call_urgency, &call_urgency_clone, &other_call_urgency]
+            .map(CallUrgency::get_stream_urgency),
+        [
+            StreamUrgency::Foreground,
+            StreamUrgency::Foreground,
+            StreamUrgency::Background
+        ]
+    );
+    CallUrgency::FOREGROUND.raise();
+    assert_eq!(
+        CallUrgency::FOREGROUND.get_stream_urgency(),
+        StreamUrgency::Foreground
+    );
+}
+
+#[test]
+fn the_end_of_a_call_stream_forgets_the_stream_of_its_background_call() {
+    let (_peer, socket) = create_client_socket_pair().unwrap();
+    let engine =
+        ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None).unwrap();
+    let call_urgency = CallUrgency::background();
+    let background_call = call_urgency.background_call.clone().unwrap();
+    lock_background_call(&background_call).open_stream = Some((engine.clone(), 1));
+    let deadline = Instant::now() + CALL_TIMEOUT_DURATION;
+    let stream = CallStreamSocket {
+        socket,
+        engine,
+        deadline: Some(deadline),
+        call_urgency,
+        _slot_guard: Arc::new(RunningCallSlots::new()).acquire(deadline).unwrap(),
+    };
+
+    drop(stream);
+
+    assert!(lock_background_call(&background_call).open_stream.is_none());
 }

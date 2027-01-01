@@ -2506,7 +2506,6 @@ fn a_resume_run_that_cannot_bind_its_socket_leaves_no_resume_file_behind() {
             download_offers: Vec::new(),
             last_operator_by_pane_id: std::collections::HashMap::new(),
             last_typist_client_id_by_pane_id: std::collections::HashMap::new(),
-            port_hint_pane_id_by_port: std::collections::BTreeMap::new(),
             has_resize_offsets_in_cells: false,
             saved_tab_size_by_tab_id: std::collections::HashMap::new(),
         },

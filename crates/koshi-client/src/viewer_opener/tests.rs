@@ -170,10 +170,10 @@ fn a_remote_file_and_folder_open_under_the_session_folder_mount_root() {
 
 #[cfg(unix)]
 #[test]
-fn a_file_target_with_no_saved_server_is_a_path_of_this_machine() {
+fn a_file_target_with_no_saved_server_is_refused_as_session_folder_unavailable() {
     let temporary_directory = tempfile::tempdir().expect("a test directory");
     let record_path = install_fake_opener(&temporary_directory);
-    let (file_path, target) = write_target(&temporary_directory, "report.pdf", 0o644);
+    let (_, target) = write_target(&temporary_directory, "report.pdf", 0o644);
 
     assert_eq!(
         open_on_viewer_with_path(
@@ -182,13 +182,14 @@ fn a_file_target_with_no_saved_server_is_a_path_of_this_machine() {
             None,
             &[],
             Some(temporary_directory.path().as_os_str()),
-            &|_| Err(ViewerOpenRefusal::SessionFolderUnavailable),
+            &|_| Ok(PathBuf::from("/")),
         ),
-        ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened)
+        ViewerOpenAttempt::Finished(refused_outcome(
+            &target,
+            ViewerOpenRefusal::SessionFolderUnavailable
+        ))
     );
-
-    let recorded_arguments = std::fs::read_to_string(record_path).expect("the opener ran");
-    assert_eq!(recorded_arguments, format!("{}\n", file_path.display()));
+    assert!(!record_path.exists());
 }
 
 #[cfg(unix)]
@@ -671,20 +672,16 @@ fn windows_open_options_are_refused() {
 }
 
 /// The question, or `None`, for a clicked `path_names` file of the server
-/// `server_reference`.
+/// that `facts` names.
 #[cfg(unix)]
-fn find_clicked_question(
-    server_reference: Option<&str>,
-    path_names: &[&str],
-    facts: &ClickedTargetFacts,
-) -> Option<String> {
+fn find_clicked_question(path_names: &[&str], facts: &ClickedTargetFacts) -> Option<String> {
     let target = ViewerOpenTarget::File {
         path_names: path_names.iter().map(ToString::to_string).collect(),
     };
     build_viewer_open_plan(
         &ViewerOpenSituation {
             pane_id: build_asking_pane_id(),
-            server_reference,
+            server_reference: Some(&facts.server_reference),
             open_url_schemes: &[],
             is_port_forwarded: &|_| false,
             recent_open_count: 0,
@@ -702,20 +699,21 @@ fn find_clicked_question(
 #[test]
 fn the_plan_asks_about_a_clicked_file_only_for_what_the_screen_and_the_name_show() {
     let facts = ClickedTargetFacts {
+        server_reference: "desk".to_string(),
         is_named_on_screen: true,
         session_path: None,
     };
     for file_name in ["setup.command", "notes.md"] {
         assert_eq!(
-            find_clicked_question(None, &["home", file_name], &facts),
+            find_clicked_question(&["home", file_name], &facts),
             None,
             "{file_name}"
         );
     }
     // A hidden character in a folder's name asks.
     assert_eq!(
-        find_clicked_question(None, &["a\u{202E}b", "notes.md"], &facts),
-        Some("Open notes.md? Its path holds a hidden character.".to_string())
+        find_clicked_question(&["a\u{202E}b", "notes.md"], &facts),
+        Some("Open notes.md of desk? Its path holds a hidden character.".to_string())
     );
 }
 
@@ -753,21 +751,52 @@ fn build_target_of(file_path: &Path) -> ViewerOpenTarget {
     }
 }
 
-/// Open `targets` of this machine with the fake opener in
-/// `temporary_directory`.
+/// The folder `mount` of `temporary_directory`, which plays the mounted
+/// session folder of the server.
 #[cfg(unix)]
-fn open_local(
+fn build_session_folder_path(temporary_directory: &tempfile::TempDir) -> PathBuf {
+    temporary_directory
+        .path()
+        .canonicalize()
+        .expect("the test directory")
+        .join("mount")
+}
+
+/// A link named `link_name` to `file_path` in the session folder of
+/// `temporary_directory`, and the target that names the link.
+#[cfg(unix)]
+fn link_into_session_folder(
+    temporary_directory: &tempfile::TempDir,
+    link_name: &str,
+    file_path: &Path,
+) -> ViewerOpenTarget {
+    let session_folder_path = build_session_folder_path(temporary_directory);
+    std::fs::create_dir_all(&session_folder_path).expect("the session folder");
+    let link_path = session_folder_path.join(link_name);
+    let _ = std::fs::remove_file(&link_path);
+    std::os::unix::fs::symlink(file_path, &link_path).expect("the link");
+    ViewerOpenTarget::File {
+        path_names: vec![link_name.to_string()],
+    }
+}
+
+/// Open `targets` of the session folder of `temporary_directory` with the fake
+/// opener there.
+#[cfg(unix)]
+fn open_in_session_folder(
     temporary_directory: &tempfile::TempDir,
     targets: &[ViewerOpenTarget],
     approved_program_paths: &[PathBuf],
 ) -> ViewerOpenAttempt {
+    let session_folder_path = build_session_folder_path(temporary_directory);
+    std::fs::create_dir_all(&session_folder_path).expect("the session folder");
     open_on_viewer_with_path(
         targets,
         &ViewerOpenOptions::default(),
-        None,
+        Some(&build_test_server_handle("host:7654")),
         approved_program_paths,
         Some(temporary_directory.path().as_os_str()),
-        &|_| Err(ViewerOpenRefusal::SessionFolderUnavailable),
+        &|_| Ok(session_folder_path.clone()),
     )
 }
 
@@ -797,20 +826,22 @@ fn a_program_opens_nothing_until_its_real_path_is_approved() {
         ("app.msix", 0o644),
         ("package.deb", 0o644),
     ] {
-        let (file_path, target) = write_target(&temporary_directory, file_name, mode);
-        let (document_path, document_target) =
-            write_target(&temporary_directory, "read-me.txt", 0o644);
+        let (file_path, _) = write_target(&temporary_directory, file_name, mode);
+        let target = link_into_session_folder(&temporary_directory, file_name, &file_path);
+        let (document_path, _) = write_target(&temporary_directory, "read-me.txt", 0o644);
+        let document_target =
+            link_into_session_folder(&temporary_directory, "read-me.txt", &document_path);
         let targets = [document_target, target.clone()];
 
         assert_eq!(
-            open_local(&temporary_directory, &targets, &[]),
+            open_in_session_folder(&temporary_directory, &targets, &[]),
             needs_consent(&target, &file_path),
             "{file_name}"
         );
         assert!(!record_path.exists(), "{file_name}");
 
         assert_eq!(
-            open_local(
+            open_in_session_folder(
                 &temporary_directory,
                 &targets,
                 std::slice::from_ref(&file_path)
@@ -838,9 +869,10 @@ fn a_document_opens_with_no_approval() {
         "app",
         "run.sh",
     ] {
-        let (_, target) = write_target(&temporary_directory, file_name, 0o644);
+        let (file_path, _) = write_target(&temporary_directory, file_name, 0o644);
+        let target = link_into_session_folder(&temporary_directory, file_name, &file_path);
         assert_eq!(
-            open_local(&temporary_directory, &[target], &[]),
+            open_in_session_folder(&temporary_directory, &[target], &[]),
             ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
             "{file_name}"
         );
@@ -855,19 +887,16 @@ fn a_link_to_a_program_needs_an_approval_of_the_program() {
     let record_path = install_fake_opener(&temporary_directory);
     let (run_path, _) = write_target(&temporary_directory, "run", 0o755);
     let (command_path, _) = write_target(&temporary_directory, "setup.command", 0o644);
-    let link_path = run_path.with_file_name("notes.txt");
-    let target = build_target_of(&link_path);
-
     for program_path in [&run_path, &command_path] {
-        let _ = std::fs::remove_file(&link_path);
-        std::os::unix::fs::symlink(program_path, &link_path).expect("the link");
+        let target = link_into_session_folder(&temporary_directory, "notes.txt", program_path);
         assert_eq!(
-            open_local(&temporary_directory, std::slice::from_ref(&target), &[]),
+            open_in_session_folder(&temporary_directory, std::slice::from_ref(&target), &[]),
             needs_consent(&target, program_path)
         );
     }
+    let target = link_into_session_folder(&temporary_directory, "notes.txt", &command_path);
     assert_eq!(
-        open_local(
+        open_in_session_folder(
             &temporary_directory,
             std::slice::from_ref(&target),
             std::slice::from_ref(&run_path)
@@ -884,9 +913,10 @@ fn a_file_that_becomes_a_program_needs_an_approval() {
 
     let temporary_directory = tempfile::tempdir().expect("a test directory");
     install_fake_opener(&temporary_directory);
-    let (file_path, target) = write_target(&temporary_directory, "notes", 0o644);
+    let (file_path, _) = write_target(&temporary_directory, "notes", 0o644);
+    let target = link_into_session_folder(&temporary_directory, "notes", &file_path);
     assert_eq!(
-        open_local(&temporary_directory, std::slice::from_ref(&target), &[]),
+        open_in_session_folder(&temporary_directory, std::slice::from_ref(&target), &[]),
         ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened)
     );
 
@@ -894,7 +924,7 @@ fn a_file_that_becomes_a_program_needs_an_approval() {
         .expect("the mode is set");
 
     assert_eq!(
-        open_local(&temporary_directory, std::slice::from_ref(&target), &[]),
+        open_in_session_folder(&temporary_directory, std::slice::from_ref(&target), &[]),
         needs_consent(&target, &file_path)
     );
 }
@@ -904,16 +934,15 @@ fn a_file_that_becomes_a_program_needs_an_approval() {
 fn a_target_that_cannot_be_read_is_refused_and_does_not_open() {
     let temporary_directory = tempfile::tempdir().expect("a test directory");
     let record_path = install_fake_opener(&temporary_directory);
-    let folder = temporary_directory
-        .path()
-        .canonicalize()
-        .expect("the test directory");
-    let loop_path = folder.join("loop");
-    std::os::unix::fs::symlink(&loop_path, &loop_path).expect("the link");
-    for file_path in [loop_path, folder.join("gone")] {
-        let target = build_target_of(&file_path);
+    let session_folder_path = build_session_folder_path(&temporary_directory);
+    let loop_path = session_folder_path.join("loop");
+    let loop_target = link_into_session_folder(&temporary_directory, "loop", &loop_path);
+    let gone_target = ViewerOpenTarget::File {
+        path_names: vec!["gone".to_string()],
+    };
+    for target in [loop_target, gone_target] {
         assert_eq!(
-            open_local(&temporary_directory, std::slice::from_ref(&target), &[]),
+            open_in_session_folder(&temporary_directory, std::slice::from_ref(&target), &[]),
             ViewerOpenAttempt::Finished(refused_outcome(&target, ViewerOpenRefusal::OpenFailed))
         );
     }
@@ -926,21 +955,23 @@ fn a_target_that_cannot_be_read_is_refused_and_does_not_open() {
 fn a_revealed_program_needs_no_approval() {
     let temporary_directory = tempfile::tempdir().expect("a test directory");
     install_fake_opener(&temporary_directory);
-    let (_, target) = write_target(&temporary_directory, "run", 0o755);
+    let (run_path, _) = write_target(&temporary_directory, "run", 0o755);
+    let target = link_into_session_folder(&temporary_directory, "run", &run_path);
+    let session_folder_path = build_session_folder_path(&temporary_directory);
     let attempt = open_on_viewer_with_path(
         std::slice::from_ref(&target),
         &ViewerOpenOptions {
             is_revealed: true,
             ..ViewerOpenOptions::default()
         },
-        None,
+        Some(&build_test_server_handle("host:7654")),
         &[],
         Some(temporary_directory.path().as_os_str()),
-        &|_| Err(ViewerOpenRefusal::SessionFolderUnavailable),
+        &|_| Ok(session_folder_path.clone()),
     );
-    assert!(
-        !matches!(attempt, ViewerOpenAttempt::NeedsProgramConsent(_)),
-        "{attempt:?}"
+    assert_eq!(
+        attempt,
+        ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened)
     );
 }
 
@@ -1002,6 +1033,7 @@ fn a_program_question_names_the_server_the_session_path_and_where_a_link_leads()
         real_path: PathBuf::from(real_path),
     };
     let facts = ClickedTargetFacts {
+        server_reference: "desk".to_string(),
         is_named_on_screen: true,
         session_path: Some("/home/user/run".to_string()),
     };
@@ -1030,6 +1062,7 @@ fn a_program_question_names_the_server_the_session_path_and_where_a_link_leads()
 fn a_clicked_address_takes_the_checks_of_an_address_a_pane_opens() {
     let plan_for = |url: &str, is_named_on_screen: bool| {
         let facts = ClickedTargetFacts {
+            server_reference: "desk".to_string(),
             is_named_on_screen,
             session_path: None,
         };

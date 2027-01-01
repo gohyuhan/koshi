@@ -1,5 +1,5 @@
 //! Tests for the read-ahead windows: which reads open one, how it grows, and
-//! what ends it.
+//! what ends it. Also how many blocks one call ahead brings.
 
 use super::*;
 
@@ -109,9 +109,9 @@ fn another_version_of_the_file_starts_again() {
 fn a_slow_link_makes_the_window_smaller_and_a_fast_one_larger() {
     let mut read_ahead = ReadAhead::default();
     assert_eq!(read_blocks(&mut read_ahead, 0..10), [2..6, 6..12, 12..24]);
-    read_ahead.note_call_duration(SLOW_CALL_DURATION + Duration::from_millis(1));
+    read_ahead.note_call(0, SLOW_CALL_DURATION + Duration::from_millis(1));
     assert_eq!(read_blocks(&mut read_ahead, 10..20), []);
-    read_ahead.note_call_duration(SLOW_CALL_DURATION);
+    read_ahead.note_call(0, SLOW_CALL_DURATION);
     assert_eq!(read_blocks(&mut read_ahead, 20..30), [24..30, 30..42]);
 }
 
@@ -129,4 +129,41 @@ fn the_file_read_longest_ago_leaves_a_full_table() {
         .followed_file_by_path
         .contains_key(&file_path("0")));
     assert_eq!(read_ahead.note_read(&file_path("1"), "v1", 1..2, 9), 2..6);
+}
+
+#[test]
+fn a_call_brings_the_blocks_that_the_last_call_moved_in_half_a_second() {
+    let mut read_ahead = ReadAhead::default();
+    assert_eq!(read_ahead.get_call_block_count(), 1);
+    // (file bytes of the last call, its duration, blocks of the next call)
+    let rows = [
+        (RANGE_CACHE_BLOCK_BYTE_COUNT, Duration::from_secs(2), 1),
+        (RANGE_CACHE_BLOCK_BYTE_COUNT, Duration::from_millis(125), 4),
+        (
+            4 * RANGE_CACHE_BLOCK_BYTE_COUNT,
+            Duration::from_millis(250),
+            7,
+        ),
+        (
+            7 * RANGE_CACHE_BLOCK_BYTE_COUNT,
+            Duration::from_millis(500),
+            7,
+        ),
+        (
+            3 * RANGE_CACHE_BLOCK_BYTE_COUNT,
+            Duration::from_millis(500),
+            3,
+        ),
+        (0, Duration::from_millis(10), 1),
+        (RANGE_CACHE_BLOCK_BYTE_COUNT, Duration::ZERO, 7),
+        (u64::MAX, Duration::from_micros(1), 7),
+    ];
+    for (answer_byte_count, call_duration, call_block_count) in rows {
+        read_ahead.note_call(answer_byte_count, call_duration);
+        assert_eq!(
+            read_ahead.get_call_block_count(),
+            call_block_count,
+            "{answer_byte_count} bytes in {call_duration:?}"
+        );
+    }
 }

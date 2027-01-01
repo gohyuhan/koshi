@@ -257,6 +257,11 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// - `FileServiceAdmitted` answers a `FileServiceHello`: it carries the
 ///   settled remote protocol version. The stream frames of a file service
 ///   connection follow it.
+/// - A call stream open of a file service connection carries the urgency of
+///   the call: foreground or background. The router sends the bytes of a
+///   background call stream only while no foreground stream has bytes to send.
+///   `RaiseStreamUrgency` makes a background call stream that the viewer
+///   opened foreground.
 /// - `RedeemInvite` opens a connection that uses an invite: it names the
 ///   remote protocol versions, the one-time secret of the invite code, the
 ///   name of the device, the hash of the secret the device keeps, and the

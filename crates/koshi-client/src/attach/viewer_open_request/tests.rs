@@ -14,7 +14,9 @@ use crate::attach::tests::{build_remote_home, build_test_server_handle, build_te
 use crate::attach::{build_incoming_channel, INITIAL_CONNECTION_INDEX};
 use crate::notification_center::tests::fill_with_questions;
 use crate::tests::build_test_client;
-use crate::viewer_opener::{ClickedTargetFacts, ProgramTarget, ViewerOpenAttempt};
+#[cfg(unix)]
+use crate::viewer_opener::ProgramTarget;
+use crate::viewer_opener::{ClickedTargetFacts, ViewerOpenAttempt};
 
 static VIEWER_OPEN_WORKERS_STARTED_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -1098,6 +1100,7 @@ fn build_clicked_file(file_name: &str, is_named_on_screen: bool) -> ClickedTarge
             ],
         },
         facts: ClickedTargetFacts {
+            server_reference: "laptop.local:7654".to_string(),
             is_named_on_screen,
             session_path: Some(format!("/home/user/{file_name}")),
         },
@@ -1118,18 +1121,25 @@ fn refuse_with_no_opener(
 }
 
 impl TestViewerOpen {
-    /// Click `clicked_target` of `home`.
+    /// Click `clicked_target` of `home`, the attachment to a saved server.
     fn click(&mut self, home: &Home, clicked_target: ClickedTarget) {
+        let Home::Remote {
+            saved_server_handle,
+        } = home
+        else {
+            panic!("only a terminal of another machine looks a click up");
+        };
         self.viewer_open_requests.open_clicked_target(
             &mut self.uplink,
             &mut self.client,
-            home,
+            saved_server_handle,
             INITIAL_CONNECTION_INDEX,
             clicked_target,
         );
     }
 
     /// The failure line that a worker reports for a clicked target.
+    #[cfg(unix)]
     fn receive_clicked_failure(&self) -> Option<String> {
         match self.incoming_receiver.recv_timeout(Duration::from_secs(5)) {
             Ok(Incoming::ClickedOpenFinished { failure_text, .. }) => failure_text,
@@ -1138,6 +1148,7 @@ impl TestViewerOpen {
     }
 
     /// Answer the one question that waits with `viewer_open_answer`.
+    #[cfg(unix)]
     fn answer_clicked(&mut self, viewer_open_answer: ViewerOpenAnswer) {
         let request_id = *self
             .viewer_open_requests
@@ -1396,6 +1407,7 @@ fn a_loopback_url_takes_the_localhost_port_its_port_is_forwarded_to() {
 
 /// Finds a program at `/home/user/real` in the first target until it is
 /// approved, then answers `Opened`.
+#[cfg(unix)]
 fn find_program_until_approved(
     targets: &[ViewerOpenTarget],
     _options: &ViewerOpenOptions,
@@ -1411,6 +1423,7 @@ fn find_program_until_approved(
     }])
 }
 
+#[cfg(unix)]
 impl TestViewerOpen {
     /// Hand what a worker found to the open requests, as the attach loop does
     /// on the connection `current_connection_index`.
@@ -1434,22 +1447,25 @@ impl TestViewerOpen {
 }
 
 /// The attachment that opens with [`find_program_until_approved`].
+#[cfg(unix)]
 fn build_program_test() -> TestViewerOpen {
     let mut test_viewer_open = TestViewerOpen::new(None);
     test_viewer_open.viewer_open_requests.open_viewer_targets = find_program_until_approved;
     test_viewer_open
 }
 
-/// The question about the clicked `/home/user/run` of this machine once a
+/// The question about the clicked `/home/user/run` of the server once a
 /// worker found that it leads to a program.
-const CLICKED_PROGRAM_QUESTION: &str = "Open run? Opening it can run a program. It leads to \
-     /home/user/real The file is /home/user/run";
+#[cfg(unix)]
+const CLICKED_PROGRAM_QUESTION: &str = "Open run of laptop.local:7654? Opening it can run a \
+     program. It leads to /home/user/real The file is /home/user/run";
 
+#[cfg(unix)]
 #[test]
 fn a_clicked_program_asks_once_and_open_opens_it_once() {
     let mut test_viewer_open = build_program_test();
 
-    test_viewer_open.click(&build_local_home(), build_clicked_file("run", true));
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("run", true));
     test_viewer_open.ask_about_found_program(INITIAL_CONNECTION_INDEX);
 
     assert_eq!(
@@ -1478,11 +1494,12 @@ fn a_clicked_program_asks_once_and_open_opens_it_once() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_denied_program_opens_nothing_and_posts_no_failure() {
     let mut test_viewer_open = build_program_test();
 
-    test_viewer_open.click(&build_local_home(), build_clicked_file("run", true));
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("run", true));
     test_viewer_open.ask_about_found_program(INITIAL_CONNECTION_INDEX);
     test_viewer_open.answer_clicked(ViewerOpenAnswer::Deny);
 
@@ -1497,19 +1514,20 @@ fn a_denied_program_opens_nothing_and_posts_no_failure() {
 /// A program found for a request of another connection, or for a click that a
 /// newer click replaced, asks nothing. A new connection drops a question that
 /// waits.
+#[cfg(unix)]
 #[test]
 fn a_new_connection_or_a_newer_click_drops_a_found_program() {
     let mut test_viewer_open = build_program_test();
-    test_viewer_open.click(&build_local_home(), build_clicked_file("run", true));
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("run", true));
     test_viewer_open.ask_about_found_program(INITIAL_CONNECTION_INDEX + 1);
     assert_eq!(test_viewer_open.list_entries(), Vec::new());
 
-    test_viewer_open.click(&build_local_home(), build_clicked_file("run", true));
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("run", true));
     // The second click asks first, so no worker has it yet.
     let found_program = test_viewer_open
         .incoming_receiver
         .recv_timeout(Duration::from_secs(5));
-    test_viewer_open.click(&build_local_home(), build_clicked_file("run.sh", false));
+    test_viewer_open.click(&build_remote_home(), build_clicked_file("run.sh", false));
     let Ok(Incoming::ViewerOpenNeedsProgramConsent {
         viewer_open_job,
         programs,
@@ -1527,7 +1545,13 @@ fn a_new_connection_or_a_newer_click_drops_a_found_program() {
     );
     let entries = test_viewer_open.list_entries();
     assert_eq!(entries.len(), 1);
-    assert!(entries[0].1.starts_with("Open run.sh?"), "{}", entries[0].1);
+    assert!(
+        entries[0]
+            .1
+            .starts_with("Open run.sh of laptop.local:7654?"),
+        "{}",
+        entries[0].1
+    );
 
     test_viewer_open
         .viewer_open_requests
@@ -1537,6 +1561,7 @@ fn a_new_connection_or_a_newer_click_drops_a_found_program() {
 
 /// A request of a pane's program asks to open, then asks about the program the
 /// worker found, then opens once.
+#[cfg(unix)]
 #[test]
 fn a_panes_program_asks_a_second_time_before_it_opens_a_program() {
     let target = ViewerOpenTarget::File {
@@ -1547,11 +1572,12 @@ fn a_panes_program_asks_a_second_time_before_it_opens_a_program() {
         (ViewerOpenAnswer::Deny, None),
     ] {
         let mut test_viewer_open = build_program_test();
-        test_viewer_open.take_open_request(&build_local_home(), 7, vec![target.clone()]);
+        test_viewer_open.take_open_request(&build_remote_home(), 7, vec![target.clone()]);
         assert_eq!(
             test_viewer_open.list_entries(),
             vec![build_question_entry(
-                "pane …a1b2 asks to open the file /home/user/run",
+                "pane …a1b2 on laptop.local:7654 asks to open laptop.local:7654's file \
+                 /home/user/run",
                 7,
                 false
             )]
@@ -1561,8 +1587,8 @@ fn a_panes_program_asks_a_second_time_before_it_opens_a_program() {
         assert_eq!(
             test_viewer_open.list_entries().last(),
             Some(&build_question_entry(
-                "pane …a1b2 asks to open the file /home/user/run. Opening it can run a \
-                 program. It leads to /home/user/real",
+                "pane …a1b2 on laptop.local:7654 asks to open laptop.local:7654's file \
+                 /home/user/run. Opening it can run a program. It leads to /home/user/real",
                 7,
                 false
             ))
@@ -1589,13 +1615,14 @@ fn a_panes_program_asks_a_second_time_before_it_opens_a_program() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_program_found_after_permission_ended_is_denied() {
     let target = ViewerOpenTarget::File {
         path_names: vec!["home".to_string(), "user".to_string(), "run".to_string()],
     };
     let mut test_viewer_open = build_program_test();
-    test_viewer_open.take_open_request(&build_local_home(), 7, vec![target.clone()]);
+    test_viewer_open.take_open_request(&build_remote_home(), 7, vec![target.clone()]);
     test_viewer_open.answer(7, ViewerOpenAnswer::Open);
     let found_program = test_viewer_open
         .incoming_receiver

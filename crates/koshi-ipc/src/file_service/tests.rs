@@ -12,7 +12,7 @@ use crate::forward_stream::tests::{build_link_halves, build_tcp_pair, ENGINE_TES
 use crate::forward_stream::{
     classify_connect_error, split_stream_socket, CallStreamHandler, ForwardConnectEnd,
     ForwardControlAskRequest, ForwardControlFrame, ForwardDirection, ForwardListenEnd,
-    ForwardStreamEngine, ForwardStreamRole, StreamRefusal, StreamSocket,
+    ForwardStreamEngine, ForwardStreamRole, StreamRefusal, StreamSocket, StreamUrgency,
 };
 use crate::transport::ReceivedFrame;
 
@@ -387,7 +387,7 @@ fn a_call_stream_moves_bytes_on_a_file_service_connection() {
     let split_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_link_stream))
         .expect("the socket splits");
     let stream_id = viewer_engine
-        .open_call_stream(split_socket)
+        .open_call_stream(split_socket, StreamUrgency::Foreground)
         .expect("the call stream opens");
     assert_eq!(stream_id % 2, 1);
 
@@ -420,7 +420,7 @@ fn a_call_stream_open_to_a_forward_engine_is_refused_and_the_link_stays_live() {
             .expect("the socket splits");
         assert_eq!(
             viewer_engine
-                .open_call_stream(split_socket)
+                .open_call_stream(split_socket, StreamUrgency::Foreground)
                 .expect("the open queues"),
             expected_stream_id
         );
@@ -478,7 +478,10 @@ fn an_open_call_stream_frame_to_a_forward_engine_is_refused_with_unknown_forward
     let (mut raw_reader, mut raw_writer) = build_link_halves(&raw_peer_stream);
     raw_reader.set_idle_timeout(Some(ENGINE_TEST_WAIT_DURATION));
     raw_writer
-        .send(&ForwardControlFrame::OpenCallStream { stream_id: 1 })
+        .send(&ForwardControlFrame::OpenCallStream {
+            stream_id: 1,
+            stream_urgency: StreamUrgency::Foreground,
+        })
         .expect("the raw open sends");
     assert_eq!(
         raw_reader
@@ -532,7 +535,10 @@ fn an_open_call_stream_frame_to_a_viewer_engine_ends_the_link_as_a_violation() {
         .expect("the link attaches");
     let (_raw_reader, mut raw_writer) = build_link_halves(&raw_peer_stream);
     raw_writer
-        .send(&ForwardControlFrame::OpenCallStream { stream_id: 2 })
+        .send(&ForwardControlFrame::OpenCallStream {
+            stream_id: 2,
+            stream_urgency: StreamUrgency::Foreground,
+        })
         .expect("the raw open sends");
     viewer_engine.wait_for_link_drop(claimed_link_generation);
     assert_eq!(
@@ -560,7 +566,7 @@ fn a_dropped_link_closes_a_viewer_file_service_engine_and_ends_its_running_call(
     let split_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_end_stream))
         .expect("the socket splits");
     viewer_engine
-        .open_call_stream(split_socket)
+        .open_call_stream(split_socket, StreamUrgency::Foreground)
         .expect("the call opens");
 
     raw_peer_stream
@@ -582,7 +588,7 @@ fn a_dropped_link_closes_a_viewer_file_service_engine_and_ends_its_running_call(
         split_stream_socket(StreamSocket::from_tcp_stream(second_engine_end_stream))
             .expect("the socket splits");
     assert!(matches!(
-        viewer_engine.open_call_stream(second_split_socket),
+        viewer_engine.open_call_stream(second_split_socket, StreamUrgency::Foreground),
         Err(crate::forward_stream::StreamOpenRefusal::EngineClosed { .. })
     ));
 }
@@ -600,7 +606,10 @@ fn the_17th_open_call_stream_is_refused_too_many_running_calls() {
     raw_reader.set_idle_timeout(Some(ENGINE_TEST_WAIT_DURATION));
     for stream_id in (1..=33).step_by(2) {
         raw_writer
-            .send(&ForwardControlFrame::OpenCallStream { stream_id })
+            .send(&ForwardControlFrame::OpenCallStream {
+                stream_id,
+                stream_urgency: StreamUrgency::Foreground,
+            })
             .expect("the open sends");
         let expected_frame = if stream_id == 33 {
             ForwardControlFrame::StreamRefused {
@@ -634,7 +643,7 @@ fn the_refused_call_socket_ends_without_starting_another_handler() {
             .expect("the socket splits");
         open_stream_ids.push(
             viewer_engine
-                .open_call_stream(split_socket)
+                .open_call_stream(split_socket, StreamUrgency::Foreground)
                 .expect("the call opens"),
         );
         client_streams.push(client_stream);
@@ -655,7 +664,7 @@ fn the_refused_call_socket_ends_without_starting_another_handler() {
         split_stream_socket(StreamSocket::from_tcp_stream(refused_engine_link_stream))
             .expect("the socket splits");
     let refused_stream_id = viewer_engine
-        .open_call_stream(split_socket)
+        .open_call_stream(split_socket, StreamUrgency::Foreground)
         .expect("the 17th open queues");
     assert_eq!(refused_stream_id, 33);
     let mut end_buffer = [0u8; 1];
@@ -677,7 +686,7 @@ fn a_freed_call_stream_lets_the_next_open_through() {
         let split_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_link_stream))
             .expect("the socket splits");
         viewer_engine
-            .open_call_stream(split_socket)
+            .open_call_stream(split_socket, StreamUrgency::Foreground)
             .expect("the call opens");
         client_streams.push(client_stream);
     }
@@ -693,7 +702,7 @@ fn a_freed_call_stream_lets_the_next_open_through() {
         let split_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_link_stream))
             .expect("the socket splits");
         let _opened_stream_id = viewer_engine
-            .open_call_stream(split_socket)
+            .open_call_stream(split_socket, StreamUrgency::Foreground)
             .expect("the open queues");
         client_streams.push(client_stream);
         if served_call_count.load(Ordering::SeqCst) == 17 {
@@ -745,7 +754,7 @@ fn closing_a_file_service_engine_ends_its_call_handlers() {
     let split_socket = split_stream_socket(StreamSocket::from_tcp_stream(engine_link_stream))
         .expect("the socket splits");
     viewer_engine
-        .open_call_stream(split_socket)
+        .open_call_stream(split_socket, StreamUrgency::Foreground)
         .expect("the call opens");
     client_stream.write_all(b"x").expect("the byte writes");
     let start_deadline = Instant::now() + ENGINE_TEST_WAIT_DURATION;
@@ -1101,7 +1110,9 @@ fn a_watch_stream_opens_while_sixteen_calls_run_and_the_handler_gets_the_watch_k
             .set_read_timeout(Some(ENGINE_TEST_WAIT_DURATION))
             .expect("timeout");
         let split = split_stream_socket(StreamSocket::from_tcp_stream(engine_end)).expect("split");
-        viewer_engine.open_call_stream(split).expect("call opens");
+        viewer_engine
+            .open_call_stream(split, StreamUrgency::Foreground)
+            .expect("call opens");
         clients.push(client);
     }
     let (watch_client, watch_engine_end) = build_tcp_pair();
@@ -1195,7 +1206,10 @@ fn the_seventeenth_call_is_still_refused_with_a_watch_stream_standing() {
     );
     for stream_id in (3..=35).step_by(2) {
         raw_writer
-            .send(&ForwardControlFrame::OpenCallStream { stream_id })
+            .send(&ForwardControlFrame::OpenCallStream {
+                stream_id,
+                stream_urgency: StreamUrgency::Foreground,
+            })
             .expect("call");
         let expected = if stream_id == 35 {
             ForwardControlFrame::StreamRefused {
@@ -1285,13 +1299,13 @@ fn a_watch_stream_counts_toward_the_stream_cap() {
         clients.push(client);
         let split = split_stream_socket(StreamSocket::from_tcp_stream(engine_end)).expect("split");
         viewer_engine
-            .open_call_stream(split)
+            .open_call_stream(split, StreamUrgency::Foreground)
             .expect("call opens to the cap");
     }
     let (_client, engine_end) = build_tcp_pair();
     let split = split_stream_socket(StreamSocket::from_tcp_stream(engine_end)).expect("split");
     assert!(matches!(
-        viewer_engine.open_call_stream(split),
+        viewer_engine.open_call_stream(split, StreamUrgency::Foreground),
         Err(crate::forward_stream::StreamOpenRefusal::StreamLimitReached)
     ));
     viewer_engine.close_all();

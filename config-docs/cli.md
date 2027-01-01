@@ -3022,8 +3022,8 @@ ends, so panes that started before the update keep their old `PATH` entry.
 
 ### Opening files and links
 
-Ctrl+click a link, a file path or a folder path in the focused pane to open it
-on the machine of your terminal
+Ctrl+click a link, a file path or a folder path in the focused pane of a session
+of another machine to open it on the machine of your terminal
 ([koshi.md](koshi.md#opening-a-link-a-file-or-a-folder-with-ctrlclick)).
 
 `koshi open <path or url>...` in a pane opens each target on the terminal

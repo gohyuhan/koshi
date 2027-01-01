@@ -25,7 +25,7 @@
 //! takes it and process 5000 back as that pane, then reads the body and puts the pane's screen
 //! back under it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use koshi_core::geometry::Size;
@@ -206,11 +206,6 @@ pub struct ResumeBody {
     /// whose pane or client the resumed session does not hold. Empty in a
     /// body converted from format 6 or older.
     pub last_typist_client_id_by_pane_id: HashMap<PaneId, ClientId>,
-    /// The printed ports the session looks for, each with the pane that
-    /// printed it. The next image drops an entry whose pane the resumed
-    /// session does not hold. Empty in a body converted from format 6 or
-    /// older.
-    pub port_hint_pane_id_by_port: BTreeMap<u16, PaneId>,
     /// `true` when the saved weights hold cell counts under the old resize
     /// offset key, and the session converts them once.
     #[serde(skip)]
@@ -313,7 +308,6 @@ struct EncodedResumeBody {
     download_offers: Vec<CarriedDownloadOffer>,
     last_operator_by_pane_id: HashMap<PaneId, PaneOperator>,
     last_typist_client_id_by_pane_id: HashMap<PaneId, ClientId>,
-    port_hint_pane_id_by_port: BTreeMap<u16, PaneId>,
 }
 
 fn deserialize_unique_sessions<'de, D>(
@@ -533,7 +527,6 @@ pub fn read_resume_body(
         download_offers: encoded_resume_body.download_offers,
         last_operator_by_pane_id: encoded_resume_body.last_operator_by_pane_id,
         last_typist_client_id_by_pane_id: encoded_resume_body.last_typist_client_id_by_pane_id,
-        port_hint_pane_id_by_port: encoded_resume_body.port_hint_pane_id_by_port,
         has_resize_offsets_in_cells: false,
         saved_tab_size_by_tab_id: HashMap::new(),
     })
