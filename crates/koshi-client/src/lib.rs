@@ -48,6 +48,8 @@ mod viewer_opener;
 /// and painting frames into it.
 pub(crate) mod terminal;
 
+pub use terminal::{probe_terminal_pictures, TerminalPictures};
+
 pub mod theme;
 
 use std::num::NonZeroU32;

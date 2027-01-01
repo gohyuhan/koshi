@@ -15,7 +15,8 @@
 //!
 //! The code goes to standard output, and every other line to standard error:
 //! `koshi invite | pbcopy` copies the code alone. `koshi invite --qr` also draws
-//! the code as a QR code on standard error.
+//! the code as a QR code on standard error: a picture with the koshi logo on a
+//! terminal that shows pictures, and text on every other terminal.
 //!
 //! `koshi invite --tailscale` makes an invite for one Tailscale device and prints
 //! no code: the device collects the invite over the network. The router finds the
@@ -44,7 +45,7 @@ use crate::{prompt, remote_access};
 use koshi_core::command_target::SessionReference;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// An invite that waits, ready to print.
 #[derive(Debug, PartialEq, Eq)]
@@ -116,8 +117,9 @@ pub fn run_create_invite(
     Ok(())
 }
 
-/// Print on standard error what [`output::render_invite_qr_code`] gives for
-/// `invite_code_text` and the terminal that standard error writes to.
+/// Draw the QR code of `invite_code_text` on standard error: the picture of
+/// [`draw_qr_picture`], or else what [`output::render_invite_qr_code`] gives for
+/// the terminal that standard error writes to.
 #[cfg(unix)]
 fn print_qr_code(invite_code_text: &str) {
     let error_screen = if !io::stderr().is_terminal() {
@@ -133,16 +135,54 @@ fn print_qr_code(invite_code_text: &str) {
             _ => ErrorScreen::Undrawable,
         }
     };
+    if let ErrorScreen::Sized(screen_size) = error_screen {
+        if draw_qr_picture(invite_code_text, screen_size) {
+            return;
+        }
+    }
     eprint!(
         "{}",
         output::render_invite_qr_code(invite_code_text, error_screen)
     );
 }
 
-/// Print on standard error what [`output::render_invite_qr_code`] gives for
-/// `invite_code_text` and the console that standard error writes to. The
-/// console reads color sequences while the drawing is written, and gets its
-/// mode back after it. A console that gives no size or takes no color sequences
+/// Draw the QR code of `invite_code_text` as a picture on standard error, when
+/// the terminal shows pictures ([`koshi_client::probe_terminal_pictures`]) and
+/// the picture of [`output::render_invite_qr_picture`] fits `screen_size` with
+/// one row left for the cursor. Returns whether the picture went out. A failed
+/// write is not reported: standard error is where it would go.
+fn draw_qr_picture(invite_code_text: &str, screen_size: Size) -> bool {
+    let Some(terminal_pictures) = koshi_client::probe_terminal_pictures() else {
+        return false;
+    };
+    let (maximum_pixel_width, maximum_pixel_height) = terminal_pictures
+        .compute_maximum_picture_size(
+            screen_size.column_count,
+            screen_size.row_count.saturating_sub(1),
+        );
+    let Some(picture) = output::render_invite_qr_picture(
+        invite_code_text,
+        maximum_pixel_width,
+        maximum_pixel_height,
+        terminal_pictures.get_cell_size(),
+    ) else {
+        return false;
+    };
+    let Ok(picture_bytes) = terminal_pictures.encode_picture(picture) else {
+        return false;
+    };
+    let mut error_writer = io::stderr();
+    let _ = error_writer
+        .write_all(&picture_bytes)
+        .and_then(|()| error_writer.flush());
+    true
+}
+
+/// Draw the QR code of `invite_code_text` on standard error: the picture of
+/// [`draw_qr_picture`], or else what [`output::render_invite_qr_code`] gives for
+/// the console that standard error writes to. The console reads color and
+/// picture sequences while the drawing is written, and gets its mode back
+/// after it. A console that gives no size or takes no color sequences
 /// is [`ErrorScreen::Undrawable`].
 #[cfg(windows)]
 fn print_qr_code(invite_code_text: &str) {
@@ -183,10 +223,16 @@ fn print_qr_code(invite_code_text: &str) {
     } else {
         ErrorScreen::Undrawable
     };
-    eprint!(
-        "{}",
-        output::render_invite_qr_code(invite_code_text, error_screen)
-    );
+    let is_picture_drawn = match error_screen {
+        ErrorScreen::Sized(screen_size) => draw_qr_picture(invite_code_text, screen_size),
+        ErrorScreen::NotATerminal | ErrorScreen::Undrawable => false,
+    };
+    if !is_picture_drawn {
+        eprint!(
+            "{}",
+            output::render_invite_qr_code(invite_code_text, error_screen)
+        );
+    }
     if is_color_console {
         // SAFETY: the call reads no memory of this process. A console that
         // refuses its own earlier mode keeps reading color sequences.

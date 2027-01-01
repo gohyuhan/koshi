@@ -1402,11 +1402,20 @@ the other lines. The camera of a phone reads it. The QR code holds the exact
 text of the code and lets a device in as the code does. Show it to that device
 only.
 
-- The drawing is black on white by the 256-color indexes 16 and 231. The theme
-  of the terminal does not change it. koshi keeps these colors when `NO_COLOR`
-  is set. A camera needs dark modules on a light background. A terminal that
-  shows 16 colors only can draw it in other colors.
-- The drawing needs one column for each module and one row for two modules.
+- On a terminal that shows pictures through the Kitty, iTerm2 or Sixel
+  protocol, the QR code is a picture: black dots on white, three position
+  marks with rounded corners and round centers, and the koshi logo in the middle. It holds the code
+  at error correction level H, so a camera reads it through the logo. Its
+  modules are 4 to 10 pixels, as large as the terminal holds with one row left
+  for the cursor. koshi asks the terminal which protocol it shows and how large
+  its cells are, and waits at most 300 ms for the answer.
+- On every other terminal, or when the picture does not fit at 4 pixels a
+  module, the QR code is text, as the points below state.
+- The text drawing is black on white by the 256-color indexes 16 and 231. The
+  theme of the terminal does not change it. koshi keeps these colors when
+  `NO_COLOR` is set. A camera needs dark modules on a light background. A
+  terminal that shows 16 colors only can draw it in other colors.
+- The text drawing needs one column for each module and one row for two modules.
   A code for one address needs a terminal of 49x26. The longest code needs
   121x62.
 - If the terminal is smaller, koshi draws no part of the QR code, and one line

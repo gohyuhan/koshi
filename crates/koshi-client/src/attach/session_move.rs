@@ -21,11 +21,12 @@ use std::io;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi_config::layer::ViewerConfigReading;
+use koshi_core::command::CliExitCode;
 use koshi_core::command_target::SessionReference;
 use koshi_core::geometry::PixelCellSize;
 use koshi_core::ids::{PaneId, SessionId, TabId};
@@ -253,17 +254,26 @@ pub(super) struct MovedSession {
 
 /// A session that a move started and that this terminal has not shown.
 /// [`UnshownStartedSession::mark_shown`] keeps it running. A drop before that
-/// ends it on the thread that drops it ([`end_unshown_started_session`]).
+/// ends it on a thread that `session_ends` holds
+/// ([`StartedSessionEnds::start_session_end`]), and returns at once.
 pub(super) struct UnshownStartedSession {
     /// Where the session runs, and its id. `None` once it is shown.
     started_session: Option<(Home, SessionId)>,
+    /// The threads of this terminal that end started sessions.
+    session_ends: StartedSessionEnds,
 }
 
 impl UnshownStartedSession {
-    /// The session `session_id` that a move started in `home`.
-    fn from_started_session(home: Home, session_id: SessionId) -> Self {
+    /// The session `session_id` that a move started in `home`, ended through
+    /// `session_ends` if this terminal never shows it.
+    fn from_started_session(
+        home: Home,
+        session_id: SessionId,
+        session_ends: StartedSessionEnds,
+    ) -> Self {
         UnshownStartedSession {
             started_session: Some((home, session_id)),
+            session_ends,
         }
     }
 
@@ -276,17 +286,143 @@ impl UnshownStartedSession {
 impl Drop for UnshownStartedSession {
     fn drop(&mut self) {
         if let Some((home, session_id)) = self.started_session.take() {
-            end_unshown_started_session(&home, session_id);
+            self.session_ends.start_session_end(home, session_id);
         }
+    }
+}
+
+/// The threads of this terminal that can end a session a move started and
+/// this terminal never showed: the two threads of each move, and each end of
+/// such a session. Every clone holds the same threads.
+#[derive(Clone, Default)]
+pub(super) struct StartedSessionEnds {
+    /// The threads not waited for yet, and the sentences of the ends that
+    /// failed.
+    end_work: Arc<Mutex<StartedSessionEndWork>>,
+}
+
+/// What [`StartedSessionEnds`] holds.
+#[derive(Default)]
+struct StartedSessionEndWork {
+    /// The threads not waited for yet.
+    thread_handles: Vec<thread::JoinHandle<()>>,
+    /// One sentence per session that was not ended.
+    end_failures: Vec<String>,
+}
+
+impl StartedSessionEnds {
+    /// Lock what this holds. A lock that a panic poisoned is taken as it is.
+    fn lock_end_work(&self) -> MutexGuard<'_, StartedSessionEndWork> {
+        self.end_work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hold `thread_handle` until [`Self::wait_for_session_ends`]. The
+    /// handles of threads that already finished leave the list.
+    fn hold_thread(&self, thread_handle: thread::JoinHandle<()>) {
+        let mut end_work = self.lock_end_work();
+        end_work
+            .thread_handles
+            .retain(|held_thread_handle| !held_thread_handle.is_finished());
+        end_work.thread_handles.push(thread_handle);
+    }
+
+    /// End the session `session_id` of `home` on a thread this holds
+    /// ([`Self::end_session`]). A thread that does not start leaves the end to
+    /// this thread.
+    fn start_session_end(&self, home: Home, session_id: SessionId) {
+        let session_ends = self.clone();
+        let thread_home = home.clone();
+        let end_spawn = thread::Builder::new()
+            .name("koshi-attach-session-end".to_string())
+            .spawn(move || session_ends.end_session(&thread_home, session_id));
+        match end_spawn {
+            Ok(end_thread_handle) => self.hold_thread(end_thread_handle),
+            Err(spawn_error) => {
+                tracing::warn!(
+                    %spawn_error,
+                    "a session that a move started is ended on the thread that dropped it"
+                );
+                self.end_session(&home, session_id);
+            }
+        }
+    }
+
+    /// End the session `session_id` of `home` ([`end_unshown_started_session`]).
+    /// A session that no longer runs counts as ended. Any other failure is
+    /// logged and kept as one sentence that names the command that ends the
+    /// session. Example: `Session session-<uuid> was started by a move and never
+    /// shown, and koshi could not end it: <error>. End it with \`koshi
+    /// kill-session session-<uuid>\`.`
+    fn end_session(&self, home: &Home, session_id: SessionId) {
+        let end_error = match end_unshown_started_session(home, session_id) {
+            Ok(())
+            | Err(
+                CliError::SessionNotFound { .. }
+                | CliError::RemoteRequestFailed {
+                    exit_code: CliExitCode::SessionNotFound,
+                    ..
+                },
+            ) => return,
+            Err(end_error) => end_error,
+        };
+        tracing::warn!(
+            %session_id,
+            %end_error,
+            "a session that a move started and never showed was not ended"
+        );
+        let kill_command = match home {
+            Home::Local { .. } => format!("koshi kill-session {session_id}"),
+            Home::Remote {
+                saved_server_handle,
+            } => format!(
+                "koshi --remote {} kill-session {session_id}",
+                saved_server_handle
+                    .list_known_addresses()
+                    .get_first_address()
+            ),
+        };
+        let end_failure = format!(
+            "{} End it with `{kill_command}`.",
+            end_sentence(&format!(
+                "Session {session_id} was started by a move and never shown, and koshi could not end it: {end_error}"
+            ))
+        );
+        self.lock_end_work().end_failures.push(end_failure);
+    }
+
+    /// Whether a thread this holds still runs.
+    pub(super) fn has_running_thread(&self) -> bool {
+        self.lock_end_work()
+            .thread_handles
+            .iter()
+            .any(|thread_handle| !thread_handle.is_finished())
+    }
+
+    /// Wait for every thread this holds, also each one a waited thread adds,
+    /// then hand back the sentences of the ends that failed, oldest first.
+    pub(super) fn wait_for_session_ends(&self) -> Vec<String> {
+        loop {
+            let thread_handles = std::mem::take(&mut self.lock_end_work().thread_handles);
+            if thread_handles.is_empty() {
+                break;
+            }
+            for thread_handle in thread_handles {
+                let _ = thread_handle.join();
+            }
+        }
+        std::mem::take(&mut self.lock_end_work().end_failures)
     }
 }
 
 /// End the session `session_id` of `home`, which a move started and this
 /// terminal never showed: on this machine as `koshi kill-session` ends one
 /// ([`session_end::end_session`]), and on a server with
-/// [`RemoteRequest::KillSession`]. A failure is logged.
-fn end_unshown_started_session(home: &Home, session_id: SessionId) {
-    let end_result = match home {
+/// [`RemoteRequest::KillSession`].
+///
+/// # Errors
+/// What ending the session gives.
+fn end_unshown_started_session(home: &Home, session_id: SessionId) -> Result<(), CliError> {
+    match home {
         Home::Local {
             runtime_directory, ..
         } => session_end::end_session(runtime_directory, None, session_id, None)
@@ -307,35 +443,6 @@ fn end_unshown_started_session(home: &Home, session_id: SessionId) {
                 remote_client::read_session_ended_answer(request_result?)
                     .map(|_session_end_report| ())
             }),
-    };
-    if let Err(end_error) = end_result {
-        tracing::warn!(
-            %session_id,
-            %end_error,
-            "a session that a move started and never showed was not ended"
-        );
-    }
-}
-
-/// Drop `move_result`, the result of a move this attachment no longer waits
-/// for. A result that holds a session its move started drops on a thread of
-/// its own, which ends that session ([`UnshownStartedSession`]). A thread
-/// that does not start leaves the drop to this thread.
-fn discard_move_result(move_result: Result<Box<MovedSession>, MoveFailure>) {
-    let Ok(moved_session) = move_result else {
-        return;
-    };
-    if moved_session.unshown_started_session.is_none() {
-        return;
-    }
-    let discard_spawn = thread::Builder::new()
-        .name("koshi-attach-move-discard".to_string())
-        .spawn(move || drop(moved_session));
-    if let Err(spawn_error) = discard_spawn {
-        tracing::warn!(
-            %spawn_error,
-            "a session that a move started was ended on the attachment's thread"
-        );
     }
 }
 
@@ -513,14 +620,16 @@ fn find_only_session(
 
 /// Join the target of `move_request` and read its first frame. `dial_stop`
 /// ends each wait on its connection, and leaves the wait for the answer to a
-/// start that was sent running. A session this starts ends when the join fails
-/// after it ([`UnshownStartedSession`]).
+/// start that was sent running. A session this starts ends through
+/// `session_ends` when the join fails after it, or when this terminal never
+/// shows it ([`UnshownStartedSession`]).
 ///
 /// # Errors
 /// Why, and what the person does next.
 fn join_target(
     move_request: MoveRequest,
     dial_stop: &TransferStop,
+    session_ends: &StartedSessionEnds,
 ) -> Result<Box<MovedSession>, MoveFailure> {
     let config_directory = move_request.config_directory.as_deref();
     let viewer_config_reading = read_viewer_config_files(
@@ -559,6 +668,7 @@ fn join_target(
                     Some(UnshownStartedSession::from_started_session(
                         home.clone(),
                         started_session_id,
+                        session_ends.clone(),
                     )),
                 )
             }
@@ -655,7 +765,7 @@ fn start_session(
 /// Run `join` on its own thread, and report its end on `incoming_sender`,
 /// after `time_limit` at the latest. At `time_limit`, `dial_stop` ends the
 /// join's connection. A join that ends after its report is dropped, so its
-/// connection says `Leaving`.
+/// connection says `Leaving`. `session_ends` holds both threads.
 fn spawn_move(
     join: impl FnOnce(&TransferStop) -> Result<Box<MovedSession>, MoveFailure> + Send + 'static,
     time_limit: Duration,
@@ -663,6 +773,7 @@ fn spawn_move(
     incoming_sender: mpsc::SyncSender<Incoming>,
     is_cancelled: Arc<AtomicBool>,
     dial_stop: Arc<TransferStop>,
+    session_ends: &StartedSessionEnds,
 ) -> io::Result<()> {
     let (result_sender, result_receiver) = mpsc::sync_channel(1);
     let join_dial_stop = Arc::clone(&dial_stop);
@@ -673,10 +784,11 @@ fn spawn_move(
         .spawn(move || {
             let _ = result_sender.send(join(&join_dial_stop));
         });
-    if let Err(spawn_error) = join_spawn {
-        tracing::warn!(%spawn_error, "a move did not start its join");
+    match join_spawn {
+        Ok(join_thread_handle) => session_ends.hold_thread(join_thread_handle),
+        Err(spawn_error) => tracing::warn!(%spawn_error, "a move did not start its join"),
     }
-    thread::Builder::new()
+    let watch_thread_handle = thread::Builder::new()
         .name("koshi-attach-move".to_string())
         .spawn(move || {
             let notice_delay = SLOW_MOVE_NOTICE_DELAY_DURATION.min(time_limit);
@@ -709,6 +821,7 @@ fn spawn_move(
                 move_result,
             }));
         })?;
+    session_ends.hold_thread(watch_thread_handle);
     Ok(())
 }
 
@@ -819,17 +932,24 @@ pub(super) struct SessionMover {
     is_asking_refused: bool,
     /// Whether this attachment already said that a server is not saved.
     has_reported_unknown_server: bool,
+    /// The threads of this terminal that end started sessions.
+    session_ends: StartedSessionEnds,
 }
 
 impl SessionMover {
-    /// A mover with no move under way.
-    pub(super) fn from_input_relay(input_relay: InputRelay) -> Self {
+    /// A mover with no move under way, whose moves hold their threads in
+    /// `session_ends`.
+    pub(super) fn from_input_relay(
+        input_relay: InputRelay,
+        session_ends: StartedSessionEnds,
+    ) -> Self {
         SessionMover {
             input_relay,
             pending_move: None,
             asked_move: None,
             is_asking_refused: false,
             has_reported_unknown_server: false,
+            session_ends,
         }
     }
 
@@ -855,13 +975,15 @@ impl SessionMover {
         let is_cancelled = Arc::new(AtomicBool::new(false));
         let dial_stop = Arc::new(TransferStop::default());
         let no_answer_step = build_no_answer_step(&move_request.home);
+        let join_session_ends = self.session_ends.clone();
         let move_spawn = spawn_move(
-            move |dial_stop| join_target(move_request, dial_stop),
+            move |dial_stop| join_target(move_request, dial_stop, &join_session_ends),
             MOVE_TIME_LIMIT_DURATION,
             no_answer_step,
             incoming_sender,
             Arc::clone(&is_cancelled),
             Arc::clone(&dial_stop),
+            &self.session_ends,
         );
         if let Err(spawn_error) = move_spawn {
             if held_ending.is_none() {
@@ -1084,7 +1206,7 @@ impl SessionMover {
                 move_result,
             } => {
                 if is_cancelled.load(Ordering::SeqCst) {
-                    discard_move_result(move_result);
+                    drop(move_result);
                     return None;
                 }
                 let pending_move = self.pending_move.take();
@@ -1095,7 +1217,7 @@ impl SessionMover {
                 }) = pending_move
                 else {
                     self.pending_move = pending_move;
-                    discard_move_result(move_result);
+                    drop(move_result);
                     return None;
                 };
                 match move_result {

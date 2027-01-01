@@ -8,11 +8,13 @@ license.workspace = true
 base64.workspace = true
 clap.workspace = true
 flate2.workspace = true
+image = { workspace = true, features = ["png"] }
 koshi-client.workspace = true
 koshi-config.workspace = true
 koshi-core.workspace = true
 koshi-daemon.workspace = true
 koshi-host.workspace = true
+koshi-image.workspace = true
 koshi-ipc.workspace = true
 koshi-layout.workspace = true
 koshi-link.workspace = true
@@ -48,8 +50,8 @@ koshi-terminal.workspace = true
 koshi-test-support.workspace = true
 notify = "9.0.0"
 rcgen.workspace = true
-rqrr = { version = "0.11.0", default-features = false }
 rustls.workspace = true
+rxing = { version = "0.9.4", default-features = false, features = ["decoders", "qrcode", "encoding_rs"] }
 uuid.workspace = true
 
 [lints]

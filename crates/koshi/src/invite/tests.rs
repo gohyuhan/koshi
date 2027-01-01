@@ -66,7 +66,7 @@ fn build_connect_target(
 }
 
 /// The address `address_text` in a code.
-fn build_ip_address(address_text: &str) -> InviteAddress {
+pub(crate) fn build_ip_address(address_text: &str) -> InviteAddress {
     InviteAddress::IpAddress(address_text.parse().expect("an address literal"))
 }
 
@@ -856,7 +856,10 @@ fn the_lines_of_a_tailscale_invite_name_the_device_the_command_and_the_access() 
 
 /// The text of a code that `koshi invite` makes for a machine named
 /// `host_name` with `invite_addresses`.
-fn build_invite_code_text(host_name: &str, invite_addresses: Vec<InviteAddress>) -> String {
+pub(crate) fn build_invite_code_text(
+    host_name: &str,
+    invite_addresses: Vec<InviteAddress>,
+) -> String {
     InviteCode {
         certificate_fingerprint: "ab".repeat(32),
         invite_secret: ConnectionToken::from_secret("cd".repeat(32)),
@@ -870,7 +873,7 @@ fn build_invite_code_text(host_name: &str, invite_addresses: Vec<InviteAddress>)
 
 /// The longest code `koshi invite` makes: a host name of 253 bytes, 15 IPv6
 /// addresses and the `.local` name of 253 bytes.
-fn build_longest_invite_code_text() -> String {
+pub(crate) fn build_longest_invite_code_text() -> String {
     let host_label = "h".repeat(247);
     let mut invite_addresses: Vec<InviteAddress> = (1..=15)
         .map(|address_number| build_ip_address(&format!("2001:db8::{address_number:x}")))
@@ -898,20 +901,36 @@ fn decode_qr_drawing(drawing: &str) -> String {
             })
         })
         .collect();
-    let mut prepared_image = rqrr::PreparedImage::prepare_from_greyscale(
-        module_rows[0].len() * 4,
-        module_rows.len() * 4,
-        |column, row| {
-            if module_rows[row / 4][column / 4] {
+    let pixel_width = module_rows[0].len() * 4;
+    let pixel_height = module_rows.len() * 4;
+    let gray_levels = (0..pixel_width * pixel_height)
+        .map(|pixel_index| {
+            if module_rows[pixel_index / pixel_width / 4][pixel_index % pixel_width / 4] {
                 0
             } else {
                 255
             }
-        },
-    );
-    let grids = prepared_image.detect_grids();
-    assert_eq!(grids.len(), 1, "the reader finds one QR code");
-    grids[0].decode().expect("the QR code decodes").1
+        })
+        .collect();
+    decode_qr_gray_levels(gray_levels, pixel_width as u32, pixel_height as u32)
+}
+
+/// The text a QR reader finds in a picture of `pixel_width` by
+/// `pixel_height` pixels, given as one gray level a pixel, row by row.
+pub(crate) fn decode_qr_gray_levels(
+    gray_levels: Vec<u8>,
+    pixel_width: u32,
+    pixel_height: u32,
+) -> String {
+    rxing::helpers::detect_in_luma(
+        gray_levels,
+        pixel_width,
+        pixel_height,
+        Some(rxing::BarcodeFormat::QR_CODE),
+    )
+    .expect("the reader finds and decodes one QR code")
+    .getText()
+    .to_owned()
 }
 
 #[test]

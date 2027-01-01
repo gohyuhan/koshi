@@ -903,7 +903,9 @@ pub enum CliCommand {
         )]
         tailscale_device_word: Option<String>,
         /// Also draw the code as a QR code on standard error, for the camera of
-        /// a phone. The terminal must be large enough to hold the whole drawing.
+        /// a phone: a picture with the koshi logo on a terminal that shows
+        /// pictures, and text on every other terminal. The terminal must be
+        /// large enough to hold the whole drawing.
         #[arg(
             long = "qr",
             conflicts_with_all = [

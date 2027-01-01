@@ -521,6 +521,24 @@ fn a_line_that_is_not_a_listed_number_is_refused() {
 /// It serves one connection and records each request before it answers it. A
 /// caller that has its answer finds its request already in the returned list.
 fn build_recording_router(runtime_directory: &Path) -> Arc<Mutex<Vec<&'static str>>> {
+    serve_stand_in_router(runtime_directory, |_| {
+        RouterResult::Error(IpcErrorPayload {
+            code: IpcErrorCode::BadToken,
+            message: String::from("the stand-in router refuses every request after the Hello"),
+        })
+    })
+}
+
+/// A stand-in router that records the name of every request it is asked. It
+/// answers a Hello with the settled protocol version and every other request
+/// with what `answer_request` gives for it.
+///
+/// It serves one connection and records each request before it answers it. A
+/// caller that has its answer finds its request already in the returned list.
+fn serve_stand_in_router(
+    runtime_directory: &Path,
+    answer_request: impl Fn(&RouterRequestKind) -> RouterResult + Send + 'static,
+) -> Arc<Mutex<Vec<&'static str>>> {
     let socket_address = compute_router_socket_address(runtime_directory);
     let listener = Listener::bind(&socket_address).expect("bind the stand-in router");
     EndpointFile {
@@ -548,12 +566,7 @@ fn build_recording_router(runtime_directory: &Path) -> Arc<Mutex<Vec<&'static st
                     build_version: String::new(),
                     process_image_id: Some(ProcessImageId::get_own()),
                 },
-                _ => RouterResult::Error(IpcErrorPayload {
-                    code: IpcErrorCode::BadToken,
-                    message: String::from(
-                        "the stand-in router refuses every request after the Hello",
-                    ),
-                }),
+                other_request_kind => answer_request(&other_request_kind),
             };
             let _ = connection.send(&RouterResponse {
                 request_id: Some(request.request_id),
@@ -4300,6 +4313,7 @@ fn attaching_a_session_of_this_user_reads_no_shared_directory() {
 
 /// Dial `home` for the session `session_id` with `shared_sessions_base_directory`
 /// and no router, and hand back the error.
+#[cfg(unix)]
 fn dial_missing_session(
     home: &Home,
     session_id: SessionId,
@@ -4419,6 +4433,90 @@ fn an_owned_target_keeps_its_owner_once_that_users_folder_advertises_it() {
         panic!("expected SessionNotFound, got {lookup_without_shared_directory:?}");
     };
     assert_eq!(session_name, owned_target_text);
+}
+
+/// Bind a socket for `session_id` in a folder of `shared_sessions_base_directory`
+/// named for another user, and hand back the user id that owns that folder.
+#[cfg(unix)]
+fn advertise_session_in_another_users_folder(
+    shared_sessions_base_directory: &Path,
+    session_id: SessionId,
+) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+
+    let folder_owner_user_id = std::fs::metadata(shared_sessions_base_directory)
+        .expect("read the shared directory")
+        .uid();
+    let user_directory =
+        shared_sessions_base_directory.join((folder_owner_user_id + 1).to_string());
+    std::fs::create_dir(&user_directory).expect("create a user's folder");
+    drop(
+        std::os::unix::net::UnixListener::bind(user_directory.join(format!("{session_id}.sock")))
+            .expect("bind the session socket"),
+    );
+    folder_owner_user_id
+}
+
+/// A stand-in router that finds the session `session_id` for every attach
+/// lookup.
+#[cfg(unix)]
+fn serve_router_finding_session(runtime_directory: &Path, session_id: SessionId) {
+    serve_stand_in_router(runtime_directory, move |_| {
+        RouterResult::Found(koshi_ipc::router::SessionAddress {
+            session_id,
+            session_name: String::from("quiet-lake"),
+            socket_address: String::from("/home/user/session.sock"),
+            process_id: 5000,
+        })
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_name_the_router_finds_in_another_users_folder_carries_that_folders_owner() {
+    let runtime_directory = build_test_runtime_directory();
+    let shared_sessions_base_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    serve_router_finding_session(runtime_directory.path(), session_id);
+    let folder_owner_user_id = advertise_session_in_another_users_folder(
+        shared_sessions_base_directory.path(),
+        session_id,
+    );
+
+    assert_eq!(
+        resolve_local_session_target(
+            runtime_directory.path(),
+            Some(shared_sessions_base_directory.path()),
+            "quiet-lake",
+        )
+        .expect("the router finds the session"),
+        (session_id, Some(folder_owner_user_id))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_name_the_router_finds_among_this_users_sessions_carries_no_owner() {
+    let runtime_directory = build_test_runtime_directory();
+    let shared_sessions_base_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    serve_router_finding_session(runtime_directory.path(), session_id);
+    advertise_session_in_another_users_folder(shared_sessions_base_directory.path(), session_id);
+    std::fs::write(
+        EndpointFile::resolve_endpoint_file_path(runtime_directory.path(), session_id),
+        "",
+    )
+    .expect("write this user's endpoint file");
+
+    assert_eq!(
+        resolve_local_session_target(
+            runtime_directory.path(),
+            Some(shared_sessions_base_directory.path()),
+            "quiet-lake",
+        )
+        .expect("the router finds the session"),
+        (session_id, None)
+    );
 }
 
 #[test]
@@ -4554,9 +4652,10 @@ struct TestControlSocket {
 
 /// A mover whose input relay feeds a channel that nothing reads.
 fn build_test_session_mover() -> session_move::SessionMover {
-    session_move::SessionMover::from_input_relay(session_move::InputRelay::start(
-        build_incoming_channel().0,
-    ))
+    session_move::SessionMover::from_input_relay(
+        session_move::InputRelay::start(build_incoming_channel().0),
+        session_move::StartedSessionEnds::default(),
+    )
 }
 
 /// An uplink numbered from [`FIRST_POST_ATTACH_REQUEST_ID`] that queues every

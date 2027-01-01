@@ -73,12 +73,14 @@ mod image_output;
 mod paint_driver;
 mod platform;
 mod reader;
+mod terminal_picture;
 
 pub(crate) use self::image_output::{ImageOutputKind, ImageOutputState};
 pub(crate) use self::paint_driver::{
     build_hyperlink_uri_by_written_id, get_drawn_glyph, PaintDriver, TerminalOutput,
     TerminalOutputBackend,
 };
+pub use self::terminal_picture::{probe_terminal_pictures, TerminalPictures};
 
 const TERMINAL_QUERY_TIMEOUT_DURATION: Duration = Duration::from_millis(300);
 

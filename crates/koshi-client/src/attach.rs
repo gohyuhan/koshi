@@ -4052,14 +4052,18 @@ fn resolve_session(
 /// [`load_session_endpoint`](ipc_client::load_session_endpoint) finds that
 /// session in the folder of user `1001` alone: the answer carries `Some(1001)`.
 /// Every other `selector` is a `session-<uuid>` id, a bare UUID, or a session
-/// display name that [`lookup_session_address`] asks the router for: the answer
+/// display name that [`lookup_session_address`] asks the router for. The
+/// answer carries the user id whose folder of `shared_sessions_base_directory`
+/// advertises that session, as `ipc_client::find_foreign_session_advertisement`
+/// finds it, and `None` for a session of this user's. On Windows it always
 /// carries `None`.
 ///
 /// # Errors
 /// [`CliError::InvalidArgs`] for a `selector` with a `/` that is not
 /// `<user id>/session-<uuid>`. Every error of
-/// [`load_session_endpoint`](ipc_client::load_session_endpoint) and of
-/// [`lookup_session_address`].
+/// [`load_session_endpoint`](ipc_client::load_session_endpoint), of
+/// [`lookup_session_address`], and of
+/// `ipc_client::find_foreign_session_advertisement`.
 fn resolve_local_session_target(
     runtime_directory: &Path,
     shared_sessions_base_directory: Option<&Path>,
@@ -4080,10 +4084,27 @@ fn resolve_local_session_target(
                 Some(owned_session_id.owner_user_id),
             ))
         }
-        None => Ok((
-            lookup_session_address(runtime_directory, selector)?.session_id,
-            None,
-        )),
+        None => {
+            let session_id = lookup_session_address(runtime_directory, selector)?.session_id;
+            #[cfg(unix)]
+            let owner_user_id = match shared_sessions_base_directory {
+                Some(shared_sessions_base_directory) => {
+                    ipc_client::find_foreign_session_advertisement(
+                        shared_sessions_base_directory,
+                        runtime_directory,
+                        session_id,
+                        None,
+                    )?
+                    .map(|foreign_session_advertisement| {
+                        foreign_session_advertisement.owner_user_id
+                    })
+                }
+                None => None,
+            };
+            #[cfg(windows)]
+            let owner_user_id: Option<u32> = None;
+            Ok((session_id, owner_user_id))
+        }
     }
 }
 
@@ -4895,6 +4916,7 @@ fn attach_terminal(
     let mut moved_terminal_focus: Option<Option<bool>> = None;
     // The tab the move that reached this attachment asked to show.
     let mut moved_tab_id: Option<TabId> = None;
+    let started_session_ends = session_move::StartedSessionEnds::default();
 
     let (ending, session_id) = loop {
         let shared_sessions_base_directory = resolve_shared_sessions_base_directory_for_layer(
@@ -4930,7 +4952,10 @@ fn attach_terminal(
             local_address: _,
             server_access,
         } = arrived_session.joined_session.release_joined_session();
-        let session_mover = session_move::SessionMover::from_input_relay(input_relay.clone());
+        let session_mover = session_move::SessionMover::from_input_relay(
+            input_relay.clone(),
+            started_session_ends.clone(),
+        );
         let incoming_sender = arrived_session.incoming_sender;
         let incoming_receiver = arrived_session.incoming_receiver;
         let link_check = arrived_session.link_check;
@@ -5146,12 +5171,23 @@ fn attach_terminal(
     // byte: each frame ends with a flush of its output. Shutting the terminal
     // owner down writes the mode cleanup, which leaves the alternate screen
     // and shows the cursor. Dropping the guard then runs its cleanup hooks.
-    // The watch stops after that, and a termination signal it took ends the
-    // process before anything is printed.
+    // The watch stops after that. Then every move thread and every end of a
+    // session that a move started and this terminal never showed is waited
+    // for, and each end that failed prints one line. A termination signal the
+    // watch took ends the process after that wait, before the ending message.
     drop(screen);
     terminal_owner.shutdown_terminal();
     drop(terminal_cleanup_guard);
     drop(terminal_close_watch);
+    if started_session_ends.has_running_thread() {
+        let _ = writeln!(
+            io::stderr(),
+            "Stopping a session move, and ending any session it started."
+        );
+    }
+    for end_failure in started_session_ends.wait_for_session_ends() {
+        let _ = writeln!(io::stderr(), "{end_failure}");
+    }
     end_process_after_termination_signal();
     report_attachment_ending(&home, ending, session_id, client_executable_watch)
 }

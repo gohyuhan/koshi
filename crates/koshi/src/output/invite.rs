@@ -1,6 +1,6 @@
 //! Renderers for the `koshi invite` answers: the lines around a code, the lines of
 //! an invite for a Tailscale device, the line a cancel prints, and the QR code of
-//! `koshi invite --qr`.
+//! `koshi invite --qr`, as text and as a picture.
 
 use koshi_core::geometry::Size;
 use koshi_core::text::{format_counted_noun, sanitize_reported_text};
@@ -11,6 +11,10 @@ use qrcodegen::{QrCode, QrCodeEcc};
 use super::ConnectTarget;
 use crate::cli::{format_duration_argument, Expiry};
 use koshi_core::command_target::SessionReference;
+
+mod qr_picture;
+
+pub use qr_picture::render_invite_qr_picture;
 
 /// The line above the code: what its holder can do on the machine named
 /// `host_name`, or on `this machine` for `None`. An invite for the whole
