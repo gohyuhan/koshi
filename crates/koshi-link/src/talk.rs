@@ -255,8 +255,6 @@ pub fn parse_session_hello_answer(
 /// What a router named in the Hello answer that opened a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterHelloAnswer {
-    /// The control-plane version the router settled on for the connection.
-    pub protocol_version: u32,
     /// The build the router named, filtered by [`sanitize_reported_text`].
     pub build_version: String,
     /// The process image of the router that answered, or `None` from a koshi
@@ -286,7 +284,6 @@ pub(crate) fn parse_router_hello_answer(
         } => {
             ROUTER_PEER_WORDS.validate_settled_protocol_version(protocol_version)?;
             Ok(RouterHelloAnswer {
-                protocol_version,
                 build_version: sanitize_reported_text(&build_version),
                 process_image_id,
             })

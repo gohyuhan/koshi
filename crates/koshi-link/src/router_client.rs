@@ -45,7 +45,7 @@ use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, Proces
 use koshi_ipc::router::{
     resolve_router_endpoint_path, resolve_router_program_file_path, IncomingRouterResponse,
     RemotePortClosedReason, RouterRequest, RouterRequestKind, RouterResult, SessionVariables,
-    ROUTER_RESTARTING_MESSAGE,
+    MIN_ROUTER_PROTOCOL_VERSION, ROUTER_RESTARTING_MESSAGE,
 };
 use koshi_ipc::session_folder::SessionFolderChange;
 use koshi_ipc::transfer::TransferStop;
@@ -362,8 +362,12 @@ pub fn follow_session_folder(
             if !register_connection_closer(connection_closer) {
                 return Ok(Some(()));
             }
-            let Some((mut response_reader, mut request_writer)) =
-                send_router_hello(connection, router_endpoint, None)?
+            let Some((mut response_reader, mut request_writer)) = send_router_hello(
+                connection,
+                router_endpoint,
+                MIN_ROUTER_PROTOCOL_VERSION,
+                None,
+            )?
             else {
                 return Ok(None);
             };
@@ -730,8 +734,12 @@ pub fn find_running_router_hello_answer(
         runtime_directory,
         answer_deadline,
         |connection, router_endpoint| {
-            let Some((mut response_reader, _request_writer)) =
-                send_router_hello(connection, router_endpoint, answer_deadline)?
+            let Some((mut response_reader, _request_writer)) = send_router_hello(
+                connection,
+                router_endpoint,
+                MIN_ROUTER_PROTOCOL_VERSION,
+                answer_deadline,
+            )?
             else {
                 return Ok(None);
             };
@@ -745,6 +753,7 @@ pub fn find_running_router_hello_answer(
 
 /// Split `connection`, opened to the router `router_endpoint` names, set
 /// `answer_deadline` on both halves, and write the Hello with request id `1`,
+/// asking for the control-plane versions from `minimum_protocol_version` up and
 /// presenting the token `router_endpoint` carries.
 ///
 /// `Ok(None)` means the router closed the connection before the write, as
@@ -755,6 +764,7 @@ pub fn find_running_router_hello_answer(
 fn send_router_hello(
     connection: Connection,
     router_endpoint: &EndpointFile,
+    minimum_protocol_version: u32,
     answer_deadline: Option<Instant>,
 ) -> Result<Option<(FrameReader, FrameWriter)>, CliError> {
     let (mut response_reader, mut request_writer) = connection.split();
@@ -763,6 +773,7 @@ fn send_router_hello(
     let hello_request = RouterRequest {
         request_id: 1,
         request_kind: RouterRequestKind::build_hello_request(
+            minimum_protocol_version,
             router_endpoint.connection_token.clone(),
         ),
     };
@@ -855,8 +866,12 @@ fn exchange_router_restart_on_connection(
     router_endpoint: &EndpointFile,
     answer_deadline: Instant,
 ) -> Result<Option<RouterRestart>, CliError> {
-    let Some((mut response_reader, mut request_writer)) =
-        send_router_hello(connection, router_endpoint, Some(answer_deadline))?
+    let Some((mut response_reader, mut request_writer)) = send_router_hello(
+        connection,
+        router_endpoint,
+        MIN_ROUTER_PROTOCOL_VERSION,
+        Some(answer_deadline),
+    )?
     else {
         return Ok(None);
     };
@@ -1135,8 +1150,12 @@ fn exchange_router_request_on_connection(
     request_kind: &RouterRequestKind,
     answer_deadline: Option<Instant>,
 ) -> Result<Option<RouterResult>, CliError> {
-    let Some((mut response_reader, mut request_writer)) =
-        send_router_hello(connection, endpoint, answer_deadline)?
+    let Some((mut response_reader, mut request_writer)) = send_router_hello(
+        connection,
+        endpoint,
+        MIN_ROUTER_PROTOCOL_VERSION,
+        answer_deadline,
+    )?
     else {
         return Ok(None);
     };
@@ -1294,18 +1313,24 @@ fn read_created_session_id(router_result: RouterResult) -> Result<SessionId, Cli
 
 /// The lowest control-plane version whose router ends a session that a
 /// `CreateSession` with `is_claim_required` `Some(true)` started, when the
-/// connection closes before a `ClaimSession`.
+/// connection closes before a `ClaimSession`. The Hello of
+/// [`request_claimed_session`] asks for this version at least.
 const CLAIMED_SESSION_PROTOCOL_VERSION: u32 = 4;
 
 /// Ask the router to make a new session, as [`request_new_session`] does with
 /// no profile and no other-users answer, and keep the connection that asked as
 /// a [`SessionClaim`]. Starts a router first when none is running.
 ///
+/// The Hello asks for control-plane version 4 at least. A router that speaks
+/// only 3 refuses it, and the create behind it gets `HelloRequired`, so that
+/// router starts no session. That refusal then goes as
+/// [`submit_router_request`] states: a wait for the router's restart into this
+/// build, or the `koshi restart-servers` hint.
+///
 /// `request_stop` holds the connection of each attempt. Once it is stopped,
 /// no attempt writes the create and no router is started, and the connection
-/// of a running attempt closes. A router that speaks control-plane version 4
-/// then ends the session it started for the create, as
-/// [`SessionClaim`] states.
+/// of a running attempt closes. The router then ends the session it started
+/// for the create, as [`SessionClaim`] states.
 ///
 /// # Errors
 /// What [`request_new_session`] gives. [`CliError::Runtime`] reading `the
@@ -1333,7 +1358,7 @@ pub fn request_claimed_session(
         }
         Ok(())
     };
-    let mut answered_connection: Option<(FrameReader, FrameWriter, u32)> = None;
+    let mut answered_connection: Option<(FrameReader, FrameWriter)> = None;
     let router_result = submit_router_exchange(
         runtime_directory,
         |connection, router_endpoint| {
@@ -1342,8 +1367,12 @@ pub fn request_claimed_session(
                 .create_connection_closer()
                 .map_err(build_ipc_unavailable_error)?;
             request_stop.register_attempt_connection_closer(connection_closer);
-            let Some((mut response_reader, mut request_writer)) =
-                send_router_hello(connection, router_endpoint, None)?
+            let Some((mut response_reader, mut request_writer)) = send_router_hello(
+                connection,
+                router_endpoint,
+                CLAIMED_SESSION_PROTOCOL_VERSION,
+                None,
+            )?
             else {
                 return Ok(None);
             };
@@ -1352,22 +1381,17 @@ pub fn request_claimed_session(
             {
                 return find_failure_before_hello_answer(ipc_error, None);
             }
-            let Some(hello_answer) = receive_router_hello_answer(&mut response_reader, None)?
-            else {
+            if receive_router_hello_answer(&mut response_reader, None)?.is_none() {
                 return Ok(None);
-            };
+            }
             let router_result = receive_router_result(&mut response_reader, None)?;
-            answered_connection = Some((
-                response_reader,
-                request_writer,
-                hello_answer.protocol_version,
-            ));
+            answered_connection = Some((response_reader, request_writer));
             Ok(Some(router_result))
         },
         check_request_stop,
     )?;
     let session_id = read_created_session_id(router_result)?;
-    let (response_reader, request_writer, protocol_version) =
+    let (response_reader, request_writer) =
         answered_connection.expect("the connection that read the Created answer is kept");
     Ok((
         session_id,
@@ -1375,15 +1399,13 @@ pub fn request_claimed_session(
             session_id,
             _response_reader: response_reader,
             request_writer,
-            is_ended_by_router: protocol_version >= CLAIMED_SESSION_PROTOCOL_VERSION,
         },
     ))
 }
 
 /// The connection that asked [`request_claimed_session`] for a session, held
-/// open. A router that speaks control-plane version 4 ends the session when
-/// this drops before [`SessionClaim::claim`], and a due restart of that
-/// router waits until then. A router that speaks 3 ends nothing.
+/// open. The router ends the session when this drops before
+/// [`SessionClaim::claim`], and a due restart of that router waits until then.
 pub struct SessionClaim {
     /// The session the router started.
     session_id: SessionId,
@@ -1391,30 +1413,17 @@ pub struct SessionClaim {
     _response_reader: FrameReader,
     /// The write half of the connection.
     request_writer: FrameWriter,
-    /// Whether the router ends the session when this drops unclaimed: the
-    /// router speaks control-plane version 4 or later.
-    is_ended_by_router: bool,
 }
 
 impl SessionClaim {
-    /// Whether the router ends the session when this drops before
-    /// [`SessionClaim::claim`].
-    #[must_use]
-    pub fn is_ended_by_router(&self) -> bool {
-        self.is_ended_by_router
-    }
-
     /// Keep the session running, and close the connection. Writes
     /// `ClaimSession`, and reads no answer: the router reads the claim before
-    /// it reads the close. With a router that ends nothing, writes nothing.
+    /// it reads the close.
     ///
     /// # Errors
     /// [`CliError::IpcUnavailable`] when the claim cannot be written. The
     /// router then ends the session.
     pub fn claim(mut self) -> Result<(), CliError> {
-        if !self.is_ended_by_router {
-            return Ok(());
-        }
         let claim_request = RouterRequest {
             request_id: 3,
             request_kind: RouterRequestKind::ClaimSession {

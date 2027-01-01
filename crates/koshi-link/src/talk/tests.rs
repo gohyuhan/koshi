@@ -542,7 +542,6 @@ fn a_router_hello_hands_back_the_build_and_the_process_image_the_router_named() 
     assert_eq!(
         parse_router_hello_answer(incoming_response).expect("a version inside the range opens"),
         RouterHelloAnswer {
-            protocol_version: CONTROL_PROTOCOL.maximum_version,
             build_version: "0.9.9".to_string(),
             process_image_id: Some(router_process_image_id),
         }
@@ -560,7 +559,6 @@ fn a_koshi_0_5_0_router_hello_hands_back_no_process_image() {
     assert_eq!(
         parse_router_hello_answer(incoming_response).expect("a version inside the range opens"),
         RouterHelloAnswer {
-            protocol_version: CONTROL_PROTOCOL.maximum_version,
             build_version: "0.5.0".to_string(),
             process_image_id: None,
         }

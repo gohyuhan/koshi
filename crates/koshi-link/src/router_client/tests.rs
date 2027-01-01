@@ -723,7 +723,10 @@ fn a_restart_the_router_answers_nothing_to_by_the_deadline_is_unanswered_and_clo
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
         vec![
-            RouterRequestKind::build_hello_request(router_connection_token),
+            RouterRequestKind::build_hello_request(
+                MIN_ROUTER_PROTOCOL_VERSION,
+                router_connection_token
+            ),
             RouterRequestKind::Restart,
         ]
     );
@@ -747,6 +750,7 @@ fn a_restart_whose_hello_gets_no_answer_by_the_deadline_writes_no_restart() {
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
         vec![RouterRequestKind::build_hello_request(
+            MIN_ROUTER_PROTOCOL_VERSION,
             router_connection_token
         )]
     );
@@ -770,6 +774,7 @@ fn a_router_version_read_with_no_answer_by_the_deadline_is_a_router_answer_timeo
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
         vec![RouterRequestKind::build_hello_request(
+            MIN_ROUTER_PROTOCOL_VERSION,
             router_connection_token
         )]
     );
@@ -991,7 +996,10 @@ fn a_router_that_answers_nothing_by_the_deadline_reports_no_answer() {
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
         vec![
-            RouterRequestKind::build_hello_request(router_connection_token),
+            RouterRequestKind::build_hello_request(
+                MIN_ROUTER_PROTOCOL_VERSION,
+                router_connection_token
+            ),
             RouterRequestKind::RemoteStatus,
         ]
     );
@@ -1018,7 +1026,10 @@ fn a_router_that_answers_the_hello_and_no_count_by_the_deadline_reports_no_answe
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
         vec![
-            RouterRequestKind::build_hello_request(router_connection_token),
+            RouterRequestKind::build_hello_request(
+                MIN_ROUTER_PROTOCOL_VERSION,
+                router_connection_token
+            ),
             RouterRequestKind::RemoteStatus,
         ]
     );
@@ -1546,7 +1557,10 @@ fn build_expected_claimed_create_requests(
     trailing_request_kinds: Vec<RouterRequestKind>,
 ) -> Vec<RouterRequestKind> {
     let mut request_kinds = vec![
-        RouterRequestKind::build_hello_request(ConnectionToken::from_secret("secret")),
+        RouterRequestKind::build_hello_request(
+            CLAIMED_SESSION_PROTOCOL_VERSION,
+            ConnectionToken::from_secret("secret"),
+        ),
         build_expected_create_session_request(runtime_directory, None, None, Some(true)),
     ];
     request_kinds.extend(trailing_request_kinds);
@@ -1566,7 +1580,6 @@ fn a_claimed_create_hands_back_the_id_and_the_claim_writes_claim_session_before_
     let (returned_session_id, session_claim) =
         request_claimed_session(runtime_directory.path(), &TransferStop::default())
             .expect("the create succeeds");
-    assert!(session_claim.is_ended_by_router());
     session_claim.claim().expect("the claim is written");
 
     assert_eq!(returned_session_id, created_session_id);
@@ -1603,27 +1616,33 @@ fn a_claimed_create_dropped_unclaimed_closes_its_connection_with_no_claim() {
 }
 
 #[test]
-fn a_claimed_create_on_a_router_speaking_3_is_not_ended_by_it_and_writes_no_claim() {
+fn a_claimed_create_to_a_router_speaking_only_3_asks_for_4_and_names_restart_servers() {
     let runtime_directory = build_test_runtime_directory();
-    let created_session_id = SessionId::new();
     let router_thread = spawn_router_answering_create(
         runtime_directory.path(),
-        RouterResult::Hello {
-            protocol_version: 3,
-            build_version: "0.7.0".to_string(),
-            process_image_id: Some(ProcessImageId::get_own()),
-        },
-        created_session_id,
+        RouterResult::Error(IpcErrorPayload {
+            code: IpcErrorCode::UnsupportedVersion,
+            message: VERSION_REFUSAL_SENTENCE.to_string(),
+        }),
+        SessionId::new(),
     );
 
-    let (_, session_claim) =
+    let Err(claim_error) =
         request_claimed_session(runtime_directory.path(), &TransferStop::default())
-            .expect("the create succeeds");
-    assert!(!session_claim.is_ended_by_router());
-    session_claim
-        .claim()
-        .expect("a claim to such a router writes nothing");
+    else {
+        panic!("the router refuses the Hello");
+    };
 
+    let CliError::ProtocolVersionRefused { detail } = claim_error else {
+        panic!("expected ProtocolVersionRefused, got {claim_error:?}");
+    };
+    assert_eq!(
+        detail,
+        format!(
+            "{VERSION_REFUSAL_SENTENCE}. It runs a koshi older than {} that cannot restart into it. To recover, run: koshi restart-servers",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
         build_expected_claimed_create_requests(runtime_directory.path(), Vec::new())

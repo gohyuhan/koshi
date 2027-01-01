@@ -241,35 +241,6 @@ impl<'a> TextView<'a> {
         .flatten()
     }
 
-    /// The text of row `row_index`: the character and the combining characters
-    /// of each cell in column order, without the blank right half of a wide
-    /// glyph, the spacer of [`is_wide_wrap_spacer`](Self::is_wide_wrap_spacer)
-    /// and the blanks at the end. Empty when the row is gone.
-    ///
-    /// Example: a row that shows `ok 漢` and then blanks gives `ok 漢`.
-    #[must_use]
-    pub fn read_row_text(&self, row_index: u64) -> String {
-        let column_count = usize::from(self.get_column_count());
-        self.read_row(row_index, |row_cells, row_end| {
-            let text_cell_count = if row_end == RowEnd::SoftWide {
-                column_count.saturating_sub(1)
-            } else {
-                column_count
-            };
-            let mut row_text = String::new();
-            for cell in row_cells.iter().take(text_cell_count) {
-                if cell.get_display_width() == 0 {
-                    continue;
-                }
-                row_text.push(cell.get_character());
-                row_text.extend(cell.list_combining_characters());
-            }
-            row_text.truncate(row_text.trim_end_matches(' ').len());
-            row_text
-        })
-        .unwrap_or_default()
-    }
-
     /// How row `row_index` ended, or `None` if that row has been dropped from
     /// history or is past the bottom of the live screen. Decodes nothing.
     #[must_use]

@@ -1230,7 +1230,10 @@ fn a_hello_with_the_right_version_and_token_is_accepted() {
 #[test]
 fn a_hello_built_here_names_this_builds_range() {
     assert_eq!(
-        RouterRequestKind::build_hello_request(build_test_connection_token()),
+        RouterRequestKind::build_hello_request(
+            MIN_ROUTER_PROTOCOL_VERSION,
+            build_test_connection_token(),
+        ),
         RouterRequestKind::Hello {
             minimum_protocol_version: 3,
             maximum_protocol_version: 4,
@@ -1473,6 +1476,7 @@ fn a_second_hello_with_a_narrower_range_settles_the_version_again_from_that_rang
         RouterHandshake::from_connection_token(build_test_connection_token());
     router_handshake
         .validate_request_kind(&RouterRequestKind::build_hello_request(
+            MIN_ROUTER_PROTOCOL_VERSION,
             build_test_connection_token(),
         ))
         .expect("the first Hello is accepted");
@@ -1560,6 +1564,7 @@ fn every_other_kind_is_refused_by_name_before_a_hello_and_served_after_one() {
 
     router_handshake
         .validate_request_kind(&RouterRequestKind::build_hello_request(
+            MIN_ROUTER_PROTOCOL_VERSION,
             build_test_connection_token(),
         ))
         .expect("the Hello is accepted");

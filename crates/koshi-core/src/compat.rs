@@ -160,9 +160,9 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// Version 4 adds `is_claim_required` to `CreateSession`, and the
 /// `ClaimSession` request with its `SessionClaimed` answer. With
 /// `is_claim_required` `Some(true)`, the router ends the new session when the
-/// connection closes before a `ClaimSession` for it. A router speaking 3
-/// ignores the field and answers `ClaimSession` with the `UnsupportedKind`
-/// refusal.
+/// connection closes before a `ClaimSession` for it. The Hello of a connection
+/// that sends such a create asks for version 4 at least, so a router speaking
+/// 3 refuses that Hello and answers the create with `HelloRequired`.
 ///
 /// Version 4 adds the session folder requests: `OpenSessionFolder`,
 /// `CloseSessionFolder`, `FollowSessionFolder`, `AnswerWaitingEdit` and

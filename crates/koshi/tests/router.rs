@@ -19,7 +19,7 @@ use koshi_ipc::protocol::{IpcErrorCode, IpcErrorPayload};
 use koshi_ipc::router::{
     resolve_router_endpoint_path, resolve_router_lock_path, resolve_router_program_file_path,
     RouterRequest, RouterRequestKind, RouterResponse, RouterResult, SessionAddress,
-    SessionSelector,
+    SessionSelector, MIN_ROUTER_PROTOCOL_VERSION,
 };
 use koshi_ipc::transport::Connection;
 
@@ -54,7 +54,10 @@ fn find_router_hello_version(runtime_directory: &Path) -> Option<String> {
     let mut connection = Connection::connect(&router_endpoint.socket_address).ok()?;
     let hello_request = RouterRequest {
         request_id: 1,
-        request_kind: RouterRequestKind::build_hello_request(router_endpoint.connection_token),
+        request_kind: RouterRequestKind::build_hello_request(
+            MIN_ROUTER_PROTOCOL_VERSION,
+            router_endpoint.connection_token,
+        ),
     };
     connection.send(&hello_request).ok()?;
     let router_response: RouterResponse = connection.recv().ok()?;
@@ -862,6 +865,7 @@ fn a_failed_restart_leaves_the_router_serving_hung_up_clients() {
         let hello_request = RouterRequest {
             request_id: 1,
             request_kind: RouterRequestKind::build_hello_request(
+                MIN_ROUTER_PROTOCOL_VERSION,
                 router_endpoint_file.connection_token.clone(),
             ),
         };

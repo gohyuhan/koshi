@@ -39,7 +39,7 @@ use koshi_ipc::remote_wire::{
     self, RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION,
     REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
 };
-use koshi_ipc::router::RouterRequest;
+use koshi_ipc::router::{RouterRequest, MIN_ROUTER_PROTOCOL_VERSION};
 use koshi_link::ipc_client::ForeignSessionAdvertisement;
 use koshi_link::remote_client::{self, DIAL_TIMEOUT_DURATION};
 #[cfg(unix)]
@@ -6890,7 +6890,10 @@ fn the_accept_loop_serves_a_connection_this_user_opened() {
     caller_connection
         .send(&RouterRequest {
             request_id: 1,
-            request_kind: RouterRequestKind::build_hello_request(router_connection_token),
+            request_kind: RouterRequestKind::build_hello_request(
+                MIN_ROUTER_PROTOCOL_VERSION,
+                router_connection_token,
+            ),
         })
         .expect("the hello is written");
     let hello_response: RouterResponse = caller_connection.recv().expect("the hello is answered");
@@ -14223,6 +14226,7 @@ fn send_claimed_create(claim_test_router: &ClaimTestRouter) -> (Connection, Rout
         .send(&RouterRequest {
             request_id: 1,
             request_kind: RouterRequestKind::build_hello_request(
+                MIN_ROUTER_PROTOCOL_VERSION,
                 claim_test_router.router_connection_token.clone(),
             ),
         })

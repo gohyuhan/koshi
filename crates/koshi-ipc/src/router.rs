@@ -418,13 +418,20 @@ pub enum RouterRequestKind {
 
 impl RouterRequestKind {
     /// The Hello this build opens a router connection with: the control-plane
-    /// versions it speaks, [`MIN_ROUTER_PROTOCOL_VERSION`] then
-    /// [`ROUTER_PROTOCOL_VERSION`], and `connection_token` read from the router's
-    /// endpoint file.
+    /// versions from `minimum_protocol_version` to [`ROUTER_PROTOCOL_VERSION`],
+    /// and `connection_token` read from the router's endpoint file. A request
+    /// that every router this build speaks to can answer passes
+    /// [`MIN_ROUTER_PROTOCOL_VERSION`].
+    ///
+    /// Example: `4` makes a router that speaks only 3 refuse the Hello with
+    /// `UnsupportedVersion`.
     #[must_use]
-    pub fn build_hello_request(connection_token: ConnectionToken) -> RouterRequestKind {
+    pub fn build_hello_request(
+        minimum_protocol_version: u32,
+        connection_token: ConnectionToken,
+    ) -> RouterRequestKind {
         RouterRequestKind::Hello {
-            minimum_protocol_version: MIN_ROUTER_PROTOCOL_VERSION,
+            minimum_protocol_version,
             maximum_protocol_version: ROUTER_PROTOCOL_VERSION,
             connection_token,
         }

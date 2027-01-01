@@ -64,7 +64,7 @@ use koshi_ipc::remote_wire::{
 };
 use koshi_ipc::router::{
     resolve_router_endpoint_path, RemotePort, RouterRequest, RouterRequestKind, RouterResponse,
-    RouterResult, SessionAddress, SessionSelector,
+    RouterResult, SessionAddress, SessionSelector, MIN_ROUTER_PROTOCOL_VERSION,
 };
 use koshi_ipc::tls;
 use koshi_ipc::transport::{build_frame_halves, Connection};
@@ -822,7 +822,10 @@ fn try_connect_to_router(runtime_directory: &Path) -> Option<(Connection, Option
     let mut connection = Connection::connect(&router_endpoint_file.socket_address).ok()?;
     let hello_request = RouterRequest {
         request_id: 1,
-        request_kind: RouterRequestKind::build_hello_request(router_endpoint_file.connection_token),
+        request_kind: RouterRequestKind::build_hello_request(
+            MIN_ROUTER_PROTOCOL_VERSION,
+            router_endpoint_file.connection_token,
+        ),
     };
     connection.send(&hello_request).ok()?;
     let router_response: RouterResponse = connection.recv().ok()?;

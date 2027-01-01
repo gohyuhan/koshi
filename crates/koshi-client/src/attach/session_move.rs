@@ -256,10 +256,9 @@ pub(super) struct MovedSession {
 /// [`UnshownStartedSession::mark_shown`] keeps it running. A drop before that
 /// returns at once and ends the session:
 ///
-/// - a session on this machine whose router ends it
-///   ([`SessionClaim::is_ended_by_router`](router_client::SessionClaim::is_ended_by_router)):
-///   the drop closes the connection that asked for it, and the router ends it;
-/// - every other session: on a thread that `session_ends` holds
+/// - a session on this machine: the drop closes the connection that asked for
+///   it ([`router_client::SessionClaim`]), and the router ends it;
+/// - a session on a server: on a thread that `session_ends` holds
 ///   ([`StartedSessionEnds::start_session_end`]).
 pub(super) struct UnshownStartedSession {
     /// Where the session runs, and its id. `None` once it is shown.
@@ -308,8 +307,8 @@ impl Drop for UnshownStartedSession {
             return;
         };
         match self.session_claim.take() {
-            Some(session_claim) if session_claim.is_ended_by_router() => drop(session_claim),
-            _ => self.session_ends.start_session_end(home, session_id),
+            Some(session_claim) => drop(session_claim),
+            None => self.session_ends.start_session_end(home, session_id),
         }
     }
 }
