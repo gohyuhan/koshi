@@ -4255,18 +4255,24 @@ fn a_target_with_a_slash_that_is_not_an_owned_session_id_is_refused() {
     );
 }
 
+/// A shared directory under `runtime_directory` that is a link to itself, and
+/// the error its read gives. A lookup that reads it fails naming it.
 #[cfg(unix)]
-#[test]
-fn attaching_searches_the_shared_directory_the_passed_koshi_kdl_names() {
-    // No config directory is given: only the passed `koshi.kdl` names a shared
-    // directory. That directory is a link to itself, so its read fails and the
-    // failure names it.
-    let runtime_directory = build_test_runtime_directory();
-    let shared_directory_link = runtime_directory.path().join("shared-link");
+fn build_unreadable_shared_directory(runtime_directory: &Path) -> (PathBuf, std::io::Error) {
+    let shared_directory_link = runtime_directory.join("shared-link");
     std::os::unix::fs::symlink(&shared_directory_link, &shared_directory_link)
         .expect("link the path to itself");
     let link_read_error =
         std::fs::read_dir(&shared_directory_link).expect_err("a link to itself cannot be listed");
+    (shared_directory_link, link_read_error)
+}
+
+#[cfg(unix)]
+#[test]
+fn attaching_a_session_of_this_user_reads_no_shared_directory() {
+    // Only the passed `koshi.kdl` names a shared directory, and its read fails.
+    let runtime_directory = build_test_runtime_directory();
+    let (shared_directory_link, _) = build_unreadable_shared_directory(runtime_directory.path());
     let loaded_app_config = koshi_link::config::build_loaded_app_config(
         &koshi_config::parser::ParsedConfigFile::parse(
             Path::new("koshi.kdl"),
@@ -4276,17 +4282,93 @@ fn attaching_searches_the_shared_directory_the_passed_koshi_kdl_names() {
             ),
         ),
     );
+    let session_id = SessionId::new();
 
     let attach_error = attach_session(
         runtime_directory.path(),
         None,
-        SessionId::new(),
+        session_id,
         loaded_app_config,
     )
-    .expect_err("the shared directory cannot be read");
+    .expect_err("no endpoint file advertises that session");
 
-    let CliError::IpcUnavailable { detail } = attach_error else {
-        panic!("expected IpcUnavailable, got {attach_error:?}");
+    let CliError::SessionNotFound { session_name } = attach_error else {
+        panic!("expected SessionNotFound, got {attach_error:?}");
+    };
+    assert_eq!(session_name, session_id.to_string());
+}
+
+/// Dial `home` for the session `session_id` with `shared_sessions_base_directory`
+/// and no router, and hand back the error.
+fn dial_missing_session(
+    home: &Home,
+    session_id: SessionId,
+    shared_sessions_base_directory: &Path,
+) -> CliError {
+    dial_session(
+        home,
+        &SessionSelector::SessionId(session_id),
+        None,
+        TEXT_ONLY_ATTACH_SETTINGS,
+        None,
+        Some(shared_sessions_base_directory),
+        0,
+        &[],
+        false,
+        None,
+        false,
+        None,
+    )
+    .err()
+    .expect("no session answers")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dial_of_a_session_of_this_user_reads_only_the_runtime_directory() {
+    let runtime_directory = build_test_runtime_directory();
+    let (shared_directory_link, _) = build_unreadable_shared_directory(runtime_directory.path());
+    let session_id = SessionId::new();
+
+    let dial_error = dial_missing_session(
+        &Home::Local {
+            runtime_directory: runtime_directory.path().to_path_buf(),
+            owner_user_id: None,
+        },
+        session_id,
+        &shared_directory_link,
+    );
+
+    let CliError::SessionNotFound { session_name } = dial_error else {
+        panic!("expected SessionNotFound, got {dial_error:?}");
+    };
+    assert_eq!(session_name, session_id.to_string());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dial_of_another_users_session_reads_the_shared_directory() {
+    use std::os::unix::fs::MetadataExt;
+
+    let runtime_directory = build_test_runtime_directory();
+    let (shared_directory_link, link_read_error) =
+        build_unreadable_shared_directory(runtime_directory.path());
+    let other_user_id = std::fs::metadata(runtime_directory.path())
+        .expect("read the runtime directory")
+        .uid()
+        + 1;
+
+    let dial_error = dial_missing_session(
+        &Home::Local {
+            runtime_directory: runtime_directory.path().to_path_buf(),
+            owner_user_id: Some(other_user_id),
+        },
+        SessionId::new(),
+        &shared_directory_link,
+    );
+
+    let CliError::IpcUnavailable { detail } = dial_error else {
+        panic!("expected IpcUnavailable, got {dial_error:?}");
     };
     assert_eq!(
         detail,
@@ -4515,6 +4597,7 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         session_list_link: session_list_link::SessionListLink::default(),
         shared_sessions_base_directory: None,
         replayed_events: VecDeque::new(),
+        image_cache: paint::ImageCache::new(),
         untaken_inputs: VecDeque::new(),
         offline_hold: None,
         held_input_typed_at: None,
@@ -4597,6 +4680,7 @@ fn build_test_control_socket() -> TestControlSocket {
             session_list_link: session_list_link::SessionListLink::default(),
             shared_sessions_base_directory: None,
             replayed_events: VecDeque::new(),
+            image_cache: paint::ImageCache::new(),
             untaken_inputs: VecDeque::new(),
             offline_hold: None,
             held_input_typed_at: None,
@@ -14492,6 +14576,7 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         session_list_link: session_list_link::SessionListLink::default(),
         shared_sessions_base_directory: None,
         replayed_events: VecDeque::new(),
+        image_cache: paint::ImageCache::new(),
         untaken_inputs: VecDeque::new(),
         offline_hold: None,
         held_input_typed_at: None,

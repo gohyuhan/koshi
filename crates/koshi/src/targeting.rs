@@ -221,12 +221,10 @@ pub fn kill_remote_session(
     let kill_session_request = RemoteRequest::KillSession {
         session_reference: session_reference.cloned(),
     };
-    match remote_client::submit_remote_request(server_reference, kill_session_request)? {
-        RemoteRequestAnswer::SessionEnded(session_end_report) => Ok(session_end_report),
-        unexpected_answer => Err(remote_client::build_unexpected_request_answer_error(
-            &unexpected_answer,
-        )),
-    }
+    remote_client::read_session_ended_answer(remote_client::submit_remote_request(
+        server_reference,
+        kill_session_request,
+    )?)
 }
 
 /// The builds the koshi servers of the machine `server_reference` names run: the

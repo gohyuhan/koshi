@@ -79,7 +79,7 @@ impl ListTerminal {
         client.set_viewport_size(viewport_size);
         let shown_session_id = SessionId::new();
         client.apply_client_action(ClientActionKind::ToggleSessionList, None);
-        let shown_session = build_shown_session(shown_session_id, &mouse_frame);
+        let shown_session = build_shown_session(shown_session_id, None, &mouse_frame);
         client.set_session_list(SessionList::new(
             machine_names
                 .iter()
@@ -111,8 +111,11 @@ impl ListTerminal {
             viewport_size,
             &["this machine", "desk", "staging-1", "build-box"],
         );
-        let shown_session =
-            build_shown_session(list_terminal.shown_session_id, &list_terminal.mouse_frame);
+        let shown_session = build_shown_session(
+            list_terminal.shown_session_id,
+            None,
+            &list_terminal.mouse_frame,
+        );
         let mut other_tab = build_tab("vim", "~/code/api", false);
         other_tab.tab_id = list_terminal.other_tab_id;
         list_terminal.update(0, build_answered(vec![shown_session], true));
@@ -124,6 +127,7 @@ impl ListTerminal {
                     session_name: "amber-fox".to_string(),
                     tabs: vec![other_tab],
                     is_waiting: false,
+                    owner_user_id: None,
                 }],
                 true,
             ),
@@ -298,8 +302,11 @@ fn a_double_click_on_a_row_of_every_size_picks_it_and_one_click_does_not() {
                     machine_index: 1,
                     session_id: list_terminal.other_session_id,
                 }),
-                "desk".to_string(),
-                Some("amber-fox".to_string()),
+                PickedSessionListRow {
+                    machine_name: "desk".to_string(),
+                    session_name: Some("amber-fox".to_string()),
+                    owner_user_id: None,
+                },
             )),
             "{viewport_size:?}"
         );
@@ -340,8 +347,11 @@ fn the_wheel_moves_the_rows_and_keeps_the_selection() {
                 machine_index: 0,
                 session_id: list_terminal.shown_session_id,
             }),
-            "this machine".to_string(),
-            Some("quiet-lake".to_string()),
+            PickedSessionListRow {
+                machine_name: "this machine".to_string(),
+                session_name: Some("quiet-lake".to_string()),
+                owner_user_id: None,
+            },
         ))
     );
 }
@@ -372,8 +382,11 @@ fn typed_letters_filter_only_after_the_find_key() {
                 machine_index: 1,
                 session_id: list_terminal.other_session_id,
             }),
-            "desk".to_string(),
-            Some("amber-fox".to_string()),
+            PickedSessionListRow {
+                machine_name: "desk".to_string(),
+                session_name: Some("amber-fox".to_string()),
+                owner_user_id: None,
+            },
         ))
     );
 }
@@ -389,13 +402,17 @@ fn a_find_typed_before_the_machines_arrive_filters_them() {
     list_terminal.type_keys("/ambex");
     list_terminal.press_key(Key::Named(NamedKey::Backspace));
     list_terminal.type_keys("r");
-    let shown_session =
-        build_shown_session(list_terminal.shown_session_id, &list_terminal.mouse_frame);
+    let shown_session = build_shown_session(
+        list_terminal.shown_session_id,
+        None,
+        &list_terminal.mouse_frame,
+    );
     let other_session = ListedSession {
         session_id: list_terminal.other_session_id,
         session_name: "amber-fox".to_string(),
         tabs: vec![build_tab("vim", "~/code/api", false)],
         is_waiting: false,
+        owner_user_id: None,
     };
     list_terminal.client.set_session_list(SessionList::new(
         vec!["this machine".to_string()],
@@ -415,8 +432,11 @@ fn a_find_typed_before_the_machines_arrive_filters_them() {
                 machine_index: 0,
                 session_id: list_terminal.other_session_id,
             }),
-            "this machine".to_string(),
-            Some("amber-fox".to_string()),
+            PickedSessionListRow {
+                machine_name: "this machine".to_string(),
+                session_name: Some("amber-fox".to_string()),
+                owner_user_id: None,
+            },
         ))
     );
 }
@@ -431,8 +451,11 @@ fn n_starts_a_session_where_it_may_and_says_why_where_it_may_not() {
         list_terminal.client.take_session_list_choice(),
         Some((
             SessionListChoice::NewSession { machine_index: 0 },
-            "this machine".to_string(),
-            None,
+            PickedSessionListRow {
+                machine_name: "this machine".to_string(),
+                session_name: None,
+                owner_user_id: None,
+            },
         ))
     );
 }
@@ -478,8 +501,11 @@ fn carry_out(shown_session_id: SessionId, choice: SessionListChoice) -> Vec<IpcR
         },
         (
             choice,
-            "this machine".to_string(),
-            Some("quiet-lake".to_string()),
+            PickedSessionListRow {
+                machine_name: "this machine".to_string(),
+                session_name: Some("quiet-lake".to_string()),
+                owner_user_id: None,
+            },
         ),
     );
     assert_eq!(released_ending, None);
@@ -587,10 +613,125 @@ fn the_session_on_the_screen_picked_after_it_ended_during_a_move_ends_the_attach
                 machine_index: 0,
                 session_id: shown_session_id,
             }),
-            "this machine".to_string(),
-            Some("quiet-lake".to_string()),
+            PickedSessionListRow {
+                machine_name: "this machine".to_string(),
+                session_name: Some("quiet-lake".to_string()),
+                owner_user_id: None,
+            },
         ),
     );
 
     assert_eq!(released_ending, Some(AttachmentEnding::SessionEnded));
+}
+
+#[test]
+fn a_picked_row_of_another_users_session_carries_that_users_id() {
+    let mut list_terminal = ListTerminal::open_on_four_machines((80, 24));
+    let shown_session = build_shown_session(
+        list_terminal.shown_session_id,
+        None,
+        &list_terminal.mouse_frame,
+    );
+    let other_session = ListedSession {
+        session_id: list_terminal.other_session_id,
+        session_name: "amber-fox".to_string(),
+        tabs: vec![build_tab("vim", "~/code/api", false)],
+        is_waiting: false,
+        owner_user_id: Some(1001),
+    };
+    list_terminal.client.set_session_list(SessionList::new(
+        vec!["this machine".to_string()],
+        0,
+        shown_session.clone(),
+    ));
+    list_terminal.update(0, build_answered(vec![shown_session, other_session], true));
+
+    list_terminal.type_keys("/amber");
+    list_terminal.press_key(Key::Named(NamedKey::Enter));
+
+    assert_eq!(
+        list_terminal.client.take_session_list_choice(),
+        Some((
+            SessionListChoice::Open(SessionListEntry::Session {
+                machine_index: 0,
+                session_id: list_terminal.other_session_id,
+            }),
+            PickedSessionListRow {
+                machine_name: "this machine".to_string(),
+                session_name: Some("amber-fox".to_string()),
+                owner_user_id: Some(1001),
+            },
+        ))
+    );
+}
+
+#[test]
+fn another_users_session_with_the_shown_id_is_joined_in_that_users_folder() {
+    let shown_session_id = SessionId::new();
+    let (request_sender, request_receiver) = mpsc::channel::<IpcRequest>();
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.session_list_link.open_list = Some(OpenList {
+        reads: None,
+        saved_servers: Vec::new(),
+        shown_machine_index: 0,
+        machine_count: 1,
+    });
+    let mut client = build_test_client();
+    let home = build_local_home();
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+
+    let released_ending = carry_out_choice(
+        &mut client,
+        &mut uplink,
+        &SessionListPass {
+            home: &home,
+            session_id: shown_session_id,
+            mouse_frame: None,
+            attach_settings: TEXT_ONLY_ATTACH_SETTINGS,
+            cell_size: None,
+            config_directory: None,
+            incoming_sender: &incoming_sender,
+        },
+        (
+            SessionListChoice::Open(SessionListEntry::Session {
+                machine_index: 0,
+                session_id: shown_session_id,
+            }),
+            PickedSessionListRow {
+                machine_name: "this machine".to_string(),
+                session_name: Some("amber-fox".to_string()),
+                owner_user_id: Some(1001),
+            },
+        ),
+    );
+
+    assert_eq!(released_ending, None);
+    let move_result = loop {
+        match incoming_receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Incoming::SessionMove(super::super::session_move::SessionMoveReport::Ended {
+                move_result,
+                ..
+            })) => break move_result,
+            Ok(_) => {}
+            Err(receive_error) => panic!("the move reported no end: {receive_error:?}"),
+        }
+    };
+    let Err(move_failure) = move_result else {
+        panic!("no session of user 1001 runs");
+    };
+    assert_eq!(
+        move_failure.reason,
+        CliError::SessionNotFound {
+            session_name: format!("1001/{shown_session_id}"),
+        }
+        .to_string()
+    );
+    drop(uplink);
+    assert_eq!(
+        request_receiver
+            .try_iter()
+            .map(|request| request.request_kind)
+            .collect::<Vec<IpcRequestKind>>(),
+        Vec::new()
+    );
 }

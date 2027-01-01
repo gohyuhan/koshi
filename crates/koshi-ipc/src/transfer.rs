@@ -1347,6 +1347,34 @@ impl TransferStop {
         *kept_connection = Some(attempt_connection);
     }
 
+    /// Run [`TransferStop::keep_attempt_connection`] unless a stop already
+    /// ran. Returns `false` after a stop: that stop ended the connection. A
+    /// stop and this call never interleave.
+    pub fn keep_attempt_connection_unless_stopped(&self) -> bool {
+        let _kept_connection = self.lock_attempt_connection();
+        if self.is_stopped.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.is_attempt_connection_kept
+            .store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Undo [`TransferStop::keep_attempt_connection`]: each later
+    /// [`TransferStop::stop`] ends the registered connection again, and after
+    /// a stop that already ran, the connection ends now.
+    pub fn clear_attempt_connection_keep(&self) {
+        let kept_connection = self.lock_attempt_connection();
+        self.is_attempt_connection_kept
+            .store(false, Ordering::SeqCst);
+        if !self.is_stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(attempt_connection) = &*kept_connection {
+            attempt_connection.end_connection();
+        }
+    }
+
     /// Drop the kept handle of the attempt that ended. The connection closes
     /// once the attempt's own handles are gone too.
     pub fn clear_attempt_connection(&self) {

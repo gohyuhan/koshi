@@ -489,3 +489,110 @@ fn a_call_stream_the_peer_refuses_settles_refused_with_that_refusal() {
     );
     viewer_engine.close_all();
 }
+
+/// A link writer half whose first write reports on `write_start`, waits
+/// until `write_release` gets a value, then takes every byte. Every later
+/// write takes every byte at once.
+struct HeldLinkWriter {
+    write_start: std::sync::mpsc::Sender<()>,
+    write_release: std::sync::mpsc::Receiver<()>,
+    is_released: bool,
+}
+
+impl Write for HeldLinkWriter {
+    fn write(&mut self, written_bytes: &[u8]) -> io::Result<usize> {
+        if !self.is_released {
+            let _ = self.write_start.send(());
+            let _ = self.write_release.recv();
+            self.is_released = true;
+        }
+        Ok(written_bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl crate::transport::Deadlined for HeldLinkWriter {
+    fn set_deadline(&mut self, _deadline: Option<Instant>) {}
+
+    fn set_idle_timeout(&mut self, _idle_timeout: Option<Duration>) {}
+}
+
+/// A link reader half that reads the end of the stream at once.
+struct EndedLinkReader;
+
+impl Read for EndedLinkReader {
+    fn read(&mut self, _read_buffer: &mut [u8]) -> io::Result<usize> {
+        Ok(0)
+    }
+}
+
+impl crate::transport::Deadlined for EndedLinkReader {
+    fn set_deadline(&mut self, _deadline: Option<Instant>) {}
+
+    fn set_idle_timeout(&mut self, _idle_timeout: Option<Duration>) {}
+}
+
+#[test]
+fn a_call_open_frame_whose_link_write_fails_settles_unsent() {
+    let (viewer_engine, stream_id, call_delivery, _client_end) =
+        open_call_stream_with_no_link_writer(FileServiceCall::ListRoots);
+    lock_stream_table(&viewer_engine.shared_table).link_generation = 1;
+    let (link_end, _peer_end) = crate::forward_stream::tests::build_tcp_pair();
+    link_end
+        .shutdown(std::net::Shutdown::Write)
+        .expect("the link end stops writing");
+    let (_frame_reader, frame_writer) = crate::forward_stream::tests::build_link_halves(&link_end);
+
+    run_link_writer(Arc::clone(&viewer_engine.shared_table), 1, frame_writer);
+
+    assert_eq!(call_delivery.get_state(), CallDeliveryState::Unsent);
+    assert_eq!(
+        viewer_engine.settle_unanswered_call_stream(stream_id, &call_delivery),
+        CallDeliveryState::Unsent
+    );
+    assert!(lock_stream_table(&viewer_engine.shared_table).is_closed);
+}
+
+#[test]
+fn a_settle_during_the_open_frame_write_waits_for_that_write_to_finish() {
+    let (viewer_engine, stream_id, call_delivery, _client_end) =
+        open_call_stream_with_no_link_writer(FileServiceCall::ListRoots);
+    lock_stream_table(&viewer_engine.shared_table).link_generation = 1;
+    let (write_start_sender, write_start_receiver) = std::sync::mpsc::channel();
+    let (write_release_sender, write_release_receiver) = std::sync::mpsc::channel();
+    let (_, frame_writer) = crate::transport::build_frame_halves(
+        Box::new(EndedLinkReader),
+        Box::new(HeldLinkWriter {
+            write_start: write_start_sender,
+            write_release: write_release_receiver,
+            is_released: false,
+        }),
+    );
+    let writer_shared_table = Arc::clone(&viewer_engine.shared_table);
+    let writer_thread =
+        std::thread::spawn(move || run_link_writer(writer_shared_table, 1, frame_writer));
+    write_start_receiver
+        .recv()
+        .expect("the open frame write starts");
+    let settle_engine = viewer_engine.clone();
+    let settle_call_delivery = call_delivery.clone();
+    let settle_thread = std::thread::spawn(move || {
+        settle_engine.settle_unanswered_call_stream(stream_id, &settle_call_delivery)
+    });
+    std::thread::sleep(Duration::from_millis(100));
+
+    assert!(!settle_thread.is_finished());
+    assert_eq!(call_delivery.get_state(), CallDeliveryState::Unsent);
+    write_release_sender
+        .send(())
+        .expect("the open frame write is released");
+    assert_eq!(
+        settle_thread.join().expect("the settle returns"),
+        CallDeliveryState::Sent
+    );
+    viewer_engine.close_all();
+    writer_thread.join().expect("the link writer ends");
+}

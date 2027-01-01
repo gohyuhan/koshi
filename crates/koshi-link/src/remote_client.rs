@@ -2436,8 +2436,11 @@ pub struct RemoteSessionStart {
 ///
 /// `start_stop`, when given, keeps a handle on the socket of each connection
 /// from the moment its TLS handshake ends ([`connect_saved_server`]): a stop
-/// ends the dial and the wait for the answer at once. Once it is stopped, no
-/// request goes out and no connection is dialled.
+/// ends a dial whose request did not leave, and no request goes out after a
+/// stop. A stop after the request left ends the connection once its answer is
+/// read, so the answer names the session it started. A request whose answer
+/// did not arrive is sent again after a stop too, on a connection that no stop
+/// ends.
 ///
 /// # Errors
 /// What [`connect_saved_server`] reports for a dial that sent no request.
@@ -2445,7 +2448,7 @@ pub struct RemoteSessionStart {
 /// started no session, carrying [`CliError::AccessRefused`] for a grant that
 /// ended while the connection stood, and carrying
 /// [`CliError::RemoteStartUnanswered`] for every failure after a request left
-/// that gave no answer, a stop after it included. [`DialError::Refused`]
+/// that gave no answer. [`DialError::Refused`]
 /// carrying [`CliError::Runtime`] `<server>: the start was stopped` for a stop
 /// before any request left.
 pub fn start_remote_session(
@@ -2461,7 +2464,7 @@ pub fn start_remote_session(
     loop {
         let is_start_stopped =
             start_stop.is_some_and(|start_stop| start_stop.get_stop_flag().load(Ordering::SeqCst));
-        let start_result = if is_start_stopped {
+        let start_result = if is_start_stopped && !is_sent_again {
             Err(DialError::Refused(CliError::Runtime {
                 detail: format!("{server_label}: the start was stopped"),
             }))
@@ -2471,7 +2474,8 @@ pub fn start_remote_session(
                 profile: profile_name.map(str::to_string),
                 is_sent_again,
             }));
-            dial_session_start(saved_server, &start_frame, start_stop, progress_line)
+            let attempt_stop = if is_start_stopped { None } else { start_stop };
+            dial_session_start(saved_server, &start_frame, attempt_stop, progress_line)
         };
         let dial_error = match start_result {
             Ok(remote_session_start) => return Ok(remote_session_start),
@@ -2505,33 +2509,40 @@ pub fn start_remote_session(
 
 /// Dial `saved_server` with `start_frame` behind the Hello, and read the
 /// answer. `start_stop` keeps a handle on the connection's socket
-/// ([`connect_saved_server`]).
+/// ([`connect_saved_server`]). A stop after the start frame left ends the
+/// connection once the answer is read or the read failed.
 fn dial_session_start(
     saved_server: &SavedServer,
     start_frame: &RemoteClientFrame,
     start_stop: Option<&TransferStop>,
     progress_line: &mut ProgressLine,
 ) -> Result<RemoteSessionStart, DialError> {
-    let (mut remote_link, saved_server) = connect_saved_server_with_request(
+    let answer_read = connect_saved_server_with_request(
         saved_server,
         Some(start_frame),
         Some(REMOTE_REQUEST_TIMEOUT_DURATION),
         start_stop,
-        Some(progress_line),
-    )?;
+        Some(&mut *progress_line),
+    )
+    .map(|(mut remote_link, saved_server)| {
+        progress_line.show_text(&format_dial_stage_text(DialStage::StartingSession {
+            server_label: &format_saved_server_label(&saved_server),
+        }));
+        let answer_result = remote_link.frame_reader.recv::<RemoteServerFrame>();
+        (remote_link, saved_server, answer_result)
+    });
+    if let Some(start_stop) = start_stop {
+        start_stop.clear_attempt_connection_keep();
+    }
+    let (remote_link, saved_server, answer_result) = answer_read?;
     let server_label = format_saved_server_label(&saved_server);
-    progress_line.show_text(&format_dial_stage_text(DialStage::StartingSession {
-        server_label: &server_label,
-    }));
     let build_unanswered_error = |detail: String| {
         DialError::Refused(CliError::RemoteRequestUnanswered {
             server_label: server_label.clone(),
             detail,
         })
     };
-    let answer_frame = remote_link
-        .frame_reader
-        .recv::<RemoteServerFrame>()
+    let answer_frame = answer_result
         .map_err(|ipc_error| build_unanswered_error(ipc_error.render_sanitized_message()))?;
     let request_result = match &answer_frame {
         RemoteServerFrame::RequestAnswer { request_result, .. } => request_result,
@@ -2612,12 +2623,35 @@ pub fn submit_remote_request(
 ) -> Result<RemoteRequestAnswer, CliError> {
     let saved_server = resolve_server(server_reference)?;
     let server_label = format_saved_server_label(&saved_server);
+    let (gap_notes, request_result) =
+        submit_remote_request_to_server(&saved_server, remote_request)?;
+    for gap_note in &gap_notes {
+        eprintln!(
+            "koshi: {server_label}: {}",
+            sanitize_reported_text(gap_note)
+        );
+    }
+    request_result
+}
+
+/// Send `remote_request` to `saved_server` as [`submit_remote_request`] does,
+/// and hand back the server's gap notes, unfiltered, with the answer or the
+/// server's failure, in place of printing them.
+///
+/// # Errors
+/// What [`submit_remote_request`] gives for a dial that failed and for a
+/// request that gave no answer.
+pub fn submit_remote_request_to_server(
+    saved_server: &SavedServer,
+    remote_request: RemoteRequest,
+) -> Result<(Vec<String>, Result<RemoteRequestAnswer, CliError>), CliError> {
+    let server_label = format_saved_server_label(saved_server);
     let is_read_only = remote_request.is_read_only();
     let request_frame = RemoteClientFrame::Request(Box::new(remote_request));
     let (gap_notes, request_result) =
         dial_through_router_restart(koshi_ipc::endpoint::RESTART_WINDOW_DURATION, || {
             let (mut remote_link, _) = connect_saved_server_with_request(
-                &saved_server,
+                saved_server,
                 Some(&request_frame),
                 Some(REMOTE_REQUEST_TIMEOUT_DURATION),
                 None,
@@ -2629,18 +2663,28 @@ pub fn submit_remote_request(
             request_error if is_read_only => build_lost_read_error(request_error),
             request_error => request_error,
         })?;
-    for gap_note in &gap_notes {
-        eprintln!(
-            "koshi: {server_label}: {}",
-            sanitize_reported_text(gap_note)
-        );
-    }
-    match request_result {
+    let request_result = match request_result {
         Ok(request_answer) => Ok(filter_request_answer_text(*request_answer)),
         Err(RemoteRequestFailure { exit_code, message }) => Err(CliError::RemoteRequestFailed {
             exit_code,
             detail: format!("{server_label}: {}", filter_failure_message(&message)),
         }),
+    };
+    Ok((gap_notes, request_result))
+}
+
+/// How the session ended, as `request_answer`, the answer to a
+/// [`RemoteRequest::KillSession`], says.
+///
+/// # Errors
+/// What [`build_unexpected_request_answer_error`] gives for an answer of
+/// another kind.
+pub fn read_session_ended_answer(
+    request_answer: RemoteRequestAnswer,
+) -> Result<SessionEndReport, CliError> {
+    match request_answer {
+        RemoteRequestAnswer::SessionEnded(session_end_report) => Ok(session_end_report),
+        unexpected_answer => Err(build_unexpected_request_answer_error(&unexpected_answer)),
     }
 }
 

@@ -630,7 +630,10 @@ pub const FILE_SERVICE_WRITE_JOURNAL_FORMAT: Surface = Surface {
 /// one entry id per reached session machine path, a `cache` folder
 /// with the read byte ranges, a `spool` folder and an `outbox` folder,
 /// each holding numbered `<n>.meta` (JSON) and `<n>.data` (write log)
-/// pairs, and a `local-store` folder for viewer-own files. A write log
+/// pairs, a `local-store` folder for viewer-own files, and an
+/// `unowned-spool-writes.json` file (JSON) that names the spooled writes no
+/// app owns: each file held behind a rename, and each entry id that waits for
+/// its quiet time. A write log
 /// record starts with one kind byte: `W`, `T`, `S`, `Z`, or `C`. A
 /// `format` file holding any other text makes the reader refuse the
 /// folder and change nothing in it.

@@ -2745,6 +2745,9 @@ struct Uplink {
     /// The events the move read before this attachment started, oldest first.
     /// The loop takes them before its channel.
     replayed_events: VecDeque<Incoming>,
+    /// The image records of the current connection, and its newest painted
+    /// update. A new connection after a restart starts it empty.
+    image_cache: paint::ImageCache,
 }
 
 /// One item the writer thread writes: a numbered JSON request, or one viewer
@@ -3930,8 +3933,8 @@ enum Home {
         runtime_directory: PathBuf,
         /// The id of another user whose folder of the shared directory
         /// advertises the session: every dial reads that one folder. `None`
-        /// looks the session's id up in `runtime_directory`, then in the shared
-        /// directory.
+        /// names a session of this user's: every dial reads `runtime_directory`
+        /// alone.
         owner_user_id: Option<u32>,
     },
     /// A session on another machine, joined through the server serving it.
@@ -4610,10 +4613,9 @@ pub fn switch_in_session_to_saved_server(
 /// cause and how to reattach, and exits non-zero; the other endings print what
 /// happened and exit zero.
 ///
-/// `loaded_app_config` is the `koshi.kdl` read at this process's start. Its
-/// layer names the shared directory searched when `runtime_directory`
-/// advertises no `session_id`, and the first attachment runs on it. A layer of
-/// `None` searches `runtime_directory` alone. `config_directory` holds the
+/// `session_id` names a session of this user's, found in `runtime_directory`
+/// alone. `loaded_app_config` is the `koshi.kdl` read at this process's
+/// start, and the first attachment runs on it. `config_directory` holds the
 /// config files every attachment reads; `None` attaches with the built-in
 /// config.
 pub(crate) fn attach_session(
@@ -4622,13 +4624,7 @@ pub(crate) fn attach_session(
     session_id: SessionId,
     loaded_app_config: LoadedAppConfig,
 ) -> Result<(), CliError> {
-    ipc_client::load_session_endpoint(
-        runtime_directory,
-        resolve_shared_sessions_base_directory_for_layer(loaded_app_config.find_app_config_layer())
-            .as_deref(),
-        session_id,
-        None,
-    )?;
+    ipc_client::load_session_endpoint(runtime_directory, None, session_id, None)?;
     attach_home(
         Home::Local {
             runtime_directory: runtime_directory.to_path_buf(),
@@ -5053,6 +5049,7 @@ fn attach_terminal(
             session_list_link: session_list_link::SessionListLink::default(),
             shared_sessions_base_directory: list_shared_sessions_base_directory,
             replayed_events: arrived_session.first_events,
+            image_cache: arrived_session.image_cache,
         };
         uplink.take_attach_uptime(&mut client, session_uptime, attach_answered_at);
         uplink.take_server_access(&mut client, server_access);
@@ -5121,7 +5118,11 @@ fn attach_terminal(
             viewer_config_reading: next_viewer_config_reading,
             notices,
             is_terminal_focused,
+            unshown_started_session,
         } = moved_session;
+        if let Some(unshown_started_session) = unshown_started_session {
+            unshown_started_session.mark_shown();
+        }
         moved_terminal_focus = Some(is_terminal_focused);
         moved_tab_id = next_tab_id;
         home = next_home;
@@ -5395,7 +5396,6 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
         clipboard_copy::ClipboardCopies::new(incoming_sender.clone(), host_clipboard_writer);
     let mut remote_action_save_thread: Option<thread::JoinHandle<()>> = None;
     let mut last_mouse_frame: Option<MouseFrame> = None;
-    let mut image_cache = paint::ImageCache::new();
     let mut deferred_incoming_event = None;
     // What the viewer has decided and not yet written. The pass that decided it
     // ends by writing all of it, so this holds one pass's worth: the events that
@@ -5580,18 +5580,20 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                     uplink
                         .local_echo
                         .take_frame_numbers(&received_painted_frame);
-                    let adopted_render_snapshot =
-                        match image_cache.adopt_painted_frame(received_painted_frame) {
-                            Ok(adopted_render_snapshot) => adopted_render_snapshot,
-                            Err(painted_frame_error) => {
-                                tracing::warn!(
-                                    %painted_frame_error,
-                                    "could not accept a painted frame"
-                                );
-                                attachment_ending = Some(AttachmentEnding::ConnectionDied);
-                                break;
-                            }
-                        };
+                    let adopted_render_snapshot = match uplink
+                        .image_cache
+                        .adopt_painted_frame(received_painted_frame)
+                    {
+                        Ok(adopted_render_snapshot) => adopted_render_snapshot,
+                        Err(painted_frame_error) => {
+                            tracing::warn!(
+                                %painted_frame_error,
+                                "could not accept a painted frame"
+                            );
+                            attachment_ending = Some(AttachmentEnding::ConnectionDied);
+                            break;
+                        }
+                    };
                     applied_update_sequence = Some(update_sequence);
                     // An update that the next event of the group replaces with
                     // a newer update is applied and not drawn.
@@ -5617,7 +5619,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 }
                 Incoming::ImageChunk {
                     image_chunk_frame, ..
-                } => match image_cache.accept_image_chunk(&image_chunk_frame) {
+                } => match uplink.image_cache.accept_image_chunk(&image_chunk_frame) {
                     Ok(Some(render_snapshot)) => {
                         uplink.local_echo.take_render_snapshot(&render_snapshot);
                         screen.predicted_echo =
@@ -5821,12 +5823,13 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                             ),
                         },
                         Ok(SessionEvent::ImageCacheReset) => {
-                            image_cache.clear_image_cache();
+                            uplink.image_cache.clear_image_cache();
                             screen.reset_connection();
                         }
                         Ok(SessionEvent::ImageContentReleased { image_content_ids }) => {
-                            if let Err(release_error) =
-                                image_cache.release_image_contents(&image_content_ids)
+                            if let Err(release_error) = uplink
+                                .image_cache
+                                .release_image_contents(&image_content_ids)
                             {
                                 tracing::warn!(%release_error, "could not release image records");
                                 attachment_ending = Some(AttachmentEnding::ConnectionDied);
@@ -5836,7 +5839,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         }
                         Ok(SessionEvent::ImageContentStart { image_transfer }) => {
                             if let Err(transfer_error) =
-                                image_cache.start_image_transfer(image_transfer)
+                                uplink.image_cache.start_image_transfer(image_transfer)
                             {
                                 tracing::warn!(%transfer_error, "could not start an image transfer");
                                 attachment_ending = Some(AttachmentEnding::ConnectionDied);
@@ -6307,7 +6310,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 // The pass ends with the refresh that paints the result.
                 Incoming::ImageOutputReady => {}
             }
-            screen.set_held_image_byte_count(image_cache.compute_held_image_byte_count());
+            screen.set_held_image_byte_count(uplink.image_cache.compute_held_image_byte_count());
         }
         let link_checked_at = Instant::now();
         let is_link_dead = attachment_ending.is_none()
@@ -6502,7 +6505,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             // the new connection's first frame to be placed against.
             last_mouse_frame = None;
             current_connection_index += 1;
-            image_cache.clear_image_cache();
+            uplink.image_cache.clear_image_cache();
             held_copy_bytes = Vec::new();
             let (reader, link_check) =
                 start_link_check(joined_session.reader, joined_session.local_address);
@@ -6548,7 +6551,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             // The next pass sends the new link's first `Ping`.
             next_ping_at = next_ping_at.map(|_| Instant::now());
             screen.reset_connection();
-            screen.set_held_image_byte_count(image_cache.compute_held_image_byte_count());
+            screen.set_held_image_byte_count(uplink.image_cache.compute_held_image_byte_count());
             if let Err(io_error) = screen.update_shift_mouse_capture(client, terminal_writer) {
                 tracing::warn!(%io_error, "could not update Shift mouse reporting");
                 break AttachmentEnding::TerminalGone;
@@ -6899,7 +6902,7 @@ fn dial_session(
             };
             ipc_client::run_session_exchange_across_restart(
                 runtime_directory,
-                shared_sessions_base_directory,
+                owner_user_id.and(shared_sessions_base_directory),
                 session_id,
                 *owner_user_id,
                 None,

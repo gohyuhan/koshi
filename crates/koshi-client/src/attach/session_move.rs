@@ -1,8 +1,9 @@
 //! A move of this terminal from the session it shows to another one.
 //!
 //! 1. The shown session asks for the move.
-//! 2. A thread joins the target and reads it up to its first frame. The shown
-//!    session stays on the screen and takes the keys.
+//! 2. A thread joins the target and reads it up to its first frame, and every
+//!    image that frame shows. The shown session stays on the screen and takes
+//!    the keys.
 //! 3. [`SessionMover`] asks the [`InputRelay`] to give the keys to the target's
 //!    channel. Every key read before that point reaches the shown session, and
 //!    every key read after it reaches the target.
@@ -25,18 +26,23 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use koshi_config::layer::ViewerConfigReading;
+use koshi_core::command_target::SessionReference;
 use koshi_core::geometry::PixelCellSize;
 use koshi_core::ids::{PaneId, SessionId, TabId};
 use koshi_core::notification::{end_sentence, NotificationSeverity};
 use koshi_core::text::sanitize_reported_text;
+use koshi_ipc::event::SessionEvent;
 use koshi_ipc::remote_servers::SavedServer;
+use koshi_ipc::remote_wire::RemoteRequest;
 use koshi_ipc::transfer::TransferStop;
 use koshi_link::error::CliError;
 use koshi_link::progress_line::ProgressLine;
 use koshi_link::remote_client::{self, RemoteLink};
 use koshi_link::router_client;
+use koshi_link::session_end;
 
 use super::link_check::LinkCheck;
+use super::paint::ImageCache;
 use super::{
     build_incoming_channel, dial_session, read_viewer_config_files, spawn_frame_reader,
     start_link_check, AttachSettings, AttachmentEnding, Home, Incoming, JoinedSession,
@@ -72,8 +78,11 @@ pub(super) struct ArrivedSession {
     pub(super) incoming_sender: mpsc::SyncSender<Incoming>,
     /// The channel the frames of this connection arrive on.
     pub(super) incoming_receiver: mpsc::Receiver<Incoming>,
-    /// The events taken off the channel before the attachment runs.
+    /// The events taken off the channel before the attachment runs, with no
+    /// image record among them.
     pub(super) first_events: VecDeque<Incoming>,
+    /// The image records of this connection, and its newest painted update.
+    pub(super) image_cache: ImageCache,
 }
 
 impl ArrivedSession {
@@ -97,15 +106,25 @@ impl ArrivedSession {
             incoming_sender,
             incoming_receiver,
             first_events: VecDeque::new(),
+            image_cache: ImageCache::new(),
         }
     }
 
-    /// Take events off the channel up to and including the first painted
-    /// frame.
+    /// Take events off the channel until the newest painted update and every
+    /// image record it shows have arrived. Painted updates, image chunks, and
+    /// the image events `ImageContentStart`, `ImageContentReleased` and
+    /// `ImageCacheReset` go to `image_cache`. Every other event goes to
+    /// `first_events`, in the order it arrived, and the newest painted update
+    /// goes last.
+    ///
+    /// Example: `Painted` showing image 7, `ImageContentStart` of 7, its last
+    /// `ImageChunk` gives `first_events` holding that `Painted` alone, and
+    /// `image_cache` holding image 7.
     ///
     /// # Errors
-    /// The connection closed, or the session ended it, before a frame, or
-    /// `dial_stop` stopped.
+    /// The connection closed, or the session ended it, before a drawable
+    /// frame, an image event that [`ImageCache`] refuses, or `dial_stop`
+    /// stopped.
     fn read_first_frame(&mut self, dial_stop: &TransferStop) -> Result<(), String> {
         loop {
             let incoming_event = match self
@@ -125,19 +144,66 @@ impl ArrivedSession {
                     return Err("it closed the connection".to_string());
                 }
             };
-            match &incoming_event {
+            let is_screen_drawable = match incoming_event {
                 Incoming::Frame {
                     session_event_result,
                     ..
-                } if super::classify_session_event(session_event_result).is_some() => {
+                } if super::classify_session_event(&session_event_result).is_some() => {
                     return Err("it closed the connection".to_string());
                 }
-                Incoming::Painted { .. } => {
-                    self.first_events.push_back(incoming_event);
-                    return Ok(());
+                Incoming::Painted {
+                    received_painted_frame,
+                    ..
+                } => self
+                    .image_cache
+                    .adopt_painted_frame(received_painted_frame)
+                    .map(|render_snapshot| render_snapshot.is_some()),
+                Incoming::ImageChunk {
+                    image_chunk_frame, ..
+                } => self
+                    .image_cache
+                    .accept_image_chunk(&image_chunk_frame)
+                    .map(|render_snapshot| render_snapshot.is_some()),
+                Incoming::Frame {
+                    session_event_result: Ok(SessionEvent::ImageContentStart { image_transfer }),
+                    ..
+                } => self
+                    .image_cache
+                    .start_image_transfer(image_transfer)
+                    .map(|()| false),
+                Incoming::Frame {
+                    session_event_result:
+                        Ok(SessionEvent::ImageContentReleased { image_content_ids }),
+                    ..
+                } => self
+                    .image_cache
+                    .release_image_contents(&image_content_ids)
+                    .map(|()| false),
+                Incoming::Frame {
+                    session_event_result: Ok(SessionEvent::ImageCacheReset),
+                    ..
+                } => {
+                    self.image_cache.clear_image_cache();
+                    Ok(false)
                 }
-                _ => self.first_events.push_back(incoming_event),
+                other_event => {
+                    self.first_events.push_back(other_event);
+                    Ok(false)
+                }
             }
+            .map_err(|image_error| {
+                format!("it sent an image this terminal cannot read: {image_error}")
+            })?;
+            if !is_screen_drawable {
+                continue;
+            }
+            if let Some(received_painted_frame) = self.image_cache.take_painted_frame() {
+                self.first_events.push_back(Incoming::Painted {
+                    connection_index: INITIAL_CONNECTION_INDEX,
+                    received_painted_frame,
+                });
+            }
+            return Ok(());
         }
     }
 
@@ -180,6 +246,97 @@ pub(super) struct MovedSession {
     /// The terminal focus the left attachment last heard of, or `None` when
     /// it heard of none.
     pub(super) is_terminal_focused: Option<bool>,
+    /// The session this move started, or `None` for a move to a session that
+    /// ran before it.
+    pub(super) unshown_started_session: Option<UnshownStartedSession>,
+}
+
+/// A session that a move started and that this terminal has not shown.
+/// [`UnshownStartedSession::mark_shown`] keeps it running. A drop before that
+/// ends it on the thread that drops it ([`end_unshown_started_session`]).
+pub(super) struct UnshownStartedSession {
+    /// Where the session runs, and its id. `None` once it is shown.
+    started_session: Option<(Home, SessionId)>,
+}
+
+impl UnshownStartedSession {
+    /// The session `session_id` that a move started in `home`.
+    fn from_started_session(home: Home, session_id: SessionId) -> Self {
+        UnshownStartedSession {
+            started_session: Some((home, session_id)),
+        }
+    }
+
+    /// Keep the session running: this terminal shows it.
+    pub(super) fn mark_shown(mut self) {
+        self.started_session = None;
+    }
+}
+
+impl Drop for UnshownStartedSession {
+    fn drop(&mut self) {
+        if let Some((home, session_id)) = self.started_session.take() {
+            end_unshown_started_session(&home, session_id);
+        }
+    }
+}
+
+/// End the session `session_id` of `home`, which a move started and this
+/// terminal never showed: on this machine as `koshi kill-session` ends one
+/// ([`session_end::end_session`]), and on a server with
+/// [`RemoteRequest::KillSession`]. A failure is logged.
+fn end_unshown_started_session(home: &Home, session_id: SessionId) {
+    let end_result = match home {
+        Home::Local {
+            runtime_directory, ..
+        } => session_end::end_session(runtime_directory, None, session_id, None)
+            .map(|_session_end_report| ()),
+        Home::Remote {
+            saved_server_handle,
+        } => saved_server_handle
+            .refresh_saved_server()
+            .map_err(CliError::from)
+            .and_then(|saved_server| {
+                let kill_session_request = RemoteRequest::KillSession {
+                    session_reference: Some(SessionReference::SessionId(session_id)),
+                };
+                let (_gap_notes, request_result) = remote_client::submit_remote_request_to_server(
+                    &saved_server,
+                    kill_session_request,
+                )?;
+                remote_client::read_session_ended_answer(request_result?)
+                    .map(|_session_end_report| ())
+            }),
+    };
+    if let Err(end_error) = end_result {
+        tracing::warn!(
+            %session_id,
+            %end_error,
+            "a session that a move started and never showed was not ended"
+        );
+    }
+}
+
+/// Drop `move_result`, the result of a move this attachment no longer waits
+/// for. A result that holds a session its move started drops on a thread of
+/// its own, which ends that session ([`UnshownStartedSession`]). A thread
+/// that does not start leaves the drop to this thread.
+fn discard_move_result(move_result: Result<Box<MovedSession>, MoveFailure>) {
+    let Ok(moved_session) = move_result else {
+        return;
+    };
+    if moved_session.unshown_started_session.is_none() {
+        return;
+    }
+    let discard_spawn = thread::Builder::new()
+        .name("koshi-attach-move-discard".to_string())
+        .spawn(move || drop(moved_session));
+    if let Err(spawn_error) = discard_spawn {
+        tracing::warn!(
+            %spawn_error,
+            "a session that a move started was ended on the attachment's thread"
+        );
+    }
 }
 
 impl fmt::Debug for MovedSession {
@@ -355,7 +512,9 @@ fn find_only_session(
 }
 
 /// Join the target of `move_request` and read its first frame. `dial_stop`
-/// ends each wait on its connection.
+/// ends each wait on its connection, and leaves the wait for the answer to a
+/// start that was sent running. A session this starts ends when the join fails
+/// after it ([`UnshownStartedSession`]).
 ///
 /// # Errors
 /// Why, and what the person does next.
@@ -373,25 +532,37 @@ fn join_target(
     let client_config = koshi_link::config::resolve_client_config(app_config_layer.cloned());
     let shared_sessions_base_directory =
         koshi_link::config::resolve_shared_sessions_base_directory_for_layer(app_config_layer);
-    let (session_selector, opened_connection) = match (move_request.target, &move_request.home) {
-        (MoveTarget::Session(Some(session_selector)), _) => (session_selector, None),
-        (
-            MoveTarget::Session(None),
-            Home::Remote {
-                saved_server_handle,
-            },
-        ) => (
-            find_only_session(&move_request.home, saved_server_handle, dial_stop)?,
-            None,
-        ),
-        (MoveTarget::Session(None), Home::Local { .. }) => {
-            return Err(MoveFailure {
-                reason: "it names no session".to_string(),
-                next_step: build_no_answer_step(&move_request.home),
-            })
-        }
-        (MoveTarget::NewSession, home) => start_session(home, dial_stop)?,
-    };
+    let (session_selector, opened_connection, unshown_started_session) =
+        match (move_request.target, &move_request.home) {
+            (MoveTarget::Session(Some(session_selector)), _) => (session_selector, None, None),
+            (
+                MoveTarget::Session(None),
+                Home::Remote {
+                    saved_server_handle,
+                },
+            ) => (
+                find_only_session(&move_request.home, saved_server_handle, dial_stop)?,
+                None,
+                None,
+            ),
+            (MoveTarget::Session(None), Home::Local { .. }) => {
+                return Err(MoveFailure {
+                    reason: "it names no session".to_string(),
+                    next_step: build_no_answer_step(&move_request.home),
+                })
+            }
+            (MoveTarget::NewSession, home) => {
+                let (started_session_id, opened_connection) = start_session(home, dial_stop)?;
+                (
+                    SessionSelector::SessionId(started_session_id),
+                    opened_connection,
+                    Some(UnshownStartedSession::from_started_session(
+                        home.clone(),
+                        started_session_id,
+                    )),
+                )
+            }
+        };
     let joined_session = dial_session(
         &move_request.home,
         &session_selector,
@@ -429,35 +600,33 @@ fn join_target(
         notices: Vec::new(),
         is_terminal_focused: None,
         tab_id: move_request.tab_id,
+        unshown_started_session,
     }))
 }
 
 /// Start a session on the machine of `home`, as `koshi` and
-/// `koshi --remote` start one. Returns it, and on a server the connection that
-/// started it, which the attach goes over. Once `dial_stop` is stopped, no
-/// request to start a session goes out, and on a server a stop ends the dial
-/// and the wait for the answer ([`remote_client::start_remote_session`]).
+/// `koshi --remote` start one. Returns its id, and on a server the connection
+/// that started it, which the attach goes over. Once `dial_stop` is stopped, no
+/// request to start a session goes out. A stop after the request left leaves
+/// the wait for its answer running, so the started session is known
+/// ([`router_client::request_new_session`],
+/// [`remote_client::start_remote_session`]).
 ///
 /// # Errors
 /// Why no session started, and what the person does next.
 fn start_session(
     home: &Home,
     dial_stop: &TransferStop,
-) -> Result<(SessionSelector, Option<(RemoteLink, SavedServer)>), MoveFailure> {
+) -> Result<(SessionId, Option<(RemoteLink, SavedServer)>), MoveFailure> {
     let build_failure = |start_error: CliError| build_move_failure(&start_error, home);
     match home {
         Home::Local {
             runtime_directory, ..
         } => {
-            if dial_stop.get_stop_flag().load(Ordering::SeqCst) {
-                return Err(MoveFailure {
-                    reason: "the move was stopped".to_string(),
-                    next_step: NextStep::TryAgain,
-                });
-            }
-            let session_id = router_client::request_new_session(runtime_directory, None, None)
-                .map_err(build_failure)?;
-            Ok((SessionSelector::SessionId(session_id), None))
+            let session_id =
+                router_client::request_new_session(runtime_directory, None, None, Some(dial_stop))
+                    .map_err(build_failure)?;
+            Ok((session_id, None))
         }
         Home::Remote {
             saved_server_handle,
@@ -473,7 +642,7 @@ fn start_session(
             )
             .map_err(|dial_error| build_failure(dial_error.into()))?;
             Ok((
-                SessionSelector::SessionId(remote_session_start.started_session.session_id),
+                remote_session_start.started_session.session_id,
                 Some((
                     remote_session_start.remote_link,
                     remote_session_start.saved_server,
@@ -915,14 +1084,18 @@ impl SessionMover {
                 move_result,
             } => {
                 if is_cancelled.load(Ordering::SeqCst) {
+                    discard_move_result(move_result);
                     return None;
                 }
+                let pending_move = self.pending_move.take();
                 let Some(PendingMove::Joining {
                     target_label,
                     held_ending,
                     ..
-                }) = self.pending_move.take()
+                }) = pending_move
                 else {
+                    self.pending_move = pending_move;
+                    discard_move_result(move_result);
                     return None;
                 };
                 match move_result {

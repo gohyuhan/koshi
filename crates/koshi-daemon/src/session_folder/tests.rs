@@ -3068,6 +3068,90 @@ fn unmount_with_a_pending_rename_keeps_spools_for_the_next_open() {
     folder.close();
 }
 
+#[test]
+fn a_write_held_behind_a_rename_is_sent_once_the_rename_settles_after_a_router_restart() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let source_path = vec!["source.txt".to_string()];
+    let destination_path = vec!["destination.txt".to_string()];
+    let mut path_attributes = HashMap::new();
+    path_attributes.insert(source_path.clone(), None);
+    path_attributes.insert(
+        destination_path.clone(),
+        Some(FileServiceAttributes {
+            entry_kind: FileEntryKind::RegularFile,
+            file_length_bytes: 4,
+            file_version: "version-2".to_string(),
+            unix_mode: 0o644,
+            modified_time_unix_ns: 1,
+            entry_identity_key: "source-identity".to_string(),
+        }),
+    );
+    let fake_desk = spawn_fake_desk_with_path_attributes("version-2", path_attributes);
+    let saved_server = make_fake_desk_saved_server(&fake_desk);
+    let unreachable_server = make_saved_server(Some(fake_desk.certificate_fingerprint.clone()));
+    let source_id;
+    let pending_rename_path;
+    {
+        let folder =
+            SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+        stop_outbox_sender(&folder);
+        pending_rename_path = folder.shared.find_pending_rename_path(1);
+        source_id = folder
+            .shared
+            .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
+            .expect("the source id assigns");
+        folder
+            .shared
+            .spool
+            .write(&source_path, "version-1", 4, Some(0o644), 0, b"ABCD")
+            .expect("the source edit lands");
+        folder.close();
+    }
+    write_pending_rename(
+        &pending_rename_path,
+        &PendingRename {
+            entry_id: source_id,
+            new_parent_entry_id: ROOT_ENTRY_ID,
+            new_entry_name: "destination.txt".to_string(),
+            from_path_names: source_path.clone(),
+            to_path_names: destination_path.clone(),
+            replaced_entry_id: None,
+            source_attributes: make_file_attributes("version-1", 4, "source-identity"),
+            replaced_spool_file_numbers: Vec::new(),
+            replaced_outbox_entry_numbers: Vec::new(),
+        },
+    )
+    .expect("the pending rename writes");
+    {
+        let offline_folder = SessionFolder::open(state_directory.path(), &unreachable_server)
+            .expect("the folder opens with desk away");
+        assert!(offline_folder.list_outbox_entries().is_empty());
+        assert_eq!(
+            read_unowned_spool_writes(&offline_folder.shared.state_folder_path)
+                .expect("the file reads")
+                .paths_held_for_rename,
+            vec![source_path.clone()]
+        );
+        offline_folder.close();
+    }
+
+    let resumed = SessionFolder::open_resumed(state_directory.path(), &saved_server)
+        .expect("the folder resumes");
+    wait_for_settled_renames(&resumed);
+
+    let entries = resumed.list_outbox_entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path_names, destination_path);
+    assert!(!pending_rename_path.exists());
+    assert_eq!(
+        read_unowned_spool_writes(&resumed.shared.state_folder_path)
+            .expect("the file reads")
+            .paths_held_for_rename,
+        Vec::<Vec<String>>::new()
+    );
+    resumed.close();
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs /dev/fuse and fusermount3"]
@@ -4902,12 +4986,29 @@ fn wait_for_settled_renames(folder: &SessionFolder) {
 fn open_folder_without_sender(state_directory: &Path, fake_desk: &FakeDeskServer) -> SessionFolder {
     let folder = SessionFolder::open(state_directory, &make_fake_desk_saved_server(fake_desk))
         .expect("the folder opens");
+    stop_outbox_sender(&folder);
+    folder
+}
+
+/// Let go of the state folder of `folder` as a router that replaces its
+/// process image does: the lock goes, and nothing of the folder finishes.
+fn release_folder_as_a_restart_does(folder: SessionFolder) {
+    stop_outbox_sender(&folder);
+    folder
+        .state_lease
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    std::mem::forget(folder);
+}
+
+/// End the outbox sender of `folder`, and wait for its thread.
+fn stop_outbox_sender(folder: &SessionFolder) {
     folder.shared.is_sender_closed.store(true, Ordering::SeqCst);
     folder.shared.wake_outbox_sender();
     if let Some(sender_handle) = lock(&folder.shared.sender_thread_handle).take() {
         sender_handle.join().expect("the sender thread ends");
     }
-    folder
 }
 
 /// Store `block_bytes` as the first cached block of `path_names` at
@@ -6543,6 +6644,78 @@ fn a_file_that_was_only_cut_is_finished_after_its_quiet_time() {
         (None, Some(OutboxEntryState::WaitingToSend))
     );
     folder.close();
+}
+
+#[test]
+fn a_file_that_waits_for_its_quiet_time_is_finished_after_a_router_restart() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+    folder.truncate_file(entry_id, 2).expect("the cut lands");
+    folder
+        .finish_file_when_quiet(entry_id)
+        .expect("the quiet time starts");
+    release_folder_as_a_restart_does(folder);
+
+    let resumed = SessionFolder::open_resumed(
+        state_directory.path(),
+        &make_fake_desk_saved_server(&fake_desk),
+    )
+    .expect("the folder resumes");
+    stop_outbox_sender(&resumed);
+
+    assert_eq!(
+        resumed
+            .shared
+            .finish_quiet_files(Instant::now() + QUIET_FINISH_DURATION),
+        None
+    );
+    assert_eq!(
+        read_edit_places(&resumed),
+        (None, Some(OutboxEntryState::WaitingToSend))
+    );
+    resumed.close();
+}
+
+#[test]
+fn a_resumed_open_moves_a_held_write_whose_rename_is_no_longer_pending_into_the_outbox() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+    folder
+        .write_file_range(entry_id, 0, b"ABC")
+        .expect("the write lands");
+    let unowned_spool_writes_path = folder
+        .shared
+        .state_folder_path
+        .join(UNOWNED_SPOOL_WRITES_FILE_NAME);
+    folder.close();
+    drop(folder);
+    replace_state_file(
+        &unowned_spool_writes_path,
+        br#"{"paths_held_for_rename":[["notes.txt"]],"quiet_entry_ids":[]}"#,
+    )
+    .expect("the file writes");
+
+    let resumed = SessionFolder::open_resumed(
+        state_directory.path(),
+        &make_fake_desk_saved_server(&fake_desk),
+    )
+    .expect("the folder resumes");
+    stop_outbox_sender(&resumed);
+
+    assert_eq!(
+        read_edit_places(&resumed),
+        (None, Some(OutboxEntryState::NeedsChoice))
+    );
+    assert_eq!(
+        read_unowned_spool_writes(&resumed.shared.state_folder_path).expect("the file reads"),
+        UnownedSpoolWrites::default()
+    );
+    resumed.unmount().expect("the unmount finishes");
+    assert!(!unowned_spool_writes_path.exists());
 }
 
 #[test]

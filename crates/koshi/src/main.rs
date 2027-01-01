@@ -682,6 +682,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             &runtime_directory,
             cli.profile_name.as_deref(),
             cli.should_allow_other_users.then_some(true),
+            None,
         )?;
         println!("[SESSION ID]: {session_id}");
         return Ok(());

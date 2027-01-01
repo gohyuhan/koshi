@@ -908,10 +908,23 @@ pub fn open_remote_connection(
 /// `request_frame`, when given, right after `hello_frame`. The server reads it
 /// once it admitted the Hello, and its answer comes after `opening_answer`.
 ///
+/// A `request_frame` that is a [`RemoteClientFrame::Request`] that changes the
+/// server ([`RemoteRequest::is_read_only`] is `false`) leaves only while
+/// `transfer_stop` is not stopped. Right before it is written,
+/// `transfer_stop` keeps the connection
+/// ([`TransferStop::keep_attempt_connection_unless_stopped`]): a later stop
+/// leaves it open, and the caller reads the answer of a request that may have
+/// run. The caller ends the keep
+/// ([`TransferStop::clear_attempt_connection_keep`]) once that answer is
+/// read or the connection failed.
+///
 /// # Errors
 /// What [`open_remote_connection`] gives, and with a `request_frame`,
 /// [`IpcError::RequestUnanswered`] for a failure from the write of that frame
 /// to the read of `opening_answer`: the request may have run.
+/// [`IpcError::Transport`] reading `the request was stopped before it was
+/// written` for a request that changes the server and a `transfer_stop` that
+/// stopped first: the request did not leave.
 #[allow(clippy::too_many_arguments)]
 pub fn open_remote_connection_with_request(
     server_addresses: &[String],
@@ -948,6 +961,17 @@ pub fn open_remote_connection_with_request(
     let local_address = read_local_address(&tls_reader, &reached_address)?;
     report_tls_handshake_done();
     write_message(&mut tls_writer, hello_frame)?;
+    if let (Some(RemoteClientFrame::Request(remote_request)), Some(transfer_stop)) =
+        (request_frame, transfer_stop)
+    {
+        let is_stopped_before_request = !remote_request.is_read_only()
+            && !transfer_stop.keep_attempt_connection_unless_stopped();
+        if is_stopped_before_request {
+            return Err(IpcError::Transport {
+                error_detail: "the request was stopped before it was written".to_string(),
+            });
+        }
+    }
     let opening_answer = match request_frame {
         None => read_message::<RemoteServerFrame>(&mut tls_reader, false)?,
         Some(request_frame) => write_message(&mut tls_writer, request_frame)

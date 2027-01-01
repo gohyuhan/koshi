@@ -38,6 +38,23 @@ pub(crate) enum SessionListChoice {
     },
 }
 
+/// What the list showed of a picked row when the person picked it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PickedSessionListRow {
+    /// The name of the row's machine, such as `this machine` or `desk`.
+    pub(crate) machine_name: String,
+    /// The name of the row's session, or `None` for a new session and for a
+    /// session the list no longer holds.
+    pub(crate) session_name: Option<String>,
+    /// The user id that owns the folder of the shared directory advertising
+    /// the row's session, as [`ListedSession::owner_user_id`] states, or
+    /// `None` for a session of this user's, a session of a saved server and a
+    /// new session.
+    ///
+    /// [`ListedSession::owner_user_id`]: crate::session_list::ListedSession::owner_user_id
+    pub(crate) owner_user_id: Option<u32>,
+}
+
 /// The open list.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionListPopup {
@@ -125,26 +142,33 @@ impl Client {
         });
     }
 
-    /// The name of the machine `machine_index` and of the session `session_list_entry`
-    /// names on it.
+    /// What the open list shows of `session_list_entry`: its machine's name, and
+    /// its session's name and owner. `None` while the list holds no machine of
+    /// the entry.
     #[must_use]
-    pub(crate) fn find_session_list_names(
+    fn find_picked_session_list_row(
         &self,
-        machine_index: usize,
-        session_list_entry: Option<SessionListEntry>,
-    ) -> Option<(String, Option<String>)> {
+        session_list_entry: SessionListEntry,
+    ) -> Option<PickedSessionListRow> {
         let list = self.session_list.as_ref()?.list.as_ref()?;
-        let machine_name = list.get_machine(machine_index)?.machine_name.clone();
-        let session_name = match session_list_entry {
-            Some(
-                SessionListEntry::Session { session_id, .. }
-                | SessionListEntry::Tab { session_id, .. },
-            ) => list
-                .find_session(machine_index, session_id)
-                .map(|session| session.session_name.clone()),
-            Some(SessionListEntry::NewSession { .. }) | None => None,
+        let (machine_index, listed_session) = match session_list_entry {
+            SessionListEntry::Session {
+                machine_index,
+                session_id,
+            }
+            | SessionListEntry::Tab {
+                machine_index,
+                session_id,
+                ..
+            } => (machine_index, list.find_session(machine_index, session_id)),
+            SessionListEntry::NewSession { machine_index } => (machine_index, None),
         };
-        Some((machine_name, session_name))
+        let machine_name = list.get_machine(machine_index)?.machine_name.clone();
+        Some(PickedSessionListRow {
+            machine_name,
+            session_name: listed_session.map(|session| session.session_name.clone()),
+            owner_user_id: listed_session.and_then(|session| session.owner_user_id),
+        })
     }
 
     /// Move the selection one row down when `is_down`, else up. On the last
@@ -261,25 +285,19 @@ impl Client {
                 SessionListChoice::Open(session_list_entry)
             }
         });
-        // The names of the pick are read before the list goes.
-        self.session_list_choice_names = match session_list_entry {
-            SessionListEntry::Session { machine_index, .. }
-            | SessionListEntry::Tab { machine_index, .. }
-            | SessionListEntry::NewSession { machine_index } => {
-                self.find_session_list_names(machine_index, Some(session_list_entry))
-            }
-        };
+        // What the list shows of the pick is read before the list goes.
+        self.picked_session_list_row = self.find_picked_session_list_row(session_list_entry);
         self.close_session_list();
     }
 
-    /// The row the person picked since the last call, with the name of its
-    /// machine and of its session.
+    /// The row the person picked since the last call, with what the list
+    /// showed of it.
     pub(crate) fn take_session_list_choice(
         &mut self,
-    ) -> Option<(SessionListChoice, String, Option<String>)> {
+    ) -> Option<(SessionListChoice, PickedSessionListRow)> {
         let choice = self.session_list_choice.take()?;
-        let (machine_name, session_name) = self.session_list_choice_names.take()?;
-        Some((choice, machine_name, session_name))
+        let picked_session_list_row = self.picked_session_list_row.take()?;
+        Some((choice, picked_session_list_row))
     }
 
     /// Take a key while the find runs: a typed character joins the filter,

@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use koshi_core::command::{Command, CommandResult};
 use koshi_core::ids::ClientId;
 use koshi_ipc::endpoint::compute_socket_address;
 use koshi_ipc::event::SessionEvent;
@@ -9,6 +10,7 @@ use koshi_ipc::protocol::{IpcRequest, IpcRequestKind, IpcResponse, IpcResult};
 use koshi_ipc::transport::Listener;
 use koshi_test_support::fixtures::build_accepted_hello_result;
 use koshi_test_support::fixtures::build_test_runtime_directory;
+use koshi_test_support::fixtures::spawn_stand_in_session;
 use koshi_test_support::fixtures::write_session_endpoint_file;
 
 use super::super::tests::{
@@ -291,6 +293,224 @@ fn a_joined_target_that_is_never_shown_says_it_does_not_return() {
     );
 }
 
+/// The painted update that a connection which sent nothing before gives for
+/// a screen whose first pane shows the image with content id `1`, and the
+/// screen it draws once that image arrived.
+fn build_painted_update_with_image() -> (Incoming, koshi_renderer::snapshot::RenderSnapshot) {
+    let render_snapshot = crate::attach::paint::tests::build_two_pane_render_snapshot(vec![
+        crate::attach::paint::tests::build_content_pane_snapshot_with_image(PaneId::new()),
+        koshi_renderer::snapshot::PaneSnapshot::from_empty_pane(PaneId::new()),
+    ]);
+    let painted_update = Incoming::Painted {
+        connection_index: INITIAL_CONNECTION_INDEX,
+        received_painted_frame: Box::new(crate::attach::paint::tests::carry_first_painted_frame(
+            &render_snapshot,
+            &koshi_runtime::runtime::frame::build_wire_frame(&render_snapshot),
+        )),
+    };
+    (painted_update, render_snapshot)
+}
+
+/// Put `incoming_events` on the channel of `arrived_session`, in order.
+fn send_to_arrived_session(arrived_session: &ArrivedSession, incoming_events: Vec<Incoming>) {
+    for incoming_event in incoming_events {
+        arrived_session
+            .incoming_sender
+            .send(incoming_event)
+            .expect("the channel has room");
+    }
+}
+
+#[test]
+fn a_move_arrives_once_the_first_frame_and_every_image_it_shows_have_arrived() {
+    let (joined_session, _session_connection) = build_joined_session(ClientId::new());
+    let mut arrived_session = ArrivedSession::from_joined_session(joined_session);
+    let (painted_update, expected_render_snapshot) = build_painted_update_with_image();
+    send_to_arrived_session(
+        &arrived_session,
+        vec![
+            painted_update,
+            Incoming::Frame {
+                connection_index: INITIAL_CONNECTION_INDEX,
+                session_event_result: Ok(SessionEvent::ImageContentStart {
+                    image_transfer: crate::attach::paint::tests::build_image_transfer(1),
+                }),
+            },
+            Incoming::ImageChunk {
+                connection_index: INITIAL_CONNECTION_INDEX,
+                image_chunk_frame: crate::attach::paint::tests::build_image_chunk(1),
+            },
+        ],
+    );
+
+    assert_eq!(
+        arrived_session.read_first_frame(&TransferStop::default()),
+        Ok(())
+    );
+
+    assert!(matches!(
+        arrived_session.incoming_receiver.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    assert_eq!(arrived_session.first_events.len(), 1);
+    let Some(Incoming::Painted {
+        connection_index,
+        received_painted_frame,
+    }) = arrived_session.first_events.pop_front()
+    else {
+        panic!("the replayed event is the painted update");
+    };
+    assert_eq!(connection_index, INITIAL_CONNECTION_INDEX);
+    assert_eq!(
+        arrived_session
+            .image_cache
+            .adopt_painted_frame(received_painted_frame),
+        Ok(Some(expected_render_snapshot))
+    );
+}
+
+#[test]
+fn an_event_that_carries_no_image_stays_in_order_before_the_first_frame() {
+    let (joined_session, _session_connection) = build_joined_session(ClientId::new());
+    let mut arrived_session = ArrivedSession::from_joined_session(joined_session);
+    let (painted_update, _) = build_painted_update_with_image();
+    send_to_arrived_session(
+        &arrived_session,
+        vec![
+            painted_update,
+            Incoming::Frame {
+                connection_index: INITIAL_CONNECTION_INDEX,
+                session_event_result: Ok(SessionEvent::Pong),
+            },
+            Incoming::Frame {
+                connection_index: INITIAL_CONNECTION_INDEX,
+                session_event_result: Ok(SessionEvent::ImageContentStart {
+                    image_transfer: crate::attach::paint::tests::build_image_transfer(1),
+                }),
+            },
+            Incoming::ImageChunk {
+                connection_index: INITIAL_CONNECTION_INDEX,
+                image_chunk_frame: crate::attach::paint::tests::build_image_chunk(1),
+            },
+        ],
+    );
+
+    assert_eq!(
+        arrived_session.read_first_frame(&TransferStop::default()),
+        Ok(())
+    );
+
+    assert_eq!(arrived_session.first_events.len(), 2);
+    assert!(matches!(
+        arrived_session.first_events[0],
+        Incoming::Frame {
+            session_event_result: Ok(SessionEvent::Pong),
+            ..
+        }
+    ));
+    assert!(matches!(
+        arrived_session.first_events[1],
+        Incoming::Painted { .. }
+    ));
+}
+
+#[test]
+fn an_attachment_draws_the_first_frame_of_a_move_with_the_images_the_move_read() {
+    let (joined_session, _session_connection) = build_joined_session(ClientId::new());
+    let mut arrived_session = ArrivedSession::from_joined_session(joined_session);
+    let (painted_update, _) = build_painted_update_with_image();
+    send_to_arrived_session(
+        &arrived_session,
+        vec![
+            painted_update,
+            Incoming::Frame {
+                connection_index: INITIAL_CONNECTION_INDEX,
+                session_event_result: Ok(SessionEvent::ImageContentStart {
+                    image_transfer: crate::attach::paint::tests::build_image_transfer(1),
+                }),
+            },
+            Incoming::ImageChunk {
+                connection_index: INITIAL_CONNECTION_INDEX,
+                image_chunk_frame: crate::attach::paint::tests::build_image_chunk(1),
+            },
+        ],
+    );
+    assert_eq!(
+        arrived_session.read_first_frame(&TransferStop::default()),
+        Ok(())
+    );
+    let mut client = build_test_client();
+    let client_id = client.get_client_id();
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.replayed_events = std::mem::take(&mut arrived_session.first_events);
+    uplink.image_cache = std::mem::replace(&mut arrived_session.image_cache, ImageCache::new());
+    let (incoming_sender, incoming_receiver) = build_incoming_channel();
+    incoming_sender
+        .send(build_input_incoming(RuntimeEvent::Quit, Instant::now()))
+        .expect("the channel holds the event");
+    let mut screen = build_test_screen();
+
+    run_attachment_with_host_tools(
+        &build_local_home(),
+        SessionId::new(),
+        client_id,
+        ConnectionToken::generate(),
+        None,
+        &mut client,
+        &mut screen,
+        &mut uplink,
+        TEXT_ONLY_ATTACH_SETTINGS,
+        &mut terminal::CellSizeQuery::from_current_measurement(None, false, false),
+        &mut Vec::new(),
+        incoming_sender,
+        incoming_receiver,
+        None,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
+        None,
+        refuse_every_host_read,
+    );
+
+    let drawn_snapshot = screen
+        .last_snapshot
+        .expect("the first frame of the move is drawn");
+    let drawn_placements = &drawn_snapshot.pane_snapshots[0].image_placement_snapshots;
+    assert_eq!(drawn_placements.len(), 1);
+    assert_eq!(
+        drawn_placements[0]
+            .get_image_record()
+            .expect("the drawn placement has its image")
+            .image
+            .rgba_bytes,
+        vec![255, 0, 0, 255, 0, 255, 0, 255]
+    );
+}
+
+#[test]
+fn an_image_chunk_with_no_open_transfer_fails_the_move() {
+    let (joined_session, _session_connection) = build_joined_session(ClientId::new());
+    let mut arrived_session = ArrivedSession::from_joined_session(joined_session);
+    let (painted_update, _) = build_painted_update_with_image();
+    send_to_arrived_session(
+        &arrived_session,
+        vec![
+            painted_update,
+            Incoming::ImageChunk {
+                connection_index: INITIAL_CONNECTION_INDEX,
+                image_chunk_frame: crate::attach::paint::tests::build_image_chunk(1),
+            },
+        ],
+    );
+
+    assert_eq!(
+        arrived_session.read_first_frame(&TransferStop::default()),
+        Err(
+            "it sent an image this terminal cannot read: image chunk names transfer 1, which is not open"
+                .to_string()
+        )
+    );
+}
+
 #[test]
 fn a_target_that_ends_before_its_first_frame_fails_the_move() {
     let (joined_session, mut session_connection) = build_joined_session(ClientId::new());
@@ -357,6 +577,7 @@ fn an_arrived_target_takes_the_input_and_then_ends_the_left_attachment() {
         notices: Vec::new(),
         is_terminal_focused: None,
         tab_id: None,
+        unshown_started_session: None,
     });
     let mut client = build_client();
 
@@ -663,6 +884,65 @@ fn a_move_cancelled_after_its_commit_and_before_a_frame_says_it_leaves() {
     );
 }
 
+/// A stand-in session `session_id` in `runtime_directory` that applies each
+/// command it gets and sends it on the returned channel.
+fn start_session_recording_commands(
+    runtime_directory: &std::path::Path,
+    session_id: SessionId,
+) -> mpsc::Receiver<Command> {
+    let (command_sender, command_receiver) = mpsc::channel();
+    spawn_stand_in_session(runtime_directory, session_id, move |_, request_kind| {
+        let IpcRequestKind::SubmitCommand {
+            command_envelope, ..
+        } = request_kind
+        else {
+            return None;
+        };
+        let _ = command_sender.send(command_envelope.command.clone());
+        Some(IpcResult::CommandResult(CommandResult::Ok {
+            command_id: command_envelope.command_id,
+            emitted_events: Vec::new(),
+        }))
+    });
+    command_receiver
+}
+
+#[test]
+fn a_started_session_the_terminal_never_showed_is_ended() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    let command_receiver = start_session_recording_commands(runtime_directory.path(), session_id);
+
+    drop(UnshownStartedSession::from_started_session(
+        Home::Local {
+            runtime_directory: runtime_directory.path().to_path_buf(),
+            owner_user_id: None,
+        },
+        session_id,
+    ));
+
+    assert_eq!(command_receiver.try_recv(), Ok(Command::KillSession));
+    assert_eq!(command_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
+fn a_started_session_the_terminal_shows_keeps_running() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    let command_receiver = start_session_recording_commands(runtime_directory.path(), session_id);
+
+    UnshownStartedSession::from_started_session(
+        Home::Local {
+            runtime_directory: runtime_directory.path().to_path_buf(),
+            owner_user_id: None,
+        },
+        session_id,
+    )
+    .mark_shown();
+
+    assert_eq!(command_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
 #[test]
 fn a_stopped_start_on_this_machine_asks_the_router_for_nothing() {
     let runtime_directory = build_test_runtime_directory();
@@ -679,7 +959,13 @@ fn a_stopped_start_on_this_machine_asks_the_router_for_nothing() {
         panic!("a stopped start starts no session");
     };
 
-    assert_eq!(move_failure.reason, "the move was stopped");
+    assert_eq!(
+        move_failure.reason,
+        CliError::Runtime {
+            detail: "the request was stopped before it was sent".to_string()
+        }
+        .to_string()
+    );
     assert_eq!(move_failure.next_step, NextStep::TryAgain);
     assert_eq!(
         std::fs::read_dir(runtime_directory.path())

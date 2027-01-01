@@ -101,7 +101,7 @@ fn build_image_placement_snapshot() -> ImagePlacementSnapshot {
 }
 
 /// The transfer metadata for [`build_image_placement_snapshot`].
-fn build_image_transfer(image_content_id: u64) -> FrameImageTransfer {
+pub(crate) fn build_image_transfer(image_content_id: u64) -> FrameImageTransfer {
     FrameImageTransfer {
         image_content_id,
         image_record: FrameImageRecordHeader {
@@ -144,7 +144,7 @@ fn build_image_transfer(image_content_id: u64) -> FrameImageTransfer {
 const TEST_IMAGE_RGBA_BYTES: [u8; 8] = [255, 0, 0, 255, 0, 255, 0, 255];
 
 /// All RGBA bytes for [`build_image_transfer`] in one final chunk.
-fn build_image_chunk(image_transfer_id: u64) -> ImageChunkFrame {
+pub(crate) fn build_image_chunk(image_transfer_id: u64) -> ImageChunkFrame {
     build_image_chunk_frame(image_transfer_id, 0, true, &TEST_IMAGE_RGBA_BYTES)
 }
 
@@ -307,7 +307,7 @@ fn build_content_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
 }
 
 /// The content pane with one image placement included.
-fn build_content_pane_snapshot_with_image(pane_id: PaneId) -> PaneSnapshot {
+pub(crate) fn build_content_pane_snapshot_with_image(pane_id: PaneId) -> PaneSnapshot {
     let mut pane_snapshot = build_content_pane_snapshot(pane_id);
     pane_snapshot
         .image_placement_snapshots
@@ -316,7 +316,9 @@ fn build_content_pane_snapshot_with_image(pane_id: PaneId) -> PaneSnapshot {
 }
 
 /// A frame with one tab, two slots, and the two panes handed in.
-fn build_two_pane_render_snapshot(mut pane_snapshots: Vec<PaneSnapshot>) -> RenderSnapshot {
+pub(crate) fn build_two_pane_render_snapshot(
+    mut pane_snapshots: Vec<PaneSnapshot>,
+) -> RenderSnapshot {
     // The frame carries the panes in this order, and the client numbers them by
     // the order it reads them in.
     for (pane_index, pane_snapshot) in pane_snapshots.iter_mut().enumerate() {

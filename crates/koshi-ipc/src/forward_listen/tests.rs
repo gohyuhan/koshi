@@ -384,14 +384,65 @@ fn a_connection_of_another_account_closes_and_opens_no_stream() {
     assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
 }
 
-/// The client closes before the loop accepts it. No process of this machine
-/// holds the peer of the accepted socket.
+/// Set the linger time of `client` to 0 seconds, then close it. The close
+/// sends a reset in place of the close handshake.
+fn close_with_reset(client: TcpStream) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let linger_option = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        let option_byte_count = libc::socklen_t::try_from(std::mem::size_of::<libc::linger>())
+            .expect("the size of a linger fits a socklen_t");
+        // SAFETY: `linger_option` is one `linger` that lives through the
+        // call, and `option_byte_count` is its size.
+        let setsockopt_status = unsafe {
+            libc::setsockopt(
+                client.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                std::ptr::from_ref(&linger_option).cast(),
+                option_byte_count,
+            )
+        };
+        assert_eq!(setsockopt_status, 0, "the linger time is set");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, LINGER, SOL_SOCKET, SO_LINGER};
+        let linger_option = LINGER {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        let option_byte_count =
+            i32::try_from(std::mem::size_of::<LINGER>()).expect("the size of a LINGER fits an i32");
+        // SAFETY: `linger_option` is one `LINGER` that lives through the
+        // call, and `option_byte_count` is its size.
+        let setsockopt_status = unsafe {
+            setsockopt(
+                client.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_LINGER,
+                std::ptr::from_ref(&linger_option).cast::<u8>(),
+                option_byte_count,
+            )
+        };
+        assert_eq!(setsockopt_status, 0, "the linger time is set");
+    }
+    drop(client);
+}
+
+/// The client resets its connection before the loop accepts it. No process
+/// of this machine holds the peer of the accepted socket.
 #[test]
 fn a_connection_whose_owner_cannot_be_read_opens_no_stream() {
     let (viewer_engine, router_engine, _viewer_link_stream, _router_link_stream) =
         build_engines_holding_forward_one();
     let (accept_source, listen_address) = bind_loopback_accept_source();
-    drop(TcpStream::connect(listen_address).expect("connect the client that closes"));
+    close_with_reset(TcpStream::connect(listen_address).expect("connect the client that resets"));
     let snapshot_count = Arc::new(AtomicUsize::new(0));
     let snapshot_count_for_loop = Arc::clone(&snapshot_count);
     let snapshot_engine = viewer_engine.clone();

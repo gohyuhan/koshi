@@ -548,18 +548,20 @@ pub fn fetch_planned_session_overviews(
         runtime_directory,
         census_plan,
         answer_deadline,
-        |_| {},
+        |_, _| {},
     )
 }
 
 /// Ask as [`fetch_planned_session_overviews`] does, and call `report_overview`
-/// with each description as its session gives it. `report_overview` runs on the
-/// asking threads, in the order the answers arrive.
+/// with each description as its session gives it, and the user id that owns the
+/// folder of the shared directory advertising that session: `None` for a
+/// session of this user's. `report_overview` runs on the asking threads, in
+/// the order the answers arrive.
 pub fn fetch_planned_session_overviews_reporting(
     runtime_directory: &Path,
     census_plan: SessionCensusPlan,
     answer_deadline: Instant,
-    report_overview: impl Fn(&SessionOverview) + Sync,
+    report_overview: impl Fn(&SessionOverview, Option<u32>) + Sync,
 ) -> Discovered {
     let mut discovered_sessions = Discovered {
         unasked_session_count: census_plan.unlisted_session_count,
@@ -594,7 +596,14 @@ pub fn fetch_planned_session_overviews_reporting(
                 ),
             };
             if let Ok(session_overview) = &session_answer {
-                report_overview(session_overview);
+                report_overview(
+                    session_overview,
+                    foreign_session_advertisement
+                        .as_ref()
+                        .map(|foreign_session_advertisement| {
+                            foreign_session_advertisement.owner_user_id
+                        }),
+                );
             }
             session_answer
         },

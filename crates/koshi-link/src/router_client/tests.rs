@@ -8,6 +8,7 @@
 use super::*;
 use koshi_ipc::router::ROUTER_PROTOCOL_VERSION;
 
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use koshi_core::ids::SessionId;
@@ -131,11 +132,16 @@ fn spawn_fake_router(
             &router_listener,
             first_router_connection_token,
             first_router_script,
+            None,
         );
         for router_script in router_scripts {
             let router_connection_token = advertise_router(&router_script);
-            router_request_kind =
-                answer_router_connection(&router_listener, router_connection_token, router_script);
+            router_request_kind = answer_router_connection(
+                &router_listener,
+                router_connection_token,
+                router_script,
+                None,
+            );
         }
         router_request_kind
     })
@@ -144,12 +150,14 @@ fn spawn_fake_router(
 /// Accept one caller on `router_listener`, answer the Hello, then read the
 /// request behind it and answer it per `router_script`, with
 /// `router_connection_token` as the router's own token, and close the
-/// connection once the caller hung up. Hands back the kind of the request
-/// behind the Hello.
+/// connection once the caller hung up. With `request_stop`, stops it once the
+/// request is read, before the request's answer goes out. Hands back the kind
+/// of the request behind the Hello.
 fn answer_router_connection(
     router_listener: &Listener,
     router_connection_token: ConnectionToken,
     router_script: RouterScript,
+    request_stop: Option<&TransferStop>,
 ) -> RouterRequestKind {
     let mut router_connection = router_listener.accept().expect("accept the caller");
     let mut router_handshake = RouterHandshake::from_connection_token(router_connection_token);
@@ -174,6 +182,9 @@ fn answer_router_connection(
         })
         .expect("send the hello reply");
     let router_request: RouterRequest = router_connection.recv().expect("read the request");
+    if let Some(request_stop) = request_stop {
+        request_stop.stop();
+    }
 
     match (
         router_handshake.validate_request_kind(&router_request.request_kind),
@@ -200,6 +211,45 @@ fn answer_router_connection(
     }
     close_connection_after_peer_hangs_up(router_connection);
     router_request.request_kind
+}
+
+/// Bind the router's address in `runtime_directory` and serve one caller as
+/// [`answer_router_connection`] does for `router_script`, stopping
+/// `request_stop` once the request behind the Hello is read. The endpoint file
+/// carries the router's own token for [`RouterScript::AcceptAndAnswer`], and
+/// another token for [`RouterScript::RefuseHello`]. The thread hands back the
+/// kind of that request, with the router's listener, which still holds the
+/// router's address.
+fn spawn_router_stopping_at_request(
+    runtime_directory: &Path,
+    router_script: RouterScript,
+    request_stop: Arc<TransferStop>,
+) -> JoinHandle<(RouterRequestKind, Listener)> {
+    let router_socket_address = compute_router_socket_address(runtime_directory);
+    let router_listener = Listener::bind(&router_socket_address).expect("bind the stand-in router");
+    let router_connection_token = ConnectionToken::generate();
+    let advertised_connection_token = match router_script {
+        RouterScript::RefuseHello => ConnectionToken::generate(),
+        RouterScript::AcceptAndAnswer(_) | RouterScript::RefuseVersion => {
+            router_connection_token.clone()
+        }
+    };
+    EndpointFile {
+        socket_address: router_socket_address,
+        connection_token: advertised_connection_token,
+        process_id: std::process::id(),
+    }
+    .write_to_path(&resolve_router_endpoint_path(runtime_directory))
+    .expect("write the router endpoint file");
+    std::thread::spawn(move || {
+        let router_request_kind = answer_router_connection(
+            &router_listener,
+            router_connection_token,
+            router_script,
+            Some(&request_stop),
+        );
+        (router_request_kind, router_listener)
+    })
 }
 
 /// The state of a folder with no waiting edit, mounted at `mount_path`.
@@ -1369,14 +1419,78 @@ fn a_create_sends_this_directory_and_hands_back_the_id_the_router_made() {
         ))],
     );
 
-    let returned_session_id =
-        request_new_session(runtime_directory.path(), None, None).expect("the create succeeds");
+    let returned_session_id = request_new_session(runtime_directory.path(), None, None, None)
+        .expect("the create succeeds");
 
     assert_eq!(returned_session_id, created_session_id);
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
         build_expected_create_session_request(runtime_directory.path(), None, None)
     );
+}
+
+#[test]
+fn a_create_stopped_after_it_was_written_hands_back_the_id_the_router_made() {
+    let runtime_directory = build_test_runtime_directory();
+    let created_session_id = SessionId::new();
+    let request_stop = Arc::new(TransferStop::default());
+    let router_thread = spawn_router_stopping_at_request(
+        runtime_directory.path(),
+        RouterScript::AcceptAndAnswer(RouterResult::Created(SessionAddress {
+            session_id: created_session_id,
+            session_name: "S-quiet-lake".to_string(),
+            socket_address: "/nowhere.sock".to_string(),
+            process_id: 4321,
+        })),
+        Arc::clone(&request_stop),
+    );
+
+    let returned_session_id =
+        request_new_session(runtime_directory.path(), None, None, Some(&request_stop))
+            .expect("a create the router read is answered");
+
+    assert_eq!(returned_session_id, created_session_id);
+    assert!(request_stop.get_stop_flag().load(Ordering::SeqCst));
+    let (router_request_kind, _router_listener) =
+        router_thread.join().expect("the stand-in router exits");
+    assert_eq!(
+        router_request_kind,
+        build_expected_create_session_request(runtime_directory.path(), None, None)
+    );
+}
+
+#[test]
+fn a_create_the_router_refused_is_not_sent_again_after_a_stop() {
+    let runtime_directory = build_test_runtime_directory();
+    let request_stop = Arc::new(TransferStop::default());
+    let router_thread = spawn_router_stopping_at_request(
+        runtime_directory.path(),
+        RouterScript::RefuseHello,
+        Arc::clone(&request_stop),
+    );
+    let caller_runtime_directory = runtime_directory.path().to_path_buf();
+    let caller_request_stop = Arc::clone(&request_stop);
+    let caller_thread = std::thread::spawn(move || {
+        request_new_session(
+            &caller_runtime_directory,
+            None,
+            None,
+            Some(&caller_request_stop),
+        )
+    });
+
+    let (router_request_kind, _router_listener) =
+        router_thread.join().expect("the stand-in router exits");
+    assert_eq!(
+        router_request_kind,
+        build_expected_create_session_request(runtime_directory.path(), None, None)
+    );
+    // The router advertises another token, which ends the caller's wait for one.
+    write_router_endpoint_file(runtime_directory.path(), "another secret");
+    let Err(CliError::Runtime { detail }) = caller_thread.join().expect("the caller ends") else {
+        panic!("a stopped create is not sent again");
+    };
+    assert_eq!(detail, "the request was stopped before it was sent");
 }
 
 #[test]
@@ -1393,7 +1507,7 @@ fn a_refused_create_sends_its_profile_and_other_users_answer_and_reports_the_rea
     );
 
     let session_creation_error =
-        request_new_session(runtime_directory.path(), Some("desk"), Some(true))
+        request_new_session(runtime_directory.path(), Some("desk"), Some(true), None)
             .expect_err("the create is refused");
 
     let CliError::IpcUnavailable {
@@ -1422,7 +1536,7 @@ fn a_reply_that_creates_nothing_names_what_the_router_answered() {
         ))],
     );
 
-    let session_creation_error = request_new_session(runtime_directory.path(), None, None)
+    let session_creation_error = request_new_session(runtime_directory.path(), None, None, None)
         .expect_err("the reply creates no session");
 
     let CliError::IpcUnavailable {

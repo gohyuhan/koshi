@@ -34,6 +34,7 @@ use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use koshi_core::ids::SessionId;
@@ -47,6 +48,7 @@ use koshi_ipc::router::{
     ROUTER_RESTARTING_MESSAGE,
 };
 use koshi_ipc::session_folder::SessionFolderChange;
+use koshi_ipc::transfer::TransferStop;
 use koshi_ipc::transport::{
     compute_remaining_duration_until, Connection, ConnectionCloser, FrameReader, FrameWriter,
     CONNECT_WAIT_DURATION,
@@ -151,11 +153,35 @@ pub fn submit_router_request(
     runtime_directory: &Path,
     request_kind: RouterRequestKind,
 ) -> Result<RouterResult, CliError> {
+    submit_stoppable_router_request(runtime_directory, request_kind, None)
+}
+
+/// [`submit_router_request`], with `request_stop`.
+///
+/// Once `request_stop` is stopped, no attempt writes the request and no router
+/// is started: the call gives [`CliError::Runtime`] reading `the request was
+/// stopped before it was sent`. A stop after the request was written leaves the
+/// exchange running, and the router's answer comes back.
+fn submit_stoppable_router_request(
+    runtime_directory: &Path,
+    request_kind: RouterRequestKind,
+    request_stop: Option<&TransferStop>,
+) -> Result<RouterResult, CliError> {
+    let check_request_stop = || match request_stop {
+        Some(request_stop) if request_stop.get_stop_flag().load(Ordering::SeqCst) => {
+            Err(CliError::Runtime {
+                detail: "the request was stopped before it was sent".to_string(),
+            })
+        }
+        _ => Ok(()),
+    };
     let run_request_exchange = || {
         run_router_exchange(runtime_directory, None, |connection, router_endpoint| {
+            check_request_stop()?;
             exchange_router_request_on_connection(connection, router_endpoint, &request_kind, None)
         })
     };
+    check_request_stop()?;
     let mut request_exchange = run_request_exchange()?;
     if let Some((router_endpoint, exchange_result)) = &request_exchange {
         if wait_for_refusing_router(runtime_directory, router_endpoint, exchange_result) {
@@ -164,7 +190,10 @@ pub fn submit_router_request(
     }
     let (router_endpoint, exchange_result) = match request_exchange {
         Some(request_exchange) => request_exchange,
-        None => start_router_and_exchange(runtime_directory, run_request_exchange)?,
+        None => {
+            check_request_stop()?;
+            start_router_and_exchange(runtime_directory, run_request_exchange)?
+        }
     };
     name_refusing_router_build(runtime_directory, &router_endpoint, exchange_result)
 }
@@ -1227,14 +1256,20 @@ fn build_session_variables(
 /// the new session whatever its `koshi.kdl` says; `None` leaves that answer to
 /// the file. On Windows both have no effect.
 ///
+/// Once `request_stop` is stopped, no attempt writes the create and no router
+/// is started. A stop after the create was written leaves the exchange
+/// running, and the router's answer comes back.
+///
 /// # Errors
 /// Returns [`CliError::IpcUnavailable`] when the environment holds more than
 /// 3 MiB of names and values, and when the router refuses the create or answers
-/// with anything other than the new session.
+/// with anything other than the new session. [`CliError::Runtime`] when
+/// `request_stop` stopped the create before it was sent.
 pub fn request_new_session(
     runtime_directory: &Path,
     profile_name: Option<&str>,
     is_other_user_access_allowed: Option<bool>,
+    request_stop: Option<&TransferStop>,
 ) -> Result<SessionId, CliError> {
     let create_session_request_kind = RouterRequestKind::CreateSession {
         profile: profile_name.map(str::to_string),
@@ -1245,7 +1280,11 @@ pub fn request_new_session(
             runtime_directory,
         )?),
     };
-    match submit_router_request(runtime_directory, create_session_request_kind)? {
+    match submit_stoppable_router_request(
+        runtime_directory,
+        create_session_request_kind,
+        request_stop,
+    )? {
         RouterResult::Created(session_address) => Ok(session_address.session_id),
         RouterResult::Error(refusal) => Err(CliError::IpcUnavailable {
             detail: refusal.message,

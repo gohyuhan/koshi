@@ -88,6 +88,7 @@ fn a_read_past_its_time_limit_says_no_answer_once_and_is_stopped() {
                 session_name: "late".to_string(),
                 tabs: Vec::new(),
                 is_waiting: false,
+                owner_user_id: None,
             });
             let _ = ended_sender.lock().unwrap().send(());
             build_answer()

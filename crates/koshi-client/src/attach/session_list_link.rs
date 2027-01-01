@@ -18,7 +18,7 @@ use super::session_move::{MoveRequest, MoveTarget};
 use super::*;
 use crate::session_list::reads::SessionListReads;
 use crate::session_list::{ListedSession, ListedTab, MachineUpdate, SessionList, SessionListEntry};
-use crate::session_list_popup::SessionListChoice;
+use crate::session_list_popup::{PickedSessionListRow, SessionListChoice};
 
 #[cfg(test)]
 mod tests;
@@ -169,7 +169,11 @@ fn open_reads(
         }
     };
     let machine_count = machine_names.len();
-    let shown_session = build_shown_session(pass.session_id, mouse_frame);
+    let shown_session = build_shown_session(
+        pass.session_id,
+        find_home_owner_user_id(pass.home),
+        mouse_frame,
+    );
     let mut session_list = SessionList::new(machine_names, shown_machine_index, shown_session);
     uplink.session_list_link.serial += 1;
     let serial = uplink.session_list_link.serial;
@@ -226,8 +230,13 @@ fn open_reads(
     });
 }
 
-/// The session on the screen, as `mouse_frame` shows it.
-fn build_shown_session(session_id: SessionId, mouse_frame: &MouseFrame) -> ListedSession {
+/// The session on the screen, owned by `owner_user_id`, as `mouse_frame`
+/// shows it.
+fn build_shown_session(
+    session_id: SessionId,
+    owner_user_id: Option<u32>,
+    mouse_frame: &MouseFrame,
+) -> ListedSession {
     let session_snapshot = &mouse_frame.session_snapshot;
     ListedSession {
         session_id,
@@ -241,6 +250,17 @@ fn build_shown_session(session_id: SessionId, mouse_frame: &MouseFrame) -> Liste
             .tabs_metadata
             .iter()
             .any(|tab| tab.has_waiting_pane),
+        owner_user_id,
+    }
+}
+
+/// The user id that owns the folder of the shared directory advertising the
+/// session of `home`: the owner a `Home::Local` names, and `None` for a
+/// session of this user's and for a server's session.
+fn find_home_owner_user_id(home: &Home) -> Option<u32> {
+    match home {
+        Home::Local { owner_user_id, .. } => *owner_user_id,
+        Home::Remote { .. } => None,
     }
 }
 
@@ -287,8 +307,13 @@ fn carry_out_choice(
     client: &mut Client,
     uplink: &mut Uplink,
     pass: &SessionListPass<'_>,
-    (choice, machine_name, session_name): (SessionListChoice, String, Option<String>),
+    (choice, picked_session_list_row): (SessionListChoice, PickedSessionListRow),
 ) -> Option<AttachmentEnding> {
+    let PickedSessionListRow {
+        machine_name,
+        session_name,
+        owner_user_id,
+    } = picked_session_list_row;
     let (machine_index, session_id, tab_id) = match choice {
         SessionListChoice::Open(SessionListEntry::Session {
             machine_index,
@@ -306,7 +331,10 @@ fn carry_out_choice(
         return None;
     };
     let is_shown_machine = machine_index == open_list.shown_machine_index;
-    if is_shown_machine && session_id == Some(pass.session_id) {
+    if is_shown_machine
+        && session_id == Some(pass.session_id)
+        && owner_user_id == find_home_owner_user_id(pass.home)
+    {
         let held_ending = uplink.session_mover.stay(client);
         if held_ending.is_some() {
             return held_ending;
@@ -323,7 +351,7 @@ fn carry_out_choice(
         _ if is_shown_machine && matches!(pass.home, Home::Remote { .. }) => Ok(pass.home.clone()),
         None => find_local_runtime_directory(pass.home).map(|runtime_directory| Home::Local {
             runtime_directory,
-            owner_user_id: None,
+            owner_user_id,
         }),
         Some(saved_server) => SavedServerHandle::from_user_store(
             saved_server.server_addresses.clone(),

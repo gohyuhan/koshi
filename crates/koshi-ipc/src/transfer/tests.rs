@@ -696,6 +696,86 @@ fn a_cleared_handle_lets_the_socket_close_with_the_attempt() {
     assert!(!transfer_stop.get_stop_flag().load(Ordering::SeqCst));
 }
 
+/// Whether a read on `accepted_socket` meets the end of the stream, which the
+/// shutdown of the other end gives, inside 10 seconds. A read that times out
+/// gives `false`.
+fn read_reaches_end_of_stream(
+    accepted_socket: &mut std::net::TcpStream,
+    read_timeout: std::time::Duration,
+) -> bool {
+    accepted_socket
+        .set_read_timeout(Some(read_timeout))
+        .expect("bound the read");
+    let mut peer_buffer = [0u8; 1];
+    matches!(
+        std::io::Read::read(accepted_socket, &mut peer_buffer),
+        Ok(0)
+    )
+}
+
+#[test]
+fn keeping_the_connection_after_a_stop_is_refused_and_the_stop_has_ended_it() {
+    let (dialing_socket, mut accepted_socket) = connect_loopback_socket_pair();
+    let transfer_stop = TransferStop::default();
+    transfer_stop.register_attempt_socket(dialing_socket.try_clone().expect("clone the socket"));
+    transfer_stop.stop();
+
+    assert!(!transfer_stop.keep_attempt_connection_unless_stopped());
+
+    assert!(read_reaches_end_of_stream(
+        &mut accepted_socket,
+        std::time::Duration::from_secs(10)
+    ));
+    drop(dialing_socket);
+}
+
+#[test]
+fn a_kept_connection_stays_open_at_a_stop_and_ends_when_the_keep_is_cleared() {
+    let (dialing_socket, mut accepted_socket) = connect_loopback_socket_pair();
+    let transfer_stop = TransferStop::default();
+    transfer_stop.register_attempt_socket(dialing_socket.try_clone().expect("clone the socket"));
+
+    assert!(transfer_stop.keep_attempt_connection_unless_stopped());
+    transfer_stop.stop();
+
+    assert!(transfer_stop.get_stop_flag().load(Ordering::SeqCst));
+    assert!(!read_reaches_end_of_stream(
+        &mut accepted_socket,
+        std::time::Duration::from_millis(200)
+    ));
+
+    transfer_stop.clear_attempt_connection_keep();
+
+    assert!(read_reaches_end_of_stream(
+        &mut accepted_socket,
+        std::time::Duration::from_secs(10)
+    ));
+    drop(dialing_socket);
+}
+
+#[test]
+fn a_keep_cleared_with_no_stop_leaves_the_connection_open_and_the_next_stop_ends_it() {
+    let (dialing_socket, mut accepted_socket) = connect_loopback_socket_pair();
+    let transfer_stop = TransferStop::default();
+    transfer_stop.register_attempt_socket(dialing_socket.try_clone().expect("clone the socket"));
+    assert!(transfer_stop.keep_attempt_connection_unless_stopped());
+
+    transfer_stop.clear_attempt_connection_keep();
+
+    assert!(!read_reaches_end_of_stream(
+        &mut accepted_socket,
+        std::time::Duration::from_millis(200)
+    ));
+
+    transfer_stop.stop();
+
+    assert!(read_reaches_end_of_stream(
+        &mut accepted_socket,
+        std::time::Duration::from_secs(10)
+    ));
+    drop(dialing_socket);
+}
+
 /// A file entry at `relative_path` of `u64::MAX` bytes with the latest
 /// modification time.
 fn build_widest_file_entry(relative_path: String) -> TransferEntry {

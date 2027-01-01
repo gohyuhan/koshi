@@ -25,6 +25,7 @@ fn build_listed_session(session_name: &str, tab_labels: &[&str]) -> ListedSessio
             })
             .collect(),
         is_waiting: false,
+        owner_user_id: None,
     }
 }
 
@@ -315,7 +316,7 @@ fn a_tab_is_named_by_its_active_pane_and_waits_when_a_pane_of_it_does() {
     };
 
     assert_eq!(
-        ListedSession::from_overview(&session_overview),
+        ListedSession::from_overview(&session_overview, Some(1001)),
         ListedSession {
             session_id,
             session_name: "quiet-lake".to_string(),
@@ -326,6 +327,7 @@ fn a_tab_is_named_by_its_active_pane_and_waits_when_a_pane_of_it_does() {
                 is_waiting: true,
             }],
             is_waiting: true,
+            owner_user_id: Some(1001),
         }
     );
 }

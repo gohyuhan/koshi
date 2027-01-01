@@ -775,6 +775,14 @@ impl ImageCache {
         Ok(())
     }
 
+    /// Take the newest painted update out of the cache, and keep every record.
+    /// [`ImageCache::adopt_painted_frame`] of the update that this returns
+    /// gives the same screen again. `None` when the cache holds no painted
+    /// update.
+    pub(crate) fn take_painted_frame(&mut self) -> Option<Box<ReceivedPaintedFrame>> {
+        self.painted_frame.take()
+    }
+
     /// Accept one chunk, and return the newest painted frame when this chunk
     /// completed the last record it lacked. The chunk's bytes are copied once,
     /// onto the end of the open transfer's RGBA bytes.

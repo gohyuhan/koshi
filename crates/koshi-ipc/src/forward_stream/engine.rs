@@ -278,12 +278,14 @@ pub(super) struct IncomingDirection {
 }
 
 /// Where the open frame of one call stream, which carries its call, stands:
-/// still on this side, handed to the link, or refused by the peer.
+/// still on this side, written whole to the link, or refused by the peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallDeliveryState {
-    /// The open frame never went to the link. The peer never got the call.
+    /// No write of the open frame to the link finished whole. The peer never
+    /// got the call.
     Unsent,
-    /// The open frame went to the link. The peer may hold the call.
+    /// The open frame was written whole to the link. The peer may hold the
+    /// call.
     Sent,
     /// The peer refused the stream before its call ran.
     Refused(StreamRefusal),
@@ -319,6 +321,29 @@ impl CallDelivery {
             .lock()
             .unwrap_or_else(|poison_error| poison_error.into_inner()) = delivery_state;
     }
+
+    /// Set [`CallDeliveryState::Sent`] when the state is
+    /// [`CallDeliveryState::Unsent`]. A refusal that the reader applied first
+    /// stays.
+    fn mark_sent(&self) {
+        let mut delivery_state = self
+            .delivery_state
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        if *delivery_state == CallDeliveryState::Unsent {
+            *delivery_state = CallDeliveryState::Sent;
+        }
+    }
+}
+
+/// A control frame that the link writer took off the queue and has not
+/// finished writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlFrameInWrite {
+    /// The open frame of the call stream `stream_id` that this viewer opened.
+    OpenCall { stream_id: u32 },
+    /// Any other control frame.
+    Other,
 }
 
 /// Which outgoing stream an engine opens.
@@ -446,9 +471,9 @@ pub(super) struct StreamTable {
     /// Answers of register, list and close asks this side sent.
     control_ask_outcomes: HashMap<u64, ForwardControlAnswer>,
     next_control_request_id: u64,
-    /// Whether the link writer holds a popped control frame it has not
-    /// finished sending yet.
-    is_writing_control_frame: bool,
+    /// The control frame the link writer took off the queue and has not
+    /// finished writing, or `None` while it writes none.
+    control_frame_in_write: Option<ControlFrameInWrite>,
     /// The forward records this side holds, by id. A record is held once
     /// its register answer applies: on the viewer when the answer
     /// arrives, on the router when the answer queues. A stream the peer
@@ -902,7 +927,7 @@ impl ForwardStreamEngine {
                     forward_record_ended_handler: None,
                     control_ask_outcomes: HashMap::new(),
                     next_control_request_id: 1,
-                    is_writing_control_frame: false,
+                    control_frame_in_write: None,
                     held_forward_by_id: HashMap::new(),
                     pending_registration_by_id: HashMap::new(),
                     change_count: 0,
@@ -1202,14 +1227,25 @@ impl ForwardStreamEngine {
     /// engine opened with `call_delivery`, for a call that ends without an
     /// answer. An open frame still queued on this side leaves the queue and the
     /// stream leaves the table, under the lock the link writer takes its frames
-    /// under. Returns the final state: [`CallDeliveryState::Unsent`] means that
-    /// the peer never gets the call.
+    /// under. While the link writer writes the open frame, this waits for that
+    /// write to end: a write that finished whole gives
+    /// [`CallDeliveryState::Sent`], and a failed one leaves
+    /// [`CallDeliveryState::Unsent`]. The link write deadline bounds the wait.
+    /// Returns the final state: [`CallDeliveryState::Unsent`] means that the
+    /// peer never gets the call.
     pub fn settle_unanswered_call_stream(
         &self,
         stream_id: u32,
         call_delivery: &CallDelivery,
     ) -> CallDeliveryState {
         let mut table = lock_stream_table(&self.shared_table);
+        while table.control_frame_in_write == Some(ControlFrameInWrite::OpenCall { stream_id }) {
+            table = self
+                .shared_table
+                .engine_condvar
+                .wait(table)
+                .unwrap_or_else(|poison_error| poison_error.into_inner());
+        }
         let delivery_state = call_delivery.get_state();
         if delivery_state == CallDeliveryState::Unsent && !table.is_closed {
             table.pending_control_frames.retain(|queued_frame| {
@@ -1842,7 +1878,8 @@ impl ForwardStreamEngine {
         loop {
             if table.is_closed
                 || !matches!(table.link_state, LinkState::Live(_))
-                || (table.pending_control_frames.is_empty() && !table.is_writing_control_frame)
+                || (table.pending_control_frames.is_empty()
+                    && table.control_frame_in_write.is_none())
             {
                 return;
             }
@@ -3268,6 +3305,9 @@ fn run_stream_writer(shared_table: SharedStreamTable, stream_id: u32, socket: St
 enum LinkWriterStep {
     Control {
         control_frame: ForwardControlFrame,
+        /// The delivery of the call whose open frame this is, or `None` for
+        /// every other frame.
+        open_call_delivery: Option<CallDelivery>,
         /// The pending queue held no frame after this one popped: an
         /// engine waiter for an empty queue wakes when it goes out.
         is_control_queue_empty_after_pop: bool,
@@ -3329,19 +3369,25 @@ fn run_link_writer(
                     }
                 }
                 if let Some(control_frame) = table.pending_control_frames.pop_front() {
-                    table.is_writing_control_frame = true;
-                    if let ForwardControlFrame::OpenCallStream { stream_id, .. } = &control_frame {
-                        let call_delivery = table
-                            .stream_by_id
-                            .get(stream_id)
-                            .and_then(|stream| stream.call_delivery.as_ref());
-                        if let Some(call_delivery) = call_delivery {
-                            call_delivery.set_state(CallDeliveryState::Sent);
+                    let open_call_delivery = match &control_frame {
+                        ForwardControlFrame::OpenCallStream { stream_id, .. } => {
+                            table.control_frame_in_write = Some(ControlFrameInWrite::OpenCall {
+                                stream_id: *stream_id,
+                            });
+                            table
+                                .stream_by_id
+                                .get(stream_id)
+                                .and_then(|stream| stream.call_delivery.clone())
                         }
-                    }
+                        _ => {
+                            table.control_frame_in_write = Some(ControlFrameInWrite::Other);
+                            None
+                        }
+                    };
                     let is_control_queue_empty_after_pop = table.pending_control_frames.is_empty();
                     break LinkWriterStep::Control {
                         control_frame,
+                        open_call_delivery,
                         is_control_queue_empty_after_pop,
                     };
                 }
@@ -3361,6 +3407,7 @@ fn run_link_writer(
         match writer_step {
             LinkWriterStep::Control {
                 control_frame,
+                open_call_delivery,
                 is_control_queue_empty_after_pop,
             } => {
                 let reset_stream_id = match &control_frame {
@@ -3370,14 +3417,17 @@ fn run_link_writer(
                 if let Err(send_error) = frame_writer.send(&control_frame) {
                     {
                         let mut table = lock_stream_table(&shared_table);
-                        table.is_writing_control_frame = false;
+                        table.control_frame_in_write = None;
                     }
                     end_failed_link(&shared_table, generation, &send_error);
                     return;
                 }
                 {
                     let mut table = lock_stream_table(&shared_table);
-                    table.is_writing_control_frame = false;
+                    table.control_frame_in_write = None;
+                    if let Some(call_delivery) = &open_call_delivery {
+                        call_delivery.mark_sent();
+                    }
                 }
                 shared_table.notify_engine_waiters();
                 if reset_stream_id.is_none() && is_control_queue_empty_after_pop {

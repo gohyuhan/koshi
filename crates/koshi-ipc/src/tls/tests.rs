@@ -34,10 +34,12 @@ use crate::forward_stream::{ForwardStreamEngine, ForwardStreamRole};
 use crate::protocol::ConnectionToken;
 use crate::remote_invites::CollectRefusal;
 use crate::remote_wire::{
-    open_remote_connection, request_invite_collect, InviteCollectAnswer, InviteCollectError,
-    OpenedRemoteConnection, RemoteClientFrame, RemoteServerFrame, RemoteSessionListing,
-    RemoteSessionRow, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
+    generate_session_start_id, open_remote_connection, open_remote_connection_with_request,
+    request_invite_collect, InviteCollectAnswer, InviteCollectError, OpenedRemoteConnection,
+    RemoteClientFrame, RemoteRequest, RemoteServerFrame, RemoteSessionListing, RemoteSessionRow,
+    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
+use crate::transfer::TransferStop;
 use crate::transport::{
     build_frame_halves, connect_first_reachable_address, order_addresses_by_family, Deadlined,
     CONNECTION_ATTEMPT_DELAY_DURATION,
@@ -1255,6 +1257,118 @@ fn serve_opening_exchange(
         Some(opening_frame)
     });
     (server_address.to_string(), server_thread)
+}
+
+/// Serve `server_config` on a loopback port. The thread takes one connection,
+/// runs the handshake, reads the Hello and the frame behind it, sends that
+/// frame on `request_sender`, and waits for `answer_gate`. Then it answers
+/// each of the two frames with a `Welcome`, and reads until the stream ends.
+fn serve_gated_request_answer(
+    server_config: ServerConfig,
+    request_sender: mpsc::Sender<RemoteClientFrame>,
+    answer_gate: mpsc::Receiver<()>,
+) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let server_address = listener.local_addr().expect("read the bound address");
+    let server_thread = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept the client");
+        socket
+            .set_read_timeout(Some(LOOPBACK_TIMEOUT_DURATION))
+            .expect("bound the reads");
+        let mut tls_connection = rustls::Connection::Server(
+            ServerConnection::new(Arc::new(server_config)).expect("a server connection"),
+        );
+        run_tls_handshake(
+            &mut tls_connection,
+            &mut socket,
+            Instant::now() + LOOPBACK_TIMEOUT_DURATION,
+        )
+        .expect("the handshake finishes");
+        let (reader, writer) =
+            split_tls_stream(tls_connection, socket).expect("split the loopback stream");
+        let (mut frame_reader, mut frame_writer) =
+            build_frame_halves(Box::new(reader), Box::new(writer));
+        let _hello_frame: RemoteClientFrame = frame_reader.recv().expect("read the Hello");
+        let request_frame: RemoteClientFrame = frame_reader.recv().expect("read the request");
+        request_sender
+            .send(request_frame)
+            .expect("the test waits for the request");
+        answer_gate.recv().expect("the test opens the gate");
+        let welcome_frame = RemoteServerFrame::Welcome {
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
+        };
+        for _ in 0..2 {
+            frame_writer.send(&welcome_frame).expect("answer a frame");
+        }
+        while frame_reader.recv::<RemoteClientFrame>().is_ok() {}
+    });
+    (server_address.to_string(), server_thread)
+}
+
+#[test]
+fn a_stop_after_a_request_left_leaves_its_answer_readable_until_the_keep_is_cleared() {
+    let (server_config, certificate_fingerprint) = build_fresh_server_config();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let (answer_gate_sender, answer_gate) = mpsc::channel();
+    let (server_address, server_thread) =
+        serve_gated_request_answer(server_config, request_sender, answer_gate);
+    let request_frame = RemoteClientFrame::Request(Box::new(RemoteRequest::StartSession {
+        session_start_id: generate_session_start_id(),
+        profile: None,
+        is_sent_again: false,
+    }));
+    let transfer_stop = Arc::new(TransferStop::default());
+    let client_transfer_stop = Arc::clone(&transfer_stop);
+    let client_request_frame = request_frame.clone();
+    let client_thread = std::thread::spawn(move || {
+        let mut opened_connection = open_remote_connection_with_request(
+            &[server_address],
+            &certificate_fingerprint,
+            &build_opening_frame(),
+            Some(&client_request_frame),
+            LOOPBACK_TIMEOUT_DURATION,
+            Some(LOOPBACK_TIMEOUT_DURATION),
+            Some(&client_transfer_stop),
+            || {},
+        )
+        .expect("the connection opens");
+        let answer_frame = opened_connection.frame_reader.recv::<RemoteServerFrame>();
+        (opened_connection, answer_frame)
+    });
+
+    assert_eq!(
+        request_receiver
+            .recv_timeout(LOOPBACK_TIMEOUT_DURATION)
+            .expect("the request arrives"),
+        request_frame
+    );
+    transfer_stop.stop();
+    answer_gate_sender.send(()).expect("the server waits");
+    let (mut opened_connection, answer_frame) =
+        client_thread.join().expect("the client thread ends");
+
+    let welcome_frame = RemoteServerFrame::Welcome {
+        remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        access_term: None,
+    };
+    assert_eq!(opened_connection.opening_answer, welcome_frame);
+    assert_eq!(
+        answer_frame.expect("the answer is read after the stop"),
+        welcome_frame
+    );
+
+    let keep_cleared_at = Instant::now();
+    transfer_stop.clear_attempt_connection_keep();
+    let read_after_clear = opened_connection.frame_reader.recv::<RemoteServerFrame>();
+    assert!(read_after_clear.is_err(), "{read_after_clear:?}");
+    assert!(
+        keep_cleared_at.elapsed() < DEADLINE_SLACK_DURATION,
+        "the read ended {:?} after the keep was cleared",
+        keep_cleared_at.elapsed()
+    );
+    drop(opened_connection);
+    server_thread.join().expect("the server thread ends");
 }
 
 /// Open a connection to the first of `server_addresses` that presents the

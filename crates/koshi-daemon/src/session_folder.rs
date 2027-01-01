@@ -242,6 +242,13 @@ fn read_pending_renames(folder_path: &Path) -> io::Result<Vec<(u64, PendingRenam
 fn write_pending_rename(path: &Path, pending_rename: &PendingRename) -> io::Result<()> {
     let bytes = serde_json::to_vec(pending_rename)
         .map_err(|encode_error| io::Error::new(io::ErrorKind::InvalidData, encode_error))?;
+    replace_state_file(path, &bytes)
+}
+
+/// Put `file_bytes` at `path` in one step, mode 0600 on Unix: write them to
+/// `path` with the extension `tmp`, sync that file, rename it over `path`,
+/// and sync the folder.
+fn replace_state_file(path: &Path, file_bytes: &[u8]) -> io::Result<()> {
     let temporary_path = path.with_extension("tmp");
     let mut create_options = std::fs::OpenOptions::new();
     create_options.create(true).truncate(true).write(true);
@@ -251,7 +258,7 @@ fn write_pending_rename(path: &Path, pending_rename: &PendingRename) -> io::Resu
         create_options.mode(0o600);
     }
     let mut temporary_file = create_options.open(&temporary_path)?;
-    temporary_file.write_all(&bytes)?;
+    temporary_file.write_all(file_bytes)?;
     sync_file(&temporary_file, SyncStrength::Ordered)?;
     drop(temporary_file);
     #[cfg(not(windows))]
@@ -284,6 +291,37 @@ fn write_pending_rename(path: &Path, pending_rename: &PendingRename) -> io::Resu
         spool::sync_directory(parent_path, SyncStrength::Durable)?;
     }
     Ok(())
+}
+
+/// The file of the state folder that names the spooled writes that no app
+/// owns.
+const UNOWNED_SPOOL_WRITES_FILE_NAME: &str = "unowned-spool-writes.json";
+
+/// The spooled writes that no app owns, as
+/// [`UNOWNED_SPOOL_WRITES_FILE_NAME`] holds them.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnownedSpoolWrites {
+    /// Each file whose write waits for a rename to be settled before it
+    /// enters the outbox.
+    paths_held_for_rename: Vec<Vec<String>>,
+    /// The entry id of each file whose edit finishes once its quiet time
+    /// ends.
+    quiet_entry_ids: Vec<u64>,
+}
+
+/// The spooled writes that no app owns, as the state folder at
+/// `state_folder_path` holds them. A state folder with no
+/// [`UNOWNED_SPOOL_WRITES_FILE_NAME`] holds none.
+fn read_unowned_spool_writes(state_folder_path: &Path) -> io::Result<UnownedSpoolWrites> {
+    match std::fs::read(state_folder_path.join(UNOWNED_SPOOL_WRITES_FILE_NAME)) {
+        Ok(file_bytes) => serde_json::from_slice(&file_bytes)
+            .map_err(|parse_error| io::Error::new(io::ErrorKind::InvalidData, parse_error)),
+        Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => {
+            Ok(UnownedSpoolWrites::default())
+        }
+        Err(read_error) => Err(read_error),
+    }
 }
 
 /// Remove the pending rename after local state matches the server.
@@ -773,8 +811,10 @@ struct SharedSessionFolder {
     running_changes: RunningChanges,
     spool: Spool,
     /// Each file whose spooled write waits for a rename to be settled before it
-    /// enters the outbox.
+    /// enters the outbox. [`UNOWNED_SPOOL_WRITES_FILE_NAME`] keeps it.
     paths_left_in_spool: Mutex<Vec<Vec<String>>>,
+    /// Held while [`SharedSessionFolder::save_unowned_spool_writes`] runs.
+    unowned_spool_writes_save: Mutex<()>,
     outbox: Outbox,
     local_store: LocalStore,
     is_sender_closed: AtomicBool,
@@ -783,6 +823,7 @@ struct SharedSessionFolder {
     /// When the sender finishes the edit of each file of
     /// [`SessionFolder::finish_file_when_quiet`], by entry id. An entry leaves
     /// the map under the path guard of its file.
+    /// [`UNOWNED_SPOOL_WRITES_FILE_NAME`] keeps its entry ids.
     quiet_finish_time_by_entry_id: Mutex<BTreeMap<u64, Instant>>,
     sender_thread_handle: Mutex<Option<JoinHandle<()>>>,
     mount_lifetime: Mutex<SessionFolderMountLifetime>,
@@ -1078,10 +1119,97 @@ impl SharedSessionFolder {
 
     /// Let the sender finish the edit of the file `entry_id` after
     /// [`QUIET_FINISH_DURATION`]. The caller holds the path guard.
-    fn start_quiet_time(&self, entry_id: u64) {
+    ///
+    /// # Errors
+    /// The errors of [`save_unowned_spool_writes`](Self::save_unowned_spool_writes).
+    fn start_quiet_time(&self, entry_id: u64) -> Result<(), SessionFolderError> {
         lock(&self.quiet_finish_time_by_entry_id)
             .insert(entry_id, Instant::now() + QUIET_FINISH_DURATION);
+        self.save_unowned_spool_writes()?;
         self.wake_outbox_sender();
+        Ok(())
+    }
+
+    /// End the quiet time of the file `entry_id`, and save the change when the
+    /// file had one.
+    ///
+    /// # Errors
+    /// The errors of [`save_unowned_spool_writes`](Self::save_unowned_spool_writes).
+    fn end_quiet_time(&self, entry_id: u64) -> Result<(), SessionFolderError> {
+        let has_quiet_time = lock(&self.quiet_finish_time_by_entry_id)
+            .remove(&entry_id)
+            .is_some();
+        if has_quiet_time {
+            self.save_unowned_spool_writes()?;
+        }
+        Ok(())
+    }
+
+    /// Write the files of `paths_left_in_spool` and the entry ids of
+    /// `quiet_finish_time_by_entry_id` to [`UNOWNED_SPOOL_WRITES_FILE_NAME`],
+    /// as they are when the save starts. Saves run one at a time, so the file
+    /// holds the state of the last one.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::StateFolder`] when the file cannot be written.
+    fn save_unowned_spool_writes(&self) -> Result<(), SessionFolderError> {
+        let _save_guard = lock(&self.unowned_spool_writes_save);
+        let unowned_spool_writes = UnownedSpoolWrites {
+            paths_held_for_rename: lock(&self.paths_left_in_spool).clone(),
+            quiet_entry_ids: lock(&self.quiet_finish_time_by_entry_id)
+                .keys()
+                .copied()
+                .collect(),
+        };
+        let file_bytes = serde_json::to_vec(&unowned_spool_writes).map_err(|encode_error| {
+            SessionFolderError::StateFolder(io::Error::new(
+                io::ErrorKind::InvalidData,
+                encode_error,
+            ))
+        })?;
+        replace_state_file(
+            &self.state_folder_path.join(UNOWNED_SPOOL_WRITES_FILE_NAME),
+            &file_bytes,
+        )
+        .map_err(SessionFolderError::StateFolder)
+    }
+
+    /// Take back the spooled writes that no app owned when the router before
+    /// this one stopped, as [`UNOWNED_SPOOL_WRITES_FILE_NAME`] names them. A
+    /// write held behind a rename that is settled now enters the outbox, asking
+    /// the person before it sends, and every other one waits for its rename
+    /// again. Each file that waited for its quiet time waits
+    /// [`QUIET_FINISH_DURATION`] from now.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::StateFolder`] when the file cannot be read or
+    /// written, and the errors of a move into the outbox.
+    fn resume_unowned_spool_writes(&self) -> Result<(), SessionFolderError> {
+        let UnownedSpoolWrites {
+            paths_held_for_rename,
+            quiet_entry_ids,
+        } = read_unowned_spool_writes(&self.state_folder_path)
+            .map_err(SessionFolderError::StateFolder)?;
+        let (still_held_paths, settled_paths): (Vec<Vec<String>>, Vec<Vec<String>>) =
+            paths_held_for_rename.into_iter().partition(|path_names| {
+                self.running_changes
+                    .has_change(|change| change.is_holding_edit(path_names))
+            });
+        if !settled_paths.is_empty() {
+            self.flush_spooled_writes(|path_names| {
+                settled_paths
+                    .iter()
+                    .any(|settled_path_names| settled_path_names.as_slice() == path_names)
+            })?;
+        }
+        *lock(&self.paths_left_in_spool) = still_held_paths;
+        let quiet_finish_time = Instant::now() + QUIET_FINISH_DURATION;
+        lock(&self.quiet_finish_time_by_entry_id).extend(
+            quiet_entry_ids
+                .into_iter()
+                .map(|entry_id| (entry_id, quiet_finish_time)),
+        );
+        self.save_unowned_spool_writes()
     }
 
     /// Finish the edit of each file whose time in
@@ -1095,6 +1223,7 @@ impl SharedSessionFolder {
             .filter(|(_, finish_time)| **finish_time <= latest_finish_time)
             .map(|(entry_id, _)| *entry_id)
             .collect();
+        let has_due_entry = !due_entry_ids.is_empty();
         for entry_id in due_entry_ids {
             let finish_result = self.finish_quiet_file(entry_id);
             let mut finish_times = lock(&self.quiet_finish_time_by_entry_id);
@@ -1109,6 +1238,13 @@ impl SharedSessionFolder {
                     );
                     finish_times.insert(entry_id, Instant::now() + QUIET_FINISH_RETRY_DURATION);
                 }
+            }
+        }
+        if has_due_entry {
+            if let Err(save_error) = self.save_unowned_spool_writes() {
+                tracing::warn!(
+                    "the files that wait for their quiet time are not saved: {save_error}"
+                );
             }
         }
         lock(&self.quiet_finish_time_by_entry_id)
@@ -1140,7 +1276,8 @@ impl SharedSessionFolder {
 
     /// Move every spooled write into the outbox, asking the person
     /// before it sends. A write to a file of a rename with no answer yet stays
-    /// in the spool until the rename is settled.
+    /// in the spool until the rename is settled, and
+    /// [`UNOWNED_SPOOL_WRITES_FILE_NAME`] names it.
     fn flush_spool_into_outbox(&self) -> Result<(), SessionFolderError> {
         self.flush_spooled_writes(|path_names| {
             let is_of_unsettled_rename = self
@@ -1150,7 +1287,8 @@ impl SharedSessionFolder {
                 lock(&self.paths_left_in_spool).push(path_names.to_vec());
             }
             !is_of_unsettled_rename
-        })
+        })?;
+        self.save_unowned_spool_writes()
     }
 
     /// Move each spooled write that `should_flush` takes by its path into the
@@ -1176,7 +1314,9 @@ impl SharedSessionFolder {
 
     /// Move into the outbox each write that
     /// [`flush_spool_into_outbox`](Self::flush_spool_into_outbox) left in the
-    /// spool for the settled rename of `from_path_names` to `to_path_names`.
+    /// spool for the settled rename of `from_path_names` to `to_path_names`,
+    /// then drop those files from `paths_left_in_spool` and save it. A move
+    /// that fails keeps them there.
     fn flush_writes_left_in_spool(
         &self,
         from_path_names: &[String],
@@ -1185,16 +1325,15 @@ impl SharedSessionFolder {
         let is_of_rename = |path_names: &[String]| {
             path_names.starts_with(from_path_names) || path_names.starts_with(to_path_names)
         };
-        let has_left_write = {
-            let mut paths_left_in_spool = lock(&self.paths_left_in_spool);
-            let left_count = paths_left_in_spool.len();
-            paths_left_in_spool.retain(|path_names| !is_of_rename(path_names));
-            paths_left_in_spool.len() < left_count
-        };
+        let has_left_write = lock(&self.paths_left_in_spool)
+            .iter()
+            .any(|path_names| is_of_rename(path_names));
         if !has_left_write {
             return Ok(());
         }
-        self.flush_spooled_writes(is_of_rename)
+        self.flush_spooled_writes(is_of_rename)?;
+        lock(&self.paths_left_in_spool).retain(|path_names| !is_of_rename(path_names));
+        self.save_unowned_spool_writes()
     }
 
     /// Whether an edit that desk does not have started from `file_version` of
@@ -1214,10 +1353,15 @@ impl SharedSessionFolder {
     /// started from, the format file and the lock file.
     fn remove_mounted_state(&self) -> Result<(), SessionFolderError> {
         self.local_store.clear();
-        match std::fs::remove_file(&self.ids_file_path) {
-            Ok(()) => {}
-            Err(io_error) if io_error.kind() == io::ErrorKind::NotFound => {}
-            Err(io_error) => return Err(SessionFolderError::StateFolder(io_error)),
+        for state_file_path in [
+            self.ids_file_path.clone(),
+            self.state_folder_path.join(UNOWNED_SPOOL_WRITES_FILE_NAME),
+        ] {
+            match std::fs::remove_file(&state_file_path) {
+                Ok(()) => {}
+                Err(io_error) if io_error.kind() == io::ErrorKind::NotFound => {}
+                Err(io_error) => return Err(SessionFolderError::StateFolder(io_error)),
+            }
         }
         let has_edit_base_block =
             self.range_cache
@@ -2534,8 +2678,9 @@ enum OpenMode {
     /// Each unfinished write enters the outbox, each waiting entry asks the
     /// person, and the outbox sender starts.
     Fresh,
-    /// The spool and every entry keep their state, and the outbox sender
-    /// starts.
+    /// The spool and every entry keep their state, the spooled writes that
+    /// no app owned come back ([`UNOWNED_SPOOL_WRITES_FILE_NAME`]), and the
+    /// outbox sender starts.
     Resumed,
     /// Each unfinished write enters the outbox, and no sender starts.
     ToKeepCopies,
@@ -2713,6 +2858,7 @@ impl SessionFolder {
             running_changes: RunningChanges::from_pending_renames(pending_renames),
             spool,
             paths_left_in_spool: Mutex::new(Vec::new()),
+            unowned_spool_writes_save: Mutex::new(()),
             outbox,
             local_store,
             is_sender_closed: AtomicBool::new(false),
@@ -2739,7 +2885,9 @@ impl SessionFolder {
             shared,
         };
         folder.shared.finish_queued_renames()?;
-        if open_mode != OpenMode::Resumed {
+        if open_mode == OpenMode::Resumed {
+            folder.shared.resume_unowned_spool_writes()?;
+        } else {
             folder.shared.flush_spool_into_outbox()?;
         }
         if open_mode == OpenMode::ToKeepCopies {
@@ -3368,7 +3516,7 @@ impl SessionFolder {
         self.write_file_range_then(entry_id, start_offset_byte_count, bytes, |path_names| {
             earlier_refusal_reason = self.shared.outbox.take_refusal_reason(path_names);
             if earlier_refusal_reason.is_some() {
-                self.shared.start_quiet_time(entry_id);
+                self.shared.start_quiet_time(entry_id)?;
             }
             Ok(())
         })?;
@@ -3430,7 +3578,7 @@ impl SessionFolder {
                         bytes,
                     )
                     .map_err(write_log_error_to_session)?;
-                lock(&self.shared.quiet_finish_time_by_entry_id).remove(&entry_id);
+                self.shared.end_quiet_time(entry_id)?;
                 finish_write(path_names)
             },
         )
@@ -3493,7 +3641,7 @@ impl SessionFolder {
         let _lease = self.begin_call()?;
         let (path_names, _path_guard) = self.shared.lock_present_path(entry_id, Instant::now())?;
         if self.shared.spool.describe(&path_names).is_some() {
-            self.shared.start_quiet_time(entry_id);
+            self.shared.start_quiet_time(entry_id)?;
         }
         Ok(())
     }
@@ -3521,7 +3669,7 @@ impl SessionFolder {
         if self.shared.local_store.lookup(&path_names).is_some() {
             return Ok(None);
         }
-        lock(&self.shared.quiet_finish_time_by_entry_id).remove(&entry_id);
+        self.shared.end_quiet_time(entry_id)?;
         let earlier_refusal_reason = self.shared.outbox.find_refusal_reason(&path_names);
         let has_finished_write = self.shared.move_spooled_edit_to_outbox(&path_names)?;
         drop(path_guard);

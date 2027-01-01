@@ -290,14 +290,24 @@ fn read_this_machine(
         runtime_directory,
         census_plan,
         answer_deadline,
-        |session_overview| report_session(ListedSession::from_overview(session_overview)),
+        |session_overview, owner_user_id| {
+            report_session(ListedSession::from_overview(
+                session_overview,
+                owner_user_id,
+            ));
+        },
     );
     MachineUpdate {
         read_state: MachineReadState::Answered,
         sessions: discovered_sessions
             .sessions
             .iter()
-            .map(ListedSession::from_overview)
+            .map(|session_overview| {
+                ListedSession::from_overview(
+                    session_overview,
+                    discovered_sessions.find_owner_user_id(session_overview.session.session_id),
+                )
+            })
             .collect(),
         can_start_session: true,
         unanswered_session_count: discovered_sessions.unasked_session_count,
@@ -316,7 +326,7 @@ fn read_saved_server(saved_server: &SavedServer, transfer_stop: &TransferStop) -
             sessions: saved_server_overview
                 .session_overviews
                 .iter()
-                .map(ListedSession::from_overview)
+                .map(|session_overview| ListedSession::from_overview(session_overview, None))
                 .collect(),
             can_start_session: saved_server_overview.has_whole_machine_grant,
             unanswered_session_count: saved_server_overview.unanswered_session_count,

@@ -39,12 +39,18 @@ pub struct ListedSession {
     /// Whether a pane of the session, floating panes included, waits for a
     /// person.
     pub is_waiting: bool,
+    /// The user id that owns the folder of the shared directory advertising
+    /// the session, or `None` for a session of this user's and for every
+    /// session of a saved server.
+    pub owner_user_id: Option<u32>,
 }
 
 impl ListedSession {
-    /// The listed form of `session_overview`, whose texts are filtered already.
+    /// The listed form of `session_overview`, whose texts are filtered
+    /// already, owned by `owner_user_id` as [`ListedSession::owner_user_id`]
+    /// states.
     #[must_use]
-    pub fn from_overview(session_overview: &SessionOverview) -> Self {
+    pub fn from_overview(session_overview: &SessionOverview, owner_user_id: Option<u32>) -> Self {
         let tabs = session_overview
             .tabs
             .iter()
@@ -74,6 +80,7 @@ impl ListedSession {
                 .panes
                 .iter()
                 .any(|pane| pane.attention.is_some()),
+            owner_user_id,
         }
     }
 }

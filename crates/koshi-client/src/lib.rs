@@ -100,7 +100,7 @@ use crate::notification_history::{
     NotificationCenterState, NotificationHistory, NotificationTakeError,
 };
 use crate::prompt_card::PromptCardState;
-use crate::session_list_popup::{SessionListChoice, SessionListPopup};
+use crate::session_list_popup::{PickedSessionListRow, SessionListChoice, SessionListPopup};
 
 #[cfg(test)]
 mod tests;
@@ -652,8 +652,8 @@ pub struct Client {
     session_list: Option<SessionListPopup>,
     /// The row picked in the session list that the attachment has not taken.
     session_list_choice: Option<SessionListChoice>,
-    /// The names of that row's machine and session.
-    session_list_choice_names: Option<(String, Option<String>)>,
+    /// What the list showed of that row.
+    picked_session_list_row: Option<PickedSessionListRow>,
     /// Whether `koshi actions run` may work the session list: the session runs
     /// on this machine, and this viewer reaches what its account reaches.
     is_session_list_requestable: bool,
@@ -766,7 +766,7 @@ impl Client {
             keybinding_hint_popup: None,
             session_list: None,
             session_list_choice: None,
-            session_list_choice_names: None,
+            picked_session_list_row: None,
             is_session_list_requestable: false,
             prompt_card: None,
             notification_history: NotificationHistory::from_client_id(client_id),

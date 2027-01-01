@@ -857,7 +857,7 @@ fn new_session_in_the_list_starts_a_session_here_and_on_a_server_and_moves_there
             &runtime_directory,
             census_plan,
             Instant::now() + WAIT_DURATION,
-            |_| {},
+            |_, _| {},
         )
         .sessions
         .iter()
