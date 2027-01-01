@@ -3345,6 +3345,37 @@ fn a_move_question_is_answered_by_y_and_n_and_never_by_open() {
 }
 
 #[test]
+fn y_answers_a_question_once_the_sliding_center_draws_every_cell_where_it_rests() {
+    let (mut client, mouse_frame) = build_sliding_center_client();
+    assert!(client.post_move_request_notification(
+        "pane 1 of session work asks to move this terminal",
+        SystemTime::now(),
+    ));
+    let start = Instant::now();
+    open_center(&mut client, &mouse_frame);
+    client.advance_notification_clocks(start, false, &|_| false);
+    // 140 ms of the 160 ms slide leaves 2 thousandths of the 24 columns past
+    // the edge, which rounds to no column.
+    client.advance_notification_clocks(
+        compute_instant_after_milliseconds(start, 140),
+        false,
+        &|_| false,
+    );
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+
+    client.apply_client_action(
+        ClientActionKind::AcceptSelectedQuestion,
+        Some(&painted_mouse_frame),
+    );
+
+    assert_eq!(
+        get_center(&client).map(|notification_center| notification_center.hidden_per_mille),
+        Some(2)
+    );
+    assert_eq!(client.take_move_request_answer(), Some(true));
+}
+
+#[test]
 fn a_move_question_takes_the_place_of_the_one_before_and_no_session_waits_on_it() {
     let (mut client, _mouse_frame) = build_center_client();
 

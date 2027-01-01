@@ -609,13 +609,17 @@ pub(super) fn send_new_file(
 /// the mode of the entry, in two cases: `outbox_meta` names it as a file that
 /// desk can hold, or it is an empty regular file and a create of this call got
 /// no answer. Any other file that stands there gives
-/// [`OutboxEntryState::ChangedOnDesk`].
+/// [`OutboxEntryState::ChangedOnDesk`]. A create that ended before any byte
+/// of its request was written ([`FileServiceCallError::is_unsent`]) counts as
+/// no create.
+///
+/// When a create of this call got no answer and the call ends with no file of
+/// the entry on desk, the entry records that desk can hold its empty file
+/// ([`super::outbox::Outbox::mark_create_unanswered`]) before the outcome
+/// returns.
 ///
 /// # Errors
-/// The errors of [`run_on_desk`]. After a create that got no answer, the entry
-/// first records that desk can hold its empty file
-/// ([`super::outbox::Outbox::mark_create_unanswered`]), and an error of that record comes
-/// instead.
+/// The errors of [`run_on_desk`], and an error of that record instead.
 fn create_file_on_desk(
     shared: &Arc<SharedSessionFolder>,
     entry_number: u64,
@@ -662,7 +666,7 @@ fn create_file_on_desk(
                 return Ok(Err(build_refused_entry_state(refusal)));
             }
             Err(call_error) => {
-                has_lost_answer = true;
+                has_lost_answer |= !call_error.is_unsent();
                 return Err(call_error);
             }
         };
@@ -674,7 +678,8 @@ fn create_file_on_desk(
         );
         Ok(Ok(attributes))
     });
-    if create_outcome.is_err() && has_lost_answer {
+    let is_file_on_desk = matches!(create_outcome, Ok(Ok(_)));
+    if has_lost_answer && !is_file_on_desk {
         shared
             .outbox
             .mark_create_unanswered(entry_number)

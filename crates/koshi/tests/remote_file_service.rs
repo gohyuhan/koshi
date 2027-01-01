@@ -30,7 +30,8 @@ use koshi_ipc::router::{resolve_router_endpoint_path, RouterRequestKind, RouterR
 use koshi_ipc::transport::{is_io_timeout, Connection};
 use koshi_link::error::CliError;
 use koshi_link::file_service_client::{
-    dial_file_service_connection, FileServiceCallError, FileServiceConnection, FileServiceDialError,
+    dial_file_service_connection, CallNotSentReason, FileServiceCallError, FileServiceConnection,
+    FileServiceDialError,
 };
 use koshi_test_support::timed_stream_socket::TimedStreamSocket;
 
@@ -86,17 +87,22 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
 fn open_idle_call_stream(
     connection: &FileServiceConnection,
 ) -> Result<TimedStreamSocket, FileServiceCallError> {
+    let build_connection_ended =
+        |_| FileServiceCallError::NotSent(CallNotSentReason::ConnectionEnded);
     let (engine_end_socket, client_end_socket) =
-        create_client_socket_pair().map_err(|_| FileServiceCallError::ConnectionEnded)?;
-    let split_socket = split_stream_socket(engine_end_socket)
-        .map_err(|_| FileServiceCallError::ConnectionEnded)?;
+        create_client_socket_pair().map_err(build_connection_ended)?;
+    let split_socket = split_stream_socket(engine_end_socket).map_err(build_connection_ended)?;
     match connection.get_engine().open_call_stream(split_socket) {
         Ok(_) => {}
         Err(StreamOpenRefusal::StreamLimitReached) => {
-            return Err(FileServiceCallError::StreamLimitReached);
+            return Err(FileServiceCallError::NotSent(
+                CallNotSentReason::StreamLimitReached,
+            ));
         }
         Err(StreamOpenRefusal::NotReady { .. } | StreamOpenRefusal::EngineClosed { .. }) => {
-            return Err(FileServiceCallError::ConnectionEnded);
+            return Err(FileServiceCallError::NotSent(
+                CallNotSentReason::ConnectionEnded,
+            ));
         }
     }
     Ok(TimedStreamSocket::from_stream_socket(
@@ -181,7 +187,10 @@ fn wait_until_call_ends(connection: &FileServiceConnection, file_names: &[String
     let deadline = Instant::now() + WAIT_DURATION;
     loop {
         match connection.read_entry_attributes(file_names) {
-            Err(FileServiceCallError::ConnectionEnded) => return,
+            Err(
+                FileServiceCallError::ConnectionEnded
+                | FileServiceCallError::NotSent(CallNotSentReason::ConnectionEnded),
+            ) => return,
             Err(call_timed_out @ FileServiceCallError::CallTimedOut) => {
                 panic!("the call timed out: {call_timed_out:?}")
             }
@@ -961,7 +970,9 @@ fn a_revoked_grant_ends_the_watch_stream_and_every_call() {
     );
     assert_eq!(
         connection.open_watch_stream().err(),
-        Some(FileServiceCallError::ConnectionEnded)
+        Some(FileServiceCallError::NotSent(
+            CallNotSentReason::ConnectionEnded
+        ))
     );
     connection.close();
 }

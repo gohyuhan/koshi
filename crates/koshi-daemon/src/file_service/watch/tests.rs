@@ -677,7 +677,8 @@ fn a_flood_of_changes_on_a_real_watch_stream_answers_watches_lost_and_then_only_
     let folder_names = path_names_of(directory.path(), &[]);
     let server = create_watch_test_server(128);
     let (mut watch_client, watch_thread) = start_watch_stream(&server);
-    let _watch_number = list_folder_watch_number(&server, &folder_names).expect("the watch number");
+    let flood_watch_number =
+        list_folder_watch_number(&server, &folder_names).expect("the watch number");
     // Nobody reads the watch stream while the folder floods.
     for file_index in 0..FLOOD_FILE_COUNT {
         std::fs::write(
@@ -696,12 +697,15 @@ fn a_flood_of_changes_on_a_real_watch_stream_answers_watches_lost_and_then_only_
         assert!(Instant::now() < deadline, "WatchesLost never arrived");
     }
     // Each WatchesLost ends every watch number. The test lists the folder
-    // again and writes a new marker file. Every change after that carries
-    // the relisted number, up to the marker's `Created` change.
+    // again and writes a new marker file. Every change after that carries a
+    // number that a relist answered, never the number of the flood, up to the
+    // marker's `Created` change. A WatchesLost that the stream held before a
+    // relist arrives after it, and the changes after that WatchesLost can carry
+    // the number of the earlier relist.
     std::fs::write(directory.path().join("after-lost.txt"), b"x").expect("the later file writes");
     let mut relist_count = 0;
-    let mut relisted_number =
-        list_folder_watch_number(&server, &folder_names).expect("the relist number");
+    let mut relisted_numbers =
+        vec![list_folder_watch_number(&server, &folder_names).expect("the relist number")];
     let mut marker_name = format!("marker{relist_count}.txt");
     std::fs::write(directory.path().join(&marker_name), b"x").expect("the marker writes");
     let marker_deadline = Instant::now() + Duration::from_secs(30);
@@ -711,8 +715,9 @@ fn a_flood_of_changes_on_a_real_watch_stream_answers_watches_lost_and_then_only_
         match &record {
             FileServiceWatchRecord::WatchesLost => {
                 relist_count += 1;
-                relisted_number =
-                    list_folder_watch_number(&server, &folder_names).expect("the relist number");
+                relisted_numbers.push(
+                    list_folder_watch_number(&server, &folder_names).expect("the relist number"),
+                );
                 marker_name = format!("marker{relist_count}.txt");
                 std::fs::write(directory.path().join(&marker_name), b"x")
                     .expect("the marker writes");
@@ -723,9 +728,9 @@ fn a_flood_of_changes_on_a_real_watch_stream_answers_watches_lost_and_then_only_
                 change_kind,
                 ..
             } => {
-                assert_eq!(
-                    *watch_number, relisted_number,
-                    "a change carried an ended watch number: {record:?}"
+                assert!(
+                    *watch_number != flood_watch_number && relisted_numbers.contains(watch_number),
+                    "a change carried a number that no relist answered: {record:?}"
                 );
                 if *entry_name == marker_name && *change_kind == EntryChangeKind::Created {
                     break;

@@ -1905,16 +1905,19 @@ impl Client {
     }
 }
 
-/// The width of the body of the center `frame_layout` draws in place with no
-/// keybinding hint popup, or `None` for every other frame.
+/// The width of the body of the center that `frame_layout` draws on every
+/// cell where it rests (its `drawn_rect` equal to its `center_rect`), with no
+/// keybinding hint popup. `None` for every other frame. A center 24 columns
+/// wide that slides with `hidden_per_mille` `2` hides no column, and gives
+/// `Some(22)`.
 fn find_uncovered_center_body_column_count(frame_layout: &FrameLayout<'_>) -> Option<u16> {
-    let viewer_chrome = &frame_layout.viewer_chrome;
-    if viewer_chrome.keybinding_hint_popup.is_some()
-        || viewer_chrome.notification_center?.hidden_per_mille != 0
-    {
+    if frame_layout.viewer_chrome.keybinding_hint_popup.is_some() {
         return None;
     }
     let center_layout = find_drawn_notification_center_layout(frame_layout.clone())?;
+    if center_layout.drawn_rect != center_layout.center_rect {
+        return None;
+    }
     Some(center_layout.body_rect.size.column_count)
 }
 

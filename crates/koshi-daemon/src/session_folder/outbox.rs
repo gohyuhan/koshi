@@ -1378,7 +1378,9 @@ impl Outbox {
 
     /// Record that a create of the file of the claimed new file `entry_number`
     /// went to desk and got no answer: desk can hold the empty file of that
-    /// create. An entry that names a file that desk can hold stays as it is.
+    /// create. The meta file takes the record durably, and the revision of the
+    /// entry stays as it is. An entry that names a file that desk can hold
+    /// stays as it is.
     ///
     /// # Errors
     /// [`OutboxError::NotFound`] for an unknown entry, and a meta file that
@@ -1386,14 +1388,20 @@ impl Outbox {
     pub(crate) fn mark_create_unanswered(&self, entry_number: u64) -> Result<(), OutboxError> {
         let _mutation_guard = lock(&self.mutation_lock);
         let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
-        if lock(&outbox_entry.meta).desk_may_hold.is_some() {
+        let mut log = lock(&outbox_entry.log);
+        let mut updated_meta = lock(&outbox_entry.meta).clone();
+        if updated_meta.desk_may_hold.is_some() {
             return Ok(());
         }
-        self.change_entry_unlocked(
-            &outbox_entry,
+        updated_meta.desk_may_hold = Some(DeskMayHold::CreatedFile);
+        log.commit_append(
             |_| Ok(()),
-            |outbox_meta| outbox_meta.desk_may_hold = Some(DeskMayHold::CreatedFile),
-        )
+            || write_meta_file(&outbox_entry.meta_file_path, &updated_meta),
+        )?;
+        *lock(&outbox_entry.meta) = updated_meta;
+        drop(log);
+        sync_directory(&self.folder_path, SyncStrength::Durable)?;
+        Ok(())
     }
 
     /// Record that desk has the file of the claimed entry `entry_number` at the

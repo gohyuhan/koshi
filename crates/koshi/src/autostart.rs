@@ -691,7 +691,7 @@ fn is_logged_in(host: &AutostartHost, run_command: &mut RunCommand<'_>) -> Resul
     Ok(matches!(login_state.as_str(), "online" | "active"))
 }
 
-/// [`read_state`] on systemd.
+/// [`read_autostart_state`] on systemd.
 fn read_systemd_state(
     host: &AutostartHost,
     run_command: &mut RunCommand<'_>,
@@ -738,7 +738,7 @@ fn read_systemd_state(
     })
 }
 
-/// [`read_state`] on macOS.
+/// [`read_autostart_state`] on macOS.
 fn read_launchd_state(
     host: &AutostartHost,
     run_command: &mut RunCommand<'_>,
@@ -899,7 +899,7 @@ fn change_task(
     }
 }
 
-/// [`read_state`] on Windows.
+/// [`read_autostart_state`] on Windows.
 fn read_task_state(
     host: &AutostartHost,
     run_command: &mut RunCommand<'_>,

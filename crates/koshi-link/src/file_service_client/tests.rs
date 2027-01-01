@@ -93,7 +93,9 @@ fn closing_running_call_slots_wakes_a_waiter_with_connection_ended() {
     slots.close();
     assert_eq!(
         waiter_handle.join().expect("the waiter ends"),
-        Some(FileServiceCallError::ConnectionEnded)
+        Some(FileServiceCallError::NotSent(
+            CallNotSentReason::ConnectionEnded
+        ))
     );
     drop(guards);
 }
@@ -198,7 +200,9 @@ fn expired_slot_deadline_rejects_the_call_even_with_free_slots() {
     let slots = Arc::new(RunningCallSlots::new());
     assert_eq!(
         slots.acquire(Instant::now()).err(),
-        Some(FileServiceCallError::CallTimedOut)
+        Some(FileServiceCallError::NotSent(
+            CallNotSentReason::SlotWaitTimedOut
+        ))
     );
 }
 

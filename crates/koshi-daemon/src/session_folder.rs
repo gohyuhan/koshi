@@ -30,7 +30,7 @@
 //! Changes of one entry run one after the other, as the `running_changes`
 //! module states.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ use koshi_ipc::session_folder::{
 use koshi_ipc::transfer::{format_copy_name, format_marked_name};
 use koshi_link::error::CliError;
 use koshi_link::file_service_client::{
-    dial_file_service_connection_until, FileRangeAnswer, FileServiceCallError,
+    dial_file_service_connection_until, CallNotSentReason, FileRangeAnswer, FileServiceCallError,
     FileServiceConnection, FileServiceDialError, FileServiceStreamWriteError, ListedFolder,
 };
 use koshi_link::remote_client::{prepare_saved_server, SavedServerHandle};
@@ -323,10 +323,6 @@ const MAX_READ_AHEAD_CALL_COUNT: usize = 8;
 /// The most read-ahead calls that wait for a thread.
 const MAX_WAITING_READ_AHEAD_CALL_COUNT: usize = 64;
 
-/// How long the read of a small file waits while its read-ahead call brings
-/// other files first. After that, the read asks desk for the file itself.
-const MAX_QUEUED_SMALL_FILE_WAIT_DURATION: Duration = Duration::from_secs(5);
-
 /// The most folders of one mount that [`SessionFolderSignal::NamesHidden`]
 /// names.
 const MAX_HIDDEN_NAME_FOLDER_COUNT: usize = 20;
@@ -576,16 +572,6 @@ struct RangeFetchKey {
     block_index: u64,
 }
 
-/// Where a claimed block stands in the answer of its call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RangeFetchKind {
-    /// The answer brings the block now: a call for blocks of one file, or the
-    /// next file of a small files call.
-    Arriving,
-    /// A small files call brings other files before this one.
-    BehindOtherFiles,
-}
-
 /// One call to desk for things that no app asked for yet. Each block of the call
 /// is claimed in `in_flight_range_fetches`.
 #[derive(Debug, PartialEq, Eq)]
@@ -719,7 +705,7 @@ struct SharedSessionFolder {
     ids_file_path: PathBuf,
     id_state_error: Mutex<Option<String>>,
     range_cache: RangeCache,
-    in_flight_range_fetches: Mutex<HashMap<RangeFetchKey, RangeFetchKind>>,
+    in_flight_range_fetches: Mutex<HashSet<RangeFetchKey>>,
     in_flight_range_fetches_changed: Condvar,
     read_ahead: Mutex<ReadAhead>,
     small_file_walks: Mutex<SmallFileWalks>,
@@ -1694,7 +1680,7 @@ impl SharedSessionFolder {
                 file_version: file_version.to_string(),
                 block_index,
             };
-            if !self.claim_block_ahead(&fetch_key, RangeFetchKind::Arriving) {
+            if !self.claim_block_ahead(&fetch_key) {
                 continue;
             }
             let block_byte_count = RANGE_CACHE_BLOCK_BYTE_COUNT
@@ -1736,12 +1722,7 @@ impl SharedSessionFolder {
         };
         let unclaimed_files = window_files
             .into_iter()
-            .filter(|small_file| {
-                self.claim_block_ahead(
-                    &build_small_file_key(small_file),
-                    RangeFetchKind::BehindOtherFiles,
-                )
-            })
+            .filter(|small_file| self.claim_block_ahead(&build_small_file_key(small_file)))
             .collect();
         self.queue_read_ahead_calls(split_small_files_into_calls(unclaimed_files));
     }
@@ -1767,9 +1748,9 @@ impl SharedSessionFolder {
     /// Claim the block `fetch_key` for a read-ahead call. Returns `false` for a
     /// block that the cache holds or that another call fetches. A block that the
     /// cache holds is then the last one to leave it.
-    fn claim_block_ahead(&self, fetch_key: &RangeFetchKey, fetch_kind: RangeFetchKind) -> bool {
+    fn claim_block_ahead(&self, fetch_key: &RangeFetchKey) -> bool {
         let mut claims = lock(&self.in_flight_range_fetches);
-        if claims.contains_key(fetch_key)
+        if claims.contains(fetch_key)
             || self.range_cache.mark_block_used(
                 &fetch_key.path_names,
                 &fetch_key.file_version,
@@ -1778,7 +1759,7 @@ impl SharedSessionFolder {
         {
             return false;
         }
-        claims.insert(fetch_key.clone(), fetch_kind);
+        claims.insert(fetch_key.clone());
         true
     }
 
@@ -1885,7 +1866,6 @@ impl SharedSessionFolder {
         };
         let start_stamp = lock(&self.kept_entries).read_stamp();
         let mut remaining_files = small_files.iter();
-        self.mark_small_file_arriving(small_files.first());
         let call_result = connection.read_small_files(
             &group_small_files_by_folder(small_files),
             |path_names, file_answer| {
@@ -1908,23 +1888,10 @@ impl SharedSessionFolder {
                     );
                 }
                 self.finish_range_fetch_blocks(&[build_small_file_key(small_file)]);
-                self.mark_small_file_arriving(remaining_files.as_slice().first());
             },
         );
         if let Err(call_error) = call_result {
             let _ = self.handle_call_error(call_error, connection_generation);
-        }
-    }
-
-    /// Mark the claimed block of `small_file` as the one that the answer of its
-    /// call brings now. A block with no claim stays free.
-    fn mark_small_file_arriving(&self, small_file: Option<&SmallFile>) {
-        let Some(small_file) = small_file else {
-            return;
-        };
-        let mut claims = lock(&self.in_flight_range_fetches);
-        if let Some(fetch_kind) = claims.get_mut(&build_small_file_key(small_file)) {
-            *fetch_kind = RangeFetchKind::Arriving;
         }
     }
 
@@ -2181,8 +2148,9 @@ enum CallFailure {
     EndConnection,
 }
 
-/// Classify one failed call. `ConnectionEnded` ends the connection. A
-/// timeout or the stream limit fails that call alone.
+/// Classify one failed call. A connection that ended, before or after the
+/// request was written, ends the connection. A timeout, a slot wait that
+/// timed out, or the stream limit fails that call alone.
 fn classify_call_failure(call_error: FileServiceCallError) -> CallFailure {
     match call_error {
         FileServiceCallError::Refused(refusal) => {
@@ -2191,10 +2159,14 @@ fn classify_call_failure(call_error: FileServiceCallError) -> CallFailure {
         FileServiceCallError::MalformedAnswer { error_detail } => {
             CallFailure::FailCall(SessionFolderError::MalformedAnswer { error_detail })
         }
-        FileServiceCallError::CallTimedOut | FileServiceCallError::StreamLimitReached => {
-            CallFailure::FailCall(SessionFolderError::Unreachable)
+        FileServiceCallError::CallTimedOut
+        | FileServiceCallError::NotSent(
+            CallNotSentReason::SlotWaitTimedOut | CallNotSentReason::StreamLimitReached,
+        ) => CallFailure::FailCall(SessionFolderError::Unreachable),
+        FileServiceCallError::ConnectionEnded
+        | FileServiceCallError::NotSent(CallNotSentReason::ConnectionEnded) => {
+            CallFailure::EndConnection
         }
-        FileServiceCallError::ConnectionEnded => CallFailure::EndConnection,
     }
 }
 
@@ -2218,10 +2190,14 @@ fn classify_root_kind_failure(call_error: &FileServiceCallError) -> RootKindFail
                 error_detail: error_detail.clone(),
             })
         }
-        FileServiceCallError::CallTimedOut | FileServiceCallError::StreamLimitReached => {
-            RootKindFailure::EndDial(SessionFolderError::Unreachable)
+        FileServiceCallError::CallTimedOut
+        | FileServiceCallError::NotSent(
+            CallNotSentReason::SlotWaitTimedOut | CallNotSentReason::StreamLimitReached,
+        ) => RootKindFailure::EndDial(SessionFolderError::Unreachable),
+        FileServiceCallError::ConnectionEnded
+        | FileServiceCallError::NotSent(CallNotSentReason::ConnectionEnded) => {
+            RootKindFailure::RetryDial
         }
-        FileServiceCallError::ConnectionEnded => RootKindFailure::RetryDial,
     }
 }
 
@@ -2564,7 +2540,7 @@ impl SessionFolder {
             ids_file_path,
             id_state_error: Mutex::new(None),
             range_cache,
-            in_flight_range_fetches: Mutex::new(HashMap::new()),
+            in_flight_range_fetches: Mutex::new(HashSet::new()),
             in_flight_range_fetches_changed: Condvar::new(),
             read_ahead: Mutex::new(ReadAhead::default()),
             small_file_walks: Mutex::new(SmallFileWalks::default()),
@@ -3861,12 +3837,12 @@ impl SessionFolder {
                     return Err(SessionFolderError::Refused(refusal));
                 }
                 Err(call_error) => {
-                    has_lost_answer = true;
+                    has_lost_answer |= !call_error.is_unsent();
                     let session_error = self
                         .shared
                         .handle_call_error(call_error, live_connection.connection_generation);
                     if matches!(session_error, Some(SessionFolderError::Unreachable)) {
-                        if let Some(attributes) = queue_entry(true)? {
+                        if let Some(attributes) = queue_entry(has_lost_answer)? {
                             return Ok(attributes);
                         }
                     }
@@ -4354,7 +4330,7 @@ impl SessionFolder {
                 }
                 Err(call_error) => {
                     drop(outbox_reservation);
-                    has_lost_answer = true;
+                    has_lost_answer |= !call_error.is_unsent();
                     let session_error = shared.handle_call_error(call_error, connection_generation);
                     if let Some(attributes) = queue_rename(sent_rename, has_lost_answer)? {
                         return Ok(attributes);
@@ -5402,7 +5378,7 @@ impl SharedSessionFolder {
                     covered_ranges,
                     fetch_wanted_range.start,
                     fetch_wanted_range.end,
-                ) || claims.contains_key(&fetch_key)
+                ) || claims.contains(&fetch_key)
                     || ((fetch_block_index != block_index || !is_cached_block_unreadable)
                         && self
                             .range_cache
@@ -5410,7 +5386,7 @@ impl SharedSessionFolder {
                 {
                     break;
                 }
-                claims.insert(fetch_key.clone(), RangeFetchKind::Arriving);
+                claims.insert(fetch_key.clone());
                 fetch_keys.push(fetch_key);
             }
             drop(claims);
@@ -5446,35 +5422,21 @@ impl SharedSessionFolder {
     /// Wait until the call that fetches the block `fetch_key` ends, until the
     /// wait window that began at `call_start` ends at most. A read-ahead call
     /// that still waits for a thread runs on this thread instead, or gives the
-    /// block up when it is a small file. The wait for a small file behind other
-    /// files ends [`MAX_QUEUED_SMALL_FILE_WAIT_DURATION`] after `call_start`, and
-    /// the block is then free. Returns at once for a block that no call fetches,
-    /// and in a closed folder.
+    /// block up when it is a small file. A running call keeps its claim, the
+    /// claim of a small file behind other files of its call included. Returns
+    /// at once for a block that no call fetches, and in a closed folder.
     fn wait_for_claimed_block(self: &Arc<Self>, fetch_key: &RangeFetchKey, call_start: Instant) {
-        let is_claimed = lock(&self.in_flight_range_fetches).contains_key(fetch_key);
+        let is_claimed = lock(&self.in_flight_range_fetches).contains(fetch_key);
         if !is_claimed || self.take_from_waiting_read_ahead_call(fetch_key, call_start) {
             return;
         }
-        let mut claims = lock(&self.in_flight_range_fetches);
-        let Some(fetch_kind) = claims.get(fetch_key).copied() else {
+        let claims = lock(&self.in_flight_range_fetches);
+        if !claims.contains(fetch_key) || self.is_closed.load(Ordering::SeqCst) {
             return;
-        };
-        if self.is_closed.load(Ordering::SeqCst) {
-            return;
-        }
-        let mut wait_duration = self.remaining_wait(call_start);
-        if fetch_kind == RangeFetchKind::BehindOtherFiles {
-            let queued_wait_duration =
-                MAX_QUEUED_SMALL_FILE_WAIT_DURATION.saturating_sub(call_start.elapsed());
-            if queued_wait_duration.is_zero() {
-                claims.remove(fetch_key);
-                return;
-            }
-            wait_duration = wait_duration.min(queued_wait_duration);
         }
         drop(
             self.in_flight_range_fetches_changed
-                .wait_timeout(claims, wait_duration)
+                .wait_timeout(claims, self.remaining_wait(call_start))
                 .unwrap_or_else(|poison| poison.into_inner()),
         );
     }

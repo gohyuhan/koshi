@@ -1447,16 +1447,27 @@ fn call_timeout_fails_the_call_alone_with_unreachable() {
         classify_call_failure(FileServiceCallError::CallTimedOut),
         CallFailure::FailCall(SessionFolderError::Unreachable)
     ));
-    assert!(matches!(
-        classify_call_failure(FileServiceCallError::StreamLimitReached),
-        CallFailure::FailCall(SessionFolderError::Unreachable)
-    ));
+    for not_sent_reason in [
+        CallNotSentReason::SlotWaitTimedOut,
+        CallNotSentReason::StreamLimitReached,
+    ] {
+        assert!(matches!(
+            classify_call_failure(FileServiceCallError::NotSent(not_sent_reason)),
+            CallFailure::FailCall(SessionFolderError::Unreachable)
+        ));
+    }
 }
 
 #[test]
 fn an_ended_connection_ends_the_connection() {
     assert!(matches!(
         classify_call_failure(FileServiceCallError::ConnectionEnded),
+        CallFailure::EndConnection
+    ));
+    assert!(matches!(
+        classify_call_failure(FileServiceCallError::NotSent(
+            CallNotSentReason::ConnectionEnded
+        )),
         CallFailure::EndConnection
     ));
 }
@@ -1493,6 +1504,12 @@ fn root_kind_refusal_ends_the_dial_with_the_refusal() {
 fn root_kind_connection_ended_retries_the_dial() {
     assert!(matches!(
         classify_root_kind_failure(&FileServiceCallError::ConnectionEnded),
+        RootKindFailure::RetryDial
+    ));
+    assert!(matches!(
+        classify_root_kind_failure(&FileServiceCallError::NotSent(
+            CallNotSentReason::ConnectionEnded
+        )),
         RootKindFailure::RetryDial
     ));
 }
@@ -3521,6 +3538,120 @@ fn a_new_file_whose_create_answer_cannot_be_read_takes_the_empty_file_at_the_nex
     folder.close();
 }
 
+/// Dial `folder`, close its connection, end its watch reader, and leave the
+/// closed connection in the slot as the live one. The next call meets the
+/// closed connection.
+fn leave_closed_connection_in_slot(folder: &SessionFolder) {
+    let live_connection = folder
+        .shared
+        .ensure_live_connection(Instant::now())
+        .expect("the connection stands");
+    live_connection.connection.close();
+    folder.shared.join_watch_reader();
+    *lock(&folder.shared.connection_slot) = ConnectionSlot::Live {
+        connection: live_connection.connection,
+        connection_generation: live_connection.connection_generation,
+    };
+}
+
+#[test]
+fn a_new_file_whose_create_was_never_sent_leaves_an_empty_file_that_another_program_made() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["app.lock".to_string()];
+    let fake_desk = spawn_fake_desk_with_path_attributes(
+        "version-1",
+        HashMap::from([(
+            path_names.clone(),
+            Some(make_file_attributes("version-1", 0, "app.lock")),
+        )]),
+    );
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    *lock(&fake_desk.file_changes.create_refusal) = Some(FileServiceRefusal::Exists);
+    folder
+        .shared
+        .outbox
+        .create_file(&path_names, 0o600, 1, false)
+        .expect("the new file lands");
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    // The closed connection ends the create before its request is written, and
+    // the send dials again.
+    leave_closed_connection_in_slot(&folder);
+
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the send ends");
+
+    assert_eq!(
+        folder.list_outbox_entries()[0].outbox_state,
+        OutboxEntryState::ChangedOnDesk
+    );
+    let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
+    assert_eq!(snapshot.meta.desk_may_hold, None);
+    assert_eq!(
+        *lock(&fake_desk.file_changes.attributes_known_versions),
+        Vec::<Option<String>>::new()
+    );
+    folder.close();
+}
+
+#[test]
+fn a_create_that_was_never_sent_is_refused_by_an_empty_file_that_another_program_made() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_path_attributes(
+        "version-1",
+        HashMap::from([(
+            vec!["app.lock".to_string()],
+            Some(make_file_attributes("version-1", 0, "app.lock")),
+        )]),
+    );
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    *lock(&fake_desk.file_changes.create_refusal) = Some(FileServiceRefusal::Exists);
+    // The closed connection ends the create before its request is written, and
+    // the create dials again.
+    leave_closed_connection_in_slot(&folder);
+
+    let create_result = folder.create_file(ROOT_ENTRY_ID, "app.lock", 0o600);
+
+    assert!(
+        matches!(
+            create_result,
+            Err(SessionFolderError::Refused(FileServiceRefusal::Exists))
+        ),
+        "{create_result:?}"
+    );
+    folder.close();
+}
+
+#[test]
+fn a_lost_create_answer_is_recorded_when_desk_refuses_the_mode_of_the_empty_file() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["new.txt".to_string()];
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    folder
+        .shared
+        .outbox
+        .create_file(&path_names, 0o600, 1, false)
+        .expect("the new file lands");
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    *lock(&fake_desk.file_changes.lost_answer) = Some(LostAnswer::LinkEnds);
+    *lock(&fake_desk.file_changes.attributes_refusal) = Some(FileServiceRefusal::PermissionDenied);
+
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the send ends");
+
+    assert_eq!(
+        folder.list_outbox_entries()[0].outbox_state,
+        OutboxEntryState::Refused {
+            refusal_reason: SaveRefusalReason::PermissionDenied,
+        }
+    );
+    let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
+    assert_eq!(snapshot.meta.desk_may_hold, Some(DeskMayHold::CreatedFile));
+    assert_eq!(
+        *lock(&fake_desk.file_changes.attributes_known_versions),
+        [Some("created-version".to_string())]
+    );
+    folder.close();
+}
+
 #[test]
 fn an_edit_whose_mode_desk_refuses_waits_on_the_saved_bytes_and_can_be_sent_again() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
@@ -3690,8 +3821,7 @@ fn queue_read_ahead_call(folder: &SessionFolder, path_names: &[String], block_in
     };
     let mut read_ahead_calls = lock(&folder.shared.read_ahead_calls);
     read_ahead_calls.running_thread_count = MAX_READ_AHEAD_CALL_COUNT;
-    lock(&folder.shared.in_flight_range_fetches)
-        .insert(fetch_key.clone(), RangeFetchKind::Arriving);
+    lock(&folder.shared.in_flight_range_fetches).insert(fetch_key.clone());
     read_ahead_calls
         .waiting_calls
         .push_back(ReadAheadCall::FileBlocks {
@@ -3736,7 +3866,7 @@ fn a_full_read_ahead_queue_drops_its_oldest_call_and_frees_the_blocks() {
         .collect();
     assert_eq!(waiting_blocks, expected_blocks);
     let mut claimed_blocks: Vec<(String, u64)> = lock(&folder.shared.in_flight_range_fetches)
-        .keys()
+        .iter()
         .map(|fetch_key| (fetch_key.path_names[0].clone(), fetch_key.block_index))
         .collect();
     claimed_blocks.sort();
@@ -3811,14 +3941,11 @@ fn a_held_block_of_the_read_window_stays_in_the_cache_longer_than_other_blocks()
         Some((read_path.clone(), 0))
     );
 
-    let is_claimed = folder.shared.claim_block_ahead(
-        &RangeFetchKey {
-            path_names: read_path,
-            file_version: "version-1".to_string(),
-            block_index: 0,
-        },
-        RangeFetchKind::Arriving,
-    );
+    let is_claimed = folder.shared.claim_block_ahead(&RangeFetchKey {
+        path_names: read_path,
+        file_version: "version-1".to_string(),
+        block_index: 0,
+    });
 
     assert!(!is_claimed);
     assert_eq!(
@@ -4182,9 +4309,7 @@ fn a_read_takes_its_small_file_out_of_a_call_that_waits_for_a_thread() {
     ];
     let fetch_keys: Vec<RangeFetchKey> = small_files.iter().map(build_small_file_key).collect();
     for fetch_key in &fetch_keys {
-        assert!(folder
-            .shared
-            .claim_block_ahead(fetch_key, RangeFetchKind::BehindOtherFiles));
+        assert!(folder.shared.claim_block_ahead(fetch_key));
     }
     {
         let mut read_ahead_calls = lock(&folder.shared.read_ahead_calls);
@@ -4207,7 +4332,7 @@ fn a_read_takes_its_small_file_out_of_a_call_that_waits_for_a_thread() {
     );
     assert_eq!(
         *lock(&folder.shared.in_flight_range_fetches),
-        HashMap::from([(fetch_keys[1].clone(), RangeFetchKind::BehindOtherFiles)])
+        HashSet::from([fetch_keys[1].clone()])
     );
 
     folder
@@ -4221,52 +4346,39 @@ fn a_read_takes_its_small_file_out_of_a_call_that_waits_for_a_thread() {
 }
 
 #[test]
-fn a_read_gives_up_a_small_file_behind_other_files_after_five_seconds() {
+fn a_read_leaves_the_claim_of_a_small_file_that_a_running_call_brings_after_other_files() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let folder = SessionFolder::open(
         state_directory.path(),
         &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
     )
     .expect("the folder opens");
-    let arriving_key = build_small_file_key(&make_small_file(&["src", "a"], 4));
     let queued_key = build_small_file_key(&make_small_file(&["src", "b"], 4));
-    assert!(folder
-        .shared
-        .claim_block_ahead(&arriving_key, RangeFetchKind::Arriving));
-    assert!(folder
-        .shared
-        .claim_block_ahead(&queued_key, RangeFetchKind::BehindOtherFiles));
-    let read_started_before = |age: Duration| {
-        Instant::now()
-            .checked_sub(age)
-            .expect("this clock reaches back 10 seconds")
-    };
+    assert!(folder.shared.claim_block_ahead(&queued_key));
+    // A read that started 10 seconds ago has no wait left, and returns at once.
+    let read_start = Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .expect("this clock reaches back 10 seconds");
 
     folder
         .shared
-        .wait_for_claimed_block(&queued_key, read_started_before(Duration::from_secs(5)));
-    folder
-        .shared
-        .wait_for_claimed_block(&arriving_key, read_started_before(Duration::from_secs(10)));
+        .wait_for_claimed_block(&queued_key, read_start);
 
     assert_eq!(
         *lock(&folder.shared.in_flight_range_fetches),
-        HashMap::from([(arriving_key, RangeFetchKind::Arriving)])
+        HashSet::from([queued_key])
     );
     folder.close();
 }
 
 #[test]
-fn a_small_files_call_marks_the_file_that_its_answer_brings_next() {
+fn a_small_files_call_frees_the_block_of_each_file_that_its_answer_brought() {
     let fixture = SmallFileFixture::new(&make_names(&["src"]), &make_names(&["a", "b", "c"]), None);
     *lock(&fixture.fake_desk.file_changes.answered_small_file_count) = Some(1);
     let small_files = ["a", "b", "c"].map(|name| make_small_file(&["src", name], 4));
     let fetch_keys = small_files.each_ref().map(build_small_file_key);
     for fetch_key in &fetch_keys {
-        assert!(fixture
-            .folder
-            .shared
-            .claim_block_ahead(fetch_key, RangeFetchKind::BehindOtherFiles));
+        assert!(fixture.folder.shared.claim_block_ahead(fetch_key));
     }
 
     fixture
@@ -4276,10 +4388,7 @@ fn a_small_files_call_marks_the_file_that_its_answer_brings_next() {
 
     assert_eq!(
         *lock(&fixture.folder.shared.in_flight_range_fetches),
-        HashMap::from([
-            (fetch_keys[1].clone(), RangeFetchKind::Arriving),
-            (fetch_keys[2].clone(), RangeFetchKind::BehindOtherFiles),
-        ])
+        HashSet::from([fetch_keys[1].clone(), fetch_keys[2].clone()])
     );
     fixture.folder.close();
 }

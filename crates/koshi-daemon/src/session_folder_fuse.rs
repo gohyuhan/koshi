@@ -5,7 +5,7 @@
 //! system knows that thread by the thread id of a request, answers it from what
 //! the folder shows and sends nothing to the session machine. The replay thread
 //! holds no descriptor of the process
-//! ([`leave_shared_descriptors`]): a process that is killed during such a call
+//! (`leave_shared_descriptors`): a process that is killed during such a call
 //! closes the FUSE descriptor, and the system then ends the call.
 
 use std::collections::HashMap;
