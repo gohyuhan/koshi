@@ -164,9 +164,12 @@ pub fn submit_router_request(
 ///
 /// With `request_stop`, each connection is registered with it
 /// ([`TransferStop::register_attempt_connection_closer`]), and once it is
-/// stopped, no connect runs, no router is started, and every wait for a router
-/// ends within [`RESTART_POLL_INTERVAL_DURATION`]. What comes after the stop
-/// is the error [`check_request_stop`] gives.
+/// stopped, no new connect runs and no router is started. A wait for the
+/// router's restart or for another token ends within
+/// [`RESTART_POLL_INTERVAL_DURATION`], a wait for a started router within
+/// [`ROUTER_START_POLL_INTERVAL_DURATION`], and a connect that already runs
+/// within [`CONNECT_WAIT_DURATION`]. What comes after the stop is the error
+/// [`check_request_stop`] gives.
 fn submit_router_exchange(
     runtime_directory: &Path,
     request_stop: Option<&TransferStop>,
@@ -1398,9 +1401,11 @@ const CLAIMED_SESSION_PROTOCOL_VERSION: u32 = 4;
 /// build, or the `koshi restart-servers` hint.
 ///
 /// `request_stop` holds the connection of each attempt. Once it is stopped,
-/// no attempt writes the create, no router is started, each wait for a router
-/// ends within [`RESTART_POLL_INTERVAL_DURATION`], and the connection of a
-/// running attempt closes. The router then ends the session it started for
+/// no attempt writes the create, no router is started, and the connection of
+/// a running attempt closes. A wait for the router's restart or for another
+/// token ends within [`RESTART_POLL_INTERVAL_DURATION`], a wait for a started
+/// router within 100 ms, and a connect that already runs within
+/// [`CONNECT_WAIT_DURATION`]. The router then ends the session it started for
 /// the create, as [`SessionClaim`] states.
 ///
 /// # Errors
