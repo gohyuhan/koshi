@@ -1679,10 +1679,7 @@ impl Client {
             return;
         };
         let last_row = selected_rows.next_back().unwrap_or(first_row);
-        let read_card_rows = self.read_card_rows.filter(|read_card_rows| {
-            read_card_rows.notification_id == selected_notification_id
-                && read_card_rows.body_column_count == body_column_count
-        });
+        let read_card_rows = self.find_read_card_rows(selected_notification_id, body_column_count);
         let read_row_count = read_card_rows.map_or(0, |read_card_rows| read_card_rows.row_count);
         if first_row.card_row_index > read_row_count {
             return;
@@ -1713,11 +1710,9 @@ impl Client {
         else {
             return false;
         };
-        let is_read_over_frames = self.read_card_rows.is_some_and(|read_card_rows| {
-            read_card_rows.notification_id == notification_id
-                && read_card_rows.body_column_count == body_column_count
-                && read_card_rows.is_whole
-        });
+        let is_read_over_frames = self
+            .find_read_card_rows(notification_id, body_column_count)
+            .is_some_and(|read_card_rows| read_card_rows.is_whole);
         let drawn_rows = || {
             mouse_frame
                 .drawn_notifications
@@ -1731,12 +1726,31 @@ impl Client {
                 && drawn_rows().any(|card_row| card_row.is_bottom_border))
     }
 
+    /// The rows of the card of `notification_id` that were on the screen in a
+    /// center body `body_column_count` cells wide, or `None` when no row of
+    /// it was on the screen at that width.
+    fn find_read_card_rows(
+        &self,
+        notification_id: NotificationId,
+        body_column_count: u16,
+    ) -> Option<ReadCardRows> {
+        self.read_card_rows.filter(|read_card_rows| {
+            read_card_rows.notification_id == notification_id
+                && read_card_rows.body_column_count == body_column_count
+        })
+    }
+
     /// Whether `question_answer` may act on the question of the entry
     /// `notification_id`: it is a `Deny`
     /// ([`QuestionAnswer::is_refusal`]), or every row of the card was on the
     /// screen ([`is_card_read`](Self::is_card_read)). Else selects the card,
-    /// draws the center from the first row of it that was not on the screen,
-    /// and returns `false`.
+    /// draws the center from the first row of it that was not on the screen
+    /// at the body width `mouse_frame` lays out, and returns `false`. A card
+    /// with no row on the screen at that width is drawn from its top.
+    ///
+    /// Example: 30 rows of a card were on the screen in a 22-column body. The
+    /// terminal narrows from 80 to 20 columns, and the body is 18 columns
+    /// wide. The center draws the card from its top border.
     fn confirm_card_read_for_answer(
         &mut self,
         notification_id: NotificationId,
@@ -1747,24 +1761,24 @@ impl Client {
             return true;
         }
         self.notification_history.select_entry(notification_id);
-        let read_row_count = self
-            .read_card_rows
-            .filter(|read_card_rows| read_card_rows.notification_id == notification_id)
-            .map_or(0, |read_card_rows| read_card_rows.row_count);
-        if read_row_count == 0 {
-            self.reveal_notification_card(notification_id, mouse_frame);
-            return false;
-        }
         let Some((_, center_layout)) = self.find_open_center_layout(mouse_frame) else {
+            return false;
+        };
+        let body_column_count = center_layout.body_rect.size.column_count;
+        let Some(read_card_rows) = self.find_read_card_rows(notification_id, body_column_count)
+        else {
+            self.reveal_notification_card(notification_id, mouse_frame);
             return false;
         };
         if let Some(card_row_range) = find_notification_card_row_range(
             self.notification_history.build_notification_view(),
-            center_layout.body_rect.size.column_count,
+            body_column_count,
             notification_id,
         ) {
             self.notification_history
-                .set_notification_center_scroll_row_offset(card_row_range.start + read_row_count);
+                .set_notification_center_scroll_row_offset(
+                    card_row_range.start + read_card_rows.row_count,
+                );
         }
         false
     }

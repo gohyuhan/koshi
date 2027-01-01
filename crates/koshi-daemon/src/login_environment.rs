@@ -19,28 +19,29 @@ const ENVIRONMENT_START_ENTRY: &[u8] = b"koshi-environment-start";
 /// The entry that stands after the variables.
 const ENVIRONMENT_END_ENTRY: &[u8] = b"koshi-environment-end";
 
-/// Write `variables` to `output` as NUL-ended entries: the start marker, one
-/// `name=value` entry per variable, then the end marker. A NUL stands before
-/// the start marker, so text already on `output` does not join it.
+/// Write `variables` to `environment_writer` as NUL-ended entries: the start
+/// marker, one `name=value` entry per variable, then the end marker. A NUL
+/// stands before the start marker, so text already on `environment_writer`
+/// does not join it.
 ///
 /// # Errors
 /// The first failure of a write.
 pub fn write_environment(
-    output: &mut impl Write,
+    environment_writer: &mut impl Write,
     variables: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> io::Result<()> {
-    output.write_all(b"\0")?;
-    output.write_all(ENVIRONMENT_START_ENTRY)?;
-    output.write_all(b"\0")?;
+    environment_writer.write_all(b"\0")?;
+    environment_writer.write_all(ENVIRONMENT_START_ENTRY)?;
+    environment_writer.write_all(b"\0")?;
     for (variable_name, variable_value) in variables {
-        output.write_all(variable_name.as_encoded_bytes())?;
-        output.write_all(b"=")?;
-        output.write_all(variable_value.as_encoded_bytes())?;
-        output.write_all(b"\0")?;
+        environment_writer.write_all(variable_name.as_encoded_bytes())?;
+        environment_writer.write_all(b"=")?;
+        environment_writer.write_all(variable_value.as_encoded_bytes())?;
+        environment_writer.write_all(b"\0")?;
     }
-    output.write_all(ENVIRONMENT_END_ENTRY)?;
-    output.write_all(b"\0")?;
-    output.flush()
+    environment_writer.write_all(ENVIRONMENT_END_ENTRY)?;
+    environment_writer.write_all(b"\0")?;
+    environment_writer.flush()
 }
 
 #[cfg(unix)]
@@ -283,24 +284,25 @@ mod unix {
     ) -> Option<Vec<(OsString, OsString)>> {
         // Every entry before the last NUL is whole.
         let whole_byte_count = output_bytes.iter().rposition(|byte| *byte == 0)?;
-        let mut entries = output_bytes[..whole_byte_count].split(|byte| *byte == 0);
-        entries.find(|entry| *entry == ENVIRONMENT_START_ENTRY)?;
+        let mut environment_entries = output_bytes[..whole_byte_count].split(|byte| *byte == 0);
+        environment_entries
+            .find(|environment_entry| *environment_entry == ENVIRONMENT_START_ENTRY)?;
         let mut variables = Vec::new();
-        for entry in entries {
-            if entry == ENVIRONMENT_END_ENTRY {
+        for environment_entry in environment_entries {
+            if environment_entry == ENVIRONMENT_END_ENTRY {
                 return Some(variables);
             }
-            let Some(separator_index) = entry
+            let Some(separator_index) = environment_entry
                 .iter()
                 .skip(1)
                 .position(|byte| *byte == b'=')
-                .map(|index| index + 1)
+                .map(|position_after_first_byte| position_after_first_byte + 1)
             else {
                 continue;
             };
             variables.push((
-                OsStr::from_bytes(&entry[..separator_index]).to_os_string(),
-                OsStr::from_bytes(&entry[separator_index + 1..]).to_os_string(),
+                OsStr::from_bytes(&environment_entry[..separator_index]).to_os_string(),
+                OsStr::from_bytes(&environment_entry[separator_index + 1..]).to_os_string(),
             ));
         }
         None

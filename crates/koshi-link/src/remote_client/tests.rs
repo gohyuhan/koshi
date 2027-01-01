@@ -3395,3 +3395,40 @@ fn a_lost_request_is_refused_and_a_lost_read_says_only_that_no_answer_came() {
         "IPC unavailable: desk gave no answer: ipc peer disconnected"
     );
 }
+
+#[test]
+fn a_stopped_start_sends_no_request_and_dials_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    listener
+        .set_nonblocking(true)
+        .expect("the listener does not block");
+    let mut saved_server = build_saved_server();
+    saved_server.server_addresses = build_single_address(
+        &listener
+            .local_addr()
+            .expect("the bound loopback address")
+            .to_string(),
+    );
+    let start_stop = TransferStop::default();
+    start_stop.stop();
+
+    let refusal = start_remote_session(
+        &saved_server,
+        None,
+        &mut ProgressLine::silent(),
+        Some(&start_stop),
+    )
+    .expect_err("a stopped start starts no session");
+
+    let DialError::Refused(CliError::Runtime { detail }) = refusal else {
+        panic!("a start stopped before its request is refused as stopped");
+    };
+    assert_eq!(detail, "work: the start was stopped");
+    assert_eq!(
+        listener
+            .accept()
+            .map(|_| ())
+            .map_err(|accept_error| accept_error.kind()),
+        Err(io::ErrorKind::WouldBlock)
+    );
+}

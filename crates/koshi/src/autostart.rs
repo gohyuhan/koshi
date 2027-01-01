@@ -234,9 +234,11 @@ pub fn run_autostart_command(
             report,
         ),
         AutostartCommand::Off => turn_off(&host, &mut run_system_command, report),
-        AutostartCommand::Status => read_state(&host, &mut run_system_command).map(|state| {
-            report(&render_status(&host, &state));
-        }),
+        AutostartCommand::Status => {
+            read_autostart_state(&host, &mut run_system_command).map(|autostart_state| {
+                report(&render_status(&host, &autostart_state));
+            })
+        }
     };
     outcome.map_err(build_runtime_error)
 }
@@ -252,7 +254,7 @@ pub(crate) fn find_registered_program() -> Option<Result<PathBuf, String>> {
     if !has_registration_file && host.init_system != InitSystem::TaskScheduler {
         return None;
     }
-    match read_state(&host, &mut run_system_command) {
+    match read_autostart_state(&host, &mut run_system_command) {
         Ok(AutostartState::Off) => None,
         Ok(
             AutostartState::On { program_path, .. }
@@ -273,14 +275,14 @@ fn build_runtime_error(detail: String) -> CliError {
 
 /// Run `program` with `arguments`, with no input, and collect what it writes.
 fn run_system_command(program: &str, arguments: &[&str]) -> io::Result<CommandOutput> {
-    let output = std::process::Command::new(program)
+    let command_output = std::process::Command::new(program)
         .args(arguments)
         .stdin(std::process::Stdio::null())
         .output()?;
     Ok(CommandOutput {
-        exit_code: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        exit_code: command_output.status.code(),
+        stdout: String::from_utf8_lossy(&command_output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&command_output.stderr).into_owned(),
     })
 }
 
@@ -560,26 +562,26 @@ fn run_successfully(
     program: &str,
     arguments: &[&str],
 ) -> Result<CommandOutput, String> {
-    let output = run_command(program, arguments)
+    let command_output = run_command(program, arguments)
         .map_err(|run_error| format!("`{program}` could not be run: {run_error}"))?;
-    if output.exit_code == Some(0) {
-        return Ok(output);
+    if command_output.exit_code == Some(0) {
+        return Ok(command_output);
     }
     Err(format!(
         "`{program} {}` failed: {}",
         arguments.join(" "),
-        describe_failure(&output)
+        describe_failure(&command_output)
     ))
 }
 
 /// What a failed command wrote, or its exit code when it wrote nothing.
-fn describe_failure(output: &CommandOutput) -> String {
-    let written_text = match output.stderr.trim() {
-        "" => output.stdout.trim(),
+fn describe_failure(command_output: &CommandOutput) -> String {
+    let written_text = match command_output.stderr.trim() {
+        "" => command_output.stdout.trim(),
         error_text => error_text,
     };
     match written_text {
-        "" => match output.exit_code {
+        "" => match command_output.exit_code {
             Some(exit_code) => format!("exit code {exit_code}"),
             None => "a signal ended it".to_string(),
         },
@@ -645,7 +647,7 @@ fn delete_registration_file(host: &AutostartHost) -> Result<(), String> {
 ///
 /// # Errors
 /// A sentence saying why the system cannot be asked.
-fn read_state(
+fn read_autostart_state(
     host: &AutostartHost,
     run_command: &mut RunCommand<'_>,
 ) -> Result<AutostartState, String> {
@@ -664,7 +666,7 @@ fn read_login_property(
     run_command: &mut RunCommand<'_>,
     property_name: &str,
 ) -> Result<String, String> {
-    let output = run_successfully(
+    let loginctl_output = run_successfully(
         run_command,
         "loginctl",
         &[
@@ -674,7 +676,7 @@ fn read_login_property(
             "--value",
         ],
     )?;
-    Ok(output.stdout.trim().to_string())
+    Ok(loginctl_output.stdout.trim().to_string())
 }
 
 /// Whether lingering is on for the account of `host`.
@@ -694,7 +696,7 @@ fn read_systemd_state(
     host: &AutostartHost,
     run_command: &mut RunCommand<'_>,
 ) -> Result<AutostartState, String> {
-    let output = run_successfully(
+    let systemctl_output = run_successfully(
         run_command,
         "systemctl",
         &[
@@ -705,7 +707,7 @@ fn read_systemd_state(
         ],
     )?;
     let property = |property_name: &str| {
-        output
+        systemctl_output
             .stdout
             .lines()
             .find_map(|line| line.strip_prefix(property_name)?.strip_prefix('='))
@@ -862,14 +864,14 @@ fn change_task(
     report: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     let script = build_task_script(host, operation);
-    let output = run_powershell(run_command, &script)?;
-    match output.exit_code {
+    let powershell_output = run_powershell(run_command, &script)?;
+    match powershell_output.exit_code {
         Some(0 | TASK_MISSING_EXIT_CODE) => Ok(()),
         Some(TASK_DENIED_EXIT_CODE) => {
             report(&format!(
                 "Windows refused this without an administrator: {}\nkoshi asks for the \
                  administrator now.",
-                describe_failure(&output)
+                describe_failure(&powershell_output)
             ));
             let elevated_script = format!(
                 "$ErrorActionPreference='Stop'\n\
@@ -892,7 +894,7 @@ fn change_task(
         }
         _ => Err(format!(
             "the Task Scheduler refused: {}",
-            describe_failure(&output)
+            describe_failure(&powershell_output)
         )),
     }
 }
@@ -903,8 +905,8 @@ fn read_task_state(
     run_command: &mut RunCommand<'_>,
 ) -> Result<AutostartState, String> {
     let script = build_task_script(host, "[Console]::Out.Write($folder.GetTask($name).Xml)");
-    let output = run_powershell(run_command, &script)?;
-    match output.exit_code {
+    let powershell_output = run_powershell(run_command, &script)?;
+    match powershell_output.exit_code {
         Some(0) => {}
         Some(TASK_MISSING_EXIT_CODE) if load_registration_file(host)?.is_none() => {
             return Ok(AutostartState::Off);
@@ -918,12 +920,14 @@ fn read_task_state(
         _ => {
             return Err(format!(
                 "the Task Scheduler could not be asked: {}",
-                describe_failure(&output)
+                describe_failure(&powershell_output)
             ))
         }
     }
     let element_text = |element_name: &str| {
-        let (_, rest) = output.stdout.split_once(&format!("<{element_name}>"))?;
+        let (_, rest) = powershell_output
+            .stdout
+            .split_once(&format!("<{element_name}>"))?;
         let (text, _) = rest.split_once(&format!("</{element_name}>"))?;
         Some(
             text.replace("&quot;", "\"")
@@ -1012,9 +1016,9 @@ fn turn_on(
         .as_deref()
         .is_some_and(|text| text.contains(&command));
     let starts_before_login = host.init_system == InitSystem::Systemd;
-    let state = read_state(host, run_command)?;
+    let autostart_state = read_autostart_state(host, run_command)?;
     let is_registered = is_same_command
-        && state
+        && autostart_state
             == AutostartState::On {
                 program_path: host.program_path.clone(),
                 starts_before_login,
@@ -1070,9 +1074,9 @@ fn turn_on(
         InitSystem::TaskScheduler => register_task(host, run_command, report)?,
         InitSystem::Unmanaged => {}
     }
-    match read_state(host, run_command)? {
+    match read_autostart_state(host, run_command)? {
         AutostartState::On { .. } => {}
-        state => return Err(render_status(host, &state)),
+        autostart_state => return Err(render_status(host, &autostart_state)),
     }
     report(&if starts_before_login {
         "koshi now starts with this machine, before anyone logs in.".to_string()
@@ -1132,7 +1136,7 @@ fn register_launch_agent(
 ) -> Result<bool, String> {
     let job_target = format!("gui/{}/{LAUNCH_AGENT_LABEL}", host.user_id);
     let was_loaded = run_command("launchctl", &["print", &job_target])
-        .is_ok_and(|output| output.exit_code == Some(0));
+        .is_ok_and(|launchctl_output| launchctl_output.exit_code == Some(0));
     let plist_path = write_registration_file(host, &render_registration(host, false)?)?;
     let domain_target = format!("gui/{}", host.user_id);
     let _ = run_command("launchctl", &["enable", &job_target]);
@@ -1193,7 +1197,8 @@ fn turn_off(
         return Ok(());
     }
     let registered_text = load_registration_file(host)?;
-    if registered_text.is_none() && read_state(host, run_command)? == AutostartState::Off {
+    if registered_text.is_none() && read_autostart_state(host, run_command)? == AutostartState::Off
+    {
         report("koshi is not registered to start with this machine. Nothing changed.");
         return Ok(());
     }
@@ -1219,7 +1224,7 @@ fn turn_off(
         }
         InitSystem::Unmanaged => {}
     }
-    match read_state(host, run_command)? {
+    match read_autostart_state(host, run_command)? {
         AutostartState::Off => {}
         state => return Err(render_status(host, &state)),
     }
@@ -1243,8 +1248,8 @@ fn turn_off(
     Ok(())
 }
 
-/// What `koshi autostart status` prints for `state`.
-fn render_status(host: &AutostartHost, state: &AutostartState) -> String {
+/// What `koshi autostart status` prints for `autostart_state`.
+fn render_status(host: &AutostartHost, autostart_state: &AutostartState) -> String {
     if host.init_system == InitSystem::Unmanaged {
         return render_unmanaged(host).unwrap_or_else(|refusal| refusal);
     }
@@ -1254,7 +1259,7 @@ fn render_status(host: &AutostartHost, state: &AutostartState) -> String {
             sanitize_reported_text(&program_path.to_string_lossy())
         )
     };
-    match state {
+    match autostart_state {
         AutostartState::Off => "koshi does not start with this machine. Run `koshi autostart on` \
                                 to turn it on."
             .to_string(),

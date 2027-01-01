@@ -11,8 +11,8 @@
 //! A join that another one replaces, and a join that runs past
 //! [`MOVE_TIME_LIMIT_DURATION`], has its socket shut down, so its thread ends.
 //!
-//! A move to a saved server starts only after the person answers
-//! [`SessionMover::ask_to_move`].
+//! A move to a saved server that a pane program asks for starts only after the
+//! person answers [`SessionMover::ask_to_move`].
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -390,7 +390,7 @@ fn join_target(
                 next_step: build_no_answer_step(&move_request.home),
             })
         }
-        (MoveTarget::NewSession, home) => start_session(home)?,
+        (MoveTarget::NewSession, home) => start_session(home, dial_stop)?,
     };
     let joined_session = dial_session(
         &move_request.home,
@@ -434,18 +434,27 @@ fn join_target(
 
 /// Start a session on the machine of `home`, as `koshi` and
 /// `koshi --remote` start one. Returns it, and on a server the connection that
-/// started it, which the attach goes over.
+/// started it, which the attach goes over. Once `dial_stop` is stopped, no
+/// request to start a session goes out, and on a server a stop ends the dial
+/// and the wait for the answer ([`remote_client::start_remote_session`]).
 ///
 /// # Errors
 /// Why no session started, and what the person does next.
 fn start_session(
     home: &Home,
+    dial_stop: &TransferStop,
 ) -> Result<(SessionSelector, Option<(RemoteLink, SavedServer)>), MoveFailure> {
     let build_failure = |start_error: CliError| build_move_failure(&start_error, home);
     match home {
         Home::Local {
             runtime_directory, ..
         } => {
+            if dial_stop.get_stop_flag().load(Ordering::SeqCst) {
+                return Err(MoveFailure {
+                    reason: "the move was stopped".to_string(),
+                    next_step: NextStep::TryAgain,
+                });
+            }
             let session_id = router_client::request_new_session(runtime_directory, None, None)
                 .map_err(build_failure)?;
             Ok((SessionSelector::SessionId(session_id), None))
@@ -460,6 +469,7 @@ fn start_session(
                 &saved_server,
                 None,
                 &mut ProgressLine::silent(),
+                Some(dial_stop),
             )
             .map_err(|dial_error| build_failure(dial_error.into()))?;
             Ok((
@@ -655,16 +665,21 @@ impl SessionMover {
     }
 
     /// Start the move of `move_request`, whose reports go to
-    /// `incoming_sender`. It takes the place of a move still joining. A move
-    /// that arrived stands.
+    /// `incoming_sender`. It takes the place of a move still joining, and keeps
+    /// the ending that move held. A move that arrived stands.
+    ///
+    /// Returns the held ending of the shown session when the move cannot
+    /// start: the attachment ends with it, and nothing is posted. With no held
+    /// ending, a move that cannot start posts a `Warning` and returns `None`.
+    #[must_use]
     pub(super) fn start_move(
         &mut self,
         client: &mut Client,
         move_request: MoveRequest,
         incoming_sender: mpsc::SyncSender<Incoming>,
-    ) {
+    ) -> Option<AttachmentEnding> {
         if let Some(PendingMove::Arrived { .. }) = self.pending_move {
-            return;
+            return None;
         }
         let held_ending = self.cancel_move().and_then(|(_, held_ending)| held_ending);
         let target_label = move_request.target_label.clone();
@@ -680,14 +695,16 @@ impl SessionMover {
             Arc::clone(&dial_stop),
         );
         if let Err(spawn_error) = move_spawn {
-            post_move_message(
-                client,
-                NotificationSeverity::Warning,
-                &end_sentence(&format!(
-                    "Could not move to {target_label}. You are still in this session: {spawn_error}"
-                )),
-            );
-            return;
+            if held_ending.is_none() {
+                post_move_message(
+                    client,
+                    NotificationSeverity::Warning,
+                    &end_sentence(&format!(
+                        "Could not move to {target_label}. You are still in this session: {spawn_error}"
+                    )),
+                );
+            }
+            return held_ending;
         }
         self.pending_move = Some(PendingMove::Joining {
             target_label,
@@ -695,6 +712,7 @@ impl SessionMover {
             dial_stop,
             held_ending,
         });
+        None
     }
 
     /// Drop the join under way and end its connection. Returns its target label
@@ -718,16 +736,21 @@ impl SessionMover {
         }
     }
 
-    /// Cancel the move under way, and say so on `client`: the person asked for
-    /// the session on the screen.
-    pub(super) fn stay(&mut self, client: &mut Client) {
-        if let Some((target_label, _)) = self.cancel_move() {
+    /// Cancel the move under way: the person asked for the session on the
+    /// screen. Returns the ending the shown session held while the move ran,
+    /// and the attachment ends with it. With no held ending, says on `client`
+    /// that the move is cancelled and returns `None`.
+    #[must_use]
+    pub(super) fn stay(&mut self, client: &mut Client) -> Option<AttachmentEnding> {
+        let (target_label, held_ending) = self.cancel_move()?;
+        if held_ending.is_none() {
             post_move_message(
                 client,
                 NotificationSeverity::Info,
                 &format!("Cancelled the move to {target_label}. You are still in this session."),
             );
         }
+        held_ending
     }
 
     /// Ask the person whether this terminal moves to `session_argument` on the
@@ -833,15 +856,18 @@ impl SessionMover {
         asked_move
     }
 
-    /// Keep `attachment_ending` of the shown session while a move runs, and
-    /// give it back when none does.
+    /// Keep `attachment_ending` of the shown session while a move joins, and
+    /// give it back when no move runs. A move holds the first ending and drops
+    /// each ending that comes after it: `Quit` and then the closed connection
+    /// end the attachment as `SessionEnded`. A move that arrived drops the
+    /// ending.
     pub(super) fn hold_ending(
         &mut self,
         attachment_ending: AttachmentEnding,
     ) -> Option<AttachmentEnding> {
         match &mut self.pending_move {
             Some(PendingMove::Joining { held_ending, .. }) => {
-                *held_ending = Some(attachment_ending);
+                held_ending.get_or_insert(attachment_ending);
                 None
             }
             Some(PendingMove::Arrived { .. }) => None,
@@ -859,7 +885,9 @@ impl SessionMover {
     }
 
     /// Take one report of the move. Returns how the shown attachment ends, when
-    /// this report ends it.
+    /// this report ends it. A move that fails gives back the ending the shown
+    /// session held, and posts nothing. With no held ending, a failed move
+    /// posts a `Warning` that names the target and the reason.
     pub(super) fn handle_report(
         &mut self,
         client: &mut Client,
@@ -911,6 +939,9 @@ impl SessionMover {
                         None
                     }
                     Err(move_failure) => {
+                        if held_ending.is_some() {
+                            return held_ending;
+                        }
                         let next_step = move_failure
                             .next_step
                             .format_sentences(&client.describe_session_list_opening());
@@ -923,7 +954,7 @@ impl SessionMover {
                                 move_failure.reason.trim_end_matches('.'),
                             ),
                         );
-                        held_ending
+                        None
                     }
                 }
             }

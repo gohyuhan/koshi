@@ -55,6 +55,7 @@ fn migrate_text_with_registry(
 }
 
 fn migrate_to_schema_two(
+    _config_file_kind: ConfigFileKind,
     _config_path: &Path,
     config_source_text: &str,
     _config_document: &KdlDocument,
@@ -63,6 +64,7 @@ fn migrate_to_schema_two(
 }
 
 fn migrate_to_schema_three(
+    _config_file_kind: ConfigFileKind,
     _config_path: &Path,
     config_source_text: &str,
     _config_document: &KdlDocument,
@@ -512,6 +514,7 @@ fn list_test_migration_schema_problems(
 #[test]
 fn a_source_schema_problem_is_carried_through_migration() {
     fn migrate_to_schema_two_with_required_field(
+        _config_file_kind: ConfigFileKind,
         _config_path: &Path,
         config_source_text: &str,
         _config_document: &KdlDocument,
@@ -909,5 +912,68 @@ fn schema_two_migration_renames_the_download_refusal_action() {
             "version 3\nmode \"notification-center\" { bind \"x\" \"core:deny-selected-download\" }\n"
                 .to_string()
         ))
+    );
+}
+
+#[test]
+fn schema_two_migration_renames_the_download_refusal_action_in_every_string_form() {
+    let migrated_config = migrate_config_text(
+        ConfigFileKind::Keybinding,
+        Path::new("keybinding.kdl"),
+        "version 2\nmode \"notification-center\" {\n    bind \"x\" #\"core:decline-selected-download\"#\n    bind \"y\" core:decline-selected-download\n    bind \"z\" (action)\"core:decline-selected-download\"\n}\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        migrated_config.migrated_config_file,
+        Some(ParsedConfigFile::parse(
+            Path::new("keybinding.kdl"),
+            "version 3\nmode \"notification-center\" {\n    bind \"x\" \"core:deny-selected-download\"\n    bind \"y\" \"core:deny-selected-download\"\n    bind \"z\" (action)\"core:deny-selected-download\"\n}\n"
+                .to_string()
+        ))
+    );
+}
+
+#[test]
+fn schema_two_migration_keeps_the_download_refusal_name_outside_a_bind_action() {
+    for (config_file_kind, file_name, source_text) in [
+        (
+            ConfigFileKind::Profile,
+            "profile/work.kdl",
+            "version 2\ntab { pane { env \"LABEL\" \"core:decline-selected-download\" } }\n",
+        ),
+        (
+            ConfigFileKind::App,
+            "koshi.kdl",
+            "version 2\nmode \"normal\" { bind \"x\" \"core:decline-selected-download\" }\n",
+        ),
+        (
+            ConfigFileKind::Keybinding,
+            "keybinding.kdl",
+            "version 2\n// bind \"x\" \"core:decline-selected-download\"\nmode \"normal\" {\n    /-bind \"y\" \"core:decline-selected-download\"\n    bind \"z\" \"core:quit\"\n}\n",
+        ),
+    ] {
+        let migrated_config =
+            migrate_config_text(config_file_kind, Path::new(file_name), source_text).unwrap();
+
+        assert_eq!(
+            migrated_config.migrated_config_file,
+            Some(ParsedConfigFile::parse(
+                Path::new(file_name),
+                source_text.replacen("version 2", "version 3", 1)
+            )),
+            "{config_file_kind:?}"
+        );
+    }
+}
+
+#[test]
+fn an_entry_value_span_starts_after_the_type_annotation() {
+    let kdl_document: KdlDocument = "bind \"x\" (action)\"core:quit\"".parse().unwrap();
+    let action_entry = &kdl_document.nodes()[0].entries()[1];
+
+    assert_eq!(
+        find_entry_value_span(action_entry),
+        SourceSpan::new(17.into(), 11)
     );
 }

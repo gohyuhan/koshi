@@ -5778,7 +5778,10 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                         ) if shown_owner_user_id != target_owner_user_id
                                     );
                                 if is_shown_session {
-                                    uplink.session_mover.stay(client);
+                                    attachment_ending = uplink.session_mover.stay(client);
+                                    if attachment_ending.is_some() {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 let target_label = match session_name {
@@ -5787,7 +5790,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                     }
                                     None => target_session_id.to_string(),
                                 };
-                                uplink.session_mover.start_move(
+                                attachment_ending = uplink.session_mover.start_move(
                                     client,
                                     session_move::MoveRequest {
                                         home: target_home,
@@ -5802,6 +5805,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                     },
                                     incoming_sender.clone(),
                                 );
+                                if attachment_ending.is_some() {
+                                    break;
+                                }
                             }
                             SwitchTarget::SavedServer {
                                 server_reference,
@@ -6596,7 +6602,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 .session_mover
                 .answer_move_question(client, is_allowed)
         }) {
-            uplink.session_mover.start_move(
+            if let Some(move_ending) = uplink.session_mover.start_move(
                 client,
                 session_move::MoveRequest {
                     home: asked_move.home,
@@ -6608,7 +6614,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                     config_directory: config_directory.map(Path::to_path_buf),
                 },
                 incoming_sender.clone(),
-            );
+            ) {
+                break move_ending;
+            }
         }
         if let Some(started_save_thread) = remote_action_question::start_remote_action_save(
             client,
@@ -6619,7 +6627,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             remote_action_save_thread = Some(started_save_thread);
         }
         clipboard_read_requests.apply_clipboard_read_answers(uplink, client, current_time);
-        session_list_link::sync_session_list(
+        if let Some(released_ending) = session_list_link::sync_session_list(
             client,
             uplink,
             &session_list_link::SessionListPass {
@@ -6631,7 +6639,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                 config_directory,
                 incoming_sender: &incoming_sender,
             },
-        );
+        ) {
+            break released_ending;
+        }
         // The placement target and the local input mode are read after the
         // refresh. A waiting frame that the refresh paints can end a local
         // input mode.

@@ -3273,6 +3273,49 @@ fn a_card_taller_than_the_body_is_answered_only_after_every_row_was_shown() {
 }
 
 #[test]
+fn a_tall_card_read_in_part_before_a_resize_is_answered_after_every_row_shows_at_the_new_width() {
+    let (mut client, mouse_frame) = build_center_client();
+    let transfer_id = TransferId::from_bytes([2; 32]);
+    assert!(client.post_download_offer_notification(
+        &"long offer text ".repeat(100),
+        transfer_id,
+        SystemTime::UNIX_EPOCH,
+    ));
+    open_center(&mut client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+    // The first press moves the center past the rows read at 80 columns.
+    client.apply_client_action(
+        ClientActionKind::SaveSelectedDownload,
+        Some(&painted_mouse_frame),
+    );
+    paint_mouse_frame(&mut client, &mouse_frame);
+    // The center body is 22 columns wide at 80 columns and 18 at 20.
+    let narrow_viewport_size = Size {
+        column_count: 20,
+        row_count: 24,
+    };
+    client.set_viewport_size(narrow_viewport_size);
+    let narrow_mouse_frame = resize_mouse_frame(&mouse_frame, narrow_viewport_size);
+    let mut painted_mouse_frame = paint_mouse_frame(&mut client, &narrow_mouse_frame);
+
+    let mut press_count = 0;
+    while !list_merged_entry_texts(&client).is_empty() && press_count < 40 {
+        client.apply_client_action(
+            ClientActionKind::SaveSelectedDownload,
+            Some(&painted_mouse_frame),
+        );
+        painted_mouse_frame = paint_mouse_frame(&mut client, &narrow_mouse_frame);
+        press_count += 1;
+    }
+
+    assert!(press_count > 1 && press_count < 40, "{press_count} presses");
+    assert_eq!(
+        take_queued_test_answers(&mut client).download_answers,
+        vec![(transfer_id, DownloadAnswer::Save)]
+    );
+}
+
+#[test]
 fn a_move_question_is_answered_by_y_and_n_and_never_by_open() {
     for (client_action_kind, expected_answer) in [
         (ClientActionKind::AcceptSelectedQuestion, Some(true)),

@@ -30,7 +30,7 @@ use koshi_runtime::runtime::event::RuntimeEvent;
 const TEST_WAIT_DURATION: Duration = Duration::from_secs(20);
 
 /// An input that `input_number` tells apart from the others.
-fn build_input(input_number: u64) -> TerminalInput {
+fn build_numbered_terminal_input(input_number: u64) -> TerminalInput {
     TerminalInput {
         runtime_events: vec![RuntimeEvent::Quit],
         read_stamp: InputReadStamp {
@@ -135,13 +135,17 @@ fn input_read_before_the_marker_reaches_the_left_session_and_after_it_the_target
     let input_relay = InputRelay::start(left_sender);
     let input_sender = input_relay.get_input_sender();
 
-    input_sender.send(build_input(1)).expect("the relay runs");
+    input_sender
+        .send(build_numbered_terminal_input(1))
+        .expect("the relay runs");
     input_relay
         .next_target_sender
         .send(target_sender)
         .expect("the relay runs");
     assert!(input_relay.send_marker());
-    input_sender.send(build_input(2)).expect("the relay runs");
+    input_sender
+        .send(build_numbered_terminal_input(2))
+        .expect("the relay runs");
 
     assert_eq!(receive_input_number(&left_receiver), 1);
     assert!(matches!(
@@ -197,10 +201,13 @@ fn a_move_to_a_session_that_does_not_run_keeps_the_shown_session() {
     let mut session_mover =
         SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
 
-    session_mover.start_move(
-        &mut build_client(),
-        build_request_for_no_session(runtime_directory.path()),
-        incoming_sender,
+    assert_eq!(
+        session_mover.start_move(
+            &mut build_client(),
+            build_request_for_no_session(runtime_directory.path()),
+            incoming_sender,
+        ),
+        None
     );
     // The shown session ends while the join runs.
     assert_eq!(
@@ -211,8 +218,10 @@ fn a_move_to_a_session_that_does_not_run_keeps_the_shown_session() {
     let attachment_ending =
         session_mover.handle_report(&mut client, receive_report(&incoming_receiver));
 
-    // The move failed, so the held ending stands.
+    // The move failed, so the held ending stands, and nothing says the
+    // terminal stays.
     assert_eq!(attachment_ending, Some(AttachmentEnding::SessionEnded));
+    assert_eq!(list_notification_texts(&client), Vec::<String>::new());
     assert_eq!(
         session_mover.hold_ending(AttachmentEnding::SessionEnded),
         Some(AttachmentEnding::SessionEnded)
@@ -228,8 +237,14 @@ fn a_second_move_takes_the_place_of_the_first_one() {
     let first_request = build_request_for_no_session(runtime_directory.path());
     let second_request = build_request_for_no_session(runtime_directory.path());
 
-    session_mover.start_move(&mut build_client(), first_request, incoming_sender.clone());
-    session_mover.start_move(&mut build_client(), second_request, incoming_sender);
+    assert_eq!(
+        session_mover.start_move(&mut build_client(), first_request, incoming_sender.clone()),
+        None
+    );
+    assert_eq!(
+        session_mover.start_move(&mut build_client(), second_request, incoming_sender),
+        None
+    );
     let mut client = build_client();
     let mut live_report_count = 0;
     for _ in 0..2 {
@@ -297,10 +312,13 @@ fn a_mover_that_is_dropped_cancels_the_move_it_runs() {
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     let mut session_mover =
         SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
-    session_mover.start_move(
-        &mut build_client(),
-        build_request_for_no_session(runtime_directory.path()),
-        incoming_sender,
+    assert_eq!(
+        session_mover.start_move(
+            &mut build_client(),
+            build_request_for_no_session(runtime_directory.path()),
+            incoming_sender,
+        ),
+        None
     );
 
     drop(session_mover);
@@ -374,10 +392,13 @@ fn a_cancelled_move_closes_the_connection_to_a_target_that_answers_nothing() {
     let mut session_mover =
         SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
     let mut client = build_client();
-    session_mover.start_move(
-        &mut build_client(),
-        build_request_for_session(runtime_directory.path(), session_id),
-        incoming_sender,
+    assert_eq!(
+        session_mover.start_move(
+            &mut build_client(),
+            build_request_for_session(runtime_directory.path(), session_id),
+            incoming_sender,
+        ),
+        None
     );
     // The join waits for the answer to its Hello by now or before it.
     assert!(matches!(
@@ -385,7 +406,7 @@ fn a_cancelled_move_closes_the_connection_to_a_target_that_answers_nothing() {
         SessionMoveReport::Slow { .. }
     ));
 
-    session_mover.stay(&mut client);
+    assert_eq!(session_mover.stay(&mut client), None);
 
     connection_end_receiver
         .recv_timeout(TEST_WAIT_DURATION)
@@ -435,10 +456,13 @@ fn a_target_that_refuses_the_join_is_named_and_the_session_stays() {
         SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
     let mut client = build_client();
 
-    session_mover.start_move(
-        &mut build_client(),
-        build_request_for_session(runtime_directory.path(), session_id),
-        incoming_sender,
+    assert_eq!(
+        session_mover.start_move(
+            &mut build_client(),
+            build_request_for_session(runtime_directory.path(), session_id),
+            incoming_sender,
+        ),
+        None
     );
     let attachment_ending =
         session_mover.handle_report(&mut client, receive_report(&incoming_receiver));
@@ -472,10 +496,13 @@ fn run_attachment_while_a_move_runs(
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
-    uplink.session_mover.start_move(
-        &mut client,
-        build_request_for_session(runtime_directory.path(), session_id),
-        build_incoming_channel().0,
+    assert_eq!(
+        uplink.session_mover.start_move(
+            &mut client,
+            build_request_for_session(runtime_directory.path(), session_id),
+            build_incoming_channel().0,
+        ),
+        None
     );
     for incoming_event in incoming_events {
         incoming_sender
@@ -613,22 +640,144 @@ fn a_move_cancelled_after_its_commit_and_before_a_frame_says_it_leaves() {
     let (incoming_sender, _incoming_receiver) = build_incoming_channel();
     let mut session_mover =
         SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
-    session_mover.start_move(
-        &mut build_client(),
-        build_request_for_session(runtime_directory.path(), session_id),
-        incoming_sender,
+    assert_eq!(
+        session_mover.start_move(
+            &mut build_client(),
+            build_request_for_session(runtime_directory.path(), session_id),
+            incoming_sender,
+        ),
+        None
     );
     assert_eq!(
         request_receiver.recv_timeout(TEST_WAIT_DURATION),
         Ok(IpcRequestKind::AttachAnswerReceived)
     );
 
-    session_mover.stay(&mut build_client());
+    assert_eq!(session_mover.stay(&mut build_client()), None);
 
     assert_eq!(
         request_receiver.recv_timeout(TEST_WAIT_DURATION),
         Ok(IpcRequestKind::Leaving {
             is_returning: false
         })
+    );
+}
+
+#[test]
+fn a_stopped_start_on_this_machine_asks_the_router_for_nothing() {
+    let runtime_directory = build_test_runtime_directory();
+    let dial_stop = TransferStop::default();
+    dial_stop.stop();
+
+    let Err(move_failure) = start_session(
+        &Home::Local {
+            runtime_directory: runtime_directory.path().to_path_buf(),
+            owner_user_id: None,
+        },
+        &dial_stop,
+    ) else {
+        panic!("a stopped start starts no session");
+    };
+
+    assert_eq!(move_failure.reason, "the move was stopped");
+    assert_eq!(move_failure.next_step, NextStep::TryAgain);
+    assert_eq!(
+        std::fs::read_dir(runtime_directory.path())
+            .expect("the runtime directory reads")
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn staying_after_the_shown_session_ended_during_a_move_ends_the_attachment_with_that_ending() {
+    let runtime_directory = build_test_runtime_directory();
+    let (incoming_sender, _incoming_receiver) = build_incoming_channel();
+    let mut session_mover =
+        SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
+    let mut client = build_client();
+    assert_eq!(
+        session_mover.start_move(
+            &mut client,
+            build_request_for_no_session(runtime_directory.path()),
+            incoming_sender,
+        ),
+        None
+    );
+    assert_eq!(
+        session_mover.hold_ending(AttachmentEnding::SessionEnded),
+        None
+    );
+
+    let attachment_ending = session_mover.stay(&mut client);
+
+    assert_eq!(attachment_ending, Some(AttachmentEnding::SessionEnded));
+    assert!(session_mover.pending_move.is_none());
+    assert_eq!(list_notification_texts(&client), Vec::<String>::new());
+}
+
+#[test]
+fn a_move_holds_the_first_ending_of_the_shown_session() {
+    let runtime_directory = build_test_runtime_directory();
+    let (incoming_sender, _incoming_receiver) = build_incoming_channel();
+    let mut session_mover =
+        SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
+    let mut client = build_client();
+    assert_eq!(
+        session_mover.start_move(
+            &mut client,
+            build_request_for_no_session(runtime_directory.path()),
+            incoming_sender,
+        ),
+        None
+    );
+
+    assert_eq!(
+        session_mover.hold_ending(AttachmentEnding::SessionEnded),
+        None
+    );
+    assert_eq!(
+        session_mover.hold_ending(AttachmentEnding::ConnectionDied),
+        None
+    );
+
+    assert_eq!(
+        session_mover.stay(&mut client),
+        Some(AttachmentEnding::SessionEnded)
+    );
+}
+
+#[test]
+fn a_move_that_takes_the_place_of_another_keeps_the_ending_it_held() {
+    let runtime_directory = build_test_runtime_directory();
+    let (incoming_sender, _incoming_receiver) = build_incoming_channel();
+    let mut session_mover =
+        SessionMover::from_input_relay(InputRelay::start(incoming_sender.clone()));
+    let mut client = build_client();
+    assert_eq!(
+        session_mover.start_move(
+            &mut client,
+            build_request_for_no_session(runtime_directory.path()),
+            incoming_sender.clone(),
+        ),
+        None
+    );
+    assert_eq!(
+        session_mover.hold_ending(AttachmentEnding::SessionEnded),
+        None
+    );
+
+    assert_eq!(
+        session_mover.start_move(
+            &mut client,
+            build_request_for_no_session(runtime_directory.path()),
+            incoming_sender,
+        ),
+        None
+    );
+
+    assert_eq!(
+        session_mover.stay(&mut client),
+        Some(AttachmentEnding::SessionEnded)
     );
 }

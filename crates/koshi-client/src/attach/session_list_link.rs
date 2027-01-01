@@ -80,20 +80,28 @@ pub(super) struct SessionListPass<'a> {
 /// - A question card closes the list.
 /// - A list that just opened gets its machines, once a frame was painted.
 /// - A closed list drops its reads.
+///
+/// Returns the ending of the shown session that a move held, when the picked
+/// row ends the move without a switch ([`carry_out_choice`]). The attachment
+/// ends with it.
+#[must_use]
 pub(super) fn sync_session_list(
     client: &mut Client,
     uplink: &mut Uplink,
     pass: &SessionListPass<'_>,
-) {
+) -> Option<AttachmentEnding> {
     if client.find_prompt_card_mode().is_some() {
         client.close_session_list();
     }
     if let Some(choice) = client.take_session_list_choice() {
-        carry_out_choice(client, uplink, pass, choice);
+        let released_ending = carry_out_choice(client, uplink, pass, choice);
+        if released_ending.is_some() {
+            return released_ending;
+        }
     }
     if !client.is_session_list_open() {
         uplink.session_list_link.open_list = None;
-        return;
+        return None;
     }
     if client.needs_session_list_machines() {
         if let Some(mouse_frame) = pass.mouse_frame {
@@ -110,6 +118,7 @@ pub(super) fn sync_session_list(
             reads.read_machines((0..*machine_count).collect());
         }
     }
+    None
 }
 
 /// Give the list its machines and start their reads.
@@ -269,12 +278,17 @@ pub(super) fn focus_tab(client: &mut Client, uplink: &mut Uplink, tab_id: TabId)
 
 /// Go where the picked row says. The session on the screen only changes its
 /// tab. Another session is joined while this one stays on the screen.
+///
+/// Returns the ending of the shown session that a move held, when the row
+/// cancels that move ([`SessionMover::stay`](super::session_move::SessionMover::stay)) or the next move cannot start
+/// ([`SessionMover::start_move`](super::session_move::SessionMover::start_move)).
+#[must_use]
 fn carry_out_choice(
     client: &mut Client,
     uplink: &mut Uplink,
     pass: &SessionListPass<'_>,
     (choice, machine_name, session_name): (SessionListChoice, String, Option<String>),
-) {
+) -> Option<AttachmentEnding> {
     let (machine_index, session_id, tab_id) = match choice {
         SessionListChoice::Open(SessionListEntry::Session {
             machine_index,
@@ -289,15 +303,18 @@ fn carry_out_choice(
         | SessionListChoice::NewSession { machine_index } => (machine_index, None, None),
     };
     let Some(open_list) = &uplink.session_list_link.open_list else {
-        return;
+        return None;
     };
     let is_shown_machine = machine_index == open_list.shown_machine_index;
     if is_shown_machine && session_id == Some(pass.session_id) {
-        uplink.session_mover.stay(client);
+        let held_ending = uplink.session_mover.stay(client);
+        if held_ending.is_some() {
+            return held_ending;
+        }
         if let Some(tab_id) = tab_id {
             focus_tab(client, uplink, tab_id);
         }
-        return;
+        return None;
     }
     let server = machine_index
         .checked_sub(1)
@@ -328,7 +345,7 @@ fn carry_out_choice(
                 NonZeroU32::MIN,
                 SystemTime::now(),
             );
-            return;
+            return None;
         }
     };
     let target_name = match (session_id, session_name) {
@@ -357,5 +374,5 @@ fn carry_out_choice(
             config_directory: pass.config_directory.map(Path::to_path_buf),
         },
         pass.incoming_sender.clone(),
-    );
+    )
 }

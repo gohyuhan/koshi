@@ -233,7 +233,7 @@ fn dial_server(
         }
         ServerAction::Start { profile_name, .. } => {
             let mut progress_line = ProgressLine::from_stderr();
-            start_remote_session(saved_server, profile_name, &mut progress_line)
+            start_remote_session(saved_server, profile_name, &mut progress_line, None)
                 .map(ReachedServer::Started)
         }
     }

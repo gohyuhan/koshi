@@ -125,17 +125,17 @@ impl Client {
         });
     }
 
-    /// The name of the machine `machine_index` and of the session `entry`
+    /// The name of the machine `machine_index` and of the session `session_list_entry`
     /// names on it.
     #[must_use]
     pub(crate) fn find_session_list_names(
         &self,
         machine_index: usize,
-        entry: Option<SessionListEntry>,
+        session_list_entry: Option<SessionListEntry>,
     ) -> Option<(String, Option<String>)> {
         let list = self.session_list.as_ref()?.list.as_ref()?;
         let machine_name = list.get_machine(machine_index)?.machine_name.clone();
-        let session_name = match entry {
+        let session_name = match session_list_entry {
             Some(
                 SessionListEntry::Session { session_id, .. }
                 | SessionListEntry::Tab { session_id, .. },
@@ -197,14 +197,15 @@ impl Client {
         let Some(popup) = self.session_list.as_ref() else {
             return;
         };
-        let (Some(list), Some(entry)) = (popup.list.as_ref(), popup.confirmed_entry) else {
+        let (Some(list), Some(session_list_entry)) = (popup.list.as_ref(), popup.confirmed_entry)
+        else {
             return;
         };
-        if !list.has_entry(entry) {
+        if !list.has_entry(session_list_entry) {
             self.confirm_selected_session_list_entry();
             return;
         }
-        self.choose_session_list_entry(entry);
+        self.choose_session_list_entry(session_list_entry);
     }
 
     /// Pick `+ new session` of the machine of the selected row, and close the
@@ -218,12 +219,12 @@ impl Client {
         else {
             return;
         };
-        let Some(entry) = list.find_selected_entry() else {
+        let Some(session_list_entry) = list.find_selected_entry() else {
             return;
         };
         let (SessionListEntry::Session { machine_index, .. }
         | SessionListEntry::Tab { machine_index, .. }
-        | SessionListEntry::NewSession { machine_index }) = entry;
+        | SessionListEntry::NewSession { machine_index }) = session_list_entry;
         let Some(machine) = list.get_machine(machine_index) else {
             return;
         };
@@ -250,22 +251,22 @@ impl Client {
         self.choose_session_list_entry(SessionListEntry::NewSession { machine_index });
     }
 
-    /// Pick `entry`, an entry the list holds, and close the list.
-    fn choose_session_list_entry(&mut self, entry: SessionListEntry) {
-        self.session_list_choice = Some(match entry {
+    /// Pick `session_list_entry`, an entry the list holds, and close the list.
+    fn choose_session_list_entry(&mut self, session_list_entry: SessionListEntry) {
+        self.session_list_choice = Some(match session_list_entry {
             SessionListEntry::NewSession { machine_index } => {
                 SessionListChoice::NewSession { machine_index }
             }
             SessionListEntry::Session { .. } | SessionListEntry::Tab { .. } => {
-                SessionListChoice::Open(entry)
+                SessionListChoice::Open(session_list_entry)
             }
         });
         // The names of the pick are read before the list goes.
-        self.session_list_choice_names = match entry {
+        self.session_list_choice_names = match session_list_entry {
             SessionListEntry::Session { machine_index, .. }
             | SessionListEntry::Tab { machine_index, .. }
             | SessionListEntry::NewSession { machine_index } => {
-                self.find_session_list_names(machine_index, Some(entry))
+                self.find_session_list_names(machine_index, Some(session_list_entry))
             }
         };
         self.close_session_list();
@@ -350,7 +351,7 @@ impl Client {
             .session_list
             .as_ref()
             .and_then(|content| content.rows.get(content.selected_row_index?))
-            .and_then(SessionListDrawnRow::find_entry);
+            .and_then(SessionListDrawnRow::find_session_list_entry);
         if drawn_entry.is_some() {
             popup.confirmed_entry = drawn_entry;
         }
@@ -406,7 +407,7 @@ impl Client {
             // such as its machine's name, come into view with it.
             let block_start_row_index = content.rows[..selected_row_index]
                 .iter()
-                .rposition(|row| row.find_entry().is_some())
+                .rposition(|row| row.find_session_list_entry().is_some())
                 .map_or(0, |previous_entry_row_index| previous_entry_row_index + 1);
             first_shown_row_index = first_shown_row_index.min(block_start_row_index);
             first_shown_row_index =
@@ -512,12 +513,12 @@ impl Client {
         mouse_frame: &MouseFrame,
         read_at: Instant,
     ) {
-        let Some(entry) = mouse_frame
+        let Some(session_list_entry) = mouse_frame
             .viewer_chrome
             .session_list
             .as_ref()
             .and_then(|content| content.rows.get(row_index))
-            .and_then(SessionListDrawnRow::find_entry)
+            .and_then(SessionListDrawnRow::find_session_list_entry)
         else {
             return;
         };
@@ -525,23 +526,23 @@ impl Client {
             && self
                 .session_list
                 .as_ref()
-                .is_some_and(|popup| popup.pressed_entry == Some(entry));
+                .is_some_and(|popup| popup.pressed_entry == Some(session_list_entry));
         let is_listed = self
             .session_list
             .as_ref()
             .and_then(|popup| popup.list.as_ref())
-            .is_some_and(|list| list.has_entry(entry));
+            .is_some_and(|list| list.has_entry(session_list_entry));
         if !is_listed {
             return;
         }
         if is_second_press {
-            self.choose_session_list_entry(entry);
+            self.choose_session_list_entry(session_list_entry);
             return;
         }
         self.edit_session_list(|popup| {
-            popup.pressed_entry = Some(entry);
+            popup.pressed_entry = Some(session_list_entry);
             if let Some(list) = popup.list.as_mut() {
-                list.select_entry(entry);
+                list.select_entry(session_list_entry);
             }
         });
         self.confirm_selected_session_list_entry();
@@ -620,14 +621,14 @@ fn build_content(popup: &SessionListPopup, text_column_count: u16) -> SessionLis
                     count => Some(format!("{count} sessions did not answer.")),
                 };
             }
-            crate::session_list::SessionListRow::Entry(entry) => {
-                let drawn_row = match entry {
+            crate::session_list::SessionListRow::Entry(session_list_entry) => {
+                let drawn_row = match session_list_entry {
                     SessionListEntry::Session {
                         machine_index,
                         session_id,
                     } => list.find_session(machine_index, session_id).map(|session| {
                         SessionListDrawnRow::Session {
-                            entry,
+                            session_list_entry,
                             session_name: session.session_name.clone(),
                             tab_count: session.tabs.len(),
                             is_waiting: session.is_waiting,
@@ -645,7 +646,7 @@ fn build_content(popup: &SessionListPopup, text_column_count: u16) -> SessionLis
                                 session.tabs.iter().position(|tab| tab.tab_id == tab_id)?;
                             let tab = &session.tabs[tab_position];
                             Some(SessionListDrawnRow::Tab {
-                                entry,
+                                session_list_entry,
                                 tab_number: tab_position + 1,
                                 tab_label: tab.tab_label.clone(),
                                 pane_folder: tab.pane_folder.clone(),
@@ -653,7 +654,7 @@ fn build_content(popup: &SessionListPopup, text_column_count: u16) -> SessionLis
                             })
                         }),
                     SessionListEntry::NewSession { .. } => {
-                        Some(SessionListDrawnRow::NewSession { entry })
+                        Some(SessionListDrawnRow::NewSession { session_list_entry })
                     }
                 };
                 let Some(drawn_row) = drawn_row else {
@@ -667,7 +668,7 @@ fn build_content(popup: &SessionListPopup, text_column_count: u16) -> SessionLis
                             .extend(build_session_list_note_rows(&note_text, text_column_count));
                     }
                 }
-                if selected_entry == Some(entry) {
+                if selected_entry == Some(session_list_entry) {
                     content.selected_row_index = Some(content.rows.len());
                 }
                 content.rows.push(drawn_row);

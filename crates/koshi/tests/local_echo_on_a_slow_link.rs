@@ -781,11 +781,11 @@ mod measurements {
     }
 
     fn print_process_table(columns: &str, process_ids: &[String]) {
-        let output = Command::new("ps")
+        let ps_output = Command::new("ps")
             .args(["-o", columns, "-p", &process_ids.join(",")])
             .output()
             .expect("ps runs");
-        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&ps_output.stdout));
     }
 
     /// `KOSHI_PROBE_FLOOD_SECONDS` sets how long the output floods, 600 by

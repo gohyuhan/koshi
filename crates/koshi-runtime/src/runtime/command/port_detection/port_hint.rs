@@ -36,7 +36,7 @@ impl PortHintReader {
     /// Read `output_bytes` and give `note_port` each port that a printed
     /// loopback address names, once the byte after its digits arrives. Port
     /// 0 and a number over 65535 name no port.
-    pub(crate) fn read_output(&mut self, output_bytes: &[u8], mut note_port: impl FnMut(u16)) {
+    pub(crate) fn read_pane_output(&mut self, output_bytes: &[u8], mut note_port: impl FnMut(u16)) {
         let carried_count = self.carried_bytes.len();
         let head_count = output_bytes.len().min(CARRIED_BYTE_COUNT);
         if carried_count > 0 {
@@ -159,7 +159,7 @@ impl PortHints {
         self.reader_by_pane_id
             .entry(pane_id)
             .or_default()
-            .read_output(output_bytes, |port| {
+            .read_pane_output(output_bytes, |port| {
                 insert_port_hint(hint_by_port, port, pane_id)
             });
     }

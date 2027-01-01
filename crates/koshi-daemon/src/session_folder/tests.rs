@@ -3020,7 +3020,7 @@ fn unmount_with_a_pending_rename_keeps_spools_for_the_next_open() {
         .expect("the folder lists with desk away")
         .entries
         .into_iter()
-        .map(|entry| entry.entry_name)
+        .map(|folder_entry| folder_entry.entry_name)
         .collect();
     assert_eq!(held_names, ["destination.txt", "source.txt"]);
     resumed.unmount().expect("the unmount finishes");

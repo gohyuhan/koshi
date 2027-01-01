@@ -8,7 +8,7 @@ fn read_ports(output_chunks: &[&[u8]]) -> Vec<u16> {
     let mut port_hint_reader = PortHintReader::default();
     let mut ports = Vec::new();
     for output_chunk in output_chunks {
-        port_hint_reader.read_output(output_chunk, |port| ports.push(port));
+        port_hint_reader.read_pane_output(output_chunk, |port| ports.push(port));
     }
     ports
 }
@@ -23,9 +23,9 @@ fn each_loopback_form_names_its_port() {
 
 #[test]
 fn an_address_split_at_every_byte_reads_as_one() {
-    let output = b"  Local:   http://localhost:5173/\r\n";
-    for split_index in 0..=output.len() {
-        let (first_chunk, second_chunk) = output.split_at(split_index);
+    let pane_output_bytes = b"  Local:   http://localhost:5173/\r\n";
+    for split_index in 0..=pane_output_bytes.len() {
+        let (first_chunk, second_chunk) = pane_output_bytes.split_at(split_index);
         assert_eq!(
             read_ports(&[first_chunk, second_chunk]),
             vec![5173],

@@ -297,14 +297,14 @@ impl SessionList {
         }
         let Some(anchor_position) = entries_before
             .iter()
-            .position(|entry| *entry == self.anchor_entry)
+            .position(|session_list_entry| *session_list_entry == self.anchor_entry)
         else {
             return;
         };
         let next_standing_entry = entries_before[anchor_position..]
             .iter()
             .chain(entries_before[..anchor_position].iter().rev())
-            .find(|entry| entries_after.contains(entry));
+            .find(|session_list_entry| entries_after.contains(session_list_entry));
         if let Some(next_standing_entry) = next_standing_entry {
             self.anchor_entry = *next_standing_entry;
         }
@@ -328,17 +328,18 @@ impl SessionList {
         entries.first().copied()
     }
 
-    /// Whether `entry` is a row that the filter leaves.
+    /// Whether `session_list_entry` is a row that the filter leaves.
     #[must_use]
-    pub fn has_entry(&self, entry: SessionListEntry) -> bool {
-        self.list_entries(&self.filter_text).contains(&entry)
+    pub fn has_entry(&self, session_list_entry: SessionListEntry) -> bool {
+        self.list_entries(&self.filter_text)
+            .contains(&session_list_entry)
     }
 
-    /// Select `entry`. An entry that the filter does not leave changes
+    /// Select `session_list_entry`. An entry that the filter does not leave changes
     /// nothing.
-    pub fn select_entry(&mut self, entry: SessionListEntry) {
-        if self.has_entry(entry) {
-            self.anchor_entry = entry;
+    pub fn select_entry(&mut self, session_list_entry: SessionListEntry) {
+        if self.has_entry(session_list_entry) {
+            self.anchor_entry = session_list_entry;
         }
     }
 
@@ -359,7 +360,7 @@ impl SessionList {
         }
         let selected_position = entries
             .iter()
-            .position(|entry| *entry == self.anchor_entry)
+            .position(|session_list_entry| *session_list_entry == self.anchor_entry)
             .unwrap_or(0);
         let new_position = selected_position
             .saturating_add_signed(row_offset)
@@ -371,7 +372,7 @@ impl SessionList {
         self.list_filtered_rows(filter_text)
             .into_iter()
             .filter_map(|row| match row {
-                SessionListRow::Entry(entry) => Some(entry),
+                SessionListRow::Entry(session_list_entry) => Some(session_list_entry),
                 SessionListRow::Machine { .. } => None,
             })
             .collect()

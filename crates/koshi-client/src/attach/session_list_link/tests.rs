@@ -22,6 +22,7 @@ use crate::mouse::tests::{
 };
 use crate::session_list::MachineReadState;
 use crate::tests::{build_input_read_stamp, build_test_client};
+use koshi_test_support::fixtures::build_test_runtime_directory;
 
 /// The viewer sizes every drawing test runs at.
 const VIEWPORT_SIZES: [(u16, u16); 3] = [(40, 12), (80, 24), (200, 50)];
@@ -463,7 +464,7 @@ fn carry_out(shown_session_id: SessionId, choice: SessionListChoice) -> Vec<IpcR
     let mut client = build_test_client();
     let home = build_local_home();
     let incoming_sender = build_incoming_channel().0;
-    carry_out_choice(
+    let released_ending = carry_out_choice(
         &mut client,
         &mut uplink,
         &SessionListPass {
@@ -481,6 +482,7 @@ fn carry_out(shown_session_id: SessionId, choice: SessionListChoice) -> Vec<IpcR
             Some("quiet-lake".to_string()),
         ),
     );
+    assert_eq!(released_ending, None);
     // The queue is written by the time its thread ends.
     drop(uplink);
     request_receiver
@@ -525,4 +527,70 @@ fn the_session_on_the_screen_sends_nothing() {
     );
 
     assert_eq!(request_kinds, Vec::new());
+}
+
+#[test]
+fn the_session_on_the_screen_picked_after_it_ended_during_a_move_ends_the_attachment() {
+    let shown_session_id = SessionId::new();
+    let (request_sender, _request_receiver) = mpsc::channel::<IpcRequest>();
+    let mut uplink = build_test_uplink(request_sender);
+    uplink.session_list_link.open_list = Some(OpenList {
+        reads: None,
+        saved_servers: Vec::new(),
+        shown_machine_index: 0,
+        machine_count: 1,
+    });
+    let mut client = build_test_client();
+    let home = build_local_home();
+    let incoming_sender = build_incoming_channel().0;
+    let runtime_directory = build_test_runtime_directory();
+    assert_eq!(
+        uplink.session_mover.start_move(
+            &mut client,
+            MoveRequest {
+                home: Home::Local {
+                    runtime_directory: runtime_directory.path().to_path_buf(),
+                    owner_user_id: None,
+                },
+                target: MoveTarget::Session(Some(SessionSelector::SessionId(SessionId::new()))),
+                tab_id: None,
+                target_label: "session work".to_string(),
+                attach_settings: TEXT_ONLY_ATTACH_SETTINGS,
+                cell_size: None,
+                config_directory: None,
+            },
+            incoming_sender.clone(),
+        ),
+        None
+    );
+    assert_eq!(
+        uplink
+            .session_mover
+            .hold_ending(AttachmentEnding::SessionEnded),
+        None
+    );
+
+    let released_ending = carry_out_choice(
+        &mut client,
+        &mut uplink,
+        &SessionListPass {
+            home: &home,
+            session_id: shown_session_id,
+            mouse_frame: None,
+            attach_settings: TEXT_ONLY_ATTACH_SETTINGS,
+            cell_size: None,
+            config_directory: None,
+            incoming_sender: &incoming_sender,
+        },
+        (
+            SessionListChoice::Open(SessionListEntry::Session {
+                machine_index: 0,
+                session_id: shown_session_id,
+            }),
+            "this machine".to_string(),
+            Some("quiet-lake".to_string()),
+        ),
+    );
+
+    assert_eq!(released_ending, Some(AttachmentEnding::SessionEnded));
 }

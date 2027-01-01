@@ -96,7 +96,7 @@ pub enum SessionListDrawnRow {
     /// A session.
     Session {
         /// The row's entry.
-        entry: SessionListEntry,
+        session_list_entry: SessionListEntry,
         /// The session's name.
         session_name: String,
         /// How many tabs it has.
@@ -109,7 +109,7 @@ pub enum SessionListDrawnRow {
     /// A tab of the session above.
     Tab {
         /// The row's entry.
-        entry: SessionListEntry,
+        session_list_entry: SessionListEntry,
         /// The tab's number in its tab bar, from `1`.
         tab_number: usize,
         /// The name of its active pane, else its own name.
@@ -122,18 +122,22 @@ pub enum SessionListDrawnRow {
     /// `+ new session`.
     NewSession {
         /// The row's entry.
-        entry: SessionListEntry,
+        session_list_entry: SessionListEntry,
     },
 }
 
 impl SessionListDrawnRow {
     /// The entry of a row that can be selected.
     #[must_use]
-    pub fn find_entry(&self) -> Option<SessionListEntry> {
+    pub fn find_session_list_entry(&self) -> Option<SessionListEntry> {
         match self {
-            SessionListDrawnRow::Session { entry, .. }
-            | SessionListDrawnRow::Tab { entry, .. }
-            | SessionListDrawnRow::NewSession { entry } => Some(*entry),
+            SessionListDrawnRow::Session {
+                session_list_entry, ..
+            }
+            | SessionListDrawnRow::Tab {
+                session_list_entry, ..
+            }
+            | SessionListDrawnRow::NewSession { session_list_entry } => Some(*session_list_entry),
             SessionListDrawnRow::Machine { .. } | SessionListDrawnRow::Note { .. } => None,
         }
     }

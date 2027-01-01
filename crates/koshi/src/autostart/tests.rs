@@ -50,12 +50,16 @@ impl StandInSystem {
             .failing_command
             .is_some_and(|failing| command_line.contains(failing))
         {
-            return Ok(build_output(1, "", "refused by the stand-in system"));
+            return Ok(build_command_output(
+                1,
+                "",
+                "refused by the stand-in system",
+            ));
         }
         let registration_text = load_registration_file(host).expect("the file reads");
         Ok(match (program, arguments) {
             ("systemctl", ["--user", "show", ..]) => {
-                let state = match &registration_text {
+                let systemd_show_text = match &registration_text {
                     Some(text) => {
                         let program_path = text
                             .lines()
@@ -74,15 +78,15 @@ impl StandInSystem {
                     }
                     None => "LoadState=not-found\nUnitFileState=\n".to_string(),
                 };
-                build_output(0, &state, "")
+                build_command_output(0, &systemd_show_text, "")
             }
             ("systemctl", ["--user", "enable", ..]) => {
                 self.is_enabled = true;
-                build_output(0, "", "")
+                build_command_output(0, "", "")
             }
             ("systemctl", ["--user", "disable", ..]) => {
                 self.is_enabled = false;
-                build_output(0, "", "")
+                build_command_output(0, "", "")
             }
             ("loginctl", ["show-user", _, "--property=State", ..]) => {
                 let login_state = if self.is_logged_out {
@@ -90,18 +94,18 @@ impl StandInSystem {
                 } else {
                     "active\n"
                 };
-                build_output(0, login_state, "")
+                build_command_output(0, login_state, "")
             }
             ("loginctl", ["show-user", ..]) => {
-                build_output(0, if self.is_lingering { "yes\n" } else { "no\n" }, "")
+                build_command_output(0, if self.is_lingering { "yes\n" } else { "no\n" }, "")
             }
             ("loginctl", ["enable-linger"]) => {
                 self.is_lingering = true;
-                build_output(0, "", "")
+                build_command_output(0, "", "")
             }
             ("loginctl", ["disable-linger"]) => {
                 self.is_lingering = false;
-                build_output(0, "", "")
+                build_command_output(0, "", "")
             }
             ("plutil", _) => {
                 let program_path = registration_text
@@ -109,7 +113,7 @@ impl StandInSystem {
                     .and_then(|text| text.split_once("<array>\n<string>"))
                     .and_then(|(_, rest)| rest.split_once("</string>"))
                     .map_or("", |(path, _)| path);
-                build_output(0, &format!("{program_path}\n"), "")
+                build_command_output(0, &format!("{program_path}\n"), "")
             }
             ("launchctl", ["print-disabled", ..]) => {
                 let line = if self.is_job_disabled {
@@ -117,16 +121,16 @@ impl StandInSystem {
                 } else {
                     String::new()
                 };
-                build_output(0, &format!("disabled services = {{\n{line}}}\n"), "")
+                build_command_output(0, &format!("disabled services = {{\n{line}}}\n"), "")
             }
             ("launchctl", ["print", ..]) => {
-                build_output(if self.is_job_loaded { 0 } else { 113 }, "", "")
+                build_command_output(if self.is_job_loaded { 0 } else { 113 }, "", "")
             }
             ("launchctl", ["bootstrap", ..]) => {
                 self.is_job_loaded = true;
-                build_output(0, "", "")
+                build_command_output(0, "", "")
             }
-            _ => build_output(0, "", ""),
+            _ => build_command_output(0, "", ""),
         })
     }
 
@@ -146,12 +150,12 @@ impl StandInSystem {
         self.ran_commands.push(operation.to_string());
         if operation == ".Xml" {
             return match &self.task_xml {
-                Some(task_xml) => build_output(0, task_xml, ""),
-                None => build_output(TASK_MISSING_EXIT_CODE, "", "no task"),
+                Some(task_xml) => build_command_output(0, task_xml, ""),
+                None => build_command_output(TASK_MISSING_EXIT_CODE, "", "no task"),
             };
         }
         if self.needs_administrator {
-            return build_output(TASK_DENIED_EXIT_CODE, "", "Access is denied.");
+            return build_command_output(TASK_DENIED_EXIT_CODE, "", "Access is denied.");
         }
         match operation {
             "RegisterTask" => {
@@ -162,12 +166,12 @@ impl StandInSystem {
             "DeleteTask" => self.task_xml = None,
             _ => {}
         }
-        build_output(0, "", "")
+        build_command_output(0, "", "")
     }
 }
 
 /// A command that ended with `exit_code`.
-fn build_output(exit_code: i32, stdout: &str, stderr: &str) -> CommandOutput {
+fn build_command_output(exit_code: i32, stdout: &str, stderr: &str) -> CommandOutput {
     CommandOutput {
         exit_code: Some(exit_code),
         stdout: stdout.to_string(),
@@ -229,11 +233,11 @@ fn run_off(host: &AutostartHost, system: &mut StandInSystem) -> (Result<(), Stri
 
 /// What `status` prints.
 fn run_status(host: &AutostartHost, system: &mut StandInSystem) -> String {
-    let state = read_state(host, &mut |program, arguments| {
+    let autostart_state = read_autostart_state(host, &mut |program, arguments| {
         system.answer(host, program, arguments)
     })
     .expect("the system answers");
-    render_status(host, &state)
+    render_status(host, &autostart_state)
 }
 
 #[test]

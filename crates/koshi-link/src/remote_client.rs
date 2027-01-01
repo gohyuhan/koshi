@@ -37,6 +37,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -2433,29 +2434,45 @@ pub struct RemoteSessionStart {
 /// dialled again the same way. A server that holds the session of the id gives
 /// that session.
 ///
+/// `start_stop`, when given, keeps a handle on the socket of each connection
+/// from the moment its TLS handshake ends ([`connect_saved_server`]): a stop
+/// ends the dial and the wait for the answer at once. Once it is stopped, no
+/// request goes out and no connection is dialled.
+///
 /// # Errors
 /// What [`connect_saved_server`] reports for a dial that sent no request.
 /// [`DialError::Refused`] carrying [`CliError::Runtime`] for a server that
 /// started no session, carrying [`CliError::AccessRefused`] for a grant that
 /// ended while the connection stood, and carrying
 /// [`CliError::RemoteStartUnanswered`] for every failure after a request left
-/// that gave no answer.
+/// that gave no answer, a stop after it included. [`DialError::Refused`]
+/// carrying [`CliError::Runtime`] `<server>: the start was stopped` for a stop
+/// before any request left.
 pub fn start_remote_session(
     saved_server: &SavedServer,
     profile_name: Option<&str>,
     progress_line: &mut ProgressLine,
+    start_stop: Option<&TransferStop>,
 ) -> Result<RemoteSessionStart, DialError> {
     let server_label = format_saved_server_label(saved_server);
     let session_start_id = remote_wire::generate_session_start_id();
     let mut is_sent_again = false;
     let mut retry_deadline = None;
     loop {
-        let start_frame = RemoteClientFrame::Request(Box::new(RemoteRequest::StartSession {
-            session_start_id,
-            profile: profile_name.map(str::to_string),
-            is_sent_again,
-        }));
-        let start_result = dial_session_start(saved_server, &start_frame, progress_line);
+        let is_start_stopped =
+            start_stop.is_some_and(|start_stop| start_stop.get_stop_flag().load(Ordering::SeqCst));
+        let start_result = if is_start_stopped {
+            Err(DialError::Refused(CliError::Runtime {
+                detail: format!("{server_label}: the start was stopped"),
+            }))
+        } else {
+            let start_frame = RemoteClientFrame::Request(Box::new(RemoteRequest::StartSession {
+                session_start_id,
+                profile: profile_name.map(str::to_string),
+                is_sent_again,
+            }));
+            dial_session_start(saved_server, &start_frame, start_stop, progress_line)
+        };
         let dial_error = match start_result {
             Ok(remote_session_start) => return Ok(remote_session_start),
             Err(dial_error) => dial_error,
@@ -2487,17 +2504,19 @@ pub fn start_remote_session(
 }
 
 /// Dial `saved_server` with `start_frame` behind the Hello, and read the
-/// answer.
+/// answer. `start_stop` keeps a handle on the connection's socket
+/// ([`connect_saved_server`]).
 fn dial_session_start(
     saved_server: &SavedServer,
     start_frame: &RemoteClientFrame,
+    start_stop: Option<&TransferStop>,
     progress_line: &mut ProgressLine,
 ) -> Result<RemoteSessionStart, DialError> {
     let (mut remote_link, saved_server) = connect_saved_server_with_request(
         saved_server,
         Some(start_frame),
         Some(REMOTE_REQUEST_TIMEOUT_DURATION),
-        None,
+        start_stop,
         Some(progress_line),
     )?;
     let server_label = format_saved_server_label(&saved_server);

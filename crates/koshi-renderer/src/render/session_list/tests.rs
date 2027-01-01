@@ -19,7 +19,7 @@ fn draw_one_session(session_name: &str, column_count: u16) -> (Vec<String>, Buff
     .expect("the list has room");
     let content = SessionListContent {
         rows: vec![SessionListDrawnRow::Session {
-            entry: SessionListEntry::Session {
+            session_list_entry: SessionListEntry::Session {
                 machine_index: 0,
                 session_id: SessionId::new(),
             },

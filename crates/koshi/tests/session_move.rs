@@ -762,11 +762,11 @@ struct HeldResources {
 
 /// The lines that `program` with `arguments` prints.
 fn list_output_lines(program: &str, arguments: &[&str]) -> Vec<String> {
-    let output = std::process::Command::new(program)
+    let program_output = std::process::Command::new(program)
         .args(arguments)
         .output()
         .unwrap_or_else(|run_error| panic!("{program} runs: {run_error}"));
-    String::from_utf8_lossy(&output.stdout)
+    String::from_utf8_lossy(&program_output.stdout)
         .lines()
         .map(str::to_string)
         .collect()
@@ -788,7 +788,7 @@ fn count_held_resources(process_id: u32) -> HeldResources {
         };
         let descriptor_targets: Vec<bool> = std::fs::read_dir(format!("/proc/{process_id}/fd"))
             .expect("the process runs")
-            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter_map(|descriptor_entry| std::fs::read_link(descriptor_entry.ok()?.path()).ok())
             .map(|target| target.to_string_lossy().starts_with("socket:"))
             .collect();
         (count_entries("task"), descriptor_targets)
