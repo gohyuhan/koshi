@@ -514,8 +514,9 @@ struct RenamedEdit {
 
 /// Send the new file of `snapshot` to desk. The entry becomes an edit of the file
 /// that desk has then, and the next pass of the sender sends its bytes. A name
-/// that an entry on desk has too waits for the person, except the name of an
-/// empty regular file, which the new file replaces.
+/// that another file on desk has too waits for the person. A file that a change
+/// of this entry can have made there is the entry's own, as
+/// [`create_file_on_desk`] and [`move_file_on_desk`] state.
 ///
 /// # Errors
 /// The refused, connection and state folder errors of the module rules.
@@ -563,7 +564,7 @@ pub(super) fn send_new_file(
     } else {
         None
     };
-    let attributes = match create_file_on_desk(shared, &snapshot.meta, call_start)? {
+    let attributes = match create_file_on_desk(shared, entry_number, &snapshot.meta, call_start)? {
         Ok(attributes) => attributes,
         Err(outbox_state) => {
             return set_outbox_entry_state_if_revision(
@@ -602,26 +603,37 @@ pub(super) fn send_new_file(
     Ok(())
 }
 
-/// Create the empty file of `outbox_meta` on desk. Gives its attributes, or the
-/// state that the entry waits in when desk did not create it. An empty regular
-/// file that stands at the path is the created one, once it has the mode of the
-/// entry.
+/// Create the empty file of `outbox_meta`, the new file `entry_number`, on
+/// desk. Gives its attributes, or the state that the entry waits in when desk did
+/// not create it. A file that stands at the path is the entry's own, once it has
+/// the mode of the entry, in two cases: `outbox_meta` names it as a file that
+/// desk can hold, or it is an empty regular file and a create of this call got
+/// no answer. Any other file that stands there gives
+/// [`OutboxEntryState::ChangedOnDesk`].
+///
+/// # Errors
+/// The errors of [`run_on_desk`]. After a create that got no answer, the entry
+/// first records that desk can hold its empty file
+/// ([`super::outbox::Outbox::mark_create_unanswered`]), and an error of that record comes
+/// instead.
 fn create_file_on_desk(
     shared: &Arc<SharedSessionFolder>,
+    entry_number: u64,
     outbox_meta: &OutboxMeta,
     call_start: Instant,
 ) -> Result<Result<FileServiceAttributes, OutboxEntryState>, SessionFolderError> {
     let path_names = &outbox_meta.path_names;
     let unix_mode = outbox_meta.get_shown_mode().unwrap_or(0o600);
     let _own_name_change = OwnNameChange::begin(shared, vec![path_names.clone()]);
-    run_on_desk(shared, call_start, |live_connection, started| {
+    let mut has_lost_answer = false;
+    let create_outcome = run_on_desk(shared, call_start, |live_connection, started| {
         let connection = &live_connection.connection;
         let attributes = match connection.create_file(path_names, unix_mode) {
             Ok(attributes) => attributes,
             Err(FileServiceCallError::Refused(FileServiceRefusal::Exists)) => {
                 let standing_attributes = read_standing_attributes(connection, path_names)?;
                 let Some(standing_attributes) = standing_attributes.filter(|attributes| {
-                    DeskMayHold::CreatedFile.is_held_file(attributes)
+                    (has_lost_answer && DeskMayHold::CreatedFile.is_held_file(attributes))
                         || outbox_meta
                             .desk_may_hold
                             .as_ref()
@@ -649,7 +661,10 @@ fn create_file_on_desk(
             Err(FileServiceCallError::Refused(refusal)) => {
                 return Ok(Err(build_refused_entry_state(refusal)));
             }
-            Err(call_error) => return Err(call_error),
+            Err(call_error) => {
+                has_lost_answer = true;
+                return Err(call_error);
+            }
         };
         lock(&shared.kept_entries).settle_own_change(
             path_names,
@@ -658,7 +673,14 @@ fn create_file_on_desk(
             started,
         );
         Ok(Ok(attributes))
-    })
+    });
+    if create_outcome.is_err() && has_lost_answer {
+        shared
+            .outbox
+            .mark_create_unanswered(entry_number)
+            .map_err(outbox_error_to_session)?;
+    }
+    create_outcome
 }
 
 /// Move `moved_file` to `to_path_names` on desk. Another file at its old path

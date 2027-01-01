@@ -1376,10 +1376,31 @@ impl Outbox {
         )
     }
 
+    /// Record that a create of the file of the claimed new file `entry_number`
+    /// went to desk and got no answer: desk can hold the empty file of that
+    /// create. An entry that names a file that desk can hold stays as it is.
+    ///
+    /// # Errors
+    /// [`OutboxError::NotFound`] for an unknown entry, and a meta file that
+    /// cannot be written.
+    pub(crate) fn mark_create_unanswered(&self, entry_number: u64) -> Result<(), OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
+        if lock(&outbox_entry.meta).desk_may_hold.is_some() {
+            return Ok(());
+        }
+        self.change_entry_unlocked(
+            &outbox_entry,
+            |_| Ok(()),
+            |outbox_meta| outbox_meta.desk_may_hold = Some(DeskMayHold::CreatedFile),
+        )
+    }
+
     /// Record that desk has the file of the claimed entry `entry_number` at the
     /// entry's path. The entry becomes an edit that starts from `base_version`
-    /// with `base_file_length_bytes` and `base_unix_mode`. The `Deletion` of the
-    /// path that a rename moved the file from goes first.
+    /// with `base_file_length_bytes` and `base_unix_mode`, and names no file
+    /// that desk can hold. The `Deletion` of the path that a rename moved the
+    /// file from goes first.
     pub(crate) fn mark_file_on_desk(
         &self,
         entry_number: u64,
@@ -1396,6 +1417,7 @@ impl Outbox {
             |outbox_meta| {
                 outbox_meta.entry_kind = OutboxEntryKind::Edit;
                 outbox_meta.moved_from = None;
+                outbox_meta.desk_may_hold = None;
                 outbox_meta.base_version = base_version.to_string();
                 outbox_meta.base_file_length_bytes = base_file_length_bytes;
                 outbox_meta.base_unix_mode = Some(base_unix_mode);

@@ -37,6 +37,7 @@ use rustls::{ServerConfig, ServerConnection};
 
 use koshi_ipc::file_service::WrittenRange;
 
+use super::outbox::DeskMayHold;
 use super::*;
 use crate::session_folder_change_threads::{ChangeThreads, MAX_CHANGE_THREAD_COUNT};
 
@@ -174,7 +175,9 @@ struct FakeDeskChanges {
     /// Each attribute read, save, delete and rename, in order, such as
     /// `delete notes.txt`.
     calls: Mutex<Vec<String>>,
-    /// How the next rename or delete loses its answer.
+    /// How the next create, rename or delete loses its answer. A create whose
+    /// answer is lost leaves an empty file, and each create after it is refused
+    /// with `Exists`.
     lost_answer: Mutex<Option<LostAnswer>>,
     late_rename: Mutex<Option<LateRename>>,
     renamed_paths: Mutex<Vec<(Vec<String>, Vec<String>)>>,
@@ -672,11 +675,20 @@ fn serve_fake_desk_connection(
                                 );
                                 return;
                             }
+                            let created_attributes = make_file_attributes("created-version", 0, "");
+                            if let Some(lost_answer) = lock(&call_file_changes.lost_answer).take() {
+                                lock(&call_path_attributes)
+                                    .insert(path_names, Some(created_attributes));
+                                *lock(&call_file_changes.create_refusal) =
+                                    Some(FileServiceRefusal::Exists);
+                                end_answer(lost_answer, &mut stream_socket, &call_link_socket);
+                                return;
+                            }
                             write_answer_record(
                                 &mut stream_socket,
                                 FileServiceAnswer::Attributes {
                                     entry_name: path_names.last().cloned().unwrap_or_default(),
-                                    attributes: make_file_attributes("created-version", 0, ""),
+                                    attributes: created_attributes,
                                     parent_folder: None,
                                 },
                             );
@@ -3386,7 +3398,7 @@ fn a_new_file_whose_mode_desk_refuses_on_the_empty_file_there_waits() {
     folder
         .shared
         .outbox
-        .create_file(&path_names, 0o600, 1, false)
+        .create_file(&path_names, 0o600, 1, true)
         .expect("the new file lands");
     let entry_number = folder.list_outbox_entries()[0].entry_number;
 
@@ -3401,6 +3413,110 @@ fn a_new_file_whose_mode_desk_refuses_on_the_empty_file_there_waits() {
     assert_eq!(
         *lock(&fake_desk.file_changes.attributes_known_versions),
         [Some("version-1".to_string())]
+    );
+    folder.close();
+}
+
+#[test]
+fn a_new_file_leaves_an_empty_file_that_another_program_made_on_desk_and_waits() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["app.lock".to_string()];
+    let fake_desk = spawn_fake_desk_with_path_attributes(
+        "version-1",
+        HashMap::from([(
+            path_names.clone(),
+            Some(make_file_attributes("version-1", 0, "app.lock")),
+        )]),
+    );
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    *lock(&fake_desk.file_changes.create_refusal) = Some(FileServiceRefusal::Exists);
+    folder
+        .shared
+        .outbox
+        .create_file(&path_names, 0o600, 1, false)
+        .expect("the new file lands");
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the send ends");
+
+    assert_eq!(
+        folder.list_outbox_entries()[0].outbox_state,
+        OutboxEntryState::ChangedOnDesk
+    );
+    let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
+    assert_eq!(
+        snapshot.meta.entry_kind,
+        OutboxEntryKind::NewFile {
+            name_time_unix_ns: 1
+        }
+    );
+    assert_eq!(snapshot.meta.desk_may_hold, None);
+    assert_eq!(
+        *lock(&fake_desk.file_changes.attributes_known_versions),
+        Vec::<Option<String>>::new()
+    );
+    folder.close();
+}
+
+#[test]
+fn a_new_file_whose_create_answer_is_lost_takes_the_empty_file_that_the_create_made() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["new.txt".to_string()];
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    folder
+        .shared
+        .outbox
+        .create_file(&path_names, 0o600, 1, false)
+        .expect("the new file lands");
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    *lock(&fake_desk.file_changes.lost_answer) = Some(LostAnswer::LinkEnds);
+
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the send ends");
+
+    let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
+    assert_eq!(snapshot.meta.entry_kind, OutboxEntryKind::Edit);
+    assert_eq!(snapshot.meta.base_version, "version-2");
+    assert_eq!(snapshot.meta.desk_may_hold, None);
+    assert_eq!(
+        *lock(&fake_desk.file_changes.attributes_known_versions),
+        [Some("created-version".to_string())]
+    );
+    folder.close();
+}
+
+#[test]
+fn a_new_file_whose_create_answer_cannot_be_read_takes_the_empty_file_at_the_next_send() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["new.txt".to_string()];
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    folder
+        .shared
+        .outbox
+        .create_file(&path_names, 0o600, 1, false)
+        .expect("the new file lands");
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    *lock(&fake_desk.file_changes.lost_answer) = Some(LostAnswer::AnswerIsMalformed);
+
+    let send_result = send_one_outbox_entry(&folder.shared, entry_number);
+
+    assert!(
+        matches!(send_result, Err(SessionFolderError::MalformedAnswer { .. })),
+        "{send_result:?}"
+    );
+    let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
+    assert_eq!(snapshot.meta.desk_may_hold, Some(DeskMayHold::CreatedFile));
+
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the second send ends");
+
+    let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
+    assert_eq!(snapshot.meta.entry_kind, OutboxEntryKind::Edit);
+    assert_eq!(snapshot.meta.base_version, "version-2");
+    assert_eq!(snapshot.meta.desk_may_hold, None);
+    assert_eq!(
+        *lock(&fake_desk.file_changes.attributes_known_versions),
+        [Some("created-version".to_string())]
     );
     folder.close();
 }
