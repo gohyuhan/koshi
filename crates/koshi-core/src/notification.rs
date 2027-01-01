@@ -6,9 +6,9 @@
 //! client attached to it shows. The queue assigns each entry its
 //! [`NotificationId`], its [`NotificationSource`] and its `created_at`; the
 //! caller supplies its [`NotificationSeverity`], its text and its
-//! [`NotificationSubject`], if any. Example: the session posts
-//! `pane …a1b2 killed by signal 9` as an `Error`, and every attached client
-//! shows `[Koshi] pane …a1b2 killed by signal 9`.
+//! [`NotificationSubject`], if any. Example: the session posts `pane …a1b2
+//! killed by signal 9.` as an `Error`, and every attached client shows `[Koshi]
+//! pane …a1b2 killed by signal 9.`.
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
@@ -52,7 +52,7 @@ pub enum NotificationSource {
     /// Koshi itself. A client shows the entry under the label `[Koshi]`.
     Core,
     /// A program in a pane, through an attention raise of that pane. A client
-    /// shows the entry under `pane_label` with every `[` and `]` removed.
+    /// shows the entry under `pane_label` with every `[`, `]`, `［` and `］` removed.
     Program {
         /// The pane's border title, or `pane …a1b2` when the title is
         /// missing or empty, at most [`MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT`]
@@ -127,9 +127,9 @@ pub enum NotificationSubject {
     /// the viewer's machine, not answered yet. Only a viewer's own queue holds
     /// it.
     RemoteActionRequest,
-    /// The question whether to open a session file whose name the clicked text
-    /// does not show, not answered yet. Only a viewer's own queue holds it.
-    ClickedFile,
+    /// The question whether this viewer's terminal moves to a saved server,
+    /// not answered yet. Only a viewer's own queue holds it.
+    MoveRequest,
     /// An edit that waits in the session folder of this viewer's server, and
     /// that this viewer has not answered. Only a viewer's own queue holds it.
     WaitingEdit {
@@ -138,6 +138,9 @@ pub enum NotificationSubject {
         /// What the entry asks.
         waiting_edit_question: WaitingEditQuestion,
     },
+    /// Every saved file that waits for the answer whether to send it, on this
+    /// viewer's server. Only a viewer's own queue holds it.
+    WaitingEditSummary,
 }
 
 /// What an entry about a waiting edit of a session folder asks.
@@ -221,7 +224,7 @@ pub struct NotificationEntry {
     /// `Pane` for an attention raise of a pane, `DownloadOffer` for a pane
     /// download this viewer has not answered, `OpenRequest`,
     /// `ViewerSocketRequest`, `ClipboardReadRequest`, `ForwardStartRequest`,
-    /// `RemoteActionRequest`, `ClickedFile` or `WaitingEdit` for another question this viewer has not
+    /// `RemoteActionRequest` or `WaitingEdit` for another question this viewer has not
     /// answered, and `None` for every other entry.
     pub subject: Option<NotificationSubject>,
 }
@@ -242,8 +245,9 @@ impl NotificationEntry {
                 | NotificationSubject::ClipboardReadRequest { .. }
                 | NotificationSubject::ForwardStartRequest { .. }
                 | NotificationSubject::RemoteActionRequest
-                | NotificationSubject::ClickedFile
-                | NotificationSubject::WaitingEdit { .. },
+                | NotificationSubject::MoveRequest
+                | NotificationSubject::WaitingEdit { .. }
+                | NotificationSubject::WaitingEditSummary,
             )
             | None => None,
         }
@@ -525,6 +529,18 @@ impl NotificationQueue {
             None => Ok(()),
         }
     }
+}
+
+/// `message_text` as it ends on screen: with a `.` after it, unless it ends in
+/// `.`, `?`, `!` or `…`, or in a line break. Example: `no tab here` gives
+/// `no tab here.`, and `Open a.png?` stays.
+#[must_use]
+pub fn end_sentence(message_text: &str) -> String {
+    let mut ended_text = message_text.to_string();
+    if !message_text.is_empty() && !message_text.ends_with(['.', '?', '!', '…', '\n']) {
+        ended_text.push('.');
+    }
+    ended_text
 }
 
 #[cfg(test)]

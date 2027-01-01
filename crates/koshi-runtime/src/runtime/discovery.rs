@@ -7,8 +7,6 @@
 //! listing or inspect query it was given. The dispatcher thread builds it,
 //! from the same state a command reads.
 
-use std::collections::HashMap;
-
 use koshi_core::discovery::{
     ClientDiscovery, PaneAttentionDiscovery, PaneDiscovery, PaneLifecycle,
     PaneProgramStatusDiscovery, SessionDiscovery, SessionOverview, TabDiscovery,
@@ -17,8 +15,7 @@ use koshi_core::ids::{LayoutAreaId, PaneId};
 use koshi_core::process::SpawnSpec;
 use koshi_session::session::state::{Session, Tab};
 
-use koshi_terminal::engine::TerminalEngine;
-
+use crate::runtime::pane_label::PaneLabel;
 use crate::server::Server;
 
 impl Server {
@@ -47,8 +44,7 @@ impl Server {
             })
             .collect();
 
-        let pane_discoveries =
-            list_pane_discoveries(session, &tabs, &self.terminal_engine_by_pane_id);
+        let pane_discoveries = list_pane_discoveries(self, session, &tabs);
 
         let client_discoveries: Vec<ClientDiscovery> = session
             .clients
@@ -79,10 +75,15 @@ impl Server {
                     .map(|client| client.client_id)
                     .collect(),
                 pane_count: session.panes.count_pane_records(),
+                started_by: session
+                    .session_start
+                    .as_ref()
+                    .map(|session_start| session_start.granted_identity.clone()),
             },
             tabs: tab_discoveries,
             panes: pane_discoveries,
             clients: client_discoveries,
+            session_start: session.session_start.clone(),
         })
     }
 }
@@ -93,29 +94,25 @@ impl Server {
 /// floating panes in the order they were created and each one's panes in
 /// layout order. Each row names the tab or the floating pane that holds it.
 /// A pane the registry does not hold gets no row.
-fn list_pane_discoveries(
-    session: &Session,
-    tabs: &[&Tab],
-    terminal_engine_by_pane_id: &HashMap<PaneId, TerminalEngine>,
-) -> Vec<PaneDiscovery> {
+fn list_pane_discoveries(server: &Server, session: &Session, tabs: &[&Tab]) -> Vec<PaneDiscovery> {
     let mut pane_discoveries = Vec::with_capacity(session.panes.count_pane_records());
     for tab in tabs {
         for pane_id in tab.get_layout_tree().list_leaf_pane_ids() {
             pane_discoveries.extend(build_pane_discovery(
+                server,
                 session,
                 LayoutAreaId::Tab(tab.get_tab_id()),
                 pane_id,
-                terminal_engine_by_pane_id,
             ));
         }
     }
     for floating_pane in session.floating_set.list_floating_panes() {
         for pane_id in floating_pane.list_pane_ids() {
             pane_discoveries.extend(build_pane_discovery(
+                server,
                 session,
                 LayoutAreaId::FloatingPane(floating_pane.get_floating_pane_id()),
                 pane_id,
-                terminal_engine_by_pane_id,
             ));
         }
     }
@@ -125,8 +122,8 @@ fn list_pane_discoveries(
 /// The [`PaneDiscovery`] row of `pane_id`, held by the layout tree
 /// `layout_area_id`. `None` when the session registry does not hold
 /// the pane: a pane whose child exited is gone from the registry. The lifecycle
-/// is [`PaneLifecycle::Running`]. The title is the pane terminal's OSC 0/1/2
-/// title, once the child has set one. `focused_by_client_ids` lists every
+/// is [`PaneLifecycle::Running`]. The name and the folder are those of the
+/// pane's frame (`resolve_pane_label`). `focused_by_client_ids` lists every
 /// attached client whose input the pane takes
 /// ([`Client::get_active_focused_pane_id`](koshi_session::client::Client::get_active_focused_pane_id)).
 /// `attention` holds the kind and the start time of the pane's wait for a
@@ -135,10 +132,10 @@ fn list_pane_discoveries(
 /// pane's root program status record, and `None` for a pane with no root
 /// record.
 fn build_pane_discovery(
+    server: &Server,
     session: &Session,
     layout_area_id: LayoutAreaId,
     pane_id: PaneId,
-    terminal_engine_by_pane_id: &HashMap<PaneId, TerminalEngine>,
 ) -> Option<PaneDiscovery> {
     let pane_record = session.panes.get_pane_record_by_id(pane_id)?;
     let focused_by_client_ids = session
@@ -147,13 +144,16 @@ fn build_pane_discovery(
         .filter(|client| client.get_active_focused_pane_id() == Some(pane_id))
         .map(|client| client.get_client_id())
         .collect();
+    let PaneLabel {
+        pane_name,
+        pane_folder,
+    } = server.resolve_pane_label(pane_id);
     Some(PaneDiscovery {
         pane_id,
         layout_area_id,
         session_id: session.session_id,
-        pane_title: terminal_engine_by_pane_id
-            .get(&pane_id)
-            .and_then(|engine| engine.get_terminal_state().get_title().map(str::to_owned)),
+        pane_name,
+        pane_folder,
         working_directory: pane_record.working_directory.clone(),
         command_argv: pane_record.spawn_spec.as_ref().map(list_spawn_argv),
         lifecycle: PaneLifecycle::Running,

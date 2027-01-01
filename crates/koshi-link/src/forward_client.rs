@@ -568,8 +568,7 @@ pub fn format_forward_register_refusal(
             };
             let suggested_listen_port = (*port).saturating_add(1);
             format!(
-                "localhost:{port} is in use on {listen_machine_label}; koshi forward \
-                 {direction_option} {suggested_listen_port}:{connect_port} listens on another port"
+                "localhost:{port} is in use on {listen_machine_label}. To listen on another port, run `koshi forward {direction_option} {suggested_listen_port}:{connect_port}`."
             )
         }
         ForwardRegisterRefusal::ListenPermissionDenied { port } => {

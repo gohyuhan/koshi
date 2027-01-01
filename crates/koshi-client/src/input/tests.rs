@@ -2859,7 +2859,11 @@ fn an_arrow_moves_the_selected_floating_pane_one_cell_in_this_viewer_only() {
             PlacementInputAction::Consumed
         );
         assert_eq!(
-            find_drawn_floating_pane_top_left_cell(&client, &mouse_frame, floating_slot_pane_id),
+            find_drawn_floating_pane_top_left_cell(
+                &mut client,
+                &mouse_frame,
+                floating_slot_pane_id
+            ),
             Some(expected_top_left_cell)
         );
     }
@@ -2899,7 +2903,7 @@ fn an_arrow_stops_at_the_pane_area_edges() {
             );
             assert_eq!(
                 find_drawn_floating_pane_top_left_cell(
-                    &client,
+                    &mut client,
                     &mouse_frame,
                     floating_slot_pane_id
                 ),
@@ -2974,7 +2978,7 @@ fn an_arrow_moves_nothing_while_a_handle_drag_is_held_or_a_sent_move_waits() {
         Some(&mouse_frame),
     );
     assert_eq!(
-        find_drawn_floating_pane_top_left_cell(&client, &mouse_frame, floating_slot_pane_id),
+        find_drawn_floating_pane_top_left_cell(&mut client, &mouse_frame, floating_slot_pane_id),
         Some(Point { column: 15, row: 5 })
     );
 }
@@ -3139,7 +3143,11 @@ fn a_rejected_floating_pane_move_keeps_the_mode_on_with_either_stay_setting() {
         let (mut client, command_id) =
             build_client_waiting_for_floating_pane_move(&mouse_frame, should_stay);
         assert_eq!(
-            find_drawn_floating_pane_top_left_cell(&client, &mouse_frame, floating_slot_pane_id),
+            find_drawn_floating_pane_top_left_cell(
+                &mut client,
+                &mouse_frame,
+                floating_slot_pane_id
+            ),
             Some(Point { column: 10, row: 5 })
         );
 
@@ -3150,7 +3158,11 @@ fn a_rejected_floating_pane_move_keeps_the_mode_on_with_either_stay_setting() {
             build_floating_pane_move_mode(floating_slot_pane_id, None, None)
         );
         assert_eq!(
-            find_drawn_floating_pane_top_left_cell(&client, &mouse_frame, floating_slot_pane_id),
+            find_drawn_floating_pane_top_left_cell(
+                &mut client,
+                &mouse_frame,
+                floating_slot_pane_id
+            ),
             Some(Point { column: 10, row: 4 }),
             "the pane goes back to the cell the session places it at"
         );
@@ -3252,7 +3264,7 @@ fn keys_while_a_floating_pane_move_waits_change_nothing() {
         }
         assert_eq!(
             find_drawn_floating_pane_top_left_cell(
-                &client,
+                &mut client,
                 &mouse_frame,
                 third_floating_slot_pane_id
             ),
@@ -3432,7 +3444,7 @@ fn escape_ends_floating_pane_move_mode_and_drops_the_draft() {
     assert_eq!(client.pane_move_mode, None);
     assert_eq!(client.get_active_input_mode(), LockMode::Normal);
     assert_eq!(
-        find_drawn_floating_pane_top_left_cell(&client, &mouse_frame, floating_slot_pane_id),
+        find_drawn_floating_pane_top_left_cell(&mut client, &mouse_frame, floating_slot_pane_id),
         Some(FLOATING_PANE_OUTER_RECT.origin)
     );
     assert_eq!(client.sent_floating_pane_move, None);
@@ -3536,7 +3548,8 @@ fn the_selection_passes_over_pinned_and_hidden_floating_panes() {
         .push(FloatingPane::Minimized {
             floating_pane_id: FloatingPaneId::new(),
             pane_id: PaneId::new(),
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         });
@@ -3608,7 +3621,11 @@ fn a_new_selection_drops_the_draft_of_the_pane_before_it() {
         Some(&mouse_frame),
     );
     assert_eq!(
-        find_drawn_floating_pane_top_left_cell(&client, &mouse_frame, third_floating_slot_pane_id),
+        find_drawn_floating_pane_top_left_cell(
+            &mut client,
+            &mouse_frame,
+            third_floating_slot_pane_id
+        ),
         Some(Point { column: 59, row: 2 })
     );
 
@@ -3623,7 +3640,11 @@ fn a_new_selection_drops_the_draft_of_the_pane_before_it() {
         }))
     );
     assert_eq!(
-        find_drawn_floating_pane_top_left_cell(&client, &mouse_frame, third_floating_slot_pane_id),
+        find_drawn_floating_pane_top_left_cell(
+            &mut client,
+            &mouse_frame,
+            third_floating_slot_pane_id
+        ),
         Some(Point { column: 60, row: 2 })
     );
 }
@@ -4300,8 +4321,7 @@ fn a_placement_action_asked_for_in_normal_mode_is_refused_naming_its_modes() {
             &build_action_reference("select-pane-target-left"),
         ),
         RequestedClientActionFit::RunsOnlyIn {
-            refusal_help: "core:select-pane-target-left runs only in pane-placement mode; the \
-                           client is in normal mode"
+            refusal_help: "core:select-pane-target-left runs only in pane-placement mode, and the client is in normal mode."
                 .to_string(),
         }
     );
@@ -4332,8 +4352,7 @@ fn an_action_that_moves_files_is_refused_from_a_request_in_every_mode() {
                 ),
                 RequestedClientActionFit::RunsOnlyFromOwnInput {
                     refusal_help: format!(
-                        "core:{action_name} reads or writes files on this machine; it runs \
-                         only from this terminal's own keys"
+                        "core:{action_name} reads or writes files on this machine. It runs only from this terminal's own keys."
                     ),
                 },
                 "{action_name} in {lock_mode:?}"
@@ -4351,13 +4370,13 @@ fn an_action_that_answers_a_question_is_refused_from_a_request_in_every_mode() {
             "accept-selected-question",
         ),
         (
-            ClientActionKind::DeclineSelectedQuestion,
-            "decline-selected-question",
+            ClientActionKind::DenySelectedQuestion,
+            "deny-selected-question",
         ),
         (ClientActionKind::PastePastedText, "paste-pasted-text"),
         (
-            ClientActionKind::DeclineSelectedDownload,
-            "decline-selected-download",
+            ClientActionKind::DenySelectedDownload,
+            "deny-selected-download",
         ),
         (ClientActionKind::SendEnter, "send-enter"),
         (ClientActionKind::CancelEnter, "cancel-enter"),
@@ -4382,8 +4401,7 @@ fn an_action_that_answers_a_question_is_refused_from_a_request_in_every_mode() {
                 ),
                 RequestedClientActionFit::RunsOnlyFromOwnInput {
                     refusal_help: format!(
-                        "core:{action_name} answers a question for the person at this terminal; \
-                         it runs only from this terminal's own keys"
+                        "core:{action_name} answers a question for the person at this terminal. It runs only from this terminal's own keys."
                     ),
                 },
                 "{action_name} in {lock_mode:?}"
@@ -4462,8 +4480,7 @@ fn a_mode_closing_action_asked_for_under_another_mode_is_refused() {
             &build_action_reference("cancel-pane-placement"),
         ),
         RequestedClientActionFit::RunsOnlyIn {
-            refusal_help: "core:cancel-pane-placement runs only in pane-placement mode; the \
-                           client is in floating-pane-tray mode"
+            refusal_help: "core:cancel-pane-placement runs only in pane-placement mode, and the client is in floating-pane-tray mode."
                 .to_string(),
         }
     );

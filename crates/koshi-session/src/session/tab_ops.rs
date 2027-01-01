@@ -294,17 +294,31 @@ pub fn focus_tab(session: &mut Session, client_id: ClientId, tab_target: TabTarg
 #[must_use]
 pub fn find_landing_pane(session: &Session, client: &Client, tab_id: TabId) -> Option<PaneId> {
     let layout_tree = session.tabs.get(&tab_id)?.get_layout_tree();
+    list_landing_pane_ids(layout_tree, client.list_focus_history(tab_id))
+        .find(|&pane_id| session.panes.get_pane_record_by_id(pane_id).is_some())
+}
+
+/// The panes of `layout_tree` that a client whose focus history in the tab is
+/// `focus_history` can land on, best first: the leaves of the tree in
+/// `focus_history`, newest first, then every leaf in layout order. A stack
+/// member collapsed to its header for that history is left out. A pane in the
+/// history is listed twice.
+///
+/// Example: `horizontal(a, b)` with the history `[b]` gives `b`, `a`, `b`.
+pub(crate) fn list_landing_pane_ids<'layout>(
+    layout_tree: &'layout LayoutNode,
+    focus_history: &'layout [PaneId],
+) -> impl Iterator<Item = PaneId> + 'layout {
     let leaf_pane_ids = layout_tree.list_leaf_pane_ids();
-    let focus_history = client.list_focus_history(tab_id);
-    focus_history
+    let remembered_pane_ids: Vec<PaneId> = focus_history
         .iter()
-        .chain(&leaf_pane_ids)
         .copied()
-        .find(|&pane_id| {
-            leaf_pane_ids.contains(&pane_id)
-                && !layout_tree.is_pane_collapsed(pane_id, focus_history)
-                && session.panes.get_pane_record_by_id(pane_id).is_some()
-        })
+        .filter(|pane_id| leaf_pane_ids.contains(pane_id))
+        .collect();
+    remembered_pane_ids
+        .into_iter()
+        .chain(leaf_pane_ids)
+        .filter(|&pane_id| !layout_tree.is_pane_collapsed(pane_id, focus_history))
 }
 
 /// Focus `tab_id`'s landing pane ([`find_landing_pane`]) for `client_id` and

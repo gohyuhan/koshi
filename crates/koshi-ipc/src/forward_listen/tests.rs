@@ -384,6 +384,89 @@ fn a_connection_of_another_account_closes_and_opens_no_stream() {
     assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
 }
 
+/// Set the linger time of `client` to 0 seconds, then close it. The close
+/// sends a reset in place of the close handshake.
+fn close_with_reset(client: TcpStream) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let linger_option = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        let option_byte_count = libc::socklen_t::try_from(std::mem::size_of::<libc::linger>())
+            .expect("the size of a linger fits a socklen_t");
+        // SAFETY: `linger_option` is one `linger` that lives through the
+        // call, and `option_byte_count` is its size.
+        let setsockopt_status = unsafe {
+            libc::setsockopt(
+                client.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                std::ptr::from_ref(&linger_option).cast(),
+                option_byte_count,
+            )
+        };
+        assert_eq!(setsockopt_status, 0, "the linger time is set");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, LINGER, SOL_SOCKET, SO_LINGER};
+        let linger_option = LINGER {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        let option_byte_count =
+            i32::try_from(std::mem::size_of::<LINGER>()).expect("the size of a LINGER fits an i32");
+        // SAFETY: `linger_option` is one `LINGER` that lives through the
+        // call, and `option_byte_count` is its size.
+        let setsockopt_status = unsafe {
+            setsockopt(
+                client.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_LINGER,
+                std::ptr::from_ref(&linger_option).cast::<u8>(),
+                option_byte_count,
+            )
+        };
+        assert_eq!(setsockopt_status, 0, "the linger time is set");
+    }
+    drop(client);
+}
+
+/// The client resets its connection before the loop accepts it. No process
+/// of this machine holds the peer of the accepted socket.
+#[test]
+fn a_connection_whose_owner_cannot_be_read_opens_no_stream() {
+    let (viewer_engine, router_engine, _viewer_link_stream, _router_link_stream) =
+        build_engines_holding_forward_one();
+    let (accept_source, listen_address) = bind_loopback_accept_source();
+    close_with_reset(TcpStream::connect(listen_address).expect("connect the client that resets"));
+    let snapshot_count = Arc::new(AtomicUsize::new(0));
+    let snapshot_count_for_loop = Arc::clone(&snapshot_count);
+    let snapshot_engine = viewer_engine.clone();
+    let signal = ForwardListenerSignal::new();
+    let done_receiver = spawn_accept_loop(
+        move || {
+            snapshot_count_for_loop.fetch_add(1, Ordering::SeqCst);
+            ForwardAcceptSnapshotOutcome::Open(ForwardAcceptSnapshot {
+                engine: snapshot_engine.clone(),
+                forward_id: Some(1),
+            })
+        },
+        accept_source,
+        &signal,
+    );
+
+    // The loop accepts in order. This client is read after the closed one.
+    let _own_client = TcpStream::connect(listen_address).expect("connect as this account");
+    wait_until(|| count_streams(&viewer_engine) == 1 && count_streams(&router_engine) == 1);
+    assert_eq!(snapshot_count.load(Ordering::SeqCst), 1);
+    signal.request_stop();
+    assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
+}
+
 /// Accept one client on a loop whose `snapshot` never lets it open,
 /// stop the signal while the loop waits, and check that the loop ends
 /// and the client's connection closes.
@@ -488,13 +571,13 @@ fn a_waiting_connection_opens_once_the_listener_gains_an_engine_and_a_record() {
 
     listener_target.lock().expect("the listener target").0 = Some(viewer_engine.clone());
     signal.notify_change();
-    wait_until(|| snapshot_count.load(Ordering::SeqCst) == 2);
+    // The loop can read a snapshot twice for one change.
+    wait_until(|| snapshot_count.load(Ordering::SeqCst) >= 2);
     assert_eq!(count_streams(&viewer_engine), 0);
 
     listener_target.lock().expect("the listener target").1 = Some(1);
     signal.notify_change();
     wait_until(|| count_streams(&viewer_engine) == 1 && count_streams(&router_engine) == 1);
-    assert_eq!(snapshot_count.load(Ordering::SeqCst), 3);
 
     signal.request_stop();
     assert_eq!(done_receiver.recv_timeout(Duration::from_secs(10)), Ok(()));
@@ -978,4 +1061,30 @@ fn a_stopped_tcp_listener_ends_its_waiting_accept_and_every_accept_after_it() {
         (true, true)
     );
     bind_released_address(listen_address);
+}
+
+#[test]
+fn a_default_bind_refuses_a_port_another_socket_holds_on_every_address() {
+    for wildcard_address in ["0.0.0.0:0", "[::]:0"] {
+        let Ok(holder) = TcpListener::bind(wildcard_address) else {
+            // The machine has no IPv6 to bind.
+            continue;
+        };
+        let held_port = holder.local_addr().expect("the listener address").port();
+        let listen_end = ForwardListenEnd::Tcp {
+            bind_address: None,
+            port: held_port,
+        };
+        assert_eq!(
+            bind_forward_listen_end(&listen_end).map(|_| ()),
+            Err(ForwardRegisterRefusal::ListenPortTaken { port: held_port }),
+            "{wildcard_address}"
+        );
+        drop(holder);
+        assert_eq!(
+            bind_forward_listen_end(&listen_end).map(|_| ()),
+            Ok(()),
+            "{wildcard_address}"
+        );
+    }
 }

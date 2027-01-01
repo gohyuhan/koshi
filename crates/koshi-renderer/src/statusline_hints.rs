@@ -14,14 +14,12 @@
 //! `Essential` because `<C-p> n` fires `core:new-pane`.
 //! Pending view paints the pressed prefix as an accent breadcrumb, then shows
 //! only its next chords. Internal config spellings such as `C-` and `A-` never
-//! leak into user-facing text. The row is filled with the theme's bar
-//! background (black by default) before anything is painted, and each modifier
-//! group takes one stop on the theme's chrome ramp (light-purple → light-blue
-//! by default), matching the tab list above; hints that don't fit are dropped
-//! whole with a trailing `…` marker. The button `[?]` sits in the row's last
-//! three cells, and a click on it opens or closes the keybinding hint popup.
-//! While a pane of the session waits for a person, ` 2 waiting ` sits left
-//! of the button and the hints stop before it.
+//! leak into user-facing text. The row is filled with the theme's surface color
+//! before anything is painted. The hints are quiet text with each key bright;
+//! hints that don't fit are dropped whole with a trailing `…` marker. The
+//! button `[?]` sits in the row's last three cells, and a click on it opens or
+//! closes the keybinding hint popup. While a pane of the session waits for a
+//! person, ` 2 waiting ` sits left of the button and the hints stop before it.
 
 use std::collections::BTreeMap;
 
@@ -62,7 +60,7 @@ pub(crate) fn find_keybinding_hint_popup_button_column(
 ///
 /// Does nothing for a zero-size area. Otherwise paints in this order:
 ///
-/// 1. Blanks the row, then fills it with the theme's bar background.
+/// 1. Blanks the row, then fills it with the theme's surface color.
 /// 2. Draws the button `[?]` in the row's last three cells
 ///    ([`find_keybinding_hint_popup_button_column`]), in the mode tag's
 ///    style, in reverse video while `is_keybinding_hint_popup_open`. A row
@@ -77,8 +75,10 @@ pub(crate) fn find_keybinding_hint_popup_button_column(
 /// 4. Draws one accent ribbon per already-pressed chord of `pending_key_sequence`, left to
 ///    right, then a ` ▶ ` arrow. Only the first chord's ribbon carries that
 ///    chord's prefix label, and only when bindings sit under it.
-/// 5. Draws each modifier group left to right: its ` Ctrl + ` header, then one
-///    two-block ribbon per action.
+/// 5. Draws each modifier group left to right: its ` Ctrl + ` header in the
+///    quiet color, then one ` key label` pair per action, the key bright and
+///    bold ([`Theme::compute_key_color`]) and the label quiet. A pane group
+///    reads ` Ctrl +  p PANE`.
 /// 6. Draws a `…` marker where the row ran out of room, and stops there.
 pub(crate) fn draw_statusline(
     statusline_inputs: StatuslineInputs<'_>,
@@ -95,9 +95,8 @@ pub(crate) fn draw_statusline(
         waiting_pane_count,
         is_keybinding_hint_popup_open,
     } = statusline_inputs;
-    // Clear drops stale cells, then the bar background fills the row whole.
-    // Ribbons painted after this set their own background; plain text such as
-    // a `Ctrl +` header sets only a foreground and keeps this fill.
+    // Clear drops stale cells, then the surface color fills the row whole.
+    // Plain hint text sets only a foreground and keeps this fill.
     Clear.render(statusline_area, screen_buffer);
     screen_buffer.set_style(statusline_area, compute_bar_style(theme));
 
@@ -192,24 +191,17 @@ pub(crate) fn draw_statusline(
         pending_chords,
         HintListing::HintBar,
     ));
-    let modifier_group_count = modifier_groups.len();
-    for (modifier_group_index, modifier_group) in modifier_groups.into_iter().enumerate() {
-        // A modifier-less group has no header: its key takes the header's
-        // plain-text style instead of a key block.
-        let key_style = if modifier_group.modifier_flags.is_empty() {
-            compute_ramp_header_style(theme, modifier_group_index, modifier_group_count)
-        } else {
-            compute_ramp_key_style(theme, modifier_group_index, modifier_group_count)
-        };
-        let label_style =
-            compute_ramp_label_style(theme, modifier_group_index, modifier_group_count);
+    let header_style = compute_hint_label_style(theme);
+    let key_style = compute_hint_key_style(theme);
+    let label_style = compute_hint_label_style(theme);
+    for modifier_group in modifier_groups {
         let header_line = (!modifier_group.modifier_flags.is_empty()).then(|| {
             Line::from(Span::styled(
                 format!(
                     " {} + ",
                     format_modifier_names(modifier_group.modifier_flags)
                 ),
-                compute_ramp_header_style(theme, modifier_group_index, modifier_group_count),
+                header_style,
             ))
         });
         let first_ribbon_width = modifier_group
@@ -568,8 +560,8 @@ fn build_chord_ribbon(theme: &Theme, chord: KeyChord, prefix_label: Option<&str>
     Line::from(ribbon_spans)
 }
 
-/// The key block, then the label block, of one action ribbon. The key block
-/// holds [`format_ribbon_key_text`] of the ribbon's keys.
+/// One action ribbon: a blank cell, [`format_ribbon_key_text`] of the
+/// ribbon's keys, a blank cell and the label.
 fn build_action_ribbon(
     action_ribbon: &ActionRibbon,
     key_style: Style,
@@ -577,7 +569,7 @@ fn build_action_ribbon(
 ) -> Line<'static> {
     let key_text = format_ribbon_key_text(&action_ribbon.keys);
     Line::from(vec![
-        Span::styled(format!(" {key_text} "), key_style),
+        Span::styled(format!(" {key_text}"), key_style),
         Span::styled(format!(" {} ", action_ribbon.action_label), label_style),
     ])
 }
@@ -691,60 +683,40 @@ fn paint_line_if_fits(
     true
 }
 
-/// A modifier group's `Ctrl +` header: its ramp stop as plain colored text.
-fn compute_ramp_header_style(
-    theme: &Theme,
-    modifier_group_index: usize,
-    modifier_group_count: usize,
-) -> Style {
+/// A key of the hint bar: the bright color, in bold.
+fn compute_hint_key_style(theme: &Theme) -> Style {
     Style::default()
-        .fg(theme.get_ramp_color(modifier_group_index, modifier_group_count))
+        .fg(theme.compute_key_color())
         .add_modifier(Modifier::BOLD)
 }
 
-/// A group's key block: light text on the group's ramp stop.
-fn compute_ramp_key_style(
-    theme: &Theme,
-    modifier_group_index: usize,
-    modifier_group_count: usize,
-) -> Style {
-    Style::default()
-        .fg(theme.ramp_block_text_color)
-        .bg(theme.get_ramp_color(modifier_group_index, modifier_group_count))
-        .add_modifier(Modifier::BOLD)
-}
-
-/// A group's action-label block: the same stop dimmed, quiet text.
-fn compute_ramp_label_style(
-    theme: &Theme,
-    modifier_group_index: usize,
-    modifier_group_count: usize,
-) -> Style {
-    Style::default()
-        .fg(theme.dimmed_ramp_text_color)
-        .bg(theme.get_dimmed_ramp_color(modifier_group_index, modifier_group_count))
+/// A `Ctrl +` header and the label of a key of the hint bar: the quiet color.
+fn compute_hint_label_style(theme: &Theme) -> Style {
+    Style::default().fg(theme.compute_quiet_text_color())
 }
 
 /// The pressed-prefix breadcrumb's plain text, its modifier names and its ` ▶ `
-/// arrow: accent on the bar.
+/// arrow: the accent key's color, readable on the surface.
 fn compute_breadcrumb_text_style(theme: &Theme) -> Style {
     Style::default()
-        .fg(theme.accent_color)
+        .fg(theme.compute_readable_color(theme.accent_color))
         .add_modifier(Modifier::BOLD)
 }
 
-/// The pressed-prefix breadcrumb's key/label blocks: dark text on the accent.
+/// The pressed-prefix breadcrumb's key/label blocks: a block of the theme's
+/// accent color with `on-accent` text.
 fn compute_breadcrumb_key_style(theme: &Theme) -> Style {
+    let fill_color = theme.compute_readable_color(theme.accent_color);
     Style::default()
-        .fg(theme.accent_block_text_color)
-        .bg(theme.accent_color)
+        .fg(theme.compute_fill_text_color(fill_color, theme.accent_block_text_color))
+        .bg(fill_color)
         .add_modifier(Modifier::BOLD)
 }
 
 /// The `…` marking hints dropped for width.
 fn compute_overflow_style(theme: &Theme) -> Style {
     Style::default()
-        .fg(theme.dimmed_ramp_text_color)
+        .fg(theme.compute_quiet_text_color())
         .add_modifier(Modifier::BOLD)
 }
 

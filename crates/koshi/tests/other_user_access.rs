@@ -79,7 +79,7 @@ fn render_single_session_listing(session_id: SessionId, owner_user_id: Option<u3
         None => "-".to_string(),
     };
     format!(
-        "{:session_id_column_width$}  {:session_name_column_width$}  server  owner\n{session_id_text}  {SESSION_SERVER_NAME:session_name_column_width$}  local   {owner_text}\n",
+        "{:session_id_column_width$}  {:session_name_column_width$}  server  owner  started_by\n{session_id_text}  {SESSION_SERVER_NAME:session_name_column_width$}  local   {owner_text:5}  -\n",
         "id",
         "name",
         session_id_column_width = session_id_text.len(),
@@ -366,7 +366,7 @@ fn another_local_user_finds_nothing_while_the_switch_is_off() {
     );
     assert_eq!(
         String::from_utf8_lossy(&list_output.stdout),
-        "id  name  server  owner\n"
+        "id  name  server  owner  started_by\n"
     );
 
     let kill_output = run_koshi_command(
@@ -380,7 +380,7 @@ fn another_local_user_finds_nothing_while_the_switch_is_off() {
     );
     assert_eq!(
         String::from_utf8_lossy(&kill_output.stderr),
-        format!("koshi: session {session_id} is not running\n")
+        format!("koshi: session {session_id} is not running.\n")
     );
 
     assert_eq!(
@@ -429,7 +429,7 @@ fn session_verbs_look_a_session_up_in_the_shared_directory_koshi_kdl_names() {
         assert_eq!(
             String::from_utf8_lossy(&verb_output.stderr),
             format!(
-                "koshi: IPC unavailable: {} could not be read: {link_read_error}\n",
+                "koshi: IPC unavailable: {} could not be read: {link_read_error}.\n",
                 shared_directory_link.display()
             ),
             "koshi {verb_arguments:?}"
@@ -630,8 +630,7 @@ fn the_allow_other_users_flag_is_refused_on_windows() {
 
     assert_eq!(
         String::from_utf8_lossy(&refused_output.stderr).trim_end(),
-        "koshi: invalid arguments: --allow-other-users works on macOS and Linux only; \
-         on Windows only you reach your sessions"
+        "koshi: invalid arguments: --allow-other-users works on macOS and Linux only. On Windows only you reach your sessions."
     );
     assert_eq!(String::from_utf8_lossy(&refused_output.stdout), "");
     assert_eq!(

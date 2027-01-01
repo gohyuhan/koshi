@@ -116,6 +116,7 @@ use koshi_core::command::{CliExitCode, CommandResult, SessionEndReport};
 use koshi_core::command_target::{DetachTarget, SessionReference, SessionRequest, SessionTarget};
 use koshi_core::discovery::{ServerVersionReport, SessionOverview};
 use koshi_core::ids::{ClientId, PaneId, SessionId};
+use koshi_core::session_start::SessionStartId;
 
 use crate::error::IpcError;
 use crate::invite_code::InviteCode;
@@ -158,6 +159,14 @@ pub const REMOTE_HELLO_MAX_BYTE_COUNT: u32 = 32 * 1024;
 /// How long the server counts one address's connection attempts over: 60 s.
 pub const RATE_WINDOW_DURATION: Duration = Duration::from_secs(60);
 
+/// How many connections from one address may be refused for speaking no
+/// common remote protocol version, inside [`RATE_WINDOW_DURATION`], before the
+/// server closes the rest of that address before their TLS handshake: 60. An
+/// address with more than 60 such refusals is closed, whatever it presents.
+///
+/// Such a refusal does not count against [`MAX_UNADMITTED_ATTEMPT_COUNT`].
+pub const MAX_VERSION_REFUSAL_COUNT: u32 = 60;
+
 /// How many connections from one address may be inside the admission window,
 /// or have left it without being admitted, inside [`RATE_WINDOW_DURATION`]
 /// before the server closes the rest before their TLS handshake: 10.
@@ -167,7 +176,9 @@ pub const RATE_WINDOW_DURATION: Duration = Duration::from_secs(60);
 /// nothing: one still open, or one the caller closed. That holds when the
 /// server then refuses the connection with [`CONNECTION_LIMIT_MESSAGE`], with
 /// [`ROUTER_RESTARTING_MESSAGE`], or with [`CONNECTION_NOT_SERVED_MESSAGE`]
-/// because it could not make what serves the connection. Every other connection
+/// because it could not make what serves the connection. A connection refused
+/// for its remote protocol version leaves the count too, and is counted against
+/// [`MAX_VERSION_REFUSAL_COUNT`]. Every other connection
 /// that sent something stays counted until the window passes, one whose secret
 /// the server could not check included.
 pub const MAX_UNADMITTED_ATTEMPT_COUNT: u32 = 10;
@@ -239,7 +250,7 @@ pub const SESSION_NOT_ANSWERING_MESSAGE: &str = "the session did not answer";
 ///
 /// Example — a caller speaking 2 to 2 against a build speaking 4 to 4 reads
 /// `"this server speaks remote protocol versions 4 to 4 and your koshi speaks
-/// 2 to 2; install the same koshi version on both machines"`.
+/// 2 to 2. Install the same koshi version on both machines."`.
 #[must_use]
 pub fn format_version_refusal(
     caller_minimum_remote_version: u32,
@@ -248,7 +259,7 @@ pub fn format_version_refusal(
     format!(
         "this server speaks remote protocol versions {MIN_REMOTE_PROTOCOL_VERSION} to \
          {REMOTE_PROTOCOL_VERSION} and your koshi speaks {caller_minimum_remote_version} to \
-         {caller_maximum_remote_version}; install the same koshi version on both machines"
+         {caller_maximum_remote_version}. Install the same koshi version on both machines."
     )
 }
 
@@ -452,6 +463,19 @@ pub enum RemoteRequest {
         /// The session to ask, or `None` for the router and every session.
         session_reference: Option<SessionReference>,
     },
+    /// Start a session, or give the one that an earlier request with the same
+    /// `session_start_id` and the same grant started. A grant of one session
+    /// is refused.
+    StartSession {
+        /// The id the viewer made for this start.
+        session_start_id: SessionStartId,
+        /// The `--profile` name the session opens, read on the server.
+        profile: Option<String>,
+        /// Whether this request is sent again after an answer that did not
+        /// arrive. Such a request starts no session while a session of the
+        /// server does not answer.
+        is_sent_again: bool,
+    },
 }
 
 /// What the server answers to one [`RemoteRequest`] that ran.
@@ -478,6 +502,43 @@ pub enum RemoteRequestAnswer {
     SessionEnded(SessionEndReport),
     /// The builds of a `ListServerVersions`.
     ServerVersions(ServerVersionReport),
+    /// The session of a `StartSession`.
+    SessionStarted(StartedSession),
+    /// Why a `StartSession` started no session.
+    SessionNotStarted(SessionStartRefusal),
+}
+
+/// A new id for one start of a session: a random UUID.
+///
+/// # Panics
+/// When the system gives no random bytes.
+#[must_use]
+pub fn generate_session_start_id() -> SessionStartId {
+    let mut random_bytes = [0u8; 16];
+    getrandom::fill(&mut random_bytes)
+        .expect("every supported platform provides the system random source");
+    SessionStartId(uuid::Builder::from_random_bytes(random_bytes).into_uuid())
+}
+
+/// The session a `StartSession` started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartedSession {
+    /// The session's stable id.
+    pub session_id: SessionId,
+    /// The session's generated display name.
+    pub session_name: String,
+}
+
+/// Why a server started no session for a `StartSession`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionStartRefusal {
+    /// The grant of the caller reaches one session.
+    OneSessionGrant,
+    /// The session did not start. The text says why.
+    NotStarted {
+        /// The reason, as the server words it.
+        reason: String,
+    },
 }
 
 impl RemoteRequest {
@@ -490,7 +551,8 @@ impl RemoteRequest {
             | RemoteRequest::ListServerVersions { .. } => true,
             RemoteRequest::RunInSession { .. }
             | RemoteRequest::Detach { .. }
-            | RemoteRequest::KillSession { .. } => false,
+            | RemoteRequest::KillSession { .. }
+            | RemoteRequest::StartSession { .. } => false,
         }
     }
 }
@@ -505,6 +567,8 @@ impl RemoteRequestAnswer {
             RemoteRequestAnswer::Sessions { .. } => "Sessions",
             RemoteRequestAnswer::SessionEnded(_) => "SessionEnded",
             RemoteRequestAnswer::ServerVersions(_) => "ServerVersions",
+            RemoteRequestAnswer::SessionStarted(_) => "SessionStarted",
+            RemoteRequestAnswer::SessionNotStarted(_) => "SessionNotStarted",
         }
     }
 }
@@ -844,10 +908,23 @@ pub fn open_remote_connection(
 /// `request_frame`, when given, right after `hello_frame`. The server reads it
 /// once it admitted the Hello, and its answer comes after `opening_answer`.
 ///
+/// A `request_frame` that is a [`RemoteClientFrame::Request`] that changes the
+/// server ([`RemoteRequest::is_read_only`] is `false`) leaves only while
+/// `transfer_stop` is not stopped. Right before it is written,
+/// `transfer_stop` keeps the connection
+/// ([`TransferStop::keep_attempt_connection_unless_stopped`]): a later stop
+/// leaves it open, and the caller reads the answer of a request that may have
+/// run. The caller ends the keep
+/// ([`TransferStop::clear_attempt_connection_keep`]) once that answer is
+/// read or the connection failed.
+///
 /// # Errors
 /// What [`open_remote_connection`] gives, and with a `request_frame`,
 /// [`IpcError::RequestUnanswered`] for a failure from the write of that frame
 /// to the read of `opening_answer`: the request may have run.
+/// [`IpcError::Transport`] reading `the request was stopped before it was
+/// written` for a request that changes the server and a `transfer_stop` that
+/// stopped first: the request did not leave.
 #[allow(clippy::too_many_arguments)]
 pub fn open_remote_connection_with_request(
     server_addresses: &[String],
@@ -864,10 +941,11 @@ pub fn open_remote_connection_with_request(
         mut tls_writer,
         reached_address,
         certificate_fingerprint: _,
-    } = tls::connect_first_tls_stream(
+    } = tls::connect_first_checked_tls_stream(
         server_addresses,
-        expected_certificate_fingerprint,
+        Some(expected_certificate_fingerprint),
         connection_timeout,
+        transfer_stop,
     )?;
     if let Some(transfer_stop) = transfer_stop {
         let attempt_socket =
@@ -883,6 +961,17 @@ pub fn open_remote_connection_with_request(
     let local_address = read_local_address(&tls_reader, &reached_address)?;
     report_tls_handshake_done();
     write_message(&mut tls_writer, hello_frame)?;
+    if let (Some(RemoteClientFrame::Request(remote_request)), Some(transfer_stop)) =
+        (request_frame, transfer_stop)
+    {
+        let is_stopped_before_request = !remote_request.is_read_only()
+            && !transfer_stop.keep_attempt_connection_unless_stopped();
+        if is_stopped_before_request {
+            return Err(IpcError::Transport {
+                error_detail: "the request was stopped before it was written".to_string(),
+            });
+        }
+    }
     let opening_answer = match request_frame {
         None => read_message::<RemoteServerFrame>(&mut tls_reader, false)?,
         Some(request_frame) => write_message(&mut tls_writer, request_frame)
@@ -967,6 +1056,7 @@ pub fn request_invite_collect(
         server_addresses,
         expected_certificate_fingerprint,
         connection_timeout,
+        None,
     )?;
     let local_address = read_local_address(&tls_reader, &reached_address)?;
     if !local_ip_addresses.contains(&local_address.ip().to_canonical()) {
@@ -1007,14 +1097,19 @@ pub struct AccessTerm {
 /// One session as a remote client may see it.
 ///
 /// A field this build does not know is ignored. A server that adds one still
-/// decodes here. Both fields below are required: a misspelled name is the
-/// missing-field error for the name it displaced.
+/// decodes here. The id and the name are required: a misspelled name is the
+/// missing-field error for the name it displaced. An absent `started_by` reads
+/// as `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSessionRow {
     /// The session's stable id.
     pub session_id: SessionId,
     /// The session's generated display name.
     pub session_name: String,
+    /// The name of the grant that started the session from another machine.
+    /// `None` for a session started on the server, and for every caller whose
+    /// grant reaches one session.
+    pub started_by: Option<String>,
 }
 
 #[cfg(test)]

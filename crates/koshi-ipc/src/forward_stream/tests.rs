@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use super::engine::{StreamEntry, StreamOpenState};
 use super::*;
 use crate::remote_wire::{StreamResume, StreamResumeCount};
+use crate::transport::BINARY_FRAME_FLAG;
 use crate::transport::{
     build_frame_halves, compute_step_deadline, Deadlined, FrameReader, FrameWriter, ReceivedFrame,
 };
@@ -56,6 +57,8 @@ fn every_control_frame_variant_round_trips_through_json() {
             sent_byte_count: 67890,
         },
         ForwardControlFrame::ResetStream { stream_id: 7 },
+        ForwardControlFrame::LinkProbe { probe_id: 4 },
+        ForwardControlFrame::LinkProbeAnswer { probe_id: 4 },
         ForwardControlFrame::Goodbye,
         ForwardControlFrame::RegisterForward {
             registration_id: 3,
@@ -628,6 +631,12 @@ impl EnginePair {
     /// Claim fresh generations, resume both engines from their stream
     /// resumes, and dial a fresh link.
     fn resume_after_cut(&self) {
+        self.resume_after_cut_on(build_tcp_pair());
+    }
+
+    /// [`resume_after_cut`](Self::resume_after_cut), with
+    /// `link_streams`, the viewer end and the router end, as the fresh link.
+    fn resume_after_cut_on(&self, link_streams: (TcpStream, TcpStream)) {
         self.wait_for_viewer_link_drop();
         self.wait_for_router_link_drop();
         let viewer_claimed_generation = self
@@ -655,13 +664,32 @@ impl EnginePair {
         self.viewer_engine
             .prepare_resume(viewer_claimed_generation, &router_stream_resume)
             .expect("the viewer prepares the resume");
-        self.attach_fresh_link(viewer_claimed_generation, router_claimed_generation);
+        self.attach_link_streams(
+            viewer_claimed_generation,
+            router_claimed_generation,
+            link_streams,
+        );
     }
 
     /// Attach a fresh TCP pair as the link of both engines, under the
     /// claimed generations.
     fn attach_fresh_link(&self, viewer_claimed_generation: u64, router_claimed_generation: u64) {
-        let (viewer_link_stream, router_link_stream) = build_tcp_pair();
+        self.attach_link_streams(
+            viewer_claimed_generation,
+            router_claimed_generation,
+            build_tcp_pair(),
+        );
+    }
+
+    /// Attach `link_streams`, the viewer end and the router end, as the link
+    /// of both engines, under the claimed generations.
+    fn attach_link_streams(
+        &self,
+        viewer_claimed_generation: u64,
+        router_claimed_generation: u64,
+        link_streams: (TcpStream, TcpStream),
+    ) {
+        let (viewer_link_stream, router_link_stream) = link_streams;
         *self
             .viewer_link_stream
             .lock()
@@ -1239,6 +1267,83 @@ fn read_to_end(program_stream: &mut TcpStream) -> Vec<u8> {
             Err(read_error) => panic!("a program read failed: {read_error}"),
         }
     }
+}
+
+/// The viewer end and the router end of a link that a relay cuts at the end of
+/// the first data frame from the viewer. It sends to `cut_sender` at the cut.
+fn build_link_cut_after_one_data_frame(cut_sender: mpsc::Sender<()>) -> (TcpStream, TcpStream) {
+    let (viewer_link_stream, mut from_viewer) = build_tcp_pair();
+    let (mut to_router, router_link_stream) = build_tcp_pair();
+    let mut from_router = to_router.try_clone().expect("clone");
+    let mut to_viewer = from_viewer.try_clone().expect("clone");
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut from_router, &mut to_viewer);
+        let _ = to_viewer.shutdown(Shutdown::Both);
+    });
+    std::thread::spawn(move || loop {
+        let mut length_prefix = [0u8; 4];
+        if from_viewer.read_exact(&mut length_prefix).is_err() {
+            return;
+        }
+        let frame_head = u32::from_be_bytes(length_prefix);
+        let mut payload = vec![0u8; (frame_head & !BINARY_FRAME_FLAG) as usize];
+        if from_viewer.read_exact(&mut payload).is_err()
+            || to_router.write_all(&length_prefix).is_err()
+            || to_router.write_all(&payload).is_err()
+        {
+            return;
+        }
+        if frame_head & BINARY_FRAME_FLAG != 0 {
+            let _ = to_router.shutdown(Shutdown::Write);
+            let _ = from_viewer.shutdown(Shutdown::Both);
+            let _ = cut_sender.send(());
+            return;
+        }
+    });
+    (viewer_link_stream, router_link_stream)
+}
+
+#[test]
+fn a_hundred_mib_stream_cut_after_every_data_frame_ends_byte_identical() {
+    let engine_pair = build_engine_pair();
+    let sent_bytes: Vec<u8> = (0..100 * 1024 * 1024u32)
+        .map(|byte_index| (byte_index % 251) as u8)
+        .collect();
+    let expected_hash = sha256_hex(&sent_bytes);
+    let mut viewer_program = open_viewer_stream(&engine_pair, 1);
+    let mut router_program = engine_pair.router_program_end(1);
+    let (cut_sender, cut_receiver) = mpsc::channel();
+    engine_pair.cut_link();
+    engine_pair.resume_after_cut_on(build_link_cut_after_one_data_frame(cut_sender.clone()));
+    let (received_sender, received_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = received_sender.send(read_to_end(&mut router_program));
+    });
+    std::thread::spawn(move || {
+        viewer_program.write_all(&sent_bytes).expect("write");
+        viewer_program.shutdown(Shutdown::Write).expect("end");
+    });
+
+    let started_at = Instant::now();
+    let mut cut_count = 0;
+    let received_bytes = loop {
+        if let Ok(received_bytes) = received_receiver.try_recv() {
+            break received_bytes;
+        }
+        assert!(
+            started_at.elapsed() < Duration::from_secs(300),
+            "{cut_count} cuts"
+        );
+        if cut_receiver.recv_timeout(Duration::from_millis(10)).is_ok() {
+            cut_count += 1;
+            engine_pair
+                .resume_after_cut_on(build_link_cut_after_one_data_frame(cut_sender.clone()));
+        }
+    };
+
+    assert_eq!(sha256_hex(&received_bytes), expected_hash);
+    // A data frame holds at most 64 KiB. 100 MiB takes 1 600 frames or more.
+    assert!(cut_count >= 1600, "{cut_count} cuts");
 }
 
 proptest! {
@@ -4053,6 +4158,35 @@ fn loopback_urls_name_their_port() {
         Some(443)
     );
     assert_eq!(find_loopback_url_port("http://localhost/"), Some(80));
+}
+
+#[test]
+fn a_loopback_url_takes_another_port() {
+    for (url_text, moved_url) in [
+        ("http://localhost:5173/app", "http://localhost:5174/app"),
+        (
+            "http://localhost/x?next=a:1",
+            "http://localhost:5174/x?next=a:1",
+        ),
+        ("https://127.0.0.1", "https://127.0.0.1:5174"),
+        ("http://[::1]:3000/", "http://[::1]:5174/"),
+        ("http://[::1]#top", "http://[::1]:5174#top"),
+        (
+            "http://user:secret@localhost/",
+            "http://user:secret@localhost:5174/",
+        ),
+        ("HTTP://LocalHost:80", "HTTP://LocalHost:5174"),
+    ] {
+        assert_eq!(
+            replace_loopback_url_port(url_text, 5174).as_deref(),
+            Some(moved_url),
+            "{url_text}"
+        );
+    }
+    assert_eq!(
+        replace_loopback_url_port("http://example.com:5173/", 5174),
+        None
+    );
 }
 
 #[test]

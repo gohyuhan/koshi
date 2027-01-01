@@ -30,7 +30,8 @@ use koshi_core::command::{
     MoveFloatingPaneArgs, MovePaneArgs, MoveTabArgs, NewPaneArgs, NewPanePlacement, NewTabArgs,
     PanePlacementTarget, PlacePaneArgs, QuitArgs, ResizePaneArgs, ScrollPaneArgs,
     SetAllFloatingPanesMinimizedArgs, SetFloatingPaneMinimizedArgs, SetFloatingPanePinnedArgs,
-    SwitchSessionArgs, TabTarget, TiledPlacementTarget, ToggleLockModeArgs, WriteToPaneArgs,
+    SwitchSessionArgs, TabTarget, TiledPlacementTarget, ToggleLockModeArgs,
+    TogglePaneFullscreenArgs, WriteToPaneArgs,
 };
 use koshi_core::command_target::{SessionReference, SessionRequest, SessionTarget, TabReference};
 use koshi_core::event::{RejectReason, SEVERAL_CLIENTS_ATTACHED_HELP};
@@ -58,7 +59,7 @@ use koshi_link::error::CliError;
 )]
 pub struct Cli {
     /// Create a session, print its id, and return to the shell with nothing
-    /// attached.
+    /// attached. With `--remote`, create it on that machine.
     #[arg(long = "headless")]
     pub is_headless: bool,
 
@@ -69,12 +70,14 @@ pub struct Cli {
     pub should_allow_other_users: bool,
 
     /// Launch with a named profile: read `profile/<name>.kdl` from the config
-    /// directory and open its tabs and panes instead of a single shell.
+    /// directory and open its tabs and panes instead of a single shell. With
+    /// `--remote`, the profile is read on that machine.
     #[arg(long = "profile", value_name = "NAME")]
     pub profile_name: Option<String>,
 
     /// Run this invocation against the machine SERVER names — the name it was
-    /// saved under, or the `host:port` it listens on — instead of this one.
+    /// saved under, or the `host:port` it listens on — instead of this one. With
+    /// no command, start a session there.
     #[arg(
         long = "remote",
         global = true,
@@ -566,7 +569,8 @@ pub enum CliCommand {
     /// of a floating pane of 2 or more panes into a floating pane of its own,
     /// at the top-left cell and the size where the client draws it, each axis
     /// cut to 90% of the smallest pane area that an attached client draws
-    /// floating panes in. A pane of a floating pane takes the titlebar strip
+    /// floating panes in; a client that can pan counts only while every
+    /// attached client can. A pane of a floating pane takes the titlebar strip
     /// row above it too.
     UndockPane {
         /// Pane to float; defaults to the pane this command runs in, else the
@@ -852,6 +856,14 @@ pub enum CliCommand {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Start koshi with this machine: other machines can connect after a
+    /// restart. On Linux with systemd, koshi starts before anyone logs in; on
+    /// macOS and Windows, when you log in. Off until you turn it on.
+    Autostart {
+        /// What to do.
+        #[command(subcommand)]
+        command: AutostartCommand,
+    },
     /// Let one device in: print one code that works once, for 10 minutes. On the
     /// other machine, `koshi join --invite` takes it. Opens the port remote clients
     /// connect to, on the address koshi.kdl names. With no address named and no
@@ -890,6 +902,20 @@ pub enum CliCommand {
             value_parser = clap::builder::NonEmptyStringValueParser::new()
         )]
         tailscale_device_word: Option<String>,
+        /// Also draw the code as a QR code on standard error, for the camera of
+        /// a phone: a picture with the koshi logo on a terminal that shows
+        /// pictures, and text on every other terminal. The terminal must be
+        /// large enough to hold the whole drawing.
+        #[arg(
+            long = "qr",
+            conflicts_with_all = [
+                "tailscale_device_word",
+                "should_cancel",
+                "should_list",
+                "revoked_identity"
+            ]
+        )]
+        should_draw_qr: bool,
         /// Cancel every invite that no device has used, and make none.
         #[arg(
             long = "cancel",
@@ -974,6 +1000,10 @@ pub enum CliCommand {
         /// Unmount the folder instead of mounting it.
         #[arg(long = "close")]
         should_close: bool,
+        /// Save a copy of each file that waits for the server into FOLDER,
+        /// while the folder is not mounted. The files keep waiting.
+        #[arg(long = "keep", value_name = "FOLDER", conflicts_with = "should_close")]
+        keep_directory: Option<PathBuf>,
     },
     /// Open files, folders, and URLs on the receiving terminal of the pane's
     /// session.
@@ -1152,8 +1182,20 @@ pub enum CliCommand {
         /// first one it started ended with no router answering.
         #[arg(long = "wait-for-lock")]
         should_wait_for_lock: bool,
+        /// Run as the program that `koshi autostart on` registers: wait while
+        /// another router runs, and count the ends of the router.
+        #[arg(long = "autostart")]
+        is_autostarted: bool,
+        /// The file that registers this program. With the file gone, the
+        /// program ends at the next end of the router.
+        #[arg(
+            long = "registration-file",
+            value_name = "FILE",
+            requires = "is_autostarted"
+        )]
+        registration_file: Option<PathBuf>,
         /// The soft open-file limit the router held before it raised
-        /// its own, handed over by an exec restart on macOS.
+        /// its own, handed over by an exec restart.
         #[arg(long = "original-soft-nofile", value_name = "LIMIT")]
         original_soft_open_file_limit: Option<u64>,
     },
@@ -1197,6 +1239,10 @@ pub enum CliCommand {
         /// resume run.
         #[arg(long, value_name = "PID")]
         supervisor_pid: Option<u32>,
+        /// Read one line of start details from standard input before the
+        /// session starts.
+        #[arg(long = "start-details-stdin")]
+        should_read_start_details: bool,
     },
     /// Run the process holding one session's panes.
     #[command(hide = true)]
@@ -1215,6 +1261,26 @@ pub enum CliCommand {
     /// Print which resume-file formats this build takes back, as one JSON line.
     #[command(hide = true)]
     ResumeSupport,
+    /// Write this process's environment to standard output between two marker
+    /// entries. A login shell runs it for a session that another machine
+    /// starts.
+    #[command(hide = true)]
+    PrintEnvironment,
+}
+
+/// What `koshi autostart` does.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum AutostartCommand {
+    /// Say what is registered and when koshi starts, ask once, then register.
+    On {
+        /// Register with no question.
+        #[arg(long = "yes")]
+        is_confirmed: bool,
+    },
+    /// Remove the registration. Running sessions and the router keep running.
+    Off,
+    /// Ask the system whether koshi is registered.
+    Status,
 }
 
 /// Local config operations.
@@ -1585,6 +1651,7 @@ impl CliCommand {
             | CliCommand::Doctor { .. }
             | CliCommand::Config { .. }
             | CliCommand::Invite { .. }
+            | CliCommand::Autostart { .. }
             | CliCommand::Join { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
@@ -1607,7 +1674,8 @@ impl CliCommand {
             | CliCommand::ServeSession { .. }
             | CliCommand::ServePtySupervisor { .. }
             | CliCommand::Paste
-            | CliCommand::ResumeSupport => false,
+            | CliCommand::ResumeSupport
+            | CliCommand::PrintEnvironment => false,
         }
     }
 
@@ -1634,9 +1702,9 @@ impl CliCommand {
     /// read-only discovery and local queries (`inspect`, the `list-*` verbs,
     /// `actions list`, `actions explain`, `keys`, `config`, and the `debug`
     /// dumps), `update`,
-    /// `restart-servers`, `version`, `server-version`, `invite`, `remote`, and the
+    /// `restart-servers`, `version`, `server-version`, `invite`, `autostart`, `remote`, and the
     /// hidden `serve-router`, `start-router`, `serve-session`,
-    /// `serve-pty-supervisor` and `resume-support`.
+    /// `serve-pty-supervisor`, `resume-support` and `print-environment`.
     #[must_use]
     pub fn build_action_command(
         &self,
@@ -1844,9 +1912,10 @@ impl CliCommand {
                     scroll_line_count: *scroll_line_count,
                 }),
             ),
-            CliCommand::TogglePaneFullscreen { client_id: _ } => {
-                ("toggle-pane-fullscreen", Command::TogglePaneFullscreen)
-            }
+            CliCommand::TogglePaneFullscreen { client_id: _ } => (
+                "toggle-pane-fullscreen",
+                Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+            ),
             CliCommand::Input {
                 input_text,
                 pane_id,
@@ -2001,6 +2070,7 @@ impl CliCommand {
             | CliCommand::Doctor { .. }
             | CliCommand::Config { .. }
             | CliCommand::Invite { .. }
+            | CliCommand::Autostart { .. }
             | CliCommand::Join { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
@@ -2024,7 +2094,8 @@ impl CliCommand {
             | CliCommand::ServeSession { .. }
             | CliCommand::ServePtySupervisor { .. }
             | CliCommand::Paste
-            | CliCommand::ResumeSupport => return None,
+            | CliCommand::ResumeSupport
+            | CliCommand::PrintEnvironment => return None,
         };
         let action_reference = ActionReference::from_core_action_name(action_name)
             .expect("CLI action names are constants satisfying the action-name grammar");
@@ -2258,6 +2329,7 @@ impl CliCommand {
             | CliCommand::Doctor { .. }
             | CliCommand::Config { .. }
             | CliCommand::Invite { .. }
+            | CliCommand::Autostart { .. }
             | CliCommand::Join { .. }
             | CliCommand::Remote { .. }
             | CliCommand::Forward { .. }
@@ -2280,7 +2352,8 @@ impl CliCommand {
             | CliCommand::ServeSession { .. }
             | CliCommand::ServePtySupervisor { .. }
             | CliCommand::Paste
-            | CliCommand::ResumeSupport => &[],
+            | CliCommand::ResumeSupport
+            | CliCommand::PrintEnvironment => &[],
         }
     }
 
@@ -2322,10 +2395,10 @@ impl CliCommand {
     /// none.
     ///
     /// `koshi move-tab --index 2` with two clients gives `several clients are
-    /// attached; pass --tab <name-or-id>`, and `koshi lock` gives `several
-    /// clients are attached; pass --client <client-id>`. With no client, the
+    /// attached. Pass --tab <name-or-id>`, and `koshi lock` gives `several
+    /// clients are attached. Pass --client <client-id>`. With no client, the
     /// first gives `pass --tab <name-or-id>`, and the second gives `the command
-    /// acts on an attached terminal; attach one first`.
+    /// acts on an attached terminal. Attach one first`.
     #[must_use]
     pub fn format_command_rejection_help(
         command: &CliCommand,
@@ -2338,7 +2411,7 @@ impl CliCommand {
             && !choice_flags.is_empty()
         {
             return Some(format!(
-                "{SEVERAL_CLIENTS_ATTACHED_HELP}; pass {}",
+                "{SEVERAL_CLIENTS_ATTACHED_HELP}. Pass {}",
                 choice_flags.join(" or ")
             ));
         }
@@ -2349,7 +2422,7 @@ impl CliCommand {
                 .filter(|choice_flag| *choice_flag != CLIENT_CHOICE_FLAG)
                 .collect();
             return Some(if target_flags.is_empty() {
-                "the command acts on an attached terminal; attach one first".to_string()
+                "the command acts on an attached terminal. Attach one first".to_string()
             } else {
                 format!("pass {}", target_flags.join(" or "))
             });
@@ -2535,7 +2608,7 @@ pub fn build_actions_run_request(
         Err(ResolveError::ArgumentsRequired { action_reference }) => {
             return Err(CliError::InvalidArgs {
                 detail: format!(
-                    "{action_reference} takes arguments; run {}",
+                    "{action_reference} takes arguments. Run {}",
                     format_argument_verb_invocation(&action_reference)
                 ),
             })
@@ -2567,7 +2640,7 @@ pub fn build_actions_run_request(
         | Command::WriteToPane(_)
         | Command::ToggleMouseSelect
         | Command::Visual(_)
-        | Command::TogglePaneFullscreen
+        | Command::TogglePaneFullscreen(_)
         | Command::TogglePaneFloating
         | Command::DockFloatingPane(_)
         | Command::MoveTab(_)
@@ -2724,7 +2797,7 @@ fn parse_floating_pane_dimension(
         .map(FloatingPaneDimension::Cells)
         .map_err(|_| {
             format!(
-                "`{dimension_argument}` is not a size; give cells from 1 to 65535, like `80`, or a percent, like `60%`"
+                "`{dimension_argument}` is not a size. Give cells from 1 to 65535, like `80`, or a percent, like `60%`"
             )
         })
 }

@@ -34,7 +34,6 @@ use koshi_layout::solver::{solve_layout_with_sizing, PaneSizing, StackHeader};
 use koshi_layout::tree::{LayoutNode, SplitNode};
 use koshi_test_support::fixtures::build_cell_rect;
 
-use crate::render::tests::compute_version_badge_column_count;
 use crate::snapshot::KeybindingHintPopup;
 use crate::snapshot::{
     ClientSnapshot, CommittedRegions, DrawnNotifications, FloatingPaneMoveDraft, FloatingPaneSlot,
@@ -83,6 +82,8 @@ fn build_render_snapshot(
             tab_index,
             is_active: tab_index == 0,
             has_waiting_pane: false,
+            pane_name: None,
+            pane_folder: None,
         })
         .collect();
 
@@ -101,6 +102,7 @@ fn build_render_snapshot(
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tabs_metadata,
             floating_pane_slots: Vec::new(),
@@ -117,7 +119,8 @@ fn build_render_snapshot(
             active_tab_id,
             focused_pane_id: None,
             active_tab_focused_pane_id: None,
-            lock_mode: LockMode::Normal,
+            // Locked: the row ends in the six cells of ` LOCK `.
+            lock_mode: LockMode::Locked,
             last_settled_lock_command_id: None,
             last_applied_floating_pane_move_command_id: None,
             is_mouse_selection_enabled: false,
@@ -342,7 +345,7 @@ fn mouse_hit_testing_stays_on_the_painted_region_revision() {
             painted_mouse_frame.build_frame_layout(),
             build_screen_point(1, 0)
         ),
-        HitRegion::Tabline
+        HitRegion::SessionListButton
     );
     assert_eq!(
         resolve_hit_region(
@@ -451,7 +454,10 @@ fn a_left_region_shifts_the_pane_area_right() {
     // The left region's own cells.
     assert_eq!(resolve_screen_hit_region(19, 20), HitRegion::None);
     // Both chrome rows still span the whole width.
-    assert_eq!(resolve_screen_hit_region(0, 0), HitRegion::Tabline);
+    assert_eq!(
+        resolve_screen_hit_region(0, 0),
+        HitRegion::SessionListButton
+    );
     assert_eq!(resolve_screen_hit_region(0, 39), HitRegion::Statusline);
 
     assert_eq!(
@@ -762,7 +768,10 @@ fn a_one_row_viewport_is_all_tabline() {
     };
 
     // The session block on the left and the mode tag on the right.
-    assert_eq!(resolve_screen_hit_region(0, 0), HitRegion::Tabline);
+    assert_eq!(
+        resolve_screen_hit_region(0, 0),
+        HitRegion::SessionListButton
+    );
     assert_eq!(resolve_screen_hit_region(39, 0), HitRegion::Tabline);
     // There is no second row to hit.
     assert_eq!(resolve_screen_hit_region(20, 1), HitRegion::None);
@@ -814,11 +823,9 @@ fn tabs_hit_by_column() {
 
     let first_tab_id = TabId::new();
     let second_tab_id = TabId::new();
-    // The session block and its version badge hold the left, then each 7-cell
-    // tab ribbon with a one-cell gap between them. The row is the badge's
-    // width plus 31 columns, and the tab columns come from the same solve the
-    // paint uses.
-    let tabline_column_count = compute_version_badge_column_count() + 31;
+    // The session block holds the left, then each tab with a one-cell gap
+    // between them. The tab columns come from the same solve the paint uses.
+    let tabline_column_count = 40;
     let render_snapshot = build_render_snapshot(
         Size {
             column_count: tabline_column_count,
@@ -878,7 +885,7 @@ fn tabs_hit_by_column() {
             render_snapshot.build_frame_layout(ViewerChrome::default()),
             build_screen_point(1, 0)
         ),
-        HitRegion::Tabline
+        HitRegion::SessionListButton
     );
 }
 
@@ -891,8 +898,8 @@ fn scroll_arrows_hit_test_to_their_arrows() {
     let tab_ids: Vec<TabId> = (0..8).map(|_| TabId::new()).collect();
     let tab_ids_and_names: Vec<(TabId, &str)> =
         tab_ids.iter().map(|tab_id| (*tab_id, "tab")).collect();
-    // The row is the version badge's width plus 21 columns for the tab strip.
-    let tabline_column_count = compute_version_badge_column_count() + 21;
+    // Eight tabs do not fit 21 columns, so the strip scrolls.
+    let tabline_column_count = 21;
     let render_snapshot = build_render_snapshot(
         Size {
             column_count: tabline_column_count,
@@ -925,11 +932,17 @@ fn scroll_arrows_hit_test_to_their_arrows() {
         tabline_area,
     );
     let left_scroll_arrow_column = tabline_layout
-        .left_scroll_arrow_column
-        .expect("tabs hidden off the left");
+        .left_scroll_arrow
+        .as_ref()
+        .expect("tabs hidden off the left")
+        .columns
+        .start;
     let right_scroll_arrow_column = tabline_layout
-        .right_scroll_arrow_column
-        .expect("tabs hidden off the right");
+        .right_scroll_arrow
+        .as_ref()
+        .expect("tabs hidden off the right")
+        .columns
+        .start;
 
     assert_eq!(
         resolve_hit_region(
@@ -1474,7 +1487,7 @@ fn tabline_first_visible_reports_the_first_tab_drawn() {
         tab_ids.iter().map(|tab_id| (*tab_id, "tab")).collect();
     // The same row width the scroll-arrow test uses: eight tabs do not fit, so
     // the strip scrolls.
-    let tabline_column_count = compute_version_badge_column_count() + 21;
+    let tabline_column_count = 21;
     let render_snapshot = build_render_snapshot(
         Size {
             column_count: tabline_column_count,
@@ -2221,7 +2234,7 @@ fn an_open_tray_hits_its_tiles_its_label_its_close_button_and_its_body_over_the_
     let mut render_snapshot =
         build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &["htop", "logs"]);
     // Outer box at screen (16, 5) 48x13: its content runs from screen row 8
-    // to row 16, past the tray's bottom border at row 10.
+    // to row 16, past the tray's bottom border at row 8.
     let htop_pane_id =
         show_tray_test_floating_pane(&mut render_snapshot, 0, build_cell_rect(16, 4, 48, 13));
     let committed_regions = CommittedRegions::build_core(EIGHTY_BY_TWENTY_FOUR_SIZE, 0);
@@ -2230,41 +2243,41 @@ fn an_open_tray_hits_its_tiles_its_label_its_close_button_and_its_body_over_the_
 
     for (screen_point, expected_hit_region) in [
         (
-            build_screen_point(10, 5),
+            build_screen_point(10, 3),
             HitRegion::FloatingPaneTrayTile { tile_index: 0 },
         ),
         (
-            build_screen_point(25, 6),
+            build_screen_point(25, 4),
             HitRegion::FloatingPaneTrayTile { tile_index: 1 },
         ),
         (
-            build_screen_point(37, 5),
+            build_screen_point(37, 3),
             HitRegion::FloatingPaneTrayTile { tile_index: 2 },
         ),
-        (build_screen_point(44, 5), HitRegion::FloatingPaneTray),
-        (build_screen_point(20, 8), HitRegion::FloatingPaneTray),
-        (build_screen_point(17, 5), HitRegion::FloatingPaneTray),
+        (build_screen_point(44, 3), HitRegion::FloatingPaneTray),
+        (build_screen_point(20, 6), HitRegion::FloatingPaneTray),
+        (build_screen_point(17, 3), HitRegion::FloatingPaneTray),
         (
-            build_screen_point(56, 2),
+            build_screen_point(57, 1),
             HitRegion::FloatingPaneTrayToggleMinimizeAll,
         ),
         (
-            build_screen_point(67, 2),
+            build_screen_point(68, 1),
             HitRegion::FloatingPaneTrayToggleMinimizeAll,
         ),
-        (build_screen_point(55, 2), HitRegion::FloatingPaneTray),
-        (build_screen_point(68, 2), HitRegion::FloatingPaneTray),
-        (build_screen_point(70, 2), HitRegion::FloatingPaneTrayClose),
-        (build_screen_point(69, 2), HitRegion::FloatingPaneTray),
-        (build_screen_point(71, 2), HitRegion::FloatingPaneTray),
-        (build_screen_point(10, 2), HitRegion::FloatingPaneTray),
-        (build_screen_point(20, 3), HitRegion::FloatingPaneTray),
+        (build_screen_point(56, 1), HitRegion::FloatingPaneTray),
+        (build_screen_point(69, 1), HitRegion::FloatingPaneTray),
+        (build_screen_point(71, 1), HitRegion::FloatingPaneTrayClose),
+        (build_screen_point(70, 1), HitRegion::FloatingPaneTray),
+        (build_screen_point(72, 1), HitRegion::FloatingPaneTray),
+        (build_screen_point(10, 1), HitRegion::FloatingPaneTray),
+        (build_screen_point(10, 8), HitRegion::FloatingPaneTray),
         (build_screen_point(5, 1), HitRegion::FloatingPaneTray),
-        (build_screen_point(20, 10), HitRegion::FloatingPaneTray),
-        (build_screen_point(73, 10), HitRegion::FloatingPaneTray),
+        (build_screen_point(20, 8), HitRegion::FloatingPaneTray),
+        (build_screen_point(73, 8), HitRegion::FloatingPaneTray),
         (build_screen_point(72, 0), HitRegion::FloatingPaneTrayButton),
         (
-            build_screen_point(20, 11),
+            build_screen_point(20, 9),
             HitRegion::PaneContent {
                 pane_id: htop_pane_id,
             },
@@ -2361,6 +2374,8 @@ fn an_open_notification_center_hits_its_close_button_its_clear_all_label_and_its
         notification_center: Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille: 0,
         }),
         notification_button: NotificationButton {
@@ -2373,13 +2388,13 @@ fn an_open_notification_center_hits_its_close_button_its_clear_all_label_and_its
 
     for (screen_point, expected_hit_region) in [
         (
-            build_screen_point(76, 2),
+            build_screen_point(77, 1),
             HitRegion::NotificationCenterClose,
         ),
-        (build_screen_point(75, 2), HitRegion::NotificationCenter),
-        (build_screen_point(77, 2), HitRegion::NotificationCenter),
-        (build_screen_point(60, 2), HitRegion::NotificationCenter),
-        (build_screen_point(60, 3), HitRegion::NotificationCenter),
+        (build_screen_point(76, 1), HitRegion::NotificationCenter),
+        (build_screen_point(78, 1), HitRegion::NotificationCenter),
+        (build_screen_point(60, 1), HitRegion::NotificationCenter),
+        (build_screen_point(60, 22), HitRegion::NotificationCenter),
         (
             build_screen_point(63, 21),
             HitRegion::NotificationCenterClearAll,
@@ -2390,7 +2405,7 @@ fn an_open_notification_center_hits_its_close_button_its_clear_all_label_and_its
         ),
         (build_screen_point(62, 21), HitRegion::NotificationCenter),
         (build_screen_point(72, 21), HitRegion::NotificationCenter),
-        (build_screen_point(57, 4), HitRegion::NotificationCenterBody),
+        (build_screen_point(57, 2), HitRegion::NotificationCenterBody),
         (
             build_screen_point(78, 20),
             HitRegion::NotificationCenterBody,
@@ -2401,7 +2416,6 @@ fn an_open_notification_center_hits_its_close_button_its_clear_all_label_and_its
         ),
         (build_screen_point(56, 10), HitRegion::NotificationCenter),
         (build_screen_point(79, 10), HitRegion::NotificationCenter),
-        (build_screen_point(60, 22), HitRegion::NotificationCenter),
         (
             build_screen_point(55, 10),
             HitRegion::PaneContent {
@@ -2442,6 +2456,8 @@ fn a_sliding_notification_center_hits_the_cells_it_draws_as_the_cells_of_the_cen
         notification_center: Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille: 500,
         }),
         ..ViewerChrome::default()
@@ -2460,7 +2476,7 @@ fn a_sliding_notification_center_hits_the_cells_it_draws_as_the_cells_of_the_cen
             HitRegion::NotificationCenterClearAll,
         ),
         (build_screen_point(74, 21), HitRegion::NotificationCenter),
-        (build_screen_point(79, 2), HitRegion::NotificationCenter),
+        (build_screen_point(79, 1), HitRegion::NotificationCenter),
         (
             build_screen_point(67, 10),
             HitRegion::PaneContent {
@@ -2485,12 +2501,14 @@ fn an_open_tray_hits_over_a_notification_center_that_slides_out() {
 
     let render_snapshot = build_tray_test_render_snapshot(EIGHTY_BY_TWENTY_FOUR_SIZE, &["htop"]);
     let committed_regions = CommittedRegions::build_core(EIGHTY_BY_TWENTY_FOUR_SIZE, 0);
-    // The tray covers (5, 1) 69x10, and the half hidden center covers
+    // The tray covers (5, 1) 69x8, and the half hidden center covers
     // (68, 1) 12x22.
     let viewer_chrome = ViewerChrome {
         notification_center: Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille: 500,
         }),
         ..build_open_tray_viewer_chrome(0)
@@ -2499,7 +2517,7 @@ fn an_open_tray_hits_over_a_notification_center_that_slides_out() {
         render_snapshot.build_painted_frame_layout(viewer_chrome, &committed_regions);
 
     assert_eq!(
-        resolve_hit_region(frame_layout.clone(), build_screen_point(70, 2)),
+        resolve_hit_region(frame_layout.clone(), build_screen_point(71, 1)),
         HitRegion::FloatingPaneTrayClose
     );
     assert_eq!(
@@ -2507,7 +2525,7 @@ fn an_open_tray_hits_over_a_notification_center_that_slides_out() {
         HitRegion::FloatingPaneTray
     );
     assert_eq!(
-        resolve_hit_region(frame_layout.clone(), build_screen_point(76, 2)),
+        resolve_hit_region(frame_layout.clone(), build_screen_point(76, 1)),
         HitRegion::NotificationCenter
     );
     assert_eq!(
@@ -2537,6 +2555,7 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 2,
+            has_more_text_rows: false,
             hidden_per_mille,
         }),
         ..ViewerChrome::default()
@@ -2545,10 +2564,10 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
         .build_painted_frame_layout(build_toast_viewer_chrome(0), &committed_regions);
 
     for (screen_point, expected_hit_region) in [
-        (build_screen_point(75, 1), HitRegion::NotificationToastClose),
-        (build_screen_point(77, 1), HitRegion::NotificationToastClose),
-        (build_screen_point(74, 1), HitRegion::NotificationToast),
-        (build_screen_point(60, 3), HitRegion::NotificationToast),
+        (build_screen_point(76, 1), HitRegion::NotificationToastClose),
+        (build_screen_point(78, 1), HitRegion::NotificationToastClose),
+        (build_screen_point(75, 1), HitRegion::NotificationToast),
+        (build_screen_point(60, 2), HitRegion::NotificationToast),
         (
             build_screen_point(10, 10),
             HitRegion::PaneContent {
@@ -2569,6 +2588,7 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
                 toast_control: Some(crate::notification::ToastControl::FocusPane),
                 toast_position: ToastPosition::TopRight,
                 text_row_count: 2,
+                has_more_text_rows: false,
                 hidden_per_mille: 0,
             }),
             ..ViewerChrome::default()
@@ -2577,15 +2597,15 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
     );
     for (screen_point, expected_hit_region) in [
         (
-            build_screen_point(72, 1),
+            build_screen_point(73, 1),
             HitRegion::NotificationToastFocusPane,
         ),
         (
-            build_screen_point(74, 1),
+            build_screen_point(75, 1),
             HitRegion::NotificationToastFocusPane,
         ),
-        (build_screen_point(75, 1), HitRegion::NotificationToastClose),
-        (build_screen_point(71, 1), HitRegion::NotificationToast),
+        (build_screen_point(76, 1), HitRegion::NotificationToastClose),
+        (build_screen_point(72, 1), HitRegion::NotificationToast),
     ] {
         assert_eq!(
             resolve_hit_region(focus_toast_frame_layout.clone(), screen_point),
@@ -2602,6 +2622,7 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
                 )),
                 toast_position: ToastPosition::TopRight,
                 text_row_count: 2,
+                has_more_text_rows: false,
                 hidden_per_mille: 0,
             }),
             ..ViewerChrome::default()
@@ -2610,31 +2631,32 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
     );
     for (screen_point, expected_hit_region) in [
         (
-            build_screen_point(62, 1),
+            build_screen_point(67, 4),
             HitRegion::NotificationToastQuestionAnswer {
                 question_answer: QuestionAnswer::SaveDownload,
             },
         ),
         (
-            build_screen_point(66, 1),
+            build_screen_point(71, 4),
             HitRegion::NotificationToastQuestionAnswer {
                 question_answer: QuestionAnswer::SaveDownload,
             },
         ),
         (
-            build_screen_point(67, 1),
+            build_screen_point(72, 4),
             HitRegion::NotificationToastQuestionAnswer {
-                question_answer: QuestionAnswer::DeclineDownload,
+                question_answer: QuestionAnswer::DenyDownload,
             },
         ),
         (
-            build_screen_point(74, 1),
+            build_screen_point(76, 4),
             HitRegion::NotificationToastQuestionAnswer {
-                question_answer: QuestionAnswer::DeclineDownload,
+                question_answer: QuestionAnswer::DenyDownload,
             },
         ),
-        (build_screen_point(75, 1), HitRegion::NotificationToastClose),
-        (build_screen_point(61, 1), HitRegion::NotificationToast),
+        (build_screen_point(76, 1), HitRegion::NotificationToastClose),
+        (build_screen_point(66, 4), HitRegion::NotificationToast),
+        (build_screen_point(77, 4), HitRegion::NotificationToast),
     ] {
         assert_eq!(
             resolve_hit_region(download_toast_frame_layout.clone(), screen_point),
@@ -2655,6 +2677,8 @@ fn a_toast_hits_its_drawn_controls_and_its_drawn_body_and_leaves_the_rest_to_wha
         notification_center: Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille: 0,
         }),
         ..build_toast_viewer_chrome(0)
@@ -2761,7 +2785,7 @@ fn an_open_keybinding_hint_popup_wins_every_cell_it_covers() {
         (HitRegion::KeybindingHintPopup, HitRegion::Tabline)
     );
     assert_eq!(
-        resolve_hit_regions(&render_snapshot, build_screen_point(32, 1)).0,
+        resolve_hit_regions(&render_snapshot, build_screen_point(33, 0)).0,
         HitRegion::KeybindingHintPopupClose
     );
     assert_eq!(

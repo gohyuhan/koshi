@@ -16,8 +16,7 @@ use std::process::Output;
 
 use common::{
     build_koshi_command_under_home, build_saved_server, build_short_test_directory,
-    list_saved_server_records, resolve_data_directory_under_home, spawn_stand_in_remote_server,
-    write_saved_server_store,
+    list_saved_server_records, resolve_data_directory_under_home, write_saved_server_store,
 };
 use koshi_core::command::CliExitCode;
 use koshi_core::ids::SessionId;
@@ -29,6 +28,7 @@ use koshi_ipc::remote_wire::{
     REMOTE_REFUSED,
 };
 use koshi_link::discovery::SessionRow;
+use koshi_test_support::stand_in_remote_server::spawn_stand_in_remote_server;
 
 /// Run `koshi list-sessions` under a new temporary home directory whose
 /// saved-server store holds `saved_servers`, and return what it printed.
@@ -98,26 +98,7 @@ fn list_sessions_names_each_saved_server_it_cannot_list_on_standard_error() {
     assert_eq!(
         String::from_utf8_lossy(&listing_output.stderr),
         format!(
-            "koshi: desk holds no certificate fingerprint, so it is not dialled; run `koshi \
-             invite` on that machine, then `koshi join --invite` on this one\n\
-             koshi: gate: the server {refusing_server_address} did not admit the connection: \
-             the token expired, was revoked, or was never granted on that machine, or that \
-             machine runs koshi 0.3.0 or 0.4.0, which cannot read this koshi's request. `koshi invite --list` on that \
-             machine shows when each grant expires or was revoked. to get access again, run \
-             `koshi invite` there, then `koshi join --invite` on this machine. if that machine runs koshi 0.3.0 or 0.4.0, update koshi there; its sessions are not \
-             listed\n\
-             koshi: lab: IPC unavailable: the connection to {closing_server_address} closed \
-             during the TLS handshake. a koshi server closes a connection this way when it \
-             restarts or stops, when 64 others wait to present a secret, and when the address it \
-             comes from opened 10 that were not admitted in 60 seconds. dial again in 60 seconds. \
-             if it keeps happening, run `koshi doctor` on that machine to check that koshi serves \
-             that port; its sessions are not listed\n\
-             koshi: mill: IPC unavailable: the certificate {reinstalled_server_address} presented \
-             is not the expected one: expected sha256:{saved_certificate_fingerprint}, presented \
-             sha256:{reinstalled_server_certificate_fingerprint}. the secret was not sent. if that \
-             machine was installed again, run `koshi remote forget mill` here and `koshi invite` \
-             there, then `koshi join --invite` here; its sessions are not listed\n\
-             koshi: slow did not answer; its sessions are not listed\n"
+            "koshi: desk holds no certificate fingerprint, so it is not dialled. Run `koshi invite` on that machine, then `koshi join --invite` on this one.\nkoshi: gate: the server {refusing_server_address} did not admit the connection: the token expired, was revoked, or was never granted on that machine, or that machine runs koshi 0.3.0 or 0.4.0, which cannot read this koshi's request. `koshi invite --list` on that machine shows when each grant expires or was revoked. to get access again, run `koshi invite` there, then `koshi join --invite` on this machine. if that machine runs koshi 0.3.0 or 0.4.0, update koshi there. Its sessions are not listed.\nkoshi: lab: IPC unavailable: the connection to {closing_server_address} closed during the TLS handshake. a koshi server closes a connection this way when it restarts or stops, when 64 others wait to present a secret, and when the address it comes from opened, in 60 seconds, 10 that were not admitted or more than 60 from another koshi release. dial again in 60 seconds. if it keeps happening, run `koshi doctor` on that machine to check that koshi serves that port. Its sessions are not listed.\nkoshi: mill: IPC unavailable: the certificate {reinstalled_server_address} presented is not the expected one: expected sha256:{saved_certificate_fingerprint}, presented sha256:{reinstalled_server_certificate_fingerprint}. the secret was not sent. if that machine was installed again, run `koshi remote forget mill` here and `koshi invite` there, then `koshi join --invite` here. Its sessions are not listed.\nkoshi: slow did not answer. Its sessions are not listed.\n"
         )
     );
     assert_eq!(
@@ -136,10 +117,12 @@ fn list_sessions_lists_each_session_a_saved_server_answers_with_beside_its_name(
         RemoteSessionRow {
             session_id: SessionId::new(),
             session_name: "quiet-lake".to_string(),
+            started_by: None,
         },
         RemoteSessionRow {
             session_id: SessionId::new(),
             session_name: "bright-fern".to_string(),
+            started_by: None,
         },
     ];
     let (answering_server_address, answering_server_certificate_fingerprint) =
@@ -187,6 +170,7 @@ fn list_sessions_reaches_a_saved_server_at_its_second_address_and_starts_there_n
     let remote_session_row = RemoteSessionRow {
         session_id: SessionId::new(),
         session_name: "quiet-lake".to_string(),
+        started_by: None,
     };
     let (answering_server_address, certificate_fingerprint) = spawn_stand_in_remote_server(vec![
         RemoteServerFrame::Welcome {
@@ -265,14 +249,11 @@ fn list_sessions_asks_the_first_16_saved_servers_and_names_how_many_are_saved() 
 
     let listing_output = run_list_sessions_with_saved_servers(saved_servers);
 
-    let mut expected_error_output = "koshi: asking the first 16 of 17 saved servers; name one \
-                                     with `--remote <server>` to reach the rest\n"
+    let mut expected_error_output = "koshi: asking the first 16 of 17 saved servers. To reach the rest, name one with `--remote <server>`.\n"
         .to_string();
     for server_number in 1..=16 {
         expected_error_output.push_str(&format!(
-            "koshi: server-{server_number:02} holds no certificate fingerprint, so it is not \
-             dialled; run `koshi invite` on that machine, then `koshi join --invite` on this \
-             one\n"
+            "koshi: server-{server_number:02} holds no certificate fingerprint, so it is not dialled. Run `koshi invite` on that machine, then `koshi join --invite` on this one.\n"
         ));
     }
     assert_eq!(
@@ -294,6 +275,7 @@ fn a_saved_server_file_the_previous_build_wrote_loads_lists_sha256_and_dials_unc
     let remote_session_row = RemoteSessionRow {
         session_id: SessionId::new(),
         session_name: "quiet-lake".to_string(),
+        started_by: None,
     };
     let (answering_server_address, answering_server_certificate_fingerprint) =
         spawn_stand_in_remote_server(vec![
@@ -452,15 +434,11 @@ fn a_secret_shaped_name_the_previous_build_saved_is_dropped_and_its_server_named
         ]
     );
 
-    let secret_shaped_server_stderr = "koshi: invalid arguments: no saved server is named by \
-                                       the 64 hex characters given, the shape of a secret, and \
-                                       a secret is never given here; run `koshi remote list`\n";
+    let secret_shaped_server_stderr = "koshi: invalid arguments: No saved server is named by the 64 hex characters given, the shape of a secret, and a secret is never given here. Run `koshi remote list`.\n";
     let refused_argument_cases: [(Vec<&str>, &str); 3] = [
         (
             vec!["join", "--remote", "127.0.0.1:1"],
-            "koshi: invalid arguments: 127.0.0.1:1 holds no certificate fingerprint, so it is \
-             not dialled; run `koshi invite` on that machine, then `koshi join --invite` on this \
-             one\n",
+            "koshi: invalid arguments: 127.0.0.1:1 holds no certificate fingerprint, so it is not dialled. Run `koshi invite` on that machine, then `koshi join --invite` on this one.\n",
         ),
         (
             vec!["remote", "edit", &secret_text],

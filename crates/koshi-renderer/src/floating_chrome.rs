@@ -1,16 +1,15 @@
 //! Where the parts of floating chrome sit inside an outer rect.
 //!
-//! The floating pane tray, the notification center and the keybinding hint
-//! popup draw a one-cell border ring, a titlebar row under the top border, and a separator row under the
-//! titlebar. The content fills the rest. The titlebar holds a title and the
-//! close button `✕`:
+//! The floating pane tray, the notification center, the toast, the keybinding
+//! hint popup and the prompt card draw a one-cell border ring. The top border
+//! holds the title, and the close button `✕` on every one but the prompt card.
+//! The bottom border holds the keys, or the answers of a toast's question. The
+//! content fills the rest:
 //!
 //! ```text
-//! ┌──────────────────────┐   row 0: top border
-//! │ Notifications     ✕  │   row 1: titlebar
-//! ├──────────────────────┤   row 2: separator
-//! │ content              │   rows 3 to the last but one
-//! └──────────────────────┘   last row: bottom border
+//! ╭ Notifications ─── ✕ ╮   row 0: top border, title and close button
+//! │ content             │   rows 1 to the last but one
+//! ╰ ↑↓ move · Esc close ╯   last row: bottom border and keys
 //! ```
 //!
 //! A floating pane draws a titlebar strip on its first row: the grab handle
@@ -20,9 +19,9 @@
 //!
 //! ```text
 //!  ⣿⣿                     [ ]  –  ✕     row 0: titlebar strip
-//! ┌─── vim ───────┐┌─── htop ──────┐    rows 1 to the last: layout area
+//! ╭─── vim ───────╮╭─── htop ──────╮    rows 1 to the last: layout area
 //! │               ││               │
-//! └───────────────┘└───────────────┘
+//! ╰───────────────╯╰───────────────╯
 //! ```
 //!
 //! Every rect here counts the same cells as the outer rect it comes from.
@@ -30,31 +29,25 @@
 use koshi_core::constant::FLOATING_TITLEBAR_STRIP_ROW_COUNT;
 use koshi_core::geometry::{Point, Rect, Size};
 
-/// The cells the chrome of the floating pane tray and of the notification
-/// center takes from its outer size: one border column on each side, and the
-/// top border, titlebar, separator and bottom border rows. A `40x12` box holds
-/// `38x8` cells of content.
+/// The cells the frame of the tray, the notification center and the keybinding
+/// hint popup takes from its outer size: one border column on each side, and
+/// the top and bottom border rows. A `40x12` box holds `38x10` cells of
+/// content.
 pub const FLOATING_CHROME_SIZE: Size = Size {
     column_count: 2,
-    row_count: 4,
+    row_count: 2,
 };
 
-/// The chrome rows above the content of the tray and of the notification
-/// center: the top border, the titlebar and the separator.
-const TOP_CHROME_ROW_COUNT: u16 = 3;
-
-/// The column, counted from the outer rect's left edge, where the title of
-/// the tray or of the notification center starts: one blank cell after the
-/// left border.
+/// The column, counted from the outer rect's left edge, where the title
+/// starts: one blank cell after the top-left corner.
 const TITLE_START_COLUMN: u16 = 2;
 
 /// The blank cells between the title and the close button.
 const TITLE_CONTROL_GAP_COLUMN_COUNT: u16 = 2;
 
-/// The column of the close button `✕` of the tray and of the notification
-/// center, counted back from the outer rect's right edge: two blank cells sit
-/// between it and the right border.
-const CLOSE_BUTTON_RIGHT_COLUMN_OFFSET: u16 = 4;
+/// The column of the close button `✕`, counted back from the outer rect's
+/// right edge: one blank cell sits between it and the top-right corner.
+const CLOSE_BUTTON_RIGHT_COLUMN_OFFSET: u16 = 3;
 
 /// The column, counted from a floating pane's left edge, of the grab handle
 /// `⣿⣿` on its titlebar strip: one blank cell after the edge.
@@ -82,17 +75,205 @@ const STRIP_PIN_TOGGLE_RIGHT_COLUMN_OFFSET: u16 = 10;
 /// The cells the pin toggle takes: `[ ]` and one blank cell, or `[⚪]`.
 const STRIP_PIN_TOGGLE_COLUMN_COUNT: u16 = 4;
 
-/// The content rect of the tray or of the notification center whose outer
-/// rect is `outer_rect`: one column right of the left border, three rows down
-/// past the top border, the titlebar and the separator, and the outer size
-/// less [`FLOATING_CHROME_SIZE`] on each axis, never below `0`. Outer
-/// `(24, 8)` `72x22` → content `(25, 11)` `70x18`.
+/// One entry of the keys on a frame's bottom border: the core actions whose
+/// keys it shows, and the verb after them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameKey {
+    /// The core action names, such as `select-newer-notification`. The entry
+    /// shows one key of each, side by side.
+    pub action_names: &'static [&'static str],
+    /// The verb after the keys: `move`.
+    pub verb: &'static str,
+}
+
+/// The entry that names the key that shows every key.
+const SHOW_KEYS_FRAME_KEY: FrameKey = FrameKey {
+    action_names: &["toggle-keybinding-hint-popup"],
+    verb: "keys",
+};
+
+/// The keys on the notification center's bottom border.
+pub const NOTIFICATION_CENTER_FRAME_KEYS: &[FrameKey] = &[
+    FrameKey {
+        action_names: &["undo-notification-clear"],
+        verb: "undo",
+    },
+    FrameKey {
+        action_names: &["select-newer-notification", "select-older-notification"],
+        verb: "move",
+    },
+    FrameKey {
+        action_names: &["open-selected-notification"],
+        verb: "open",
+    },
+    FrameKey {
+        action_names: &["clear-notifications"],
+        verb: "clear",
+    },
+    SHOW_KEYS_FRAME_KEY,
+    FrameKey {
+        action_names: &["close-notification-center"],
+        verb: "close",
+    },
+];
+
+/// The keys on the session list's bottom border.
+pub const SESSION_LIST_FRAME_KEYS: &[FrameKey] = &[
+    FrameKey {
+        action_names: &[
+            "select-previous-session-list-row",
+            "select-next-session-list-row",
+        ],
+        verb: "move",
+    },
+    FrameKey {
+        action_names: &["open-selected-session-list-row"],
+        verb: "open",
+    },
+    FrameKey {
+        action_names: &["find-in-session-list"],
+        verb: "find",
+    },
+    FrameKey {
+        action_names: &["start-session-from-list"],
+        verb: "new",
+    },
+    FrameKey {
+        action_names: &["reload-session-list"],
+        verb: "read again",
+    },
+    SHOW_KEYS_FRAME_KEY,
+    FrameKey {
+        action_names: &["close-session-list"],
+        verb: "close",
+    },
+];
+
+/// The keys on the session list's bottom border while the typed characters
+/// filter it.
+pub const SESSION_LIST_FIND_FRAME_KEYS: &[FrameKey] = &[
+    FrameKey {
+        action_names: &["open-selected-session-list-row"],
+        verb: "open",
+    },
+    FrameKey {
+        action_names: &["close-session-list"],
+        verb: "clear find",
+    },
+];
+
+/// The keys on the floating pane tray's bottom border.
+pub const FLOATING_PANE_TRAY_FRAME_KEYS: &[FrameKey] = &[
+    FrameKey {
+        action_names: &[
+            "select-tray-tile-left",
+            "select-tray-tile-down",
+            "select-tray-tile-up",
+            "select-tray-tile-right",
+        ],
+        verb: "move",
+    },
+    FrameKey {
+        action_names: &["activate-selected-tray-tile"],
+        verb: "open",
+    },
+    FrameKey {
+        action_names: &["toggle-minimize-all-floating-panes"],
+        verb: "minimize all",
+    },
+    SHOW_KEYS_FRAME_KEY,
+    FrameKey {
+        action_names: &["close-floating-pane-tray"],
+        verb: "close",
+    },
+];
+
+/// The keys on the keybinding hint popup's bottom border.
+pub const KEYBINDING_HINT_POPUP_FRAME_KEYS: &[FrameKey] = &[
+    FrameKey {
+        action_names: &[
+            "scroll-keybinding-hint-popup-up",
+            "scroll-keybinding-hint-popup-down",
+        ],
+        verb: "scroll",
+    },
+    FrameKey {
+        action_names: &["close-keybinding-hint-popup"],
+        verb: "close",
+    },
+];
+
+/// The keys on the file upload question card's bottom border.
+pub const FILE_UPLOAD_QUESTION_FRAME_KEYS: &[FrameKey] = &[
+    FrameKey {
+        action_names: &["upload-pasted-files"],
+        verb: "upload",
+    },
+    FrameKey {
+        action_names: &["paste-pasted-text"],
+        verb: "paste text",
+    },
+];
+
+/// The keys on the file upload progress card's bottom border.
+pub const FILE_UPLOAD_PROGRESS_FRAME_KEYS: &[FrameKey] = &[FrameKey {
+    action_names: &["stop-file-upload"],
+    verb: "stop",
+}];
+
+/// The keys on the bottom border of the question before an Enter or a paste.
+pub const SEND_ENTER_QUESTION_FRAME_KEYS: &[FrameKey] = &[
+    FrameKey {
+        action_names: &["send-enter"],
+        verb: "send",
+    },
+    FrameKey {
+        action_names: &["cancel-enter"],
+        verb: "cancel",
+    },
+];
+
+/// The columns a control with one blank cell on each side takes, such as
+/// ` ✕ `.
+const FRAME_CONTROL_COLUMN_COUNT: u16 = 3;
+
+/// The click cells of the close control ` ✕ ` on the top border of
+/// `outer_rect`, at least 10 columns wide: its `✕` sits where
+/// [`compute_floating_frame_top`] puts the close button. A `24`-column box at
+/// `(56, 1)` gives `(76, 1)` `3x1`.
+pub(crate) fn compute_frame_close_control_rect(outer_rect: Rect) -> Rect {
+    Rect::from_origin_and_size(
+        Point {
+            column: outer_rect.origin.column + outer_rect.size.column_count
+                - CLOSE_BUTTON_RIGHT_COLUMN_OFFSET
+                - 1,
+            row: outer_rect.origin.row,
+        },
+        Size {
+            column_count: FRAME_CONTROL_COLUMN_COUNT,
+            row_count: 1,
+        },
+    )
+}
+
+/// The click cells of the focus control ` ↗ `, left of the close control
+/// ([`compute_frame_close_control_rect`]). A `24`-column box at `(56, 1)`
+/// gives `(73, 1)` `3x1`.
+pub(crate) fn compute_frame_focus_control_rect(outer_rect: Rect) -> Rect {
+    let mut focus_rect = compute_frame_close_control_rect(outer_rect);
+    focus_rect.origin.column -= FRAME_CONTROL_COLUMN_COUNT;
+    focus_rect
+}
+
+/// The content rect of the frame whose outer rect is `outer_rect`: one cell in
+/// from the border on each side, never below `0` on either axis. Outer
+/// `(24, 8)` `72x22` → content `(25, 9)` `70x20`.
 #[must_use]
 pub fn compute_floating_content_rect(outer_rect: Rect) -> Rect {
     Rect::from_origin_and_size(
         Point {
             column: outer_rect.origin.column.saturating_add(1),
-            row: outer_rect.origin.row.saturating_add(TOP_CHROME_ROW_COUNT),
+            row: outer_rect.origin.row.saturating_add(1),
         },
         Size {
             column_count: outer_rect
@@ -107,45 +288,41 @@ pub fn compute_floating_content_rect(outer_rect: Rect) -> Rect {
     )
 }
 
-/// The cells of the parts of the titlebar of the tray or of the notification
-/// center, each one row tall on the titlebar row. A part with no room is
-/// `None`, and its cells are plain titlebar cells.
+/// The cells of the parts of the top border of a frame, each one row tall. A
+/// part with no room is `None`, and its cells are plain border cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FloatingTitlebar {
+pub(crate) struct FloatingFrameTop {
     /// The cells the title may take, at least one.
     pub(crate) title_rect: Option<Rect>,
     /// The close button `✕`, one cell.
     pub(crate) close_button_rect: Option<Rect>,
 }
 
-/// The titlebar parts of the tray or of the notification center whose outer
-/// rect is `outer_rect`.
+/// The top border parts of the frame whose outer rect is `outer_rect`.
 ///
-/// The titlebar row reads `│ <title>  ✕  │`: the title from column 2, and the
-/// close button 4 columns in from the right border. The close button is drawn
-/// only when it starts at column 2 or further right: from a width of 6
-/// columns. Two blank cells separate the title from the close button: a title
-/// shows beside it from a width of 9 columns. With no close button drawn, one blank cell
-/// separates the title from the right border.
+/// The top border reads `╭ <title> ─ ✕ ╮`: the title from column 2, and the
+/// close button 3 columns in from the right edge. The close button shows from
+/// a width of 5 columns. Two blank cells separate the title from the close
+/// button: a title shows beside it from a width of 8 columns.
 ///
-/// An outer rect shorter than 4 rows has no titlebar: every part is `None`.
+/// An outer rect shorter than 2 rows has no frame: every part is `None`.
 ///
-/// A `24x22` outer rect at `(0, 0)` gives the title at `(2, 1)` `16x1` and
-/// close at `(20, 1)`.
+/// A `24x22` outer rect at `(0, 0)` gives the title at `(2, 0)` `17x1` and
+/// close at `(21, 0)`.
 #[must_use]
-pub(crate) fn compute_floating_titlebar(outer_rect: Rect) -> FloatingTitlebar {
+pub(crate) fn compute_floating_frame_top(outer_rect: Rect) -> FloatingFrameTop {
     let outer_column_count = outer_rect.size.column_count;
     if outer_rect.size.row_count < FLOATING_CHROME_SIZE.row_count {
-        return FloatingTitlebar {
+        return FloatingFrameTop {
             title_rect: None,
             close_button_rect: None,
         };
     }
-    let build_titlebar_rect = |start_column: u16, part_column_count: u16| {
+    let build_frame_top_rect = |start_column: u16, part_column_count: u16| {
         Rect::from_origin_and_size(
             Point {
                 column: outer_rect.origin.column.saturating_add(start_column),
-                row: outer_rect.origin.row.saturating_add(1),
+                row: outer_rect.origin.row,
             },
             Size {
                 column_count: part_column_count,
@@ -160,12 +337,12 @@ pub(crate) fn compute_floating_titlebar(outer_rect: Rect) -> FloatingTitlebar {
         Some(close_button_column) => close_button_column - TITLE_CONTROL_GAP_COLUMN_COUNT,
         None => outer_column_count.saturating_sub(2),
     };
-    FloatingTitlebar {
+    FloatingFrameTop {
         title_rect: (title_end_column > TITLE_START_COLUMN).then(|| {
-            build_titlebar_rect(TITLE_START_COLUMN, title_end_column - TITLE_START_COLUMN)
+            build_frame_top_rect(TITLE_START_COLUMN, title_end_column - TITLE_START_COLUMN)
         }),
         close_button_rect: close_button_column
-            .map(|start_column| build_titlebar_rect(start_column, 1)),
+            .map(|start_column| build_frame_top_rect(start_column, 1)),
     }
 }
 

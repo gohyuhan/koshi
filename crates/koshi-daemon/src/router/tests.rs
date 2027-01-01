@@ -39,7 +39,7 @@ use koshi_ipc::remote_wire::{
     self, RemoteClientFrame, RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION,
     REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
 };
-use koshi_ipc::router::RouterRequest;
+use koshi_ipc::router::{RouterRequest, MIN_ROUTER_PROTOCOL_VERSION};
 use koshi_link::ipc_client::ForeignSessionAdvertisement;
 use koshi_link::remote_client::{self, DIAL_TIMEOUT_DURATION};
 #[cfg(unix)]
@@ -99,6 +99,7 @@ fn build_session_registry(session_entries: &[(SessionId, &str)]) -> SessionRegis
                     socket_address: compute_socket_address(Path::new("/nowhere"), *session_id),
                     process_id: 4242,
                     has_exit_watcher: true,
+                    session_start: None,
                 },
             )
         })
@@ -134,7 +135,7 @@ fn the_name_walk_rejects_a_name_a_starting_session_server_holds() {
             child_process: spawn_running_child("sleep 30"),
             ready_deadline: Instant::now() + SESSION_SERVER_READY_TIMEOUT_DURATION,
             is_ready_report_sent: Arc::new(AtomicBool::new(false)),
-            response_sender,
+            session_requester: SessionRequester::LocalProgram(response_sender),
         });
 
     assert!(is_session_name_taken(&router_sessions, "S-quiet-lake"));
@@ -269,6 +270,7 @@ fn build_foreign_session_record(session_id: SessionId, session_name: &str) -> Se
         socket_address: build_foreign_socket_address(session_id),
         process_id: 0,
         has_exit_watcher: false,
+        session_start: None,
     }
 }
 
@@ -622,8 +624,7 @@ fn the_startup_keeps_the_endpoint_file_of_an_open_koshi_0_1_0_window_and_names_t
     assert_eq!(
         find_unanswered_session_reason(&router_sessions, window_session_id),
         Some(format!(
-            "endpoint file {} is unreadable: a koshi 0.1.0 window wrote it, and this koshi \
-             cannot talk to that window; the window ends when its terminal closes",
+            "endpoint file {} is unreadable: a koshi 0.1.0 window wrote it, and this koshi cannot talk to that window. The window ends when its terminal closes.",
             window_endpoint_path.display()
         ))
     );
@@ -1403,10 +1404,12 @@ fn build_test_session_overview(
             created_at: session_created_at,
             attached_client_ids: Vec::new(),
             pane_count: 0,
+            started_by: None,
         },
         tabs: Vec::new(),
         panes: Vec::new(),
         clients: Vec::new(),
+        session_start: None,
     }
 }
 
@@ -1540,6 +1543,7 @@ fn the_startup_registers_a_session_another_local_user_started() {
                 socket_address: foreign_socket_address,
                 process_id: 0,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )]),
     );
@@ -1724,6 +1728,7 @@ pub(super) fn build_no_remote_state() -> RemoteState {
         next_address_watch_number: 0,
         admission_limits: AdmissionLimits::new(),
         data_directory: None,
+        ended_grant_token_hashes: Vec::new(),
         admitted_remote_connections: Vec::new(),
         forward_registry: ForwardConnectionRegistry::default(),
         forward_records: ForwardRecordRegistry::default(),
@@ -2427,6 +2432,7 @@ fn a_lookup_for_a_session_that_answers_hands_back_where_it_listens() {
                 socket_address,
                 process_id: 4242,
                 has_exit_watcher: true,
+                session_start: None,
             },
         )]),
         "a session that answered stays in the list"
@@ -2482,6 +2488,7 @@ fn a_lookup_registers_a_session_the_list_did_not_hold() {
                 socket_address,
                 process_id: NO_SUCH_PROCESS_ID,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )]),
         "no watcher takes a process id no running process holds"
@@ -2573,8 +2580,7 @@ fn a_lookup_by_a_name_several_other_users_sessions_carry_asks_for_the_session_id
     assert_eq!(
         lookup_result,
         build_expected_refusal(&format!(
-            "2 sessions other local users started carry this name: {lower_session_id}, \
-             {higher_session_id}; attach by session id"
+            "2 sessions other local users started carry this name: {lower_session_id}, {higher_session_id}. Attach by session id."
         ))
     );
     assert_eq!(router_sessions.session_registry, session_registry);
@@ -2747,6 +2753,7 @@ fn a_session_still_being_described_is_not_asked_again_until_its_answer_is_applie
                 socket_address,
                 process_id: NO_SUCH_PROCESS_ID,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )])
     );
@@ -2868,6 +2875,7 @@ fn a_gone_answer_after_the_endpoint_file_was_rewritten_asks_the_session_again() 
                 socket_address,
                 process_id: NO_SUCH_PROCESS_ID,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )])
     );
@@ -3057,8 +3065,7 @@ fn a_lookup_by_name_while_sessions_do_not_answer_counts_them() {
     assert_eq!(
         lookup_quiet_lake(&mut router_sessions),
         build_expected_refusal(
-            "no session named `S-quiet-lake` answered; 1 running session did not answer, so \
-             its name is unknown"
+            "No session named `S-quiet-lake` answered. 1 running session did not answer, so its name is unknown."
         )
     );
 
@@ -3073,8 +3080,7 @@ fn a_lookup_by_name_while_sessions_do_not_answer_counts_them() {
     assert_eq!(
         lookup_quiet_lake(&mut router_sessions),
         build_expected_refusal(
-            "no session named `S-quiet-lake` answered; 2 running sessions did not answer, so \
-             their names are unknown"
+            "No session named `S-quiet-lake` answered. 2 running sessions did not answer, so their names are unknown."
         )
     );
     assert_eq!(router_sessions.session_registry, SessionRegistry::new());
@@ -3230,6 +3236,7 @@ fn build_unwatched_session_record(socket_address: String) -> SessionRecord {
         socket_address,
         process_id: 4242,
         has_exit_watcher: false,
+        session_start: None,
     }
 }
 
@@ -4143,6 +4150,7 @@ fn a_reported_exit_for_a_session_that_still_listens_keeps_it_listed_and_unwatche
                 socket_address,
                 process_id: NO_SUCH_PROCESS_ID,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )]),
         "the record takes the process id the endpoint file names"
@@ -4199,6 +4207,7 @@ fn a_reported_exit_probes_the_address_the_endpoint_file_names_now() {
                 socket_address: served_socket_address,
                 process_id: NO_SUCH_PROCESS_ID,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )])
     );
@@ -4453,6 +4462,7 @@ fn a_remote_row_request_answers_at_once_and_lists_a_session_once_its_answer_arri
             session_rows: vec![RemoteSessionRow {
                 session_id: unlisted_session_id,
                 session_name: "S-quiet-lake".to_string(),
+                started_by: None,
             }],
             has_whole_machine_grant: true,
             unanswered_session_count: 0,
@@ -4511,6 +4521,7 @@ fn a_late_answer_that_reaches_the_dispatcher_registers_the_session() {
                 socket_address,
                 process_id: NO_SUCH_PROCESS_ID,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )])
     );
@@ -4671,8 +4682,7 @@ fn a_listing_that_could_not_read_a_path_asks_no_other_users_session() {
     assert_eq!(
         find_unanswered_session_reason(&router_sessions, duplicated_foreign_session_id),
         Some(format!(
-            "session {duplicated_foreign_session_id} is advertised 2 times in the shared \
-             directory, by user ids 1001, 1002; koshi reaches none of them"
+            "Session {duplicated_foreign_session_id} is advertised 2 times in the shared directory, by user ids 1001, 1002. koshi reaches none of them"
         ))
     );
 }
@@ -4742,7 +4752,7 @@ fn an_other_users_session_found_past_the_description_limit_is_not_asked() {
     assert_eq!(
         find_unanswered_session_reason(&router_sessions, unasked_foreign_session_id),
         Some(
-            "16 sessions other local users started are already being asked; run the command again"
+            "16 sessions other local users started are already being asked. Run the command again."
                 .to_string()
         )
     );
@@ -4792,6 +4802,7 @@ fn a_late_answer_from_a_session_another_local_user_started_registers_it() {
                 socket_address: foreign_socket_address,
                 process_id: 0,
                 has_exit_watcher: false,
+                session_start: None,
             },
         )])
     );
@@ -4970,7 +4981,7 @@ fn the_description_scan_skips_a_session_a_starting_session_server_holds() {
             child_process: spawn_running_child("sleep 30"),
             ready_deadline: Instant::now() + SESSION_SERVER_READY_TIMEOUT_DURATION,
             is_ready_report_sent: Arc::new(AtomicBool::new(false)),
-            response_sender,
+            session_requester: SessionRequester::LocalProgram(response_sender),
         });
 
     let surveyed_session_ids = start_unlisted_session_descriptions(
@@ -5244,7 +5255,8 @@ fn a_session_creation_waits_while_a_description_asked_less_than_5_seconds_ago_is
             profile: None,
             working_directory: None,
             is_other_user_access_allowed: None,
-            response_sender,
+            environment: SessionEnvironment::Router,
+            session_requester: SessionRequester::LocalProgram(response_sender),
         });
 
     advance_session_creations(
@@ -5283,7 +5295,8 @@ fn a_session_creation_does_not_wait_for_a_description_asked_5_seconds_ago() {
             profile: None,
             working_directory: None,
             is_other_user_access_allowed: None,
-            response_sender,
+            environment: SessionEnvironment::Router,
+            session_requester: SessionRequester::LocalProgram(response_sender),
         });
     let now = Instant::now();
 
@@ -5321,7 +5334,8 @@ fn a_session_server_that_prints_no_ready_line_is_refused_and_leaves_nothing_behi
             profile: None,
             working_directory: None,
             is_other_user_access_allowed: None,
-            response_sender,
+            environment: SessionEnvironment::Router,
+            session_requester: SessionRequester::LocalProgram(response_sender),
         });
     let (router_events_sender, router_events_receiver) = mpsc::channel();
 
@@ -5372,7 +5386,7 @@ fn build_starting_session_server(
             child_process: spawn_running_child("sleep 30"),
             ready_deadline,
             is_ready_report_sent: Arc::new(AtomicBool::new(false)),
-            response_sender,
+            session_requester: SessionRequester::LocalProgram(response_sender),
         },
         response_receiver,
     )
@@ -5467,6 +5481,7 @@ fn a_ready_report_registers_the_session_and_answers_its_creation() {
                 socket_address,
                 process_id: child_process_id,
                 has_exit_watcher: true,
+                session_start: None,
             },
         )])
     );
@@ -5513,9 +5528,7 @@ fn a_ready_report_from_another_build_kills_the_session_server_and_refuses_the_cr
     assert_eq!(
         response_receiver.try_recv(),
         Ok(build_expected_refusal(&format!(
-            "the koshi binary on disk speaks control-plane protocol version {} and this running \
-             router speaks {ROUTER_PROTOCOL_VERSION}, so they are different builds; run: koshi \
-             restart-servers",
+            "The koshi binary on disk speaks control-plane protocol version {} and this running router speaks {ROUTER_PROTOCOL_VERSION}, so they are different builds. Run: koshi restart-servers",
             ROUTER_PROTOCOL_VERSION + 1
         )))
     );
@@ -5549,7 +5562,8 @@ fn a_due_restart_keeps_every_waiting_request_and_its_starting_session_server() {
             profile: None,
             working_directory: None,
             is_other_user_access_allowed: None,
-            response_sender: creation_sender,
+            environment: SessionEnvironment::Router,
+            session_requester: SessionRequester::LocalProgram(creation_sender),
         });
     let (starting_session_server, starting_receiver) = build_starting_session_server(
         starting_session_id,
@@ -5633,6 +5647,8 @@ fn a_request_that_would_wait_is_refused_while_a_restart_is_pending() {
                 profile: None,
                 working_directory: None,
                 is_other_user_access_allowed: None,
+                environment: None,
+                is_claim_required: None,
             }
         ),
         Ok(restarting_refusal)
@@ -5901,6 +5917,7 @@ fn the_session_server_starts_in_the_directory_the_request_named() {
         None,
         Some(working_directory.path()),
         None,
+        SessionEnvironment::Router,
     )
     .expect("the command is built");
 
@@ -5930,6 +5947,7 @@ fn a_create_that_asked_for_no_other_users_starts_the_session_without_the_flag() 
         None,
         None,
         None,
+        SessionEnvironment::Router,
     )
     .expect("the command is built");
 
@@ -5958,6 +5976,7 @@ fn a_create_that_asked_for_the_other_users_starts_the_session_under_the_flag() {
         Some("dev"),
         None,
         Some(true),
+        SessionEnvironment::Router,
     )
     .expect("the command is built");
 
@@ -5969,8 +5988,7 @@ fn a_create_that_asked_for_the_other_users_starts_the_session_under_the_flag() {
             "S-quiet-lake".to_string(),
             "--runtime-dir".to_string(),
             runtime_directory.path().to_string_lossy().into_owned(),
-            "--profile".to_string(),
-            "dev".to_string(),
+            "--profile=dev".to_string(),
             "--allow-other-users".to_string(),
         ]
     );
@@ -5990,6 +6008,7 @@ fn a_create_that_refused_the_other_users_starts_the_session_without_the_flag() {
         None,
         None,
         Some(false),
+        SessionEnvironment::Router,
     )
     .expect("the command is built");
 
@@ -6028,6 +6047,7 @@ fn a_create_that_names_no_directory_leaves_the_child_where_the_router_is() {
         None,
         None,
         None,
+        SessionEnvironment::Router,
     )
     .expect("the command is built");
 
@@ -6360,6 +6380,7 @@ fn a_session_described_with_an_inherited_process_reports_its_exit() {
                 socket_address,
                 process_id: session_process_id,
                 has_exit_watcher: true,
+                session_start: None,
             },
         )]),
         "a session whose process is an adopted child is watched"
@@ -6437,6 +6458,7 @@ fn a_session_described_with_a_process_no_thread_waits_on_has_no_exit_watcher() {
                 socket_address,
                 process_id: session_process.id(),
                 has_exit_watcher: false,
+                session_start: None,
             },
         )]),
         "a session whose process no thread waits on is not watched"
@@ -6868,7 +6890,10 @@ fn the_accept_loop_serves_a_connection_this_user_opened() {
     caller_connection
         .send(&RouterRequest {
             request_id: 1,
-            request_kind: RouterRequestKind::build_hello_request(router_connection_token),
+            request_kind: RouterRequestKind::build_hello_request(
+                MIN_ROUTER_PROTOCOL_VERSION,
+                router_connection_token,
+            ),
         })
         .expect("the hello is written");
     let hello_response: RouterResponse = caller_connection.recv().expect("the hello is answered");
@@ -7445,9 +7470,7 @@ fn a_session_server_from_another_build_is_refused_naming_both_versions() {
     assert_eq!(
         refusal,
         format!(
-            "the koshi binary on disk speaks control-plane protocol version {} and this running \
-             router speaks {ROUTER_PROTOCOL_VERSION}, so they are different builds; run: koshi \
-             restart-servers",
+            "The koshi binary on disk speaks control-plane protocol version {} and this running router speaks {ROUTER_PROTOCOL_VERSION}, so they are different builds. Run: koshi restart-servers",
             ROUTER_PROTOCOL_VERSION + 1
         )
     );
@@ -7560,48 +7583,6 @@ pub(super) fn build_loopback_connection_pair() -> (TcpStream, TcpStream) {
     (caller_stream, served_stream)
 }
 
-/// Raise the Unix soft file-descriptor limit to the hard limit, once per test
-/// process.
-#[cfg(unix)]
-fn raise_router_test_file_descriptor_limit() {
-    static FILE_DESCRIPTOR_LIMIT_INITIALIZER: std::sync::Once = std::sync::Once::new();
-
-    FILE_DESCRIPTOR_LIMIT_INITIALIZER.call_once(|| {
-        let mut resource_limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: `getrlimit` writes one `rlimit` to `resource_limit`, which
-        // lives for the call.
-        let getrlimit_result = unsafe {
-            libc::getrlimit(
-                libc::RLIMIT_NOFILE,
-                &mut resource_limit as *mut libc::rlimit,
-            )
-        };
-        assert_eq!(
-            getrlimit_result, 0,
-            "read the router test file-descriptor limit"
-        );
-
-        if resource_limit.rlim_cur < resource_limit.rlim_max {
-            resource_limit.rlim_cur = resource_limit.rlim_max;
-            // SAFETY: `setrlimit` reads one `rlimit` from `resource_limit`, which
-            // lives for the call.
-            let setrlimit_result = unsafe {
-                libc::setrlimit(libc::RLIMIT_NOFILE, &resource_limit as *const libc::rlimit)
-            };
-            assert_eq!(
-                setrlimit_result, 0,
-                "raise the router test file-descriptor limit"
-            );
-        }
-    });
-}
-
-#[cfg(not(unix))]
-fn raise_router_test_file_descriptor_limit() {}
-
 #[test]
 fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
     // A revoke ends every connection its grant admitted: one that attached to a
@@ -7650,6 +7631,7 @@ fn a_revoke_ends_the_connection_it_admitted_attached_or_not() {
             next_address_watch_number: 0,
             admission_limits: AdmissionLimits::new(),
             data_directory: Some(held_data_directory),
+            ended_grant_token_hashes: Vec::new(),
             admitted_remote_connections: Vec::new(),
             forward_registry: ForwardConnectionRegistry::default(),
             forward_records: ForwardRecordRegistry::default(),
@@ -7840,10 +7822,12 @@ fn an_attach_that_reaches_no_session_names_the_sessions_the_scope_reaches() {
     let reached_row = RemoteSessionRow {
         session_id: reached_session_id,
         session_name: "S-quiet-lake".to_string(),
+        started_by: None,
     };
     let other_row = RemoteSessionRow {
         session_id: other_session_id,
         session_name: "S-loud-river".to_string(),
+        started_by: None,
     };
     let unknown_name = || SessionSelector::SessionName("nosuch".to_string());
 
@@ -7996,6 +7980,7 @@ fn a_secret_on_one_session_is_shown_that_session_and_no_other() {
         vec![RemoteSessionRow {
             session_id: reached_session_id,
             session_name: "S-quiet-lake".to_string(),
+            started_by: None,
         }]
     );
     assert_eq!(
@@ -8009,10 +7994,12 @@ fn a_secret_on_one_session_is_shown_that_session_and_no_other() {
             RemoteSessionRow {
                 session_id: other_session_id,
                 session_name: "S-loud-river".to_string(),
+                started_by: None,
             },
             RemoteSessionRow {
                 session_id: reached_session_id,
                 session_name: "S-quiet-lake".to_string(),
+                started_by: None,
             },
         ],
         "a host-wide grant is shown every session, in name order"
@@ -8041,10 +8028,12 @@ fn two_sessions_carrying_one_name_are_listed_in_id_order() {
             RemoteSessionRow {
                 session_id: first_session_id,
                 session_name: "S-quiet-lake".to_string(),
+                started_by: None,
             },
             RemoteSessionRow {
                 session_id: second_session_id,
                 session_name: "S-quiet-lake".to_string(),
+                started_by: None,
             },
         ]
     );
@@ -8167,6 +8156,7 @@ fn a_session_another_local_user_started_is_neither_listed_nor_reached_from_a_rem
             socket_address: compute_socket_address(Path::new("/nowhere"), foreign_session_id),
             process_id: 0,
             has_exit_watcher: false,
+            session_start: None,
         },
     );
     let locate_session = |session_selector: &SessionSelector| {
@@ -8183,6 +8173,7 @@ fn a_session_another_local_user_started_is_neither_listed_nor_reached_from_a_rem
         vec![RemoteSessionRow {
             session_id: own_session_id,
             session_name: "S-quiet-lake".to_string(),
+            started_by: None,
         }],
         "a host-wide grant is shown the session this router started and no other"
     );
@@ -8312,7 +8303,7 @@ fn a_caller_speaking_no_remote_protocol_version_this_build_has_is_told_both_rang
         format!(
             "this server speaks remote protocol versions {MIN_REMOTE_PROTOCOL_VERSION} to \
              {REMOTE_PROTOCOL_VERSION} and your koshi speaks {offered_remote_protocol_version} to \
-             {}; install the same koshi version on both machines",
+             {}. Install the same koshi version on both machines.",
             offered_remote_protocol_version + 1
         )
     );
@@ -8355,6 +8346,7 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
             next_address_watch_number: 0,
             admission_limits: AdmissionLimits::new(),
             data_directory: Some(held_data_directory),
+            ended_grant_token_hashes: Vec::new(),
             admitted_remote_connections: Vec::new(),
             forward_registry: ForwardConnectionRegistry::default(),
             forward_records: ForwardRecordRegistry::default(),
@@ -8827,7 +8819,7 @@ fn a_machine_with_no_token_store_admits_no_remote_connection() {
 #[test]
 fn a_full_list_of_admitted_connections_admits_nothing_more() {
     // One valid secret, admitted MAX_LIVE_REMOTE_CONNECTION_COUNT times, then refused.
-    raise_router_test_file_descriptor_limit();
+    koshi_host::open_file_limit::raise_open_file_limit(None);
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
     let token_store_path = resolve_token_store_path(&data_directory);
@@ -8886,7 +8878,7 @@ fn a_full_list_of_admitted_connections_admits_nothing_more() {
 #[test]
 fn a_connection_that_ends_makes_room_for_the_next_one() {
     // A `RemoveConnection` question drops a registration and frees its place.
-    raise_router_test_file_descriptor_limit();
+    koshi_host::open_file_limit::raise_open_file_limit(None);
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
     let token_store_path = resolve_token_store_path(&data_directory);
@@ -9209,7 +9201,7 @@ fn an_address_that_does_not_open_leaves_the_open_listener_where_it_was() {
         .expect("read the held address");
 
     let absent_refusal =
-        "192.0.2.1 is not an address of this machine now; turn on the network that has it";
+        "192.0.2.1 is not an address of this machine now. Turn on the network that has it.";
     let occupied_error = TcpListener::bind(occupied_address).expect_err("the bind is refused");
     for (refused_address, expected_refusal) in [
         (
@@ -9502,7 +9494,7 @@ fn a_setting_that_is_not_valid_opens_nothing_and_moves_nothing() {
         ("version 2\npane {\n", "it is not valid: "),
         (
             "version 2\nremote-listen \"desk:7654\"\n",
-            "its `remote-listen` line is not valid: ",
+            "Its `remote-listen` line is not valid: ",
         ),
     ] {
         let mut scene = OpenRequestScene::with_no_port_open();
@@ -10596,8 +10588,7 @@ fn the_description_scan_records_an_id_two_sockets_advertise_without_asking_eithe
     assert_eq!(
         find_unanswered_session_reason(&router_sessions, duplicated_session_id),
         Some(format!(
-            "session {duplicated_session_id} is advertised 2 times in the shared directory, by \
-             user ids 1001, 1002; koshi reaches none of them"
+            "Session {duplicated_session_id} is advertised 2 times in the shared directory, by user ids 1001, 1002. koshi reaches none of them"
         ))
     );
 }
@@ -10767,8 +10758,7 @@ fn a_name_no_listed_session_carries_counts_the_unlisted_sessions_as_unanswered()
     assert_eq!(
         lookup_answer,
         build_expected_refusal(
-            "no session named `S-quiet-lake` answered; 3 running sessions did not answer, so \
-             their names are unknown"
+            "No session named `S-quiet-lake` answered. 3 running sessions did not answer, so their names are unknown."
         )
     );
 }
@@ -10939,8 +10929,7 @@ fn a_lookup_by_an_id_two_folders_advertise_is_refused_naming_their_owner() {
     assert_eq!(
         lookup_answer,
         build_expected_refusal(&format!(
-            "session {duplicated_session_id} is advertised 2 times in the shared directory, by \
-             user id {own_user_id}; koshi reaches none of them"
+            "Session {duplicated_session_id} is advertised 2 times in the shared directory, by user id {own_user_id}. koshi reaches none of them"
         ))
     );
 }
@@ -11010,7 +10999,7 @@ fn a_lookup_the_list_already_answers_reads_no_folder_of_the_shared_directory() {
 fn a_description_refused_while_the_session_restarts_records_it_as_restarting() {
     let description_failure_reasons = [
         build_description_failure_reason(CliError::SessionRestarting {
-            detail: "the session is restarting; ask again in a moment".to_string(),
+            detail: "The session is restarting. Ask again in a moment.".to_string(),
         }),
         build_description_failure_reason(CliError::SessionAnswerTimedOut),
         build_description_failure_reason(CliError::IpcUnavailable {
@@ -11191,7 +11180,7 @@ fn a_ticket_no_live_attach_holds_is_refused_and_registers_nothing() {
 
 #[test]
 fn a_ticket_presented_while_the_router_holds_its_connection_limit_is_refused() {
-    raise_router_test_file_descriptor_limit();
+    koshi_host::open_file_limit::raise_open_file_limit(None);
     let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
     let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
     let mut held_caller_streams = Vec::new();
@@ -11217,7 +11206,7 @@ fn a_ticket_presented_while_the_router_holds_its_connection_limit_is_refused() {
 
 #[test]
 fn a_full_router_names_its_limit_only_to_a_caller_that_it_would_admit() {
-    raise_router_test_file_descriptor_limit();
+    koshi_host::open_file_limit::raise_open_file_limit(None);
     let runtime_directory = build_test_runtime_directory();
     let token_store_path = resolve_token_store_path(runtime_directory.path());
     let granted_token = grant_token_for_test(&token_store_path, "ada", TokenScope::HostWide);
@@ -13488,39 +13477,6 @@ fn check_dispatch_exit_with_running_commit(expected_exit: RouterExit) {
     assert_eq!(join_dispatch_loop_thread(loop_thread), expected_exit);
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn a_child_process_gets_the_original_soft_open_file_limit_back() {
-    let mut limits_before = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: the limit storage is writable and sized for the call.
-    let getrlimit_result = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits_before) };
-    assert_eq!(getrlimit_result, 0);
-    let original_soft_limit = limits_before.rlim_cur;
-    let raised_soft_limit = original_soft_limit + 1;
-    if raised_soft_limit > limits_before.rlim_max {
-        return;
-    }
-    let raised_limits = libc::rlimit {
-        rlim_cur: raised_soft_limit,
-        rlim_max: limits_before.rlim_max,
-    };
-    // SAFETY: the raised limit stays at or below the hard limit.
-    let raise_result = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised_limits) };
-    assert_eq!(raise_result, 0);
-    let mut ulimit_command = std::process::Command::new("/bin/sh");
-    ulimit_command.args(["-c", "ulimit -n"]);
-    configure_child_open_file_limit(&mut ulimit_command, Some(original_soft_limit));
-    let ulimit_output = ulimit_command.output().expect("the ulimit command runs");
-    // SAFETY: the restored limit matches the limit held before the raise.
-    let restore_result = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits_before) };
-    assert_eq!(restore_result, 0);
-    let reported_limit_text = String::from_utf8(ulimit_output.stdout).expect("the output is text");
-    assert_eq!(reported_limit_text.trim(), original_soft_limit.to_string());
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn session_folder_open_refusal_answers_every_open_waiter() {
@@ -13724,4 +13680,698 @@ fn a_follow_sends_the_edits_that_do_not_fit_one_frame_first_and_ends_when_its_co
     ));
     drop(change_sender);
     follow_thread.join().expect("the follow ends");
+}
+
+/// The sessions and the remote state of a router that admitted connection 7 on
+/// a grant of `token_scope`, with its token store. The connection's other end is
+/// held open.
+struct StartScene {
+    runtime_directory: tempfile::TempDir,
+    token_store_path: PathBuf,
+    router_sessions: RouterSessions,
+    remote_state: RemoteState,
+    token_hash: String,
+    _caller_stream: TcpStream,
+}
+
+impl StartScene {
+    fn new(token_scope: TokenScope, expires_at: Option<SystemTime>) -> StartScene {
+        let runtime_directory = build_test_runtime_directory();
+        let token_store_path = resolve_token_store_path(runtime_directory.path());
+        let mut token_store = TokenStore::new();
+        let connection_token = add_test_grant(
+            &mut token_store,
+            "ada",
+            token_scope,
+            SystemTime::now() - Duration::from_secs(60),
+            expires_at,
+        );
+        token_store
+            .write_token_store_to_path(&token_store_path)
+            .expect("the token store is written");
+        let token_hash = hash_connection_token(&connection_token);
+        let mut remote_state = build_no_remote_state();
+        let (caller_stream, served_stream) = build_loopback_connection_pair();
+        remote_state
+            .admitted_remote_connections
+            .push(AdmittedRemoteConnection {
+                token_hash: token_hash.clone(),
+                tcp_stream: served_stream,
+                remote_connection_id: 7,
+                granted_identity: "ada".to_string(),
+                has_whole_machine_grant: true,
+                grant_period: GrantPeriod {
+                    issued_at: SystemTime::UNIX_EPOCH,
+                    expires_at: None,
+                },
+                connection_role: RemoteConnectionRole::Admitted,
+            });
+        StartScene {
+            runtime_directory,
+            token_store_path,
+            router_sessions: RouterSessions::from_session_registry(SessionRegistry::new()),
+            remote_state,
+            token_hash,
+            _caller_stream: caller_stream,
+        }
+    }
+
+    /// Ask for the start `session_start_id` as connection
+    /// `remote_connection_id`, and hand back where its answer arrives.
+    fn take_start(
+        &mut self,
+        remote_connection_id: u64,
+        session_start_id: SessionStartId,
+    ) -> Receiver<Result<RemoteStartOutcome, LocateRefusal>> {
+        let (start_waiter, start_answers) = mpsc::channel();
+        take_remote_start(
+            self.runtime_directory.path(),
+            Some(&self.token_store_path),
+            &mut self.router_sessions,
+            &self.remote_state,
+            &build_unread_router_events_sender(),
+            remote_connection_id,
+            session_start_id,
+            None,
+            false,
+            start_waiter,
+        );
+        start_answers
+    }
+
+    fn build_session_start(&self, session_start_id: SessionStartId) -> SessionStartRecord {
+        SessionStartRecord {
+            session_start_id,
+            granted_identity: "ada".to_string(),
+            grant_token_hash: self.token_hash.clone(),
+        }
+    }
+}
+
+fn build_session_start_id(number: u128) -> SessionStartId {
+    serde_json::from_str(&format!("\"00000000-0000-0000-0000-{number:012}\"")).expect("a UUID text")
+}
+
+#[test]
+fn a_start_is_taken_from_a_grant_that_reaches_the_whole_machine_alone() {
+    let ended_at = SystemTime::now() - Duration::from_secs(1);
+    let mut whole_machine = StartScene::new(TokenScope::HostWide, None);
+    let start_answers = whole_machine.take_start(7, build_session_start_id(1));
+    assert_eq!(start_answers.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(
+        whole_machine.router_sessions.preparing_remote_starts.len(),
+        1
+    );
+    assert_eq!(
+        whole_machine.router_sessions.preparing_remote_starts[0].session_start,
+        whole_machine.build_session_start(build_session_start_id(1))
+    );
+
+    for (mut scene, remote_connection_id, expected_answer) in [
+        (
+            StartScene::new(TokenScope::Session(SessionId::new()), None),
+            7,
+            Ok(Err(SessionStartRefusal::OneSessionGrant)),
+        ),
+        (
+            StartScene::new(TokenScope::HostWide, Some(ended_at)),
+            7,
+            Err(LocateRefusal::ConnectionDropped),
+        ),
+        (
+            StartScene::new(TokenScope::HostWide, None),
+            8,
+            Err(LocateRefusal::ConnectionDropped),
+        ),
+    ] {
+        let start_answers = scene.take_start(remote_connection_id, build_session_start_id(1));
+        assert_eq!(start_answers.try_recv(), Ok(expected_answer));
+        assert_eq!(scene.router_sessions.preparing_remote_starts.len(), 0);
+    }
+}
+
+#[test]
+fn a_start_is_refused_when_the_grant_cannot_be_checked_or_a_restart_is_due() {
+    let mut unreadable_store = StartScene::new(TokenScope::HostWide, None);
+    std::fs::write(&unreadable_store.token_store_path, b"not a token store")
+        .expect("the store is overwritten");
+    assert_eq!(
+        unreadable_store
+            .take_start(7, build_session_start_id(1))
+            .try_recv(),
+        Ok(Err(LocateRefusal::GrantNotChecked))
+    );
+
+    let mut restarting = StartScene::new(TokenScope::HostWide, None);
+    restarting.router_sessions.is_restart_pending = true;
+    assert_eq!(
+        restarting
+            .take_start(7, build_session_start_id(1))
+            .try_recv(),
+        Ok(Err(LocateRefusal::RouterRestarting))
+    );
+}
+
+#[test]
+fn a_start_sent_again_joins_the_one_under_way_and_answers_with_the_session_it_made() {
+    let mut scene = StartScene::new(TokenScope::HostWide, None);
+    let session_start_id = build_session_start_id(1);
+    let _first_answers = scene.take_start(7, session_start_id);
+    let _second_answers = scene.take_start(7, session_start_id);
+    let _other_answers = scene.take_start(7, build_session_start_id(2));
+    assert_eq!(
+        scene
+            .router_sessions
+            .preparing_remote_starts
+            .iter()
+            .map(|preparing_start| preparing_start.start_waiters.len())
+            .collect::<Vec<_>>(),
+        [2, 1]
+    );
+
+    let mut started = StartScene::new(TokenScope::HostWide, None);
+    let session_id = SessionId::new();
+    started.router_sessions.session_registry =
+        build_session_registry(&[(session_id, "S-quiet-lake")]);
+    let session_start = started.build_session_start(session_start_id);
+    started
+        .router_sessions
+        .session_registry
+        .get_mut(&session_id)
+        .expect("the session is listed")
+        .session_start = Some(session_start);
+    assert_eq!(
+        started.take_start(7, session_start_id).try_recv(),
+        Ok(Ok(Ok(StartedSession {
+            session_id,
+            session_name: "S-quiet-lake".to_string(),
+        })))
+    );
+
+    // The same id under another grant is another start.
+    let mut other_grant = StartScene::new(TokenScope::HostWide, None);
+    other_grant.router_sessions.session_registry =
+        std::mem::take(&mut started.router_sessions.session_registry);
+    assert_eq!(
+        other_grant.take_start(7, session_start_id).try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    );
+    assert_eq!(other_grant.router_sessions.preparing_remote_starts.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_revoke_ends_every_start_of_the_grant_that_is_not_ready_and_no_other() {
+    let mut scene = StartScene::new(TokenScope::HostWide, None);
+    let preparing_answers = scene.take_start(7, build_session_start_id(1));
+    let mut other_session_start = scene.build_session_start(build_session_start_id(2));
+    other_session_start.grant_token_hash = "c".repeat(64);
+    let build_requester = |session_start: SessionStartRecord| {
+        let (start_waiter, start_answers) = mpsc::channel();
+        (
+            SessionRequester::RemoteDevice {
+                session_start,
+                start_waiters: vec![start_waiter],
+            },
+            start_answers,
+        )
+    };
+    let (queued_requester, queued_answers) =
+        build_requester(scene.build_session_start(build_session_start_id(3)));
+    let (other_requester, other_answers) = build_requester(other_session_start);
+    for session_requester in [queued_requester, other_requester] {
+        scene
+            .router_sessions
+            .queued_session_creations
+            .push(QueuedSessionCreation {
+                profile: None,
+                working_directory: None,
+                is_other_user_access_allowed: None,
+                environment: SessionEnvironment::Router,
+                session_requester,
+            });
+    }
+    let (starting_requester, starting_answers) =
+        build_requester(scene.build_session_start(build_session_start_id(4)));
+    let (mut starting_server, _local_receiver) = build_starting_session_server(
+        SessionId::new(),
+        Instant::now() + SESSION_SERVER_READY_TIMEOUT_DURATION,
+    );
+    starting_server.session_requester = starting_requester;
+    let child_process_id = starting_server.child_process.id();
+    scene
+        .router_sessions
+        .starting_session_servers
+        .push(starting_server);
+
+    let token_hash = scene.token_hash.clone();
+    scene
+        .remote_state
+        .close_connections_for_token_hashes(&[token_hash]);
+    assert_eq!(
+        scene.remote_state.ended_grant_token_hashes,
+        [scene.token_hash.clone()]
+    );
+    // A description not yet answered holds the other grant's creation queued.
+    let now = Instant::now();
+    insert_description_in_flight(&mut scene.router_sessions, SessionId::new(), now);
+    advance_waiting_requests(
+        scene.runtime_directory.path(),
+        &mut scene.router_sessions,
+        &mut scene.remote_state,
+        &build_unread_router_events_sender(),
+        now,
+    );
+
+    let ended_refusal = Ok(Ok(Err(SessionStartRefusal::NotStarted {
+        reason: "the access that asked for this session ended".to_string(),
+    })));
+    assert_eq!(
+        preparing_answers.try_recv(),
+        Ok(Err(LocateRefusal::ConnectionDropped))
+    );
+    assert_eq!(queued_answers.try_recv(), ended_refusal);
+    assert_eq!(starting_answers.try_recv(), ended_refusal);
+    assert_eq!(other_answers.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(scene.router_sessions.preparing_remote_starts.len(), 0);
+    assert_eq!(scene.router_sessions.queued_session_creations.len(), 1);
+    assert_eq!(scene.router_sessions.starting_session_servers.len(), 0);
+    assert!(is_process_collected(child_process_id));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_remote_start_whose_session_is_not_ready_in_time_is_refused_and_killed() {
+    let mut scene = StartScene::new(TokenScope::HostWide, None);
+    let (start_waiter, start_answers) = mpsc::channel();
+    let (mut starting_server, _local_receiver) =
+        build_starting_session_server(SessionId::new(), Instant::now());
+    starting_server.session_requester = SessionRequester::RemoteDevice {
+        session_start: scene.build_session_start(build_session_start_id(1)),
+        start_waiters: vec![start_waiter],
+    };
+    let child_process_id = starting_server.child_process.id();
+    scene
+        .router_sessions
+        .starting_session_servers
+        .push(starting_server);
+
+    advance_session_creations(
+        scene.runtime_directory.path(),
+        &mut scene.router_sessions,
+        &build_unread_router_events_sender(),
+        Instant::now(),
+    );
+
+    assert_eq!(
+        start_answers.try_recv(),
+        Ok(Ok(Err(SessionStartRefusal::NotStarted {
+            reason: "the session did not report a bound socket".to_string(),
+        })))
+    );
+    assert_eq!(scene.router_sessions.starting_session_servers.len(), 0);
+    assert!(is_process_collected(child_process_id));
+}
+
+#[test]
+fn a_start_sent_again_is_refused_while_a_session_does_not_answer() {
+    let mut scene = StartScene::new(TokenScope::HostWide, None);
+    let silent_session_id = SessionId::new();
+    let asked_at = compute_expired_asked_at();
+    insert_description_in_flight(&mut scene.router_sessions, silent_session_id, asked_at);
+    let (start_waiter, start_answers) = mpsc::channel();
+    let session_start = scene.build_session_start(build_session_start_id(1));
+    scene
+        .router_sessions
+        .preparing_remote_starts
+        .push(PreparingRemoteStart {
+            session_start,
+            profile: None,
+            start_waiters: vec![start_waiter],
+            awaited_descriptions: Some((BTreeSet::from([silent_session_id]), asked_at)),
+        });
+
+    advance_remote_starts(
+        &mut scene.router_sessions,
+        &build_unread_router_events_sender(),
+        Instant::now(),
+    );
+
+    assert_eq!(
+        start_answers.try_recv(),
+        Ok(Ok(Err(SessionStartRefusal::NotStarted {
+            reason: "A session on this machine does not answer, so koshi cannot tell whether it is the one this request started. Try again in a moment."
+                .to_string(),
+        })))
+    );
+    assert_eq!(scene.router_sessions.preparing_remote_starts.len(), 0);
+}
+
+#[test]
+fn a_start_with_no_home_folder_to_open_is_refused_naming_it() {
+    assert_eq!(
+        prepare_session_start(None).err(),
+        Some("this account has no home folder".to_string())
+    );
+
+    let parent_directory = build_test_runtime_directory();
+    let missing_home = parent_directory.path().join("gone");
+    let refusal_message = prepare_session_start(Some(missing_home.clone()))
+        .err()
+        .expect("a missing folder is refused");
+    assert_eq!(
+        refusal_message.split(": ").next(),
+        Some(
+            format!(
+                "the home folder {} cannot be opened",
+                missing_home.display()
+            )
+            .as_str()
+        )
+    );
+}
+
+#[test]
+fn a_remote_listing_names_who_started_a_session_to_a_whole_machine_grant_alone() {
+    let session_id = SessionId::new();
+    let mut session_registry = build_session_registry(&[(session_id, "S-quiet-lake")]);
+    session_registry
+        .get_mut(&session_id)
+        .expect("the session is listed")
+        .session_start = Some(SessionStartRecord {
+        session_start_id: build_session_start_id(1),
+        granted_identity: "ada".to_string(),
+        grant_token_hash: "a".repeat(64),
+    });
+
+    for (token_scope, started_by) in [
+        (TokenScope::HostWide, Some("ada".to_string())),
+        (TokenScope::Session(session_id), None),
+    ] {
+        assert_eq!(
+            list_remote_session_rows(&session_registry, &token_scope),
+            [RemoteSessionRow {
+                session_id,
+                session_name: "S-quiet-lake".to_string(),
+                started_by,
+            }],
+            "{token_scope:?}"
+        );
+    }
+}
+
+#[test]
+fn a_start_sent_again_after_a_router_restart_answers_with_the_session_that_describes_it() {
+    let mut scene = StartScene::new(TokenScope::HostWide, None);
+    let session_id = SessionId::new();
+    let socket_address = compute_socket_address(scene.runtime_directory.path(), session_id);
+    write_test_endpoint_file(scene.runtime_directory.path(), session_id, &socket_address);
+    let described_endpoint_file =
+        read_current_endpoint_file(scene.runtime_directory.path(), session_id);
+    let mut session_overview = build_test_session_overview(session_id, "S-quiet-lake", UNIX_EPOCH);
+    session_overview.session_start = Some(scene.build_session_start(build_session_start_id(1)));
+
+    apply_session_description(
+        scene.runtime_directory.path(),
+        &mut scene.router_sessions,
+        &build_unread_router_events_sender(),
+        session_id,
+        &DescribedSessionOrigin::ThisUser,
+        described_endpoint_file.as_ref(),
+        Ok(session_overview),
+    );
+
+    assert_eq!(
+        scene.take_start(7, build_session_start_id(1)).try_recv(),
+        Ok(Ok(Ok(StartedSession {
+            session_id,
+            session_name: "S-quiet-lake".to_string(),
+        })))
+    );
+}
+
+/// The router socket of a claim test, served by the accept loop, with a
+/// stand-in dispatcher.
+struct ClaimTestRouter {
+    /// Where callers connect.
+    router_socket_address: String,
+    /// The token a Hello presents.
+    router_connection_token: ConnectionToken,
+    /// Set to end the accept loop.
+    is_shutting_down: Arc<AtomicBool>,
+    /// The accept loop.
+    accept_thread: JoinHandle<()>,
+    /// The stand-in dispatcher. Hands back, once every connection ended, the
+    /// id of each `EndUnclaimedSession` with whether its restart hold still
+    /// held the restart, and whether a commit still holds the restart at the
+    /// end.
+    dispatcher_thread: JoinHandle<(Vec<(SessionId, bool)>, bool)>,
+}
+
+impl ClaimTestRouter {
+    /// End the accept loop, wait for every connection to end, and hand back
+    /// what the stand-in dispatcher saw.
+    fn stop(self) -> (Vec<(SessionId, bool)>, bool) {
+        self.is_shutting_down.store(true, Ordering::SeqCst);
+        let _ = Connection::connect(&self.router_socket_address);
+        self.accept_thread.join().expect("the accept loop ends");
+        self.dispatcher_thread
+            .join()
+            .expect("the stand-in dispatcher ends")
+    }
+}
+
+/// Serve the router socket of `runtime_directory` with the accept loop. The
+/// stand-in dispatcher answers a `HoldRestart` with a permit of its own
+/// remote state, refused when `is_restart_due`, and a `CreateSession` with
+/// `Created` naming `created_session_id`.
+fn spawn_claim_test_router(
+    runtime_directory: &Path,
+    created_session_id: SessionId,
+    is_restart_due: bool,
+) -> ClaimTestRouter {
+    let router_socket_address = compute_router_socket_address(runtime_directory);
+    let router_listener =
+        Listener::bind(&router_socket_address).expect("the router socket is bound");
+    let router_connection_token = ConnectionToken::generate();
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    let is_shutting_down = Arc::new(AtomicBool::new(false));
+    let accept_loop_shutdown_flag = Arc::clone(&is_shutting_down);
+    let accepted_connection_token = router_connection_token.clone();
+    let accept_thread = std::thread::spawn(move || {
+        run_router_accept_loop(
+            &router_listener,
+            &accepted_connection_token,
+            &router_events_sender,
+            &accept_loop_shutdown_flag,
+            &build_unread_executable_watch(),
+            &Arc::new(RouterRequestGate::default()),
+            &Arc::new(RouterConfigAccess::from_config_directory(None)),
+        );
+    });
+    let dispatcher_thread = std::thread::spawn(move || {
+        let remote_state = build_no_remote_state();
+        let commit_gate = &remote_state.file_service_write_context.commit_gate;
+        if is_restart_due {
+            commit_gate.close_to_new_commits();
+        }
+        let mut ended_sessions = Vec::new();
+        for router_event in router_events_receiver {
+            match router_event {
+                RouterEvent::HoldRestart { response_sender } => {
+                    let _ = response_sender.send(hold_restart(&remote_state).ok_or_else(|| {
+                        build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())
+                    }));
+                }
+                RouterEvent::Request {
+                    request_kind: RouterRequestKind::CreateSession { .. },
+                    response_sender,
+                    ..
+                } => {
+                    let _ = response_sender.send(RouterResult::Created(SessionAddress {
+                        session_id: created_session_id,
+                        session_name: "S-quiet-lake".to_string(),
+                        socket_address: "/home/user/session.sock".to_string(),
+                        process_id: 5000,
+                    }));
+                }
+                RouterEvent::EndUnclaimedSession {
+                    session_id,
+                    restart_hold,
+                } => {
+                    ended_sessions.push((session_id, commit_gate.has_running_commit()));
+                    drop(restart_hold);
+                }
+                _ => panic!("the connection sends only a hold, a create and an end"),
+            }
+        }
+        (ended_sessions, commit_gate.has_running_commit())
+    });
+    ClaimTestRouter {
+        router_socket_address,
+        router_connection_token,
+        is_shutting_down,
+        accept_thread,
+        dispatcher_thread,
+    }
+}
+
+/// Open a connection to `claim_test_router`, write the Hello and a
+/// `CreateSession` with `is_claim_required` `Some(true)`, and hand back the
+/// connection with the create's answer.
+fn send_claimed_create(claim_test_router: &ClaimTestRouter) -> (Connection, RouterResult) {
+    let mut caller_connection = Connection::connect(&claim_test_router.router_socket_address)
+        .expect("the caller reaches the router");
+    caller_connection
+        .send(&RouterRequest {
+            request_id: 1,
+            request_kind: RouterRequestKind::build_hello_request(
+                MIN_ROUTER_PROTOCOL_VERSION,
+                claim_test_router.router_connection_token.clone(),
+            ),
+        })
+        .expect("the hello is written");
+    let _: RouterResponse = caller_connection.recv().expect("the hello is answered");
+    caller_connection
+        .send(&RouterRequest {
+            request_id: 2,
+            request_kind: RouterRequestKind::CreateSession {
+                profile: None,
+                working_directory: None,
+                is_other_user_access_allowed: None,
+                environment: None,
+                is_claim_required: Some(true),
+            },
+        })
+        .expect("the create is written");
+    let create_response: RouterResponse = caller_connection.recv().expect("the create is answered");
+    (caller_connection, create_response.answer_result)
+}
+
+/// Write `ClaimSession` for `session_id` on `caller_connection`, and hand
+/// back its answer.
+fn send_claim(caller_connection: &mut Connection, session_id: SessionId) -> RouterResult {
+    caller_connection
+        .send(&RouterRequest {
+            request_id: 3,
+            request_kind: RouterRequestKind::ClaimSession { session_id },
+        })
+        .expect("the claim is written");
+    let claim_response: RouterResponse = caller_connection.recv().expect("the claim is answered");
+    claim_response.answer_result
+}
+
+#[test]
+fn a_session_whose_connection_closes_before_its_claim_is_ended_with_the_restart_held() {
+    let runtime_directory = build_test_runtime_directory();
+    let created_session_id = SessionId::new();
+    let claim_test_router =
+        spawn_claim_test_router(runtime_directory.path(), created_session_id, false);
+
+    let (caller_connection, create_answer) = send_claimed_create(&claim_test_router);
+    drop(caller_connection);
+
+    let RouterResult::Created(session_address) = create_answer else {
+        panic!("expected Created, got {create_answer:?}");
+    };
+    assert_eq!(session_address.session_id, created_session_id);
+    assert_eq!(
+        claim_test_router.stop(),
+        (vec![(created_session_id, true)], false)
+    );
+}
+
+#[test]
+fn a_claimed_session_keeps_running_when_its_connection_closes() {
+    let runtime_directory = build_test_runtime_directory();
+    let created_session_id = SessionId::new();
+    let claim_test_router =
+        spawn_claim_test_router(runtime_directory.path(), created_session_id, false);
+
+    let (mut caller_connection, _) = send_claimed_create(&claim_test_router);
+    let claim_answer = send_claim(&mut caller_connection, created_session_id);
+    drop(caller_connection);
+
+    assert_eq!(claim_answer, RouterResult::SessionClaimed);
+    assert_eq!(claim_test_router.stop(), (Vec::new(), false));
+}
+
+#[test]
+fn a_claim_naming_another_session_is_refused_and_the_started_session_still_ends() {
+    let runtime_directory = build_test_runtime_directory();
+    let created_session_id = SessionId::new();
+    let other_session_id = SessionId::new();
+    let claim_test_router =
+        spawn_claim_test_router(runtime_directory.path(), created_session_id, false);
+
+    let (mut caller_connection, _) = send_claimed_create(&claim_test_router);
+    let claim_answer = send_claim(&mut caller_connection, other_session_id);
+    drop(caller_connection);
+
+    assert_eq!(
+        claim_answer,
+        build_refused_result(format!(
+            "no session {other_session_id} waits for a claim on this connection"
+        ))
+    );
+    assert_eq!(
+        claim_test_router.stop(),
+        (vec![(created_session_id, true)], false)
+    );
+}
+
+#[test]
+fn a_claimed_create_while_a_restart_is_due_is_refused_and_starts_nothing() {
+    let runtime_directory = build_test_runtime_directory();
+    let claim_test_router =
+        spawn_claim_test_router(runtime_directory.path(), SessionId::new(), true);
+
+    let (caller_connection, create_answer) = send_claimed_create(&claim_test_router);
+    drop(caller_connection);
+
+    assert_eq!(
+        create_answer,
+        build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())
+    );
+    assert_eq!(claim_test_router.stop(), (Vec::new(), false));
+}
+
+#[test]
+fn an_unclaimed_session_end_sends_kill_session_and_holds_the_restart_until_it_returns() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    let (command_sender, command_receiver) = mpsc::channel();
+    koshi_test_support::fixtures::spawn_stand_in_session(
+        runtime_directory.path(),
+        session_id,
+        move |_, request_kind| {
+            let koshi_ipc::protocol::IpcRequestKind::SubmitCommand {
+                command_envelope, ..
+            } = request_kind
+            else {
+                return None;
+            };
+            let _ = command_sender.send(command_envelope.command.clone());
+            Some(IpcResult::CommandResult(
+                koshi_core::command::CommandResult::Ok {
+                    command_id: command_envelope.command_id,
+                    emitted_events: Vec::new(),
+                },
+            ))
+        },
+    );
+    let remote_state = build_no_remote_state();
+    let restart_hold = hold_restart(&remote_state).expect("no restart is due");
+
+    start_unclaimed_session_end(runtime_directory.path(), session_id, restart_hold);
+    remote_state
+        .file_service_write_context
+        .commit_gate
+        .close_and_wait_for_commits();
+
+    assert_eq!(
+        command_receiver.try_recv(),
+        Ok(koshi_core::command::Command::KillSession)
+    );
+    assert_eq!(command_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
 }

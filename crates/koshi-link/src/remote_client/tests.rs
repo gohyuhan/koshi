@@ -207,8 +207,7 @@ fn a_selector_that_two_saved_servers_answer_to_is_refused() {
     };
     assert_eq!(
         detail,
-        "more than one saved server answers to laptop.local:7654; \
-         run `koshi remote list` and name the one you mean"
+        "More than one saved server answers to laptop.local:7654. Run `koshi remote list` and name the one you mean."
     );
 }
 
@@ -221,8 +220,7 @@ fn an_address_nothing_is_saved_under_is_refused_naming_the_invite() {
     };
     assert_eq!(
         detail,
-        "laptop.local:7654 is not saved; run `koshi invite` on that machine, then `koshi join \
-         --invite` on this one"
+        "laptop.local:7654 is not saved. Run `koshi invite` on that machine, then `koshi join --invite` on this one."
     );
 }
 
@@ -235,7 +233,7 @@ fn a_plain_word_nothing_is_saved_under_is_refused_rather_than_dialled() {
     };
     assert_eq!(
         detail,
-        "no saved server is named work; run `koshi remote list`"
+        "No saved server is named work. Run `koshi remote list`."
     );
 }
 
@@ -249,8 +247,7 @@ fn a_secret_shaped_word_nothing_is_saved_under_is_refused_without_repeating_it()
         };
         assert_eq!(
             detail,
-            "no saved server is named by the 64 hex characters given, the shape of a secret, and a \
-             secret is never given here; run `koshi remote list`",
+            "No saved server is named by the 64 hex characters given, the shape of a secret, and a secret is never given here. Run `koshi remote list`.",
             "{secret_shaped_selector:?}"
         );
         assert!(!detail.contains(secret_shaped_selector.trim()));
@@ -267,8 +264,7 @@ fn a_secret_shaped_word_more_than_one_saved_server_answers_to_is_refused_without
         };
         assert_eq!(
             detail,
-            "more than one saved server answers to the 64 hex characters given; run `koshi remote \
-             list` and name the one you mean",
+            "More than one saved server answers to the 64 hex characters given. Run `koshi remote list` and name the one you mean.",
             "{secret_shaped_selector:?}"
         );
         assert!(!detail.contains(secret_shaped_selector.trim()));
@@ -282,7 +278,10 @@ fn a_selector_with_nothing_in_it_names_no_saved_server() {
     let CliError::InvalidArgs { detail } = refusal else {
         panic!("a selector that names nothing is a bad argument, not a runtime failure");
     };
-    assert_eq!(detail, "no saved server is named ; run `koshi remote list`");
+    assert_eq!(
+        detail,
+        "No saved server is named . Run `koshi remote list`."
+    );
 }
 
 #[test]
@@ -404,8 +403,7 @@ fn a_saved_server_holding_no_fingerprint_is_refused_before_any_dial() {
     };
     assert_eq!(
         detail,
-        "work holds no certificate fingerprint, so it is not dialled; run `koshi invite` on \
-         that machine, then `koshi join --invite` on this one"
+        "work holds no certificate fingerprint, so it is not dialled. Run `koshi invite` on that machine, then `koshi join --invite` on this one."
     );
 }
 
@@ -998,6 +996,7 @@ fn listed_rows_arrive_exactly_as_the_server_sent_them() {
             session_rows: vec![RemoteSessionRow {
                 session_id,
                 session_name: "dev\x1b[2K".to_string(),
+                started_by: None,
             }],
             has_whole_machine_grant: true,
             unanswered_session_count: 0,
@@ -1009,6 +1008,7 @@ fn listed_rows_arrive_exactly_as_the_server_sent_them() {
             session_rows: vec![RemoteSessionRow {
                 session_id,
                 session_name: "dev\x1b[2K".to_string(),
+                started_by: None,
             }],
             ..build_empty_session_listing()
         }
@@ -1022,6 +1022,7 @@ fn a_listing_keeps_the_order_the_server_holds_its_sessions_in() {
         .map(|session_name| RemoteSessionRow {
             session_id: SessionId::new(),
             session_name: session_name.to_string(),
+            started_by: None,
         })
         .collect();
     let mut remote_link =
@@ -1631,6 +1632,7 @@ fn build_named_session_rows(session_names: &[&str]) -> Vec<RemoteSessionRow> {
         .map(|session_name| RemoteSessionRow {
             session_id: SessionId::new(),
             session_name: (*session_name).to_string(),
+            started_by: None,
         })
         .collect()
 }
@@ -1648,20 +1650,18 @@ fn an_attach_to_a_session_that_does_not_run_names_the_server_and_its_sessions() 
                 ]),
                 ..build_empty_session_listing()
             },
-            "desk runs no session quiet-lake; running sessions: amber-fox, blue[2K-owl, red",
+            "desk runs no session quiet-lake. Running sessions: amber-fox, blue[2K-owl, red. `koshi --remote desk` starts a new one.",
         ),
         (
             build_empty_session_listing(),
-            "desk runs no session quiet-lake, and no other session; run `koshi` on desk to start \
-             one, then `koshi join --remote desk` here to open it",
+            "desk runs no session quiet-lake, and no other session. `koshi --remote desk` starts one.",
         ),
         (
             RemoteSessionListing {
                 has_whole_machine_grant: false,
                 ..build_empty_session_listing()
             },
-            "desk runs no session quiet-lake; this machine can open one session there, and it \
-             ended; for new access, run `koshi invite` on desk, then `koshi join --invite` here",
+            "desk runs no session quiet-lake. This machine can open one session there, and it ended. For new access, run `koshi invite` on desk, then `koshi join --invite` here.",
         ),
     ];
 
@@ -1679,13 +1679,11 @@ fn an_attach_while_a_session_gives_no_answer_can_be_dialled_again() {
     for (unanswered_session_count, expected_detail) in [
         (
             1,
-            "cannot tell whether desk runs session quiet-lake: 1 session there did not answer; \
-             try again in a moment",
+            "Cannot tell whether desk runs session quiet-lake: 1 session there did not answer. Try again in a moment.",
         ),
         (
             2,
-            "cannot tell whether desk runs session quiet-lake: 2 sessions there did not answer; \
-             try again in a moment",
+            "Cannot tell whether desk runs session quiet-lake: 2 sessions there did not answer. Try again in a moment.",
         ),
     ] {
         let dial_error = read_missing_session_error(RemoteSessionListing {
@@ -1705,24 +1703,21 @@ fn a_server_with_no_session_names_the_next_command() {
     for (remote_session_listing, expected_message) in [
         (
             build_empty_session_listing(),
-            "desk runs no session; run `koshi` on desk to start one, then `koshi join --remote \
-             desk` here to open it",
+            "desk runs no session. `koshi --remote desk` starts one.",
         ),
         (
             RemoteSessionListing {
                 has_whole_machine_grant: false,
                 ..build_empty_session_listing()
             },
-            "desk runs no session; this machine can open one session there, and it ended; for new \
-             access, run `koshi invite` on desk, then `koshi join --invite` here",
+            "desk runs no session. This machine can open one session there, and it ended. For new access, run `koshi invite` on desk, then `koshi join --invite` here.",
         ),
         (
             RemoteSessionListing {
                 unanswered_session_count: 1,
                 ..build_empty_session_listing()
             },
-            "cannot tell whether desk runs a session: 1 session there did not answer; try again \
-             in a moment",
+            "Cannot tell whether desk runs a session: 1 session there did not answer. Try again in a moment.",
         ),
     ] {
         assert_eq!(
@@ -1925,9 +1920,7 @@ fn a_forwarded_answer_from_a_session_of_koshi_0_4_0_names_the_step_on_the_servin
     };
     assert_eq!(
         detail,
-        "session quiet-lake answered in the format of koshi 0.4.0 or older, which this koshi \
-         cannot talk to; on the machine that serves it, the user who started it runs: koshi \
-         restart-servers"
+        "Session quiet-lake answered in the format of koshi 0.4.0 or older, which this koshi cannot talk to. On the machine that serves it, the user who started it runs: koshi restart-servers"
     );
 }
 
@@ -2084,7 +2077,7 @@ fn a_restart_window_that_has_passed_hands_back_the_last_dials_answer() {
 #[test]
 fn a_session_refusal_while_restarting_is_a_restarting_dial_and_every_other_refusal_is_refused() {
     let restarting_dial = DialError::from_session_refusal(CliError::SessionRestarting {
-        detail: "the session is restarting; ask again in a moment".to_string(),
+        detail: "The session is restarting. Ask again in a moment.".to_string(),
     });
     let refused_dial = DialError::from_session_refusal(CliError::IpcUnavailable {
         detail: "the token presented does not match this Koshi's".to_string(),
@@ -2093,7 +2086,7 @@ fn a_session_refusal_while_restarting_is_a_restarting_dial_and_every_other_refus
     let DialError::Restarting(CliError::SessionRestarting { detail }) = restarting_dial else {
         panic!("expected a restarting dial, got {restarting_dial:?}");
     };
-    assert_eq!(detail, "the session is restarting; ask again in a moment");
+    assert_eq!(detail, "The session is restarting. Ask again in a moment.");
     let DialError::Refused(CliError::IpcUnavailable { detail }) = refused_dial else {
         panic!("expected a refused dial, got {refused_dial:?}");
     };
@@ -2721,8 +2714,7 @@ fn a_reached_address_of_a_forgotten_server_writes_no_store() {
 /// one format newer than this build reads.
 fn format_newer_store_message(saved_server_store_path: &Path) -> String {
     format!(
-        "the saved servers file at {} is from a newer koshi: it is in format {}, and this koshi \
-         reads format {SERVER_STORE_FORMAT}; use the newer koshi",
+        "the saved servers file at {} is from a newer koshi: it is in format {}, and this koshi reads format {SERVER_STORE_FORMAT}. Use the newer koshi.",
         saved_server_store_path.display(),
         SERVER_STORE_FORMAT + 1
     )
@@ -2807,11 +2799,10 @@ fn every_other_lookup_error_is_a_runtime_error_with_its_message() {
         ),
         (
             SavedServerAtAddressError::StoreUnreadable {
-                store_error_detail: "another koshi is changing the saved servers; try again"
+                store_error_detail: "Another koshi is changing the saved servers. Try again."
                     .to_string(),
             },
-            "the saved servers could not be read: another koshi is changing the saved servers; \
-             try again",
+            "the saved servers could not be read: Another koshi is changing the saved servers. Try again.",
         ),
     ] {
         let CliError::Runtime { detail } = CliError::from(lookup_error) else {
@@ -3055,8 +3046,7 @@ fn a_typed_code_of_another_format_ends_the_questions() {
 
     assert_eq!(
         code_reading.expect_err("format 2 is not read").to_string(),
-        "this code has format 2, and this koshi reads format 1; install the same koshi version \
-         on both machines"
+        "This code has format 2, and this koshi reads format 1. Install the same koshi version on both machines."
     );
     assert_eq!(asked_questions, Vec::<String>::new());
 }
@@ -3094,7 +3084,7 @@ fn a_piped_code_is_read_whole_over_several_lines_and_within_64_kib() {
             refused_reading
                 .expect_err("the input holds no whole code")
                 .to_string(),
-            "this is not a whole koshi invite code; copy it again"
+            "This is not a whole koshi invite code. Copy it again."
         );
     }
 }
@@ -3398,11 +3388,47 @@ fn a_lost_request_is_refused_and_a_lost_read_says_only_that_no_answer_came() {
     };
     assert_eq!(
         request_error.to_string(),
-        "IPC unavailable: desk gave no answer (ipc peer disconnected); the command may have run \
-         there, so check before you run it again"
+        "IPC unavailable: desk gave no answer (ipc peer disconnected). The command may have run there, so check before you run it again."
     );
     assert_eq!(
         build_lost_read_error(request_error).to_string(),
         "IPC unavailable: desk gave no answer: ipc peer disconnected"
+    );
+}
+
+#[test]
+fn a_stopped_start_sends_no_request_and_dials_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    listener
+        .set_nonblocking(true)
+        .expect("the listener does not block");
+    let mut saved_server = build_saved_server();
+    saved_server.server_addresses = build_single_address(
+        &listener
+            .local_addr()
+            .expect("the bound loopback address")
+            .to_string(),
+    );
+    let start_stop = TransferStop::default();
+    start_stop.stop();
+
+    let refusal = start_remote_session(
+        &saved_server,
+        None,
+        &mut ProgressLine::silent(),
+        Some(&start_stop),
+    )
+    .expect_err("a stopped start starts no session");
+
+    let DialError::Refused(CliError::Runtime { detail }) = refusal else {
+        panic!("a start stopped before its request is refused as stopped");
+    };
+    assert_eq!(detail, "work: the start was stopped");
+    assert_eq!(
+        listener
+            .accept()
+            .map(|_| ())
+            .map_err(|accept_error| accept_error.kind()),
+        Err(io::ErrorKind::WouldBlock)
     );
 }

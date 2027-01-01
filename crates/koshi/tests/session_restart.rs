@@ -19,6 +19,7 @@
 //! Every process a test starts is held in a guard that ends it when the test
 //! drops it.
 
+use koshi_core::command::TogglePaneFullscreenArgs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Stdio};
@@ -368,6 +369,7 @@ impl AttachedClientStream {
                 resume_client_id,
                 resume_token,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: koshi_ipc::protocol::GraphicsCapabilities::default(),
                 cell_size: None,
                 link_timeout_ms: None,
@@ -816,7 +818,7 @@ fn a_restart_keeps_every_pane_its_child_its_screen_and_its_scrollback() {
     #[cfg(unix)]
     assert_eq!(
         std::fs::read_to_string(&app_config_path).expect("read migrated config"),
-        "version 2\n"
+        "version 3\n"
     );
     let _restarted_process = RunningProcess {
         process_id: restarted_endpoint.process_id,
@@ -1297,7 +1299,7 @@ fn a_client_that_comes_back_keeps_its_id_its_focus_and_its_zoom() {
         &mut control_connection,
         session_id,
         initial_client_stream.client_id,
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let zoomed_painted_frame = initial_client_stream.receive_painted_frame_when(|painted_frame| {
         painted_frame.painted_frame.client_snapshot.focused_pane_id == Some(focused_pane_id)
@@ -2558,6 +2560,18 @@ fn wait_for_process_exit(started_process: &mut Child) -> std::process::ExitStatu
     }
 }
 
+/// Close descriptors `0` to `4095` of a forked child that runs no program. The
+/// child then holds no file, pipe or terminal of the test process, which runs
+/// other tests at the same time. Calls `close` alone.
+#[cfg(unix)]
+fn close_every_descriptor() {
+    for file_descriptor in 0..4096 {
+        // SAFETY: `close` takes a descriptor number and reads no memory. The
+        // forked child uses none of them.
+        unsafe { libc::close(file_descriptor) };
+    }
+}
+
 /// Open a pipe whose two ends close on exec, and hand back `[read end, write
 /// end]`. A test's session server writes a child's process id into the write
 /// end before its own exec.
@@ -2683,7 +2697,7 @@ fn a_resume_file_whose_header_does_not_read_comes_back_as_one_fresh_shell_and_po
         notifications,
         vec![(
             NotificationSeverity::Error,
-            "the session could not be restored after the restart; a new shell started"
+            "The session could not be restored after the restart. A new shell started."
         )]
     );
     assert!(
@@ -2760,7 +2774,7 @@ fn a_resume_file_whose_header_does_not_read_lets_the_inherited_terminal_and_ende
         process_command.pre_exec(move || {
             let ended_child_process_id = libc::fork();
             if ended_child_process_id == 0 {
-                libc::close(terminal_master_file_descriptor);
+                close_every_descriptor();
                 libc::usleep(500_000);
                 libc::_exit(0);
             }
@@ -2852,13 +2866,14 @@ fn a_resume_file_whose_header_does_not_read_ends_and_reaps_a_child_that_ignores_
     // session, as a pane child does, ignores `SIGHUP`, as `nohup` makes it, and
     // sleeps for 30 seconds. The child's process id goes down the pipe.
     // SAFETY: the closure runs in the forked process before exec. It calls
-    // only `fork`, `setsid`, `signal`, `sleep`, `_exit`, and `write`,
+    // only `fork`, `close`, `setsid`, `signal`, `sleep`, `_exit`, and `write`,
     // allocates nothing, and writes only from the stack value
     // `hangup_ignoring_child_process_id`.
     unsafe {
         process_command.pre_exec(move || {
             let hangup_ignoring_child_process_id = libc::fork();
             if hangup_ignoring_child_process_id == 0 {
+                close_every_descriptor();
                 libc::setsid();
                 libc::signal(libc::SIGHUP, libc::SIG_IGN);
                 libc::sleep(30);

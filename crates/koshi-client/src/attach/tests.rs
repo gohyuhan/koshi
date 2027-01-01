@@ -27,6 +27,9 @@
 //! pointer moving along a top border draws again only when the shown or marked
 //! handle changes.
 
+use crate::viewer_opener::ViewerOpenAttempt;
+use koshi_renderer::pane_buttons::PaneButton;
+use koshi_renderer::{ChromeButton, ChromeButtonHover};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -47,11 +50,11 @@ use koshi_core::attention::{AttentionReasonKind, HeldPane};
 use koshi_core::client::ClientOrigin;
 use koshi_core::command::{
     ClearSelectionArgs, CliExitCode, CloseTabArgs, FocusTabArgs, GridPosition, NewTabArgs,
-    PanePlacementAnchor, PanePlacementTarget, QuitArgs, Selection, SelectionKind, SetSelectionArgs,
-    TabTarget, TiledPlacementTarget, VisualCommand,
+    PanePlacementAnchor, QuitArgs, Selection, SelectionKind, SetSelectionArgs, TabTarget,
+    TiledPlacementTarget, VisualCommand,
 };
 use koshi_core::constant::{DEFAULT_MAX_FRAMES_PER_SECOND, MIN_LINK_TIMEOUT_MS};
-use koshi_core::event::{HeldCommandRejection, RejectReason};
+use koshi_core::event::{HeldCommandRejection, LastPanePlacement, RejectReason};
 use koshi_core::geometry::{Direction, PaneArea, Point, Rect, SplitDirection};
 use koshi_core::ids::{ClientId, PaneId, TabId};
 use koshi_core::key::{
@@ -92,8 +95,8 @@ use koshi_renderer::snapshot::{
     ClientSnapshot, CommittedRegions, CursorSnapshot, FloatingPane, FloatingPaneMoveDraft,
     FloatingPaneSlot, FloatingPaneTray, GridView, ImagePlacementSnapshot, LayoutAreaSnapshot,
     MousePane, NotificationCenter, NotificationToast, PaneSlot, PaneSnapshot, PeerSnapshot,
-    PlacementHandleHover, PlacementSnapshot, PlacementSource, RenderSnapshot, ScrollbackMetadata,
-    SessionSnapshot, TabMetadata, TabSnapshot,
+    PlacementHandleHover, PlacementSnapshot, PlacementSource, PlacementTabSnapshot, RenderSnapshot,
+    ScrollbackMetadata, SessionSnapshot, TabMetadata, TabSnapshot,
 };
 use koshi_renderer::{
     build_frame_geometry_with_client_chip_groups, find_tooltip_hover, resolve_hit_region,
@@ -123,7 +126,10 @@ use crate::tests::{
     build_one_pane_floating_pane_slot, build_test_client, create_session_with_attached_client,
     float_placement_source_pane, get_source_tab_snapshot_mut, NO_ROOM_TAB_SIZE, TEST_VIEWPORT_SIZE,
 };
-use crate::{FloatingPaneMoveSelection, PaneMoveMode, PlacementMode, PlacementModeLifetime};
+use crate::{
+    FloatingPaneMoveSelection, PaneMoveMode, PlacementMode, PlacementModeLifetime,
+    PlacementTargetOutcome,
+};
 use koshi_core::ids::FloatingPaneId;
 use koshi_runtime::runtime::painted_update::{PaintedUpdateSender, ReceivedPaintedFrame};
 use koshi_runtime::runtime::pty_inbox::InboxSink;
@@ -139,7 +145,7 @@ use koshi_test_support::fixtures::{
 impl<B: Backend> Screen<B> {
     /// A screen over `backend` that has drawn nothing yet, with no native
     /// image output and no cell measurement.
-    fn from_backend_and_viewport_size(backend: B, viewport_size: Size) -> Self {
+    pub(super) fn from_backend_and_viewport_size(backend: B, viewport_size: Size) -> Self {
         Self::from_backend_with_graphics_support(
             backend,
             viewport_size,
@@ -214,6 +220,18 @@ fn process_runtime_input(
     runtime_event: RuntimeEvent,
     read_at: Instant,
 ) {
+    process_runtime_input_over_frame(client, uplink, None, runtime_event, read_at);
+}
+
+/// [`process_runtime_input`] with `mouse_frame` as the frame this terminal
+/// painted last.
+fn process_runtime_input_over_frame(
+    client: &mut Client,
+    uplink: &mut Uplink,
+    mouse_frame: Option<&MouseFrame>,
+    runtime_event: RuntimeEvent,
+    read_at: Instant,
+) {
     let read_stamp = InputReadStamp {
         read_at,
         painted_input_pane_moved_by_others_count: client
@@ -226,7 +244,7 @@ fn process_runtime_input(
             client,
             uplink,
             &mut cell_size_query,
-            None,
+            mouse_frame,
             None,
             TerminalInput {
                 runtime_events: vec![runtime_event],
@@ -289,6 +307,7 @@ fn build_test_painted_frame_with_lock_mode(lock_mode: LockMode) -> PaintedFrame 
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tab_snapshots: Vec::new(),
             floating_pane_slots: Vec::new(),
@@ -361,13 +380,14 @@ fn build_test_session_row(session_name: &str) -> SessionRow {
         session_name: String::from(session_name),
         server_name_or_address: None,
         owner_user_id: None,
+        started_by: None,
     }
 }
 
 #[test]
 fn no_running_session_leaves_nothing_to_attach_to() {
     let selection_error =
-        parse_session_selection(&[], "").expect_err("an empty listing has no session");
+        parse_session_selection(0, "").expect_err("an empty listing has no session");
     assert_eq!(selection_error.to_string(), "no koshi session is running");
     assert_eq!(
         CliExitCode::from(&selection_error),
@@ -377,7 +397,7 @@ fn no_running_session_leaves_nothing_to_attach_to() {
 
 #[test]
 fn one_row_settles_without_reading_a_line() {
-    let session_rows = vec![build_test_session_row("solo")];
+    let session_rows = [build_test_session_row("solo")];
     assert_eq!(
         select_session_index(&session_rows).expect("one row needs no picking"),
         0
@@ -413,27 +433,28 @@ fn only_a_single_local_row_settles_without_asking() {
 fn a_single_row_still_needs_its_number_typed_when_picking() {
     // `select_session` sends a lone remote row through `parse_session_selection`:
     // an empty line refuses instead of settling on the row.
-    let session_rows = vec![build_test_session_row("solo")];
-    parse_session_selection(&session_rows, "").expect_err("an empty line names no row");
+    let session_rows = [build_test_session_row("solo")];
+    parse_session_selection(session_rows.len(), "").expect_err("an empty line names no row");
     assert_eq!(
-        parse_session_selection(&session_rows, "1").expect("1 is in range"),
+        parse_session_selection(session_rows.len(), "1").expect("1 is in range"),
         0
     );
 }
 
 #[test]
 fn the_typed_number_picks_that_row() {
-    let session_rows = vec![
+    let session_rows = [
         build_test_session_row("a"),
         build_test_session_row("b"),
         build_test_session_row("c"),
     ];
     assert_eq!(
-        parse_session_selection(&session_rows, "2").expect("2 is in range"),
+        parse_session_selection(session_rows.len(), "2").expect("2 is in range"),
         1
     );
     assert_eq!(
-        parse_session_selection(&session_rows, "2\n").expect("the read line keeps its newline"),
+        parse_session_selection(session_rows.len(), "2\n")
+            .expect("the read line keeps its newline"),
         1
     );
 }
@@ -442,27 +463,29 @@ fn the_typed_number_picks_that_row() {
 fn two_rows_carrying_one_session_id_are_told_apart_by_their_place() {
     // Two rows, one session id: the answer is the place, not the id.
     let shared_session_id = SessionId::new();
-    let session_rows = vec![
+    let session_rows = [
         SessionRow {
             session_id: shared_session_id,
             session_name: String::from("web"),
             server_name_or_address: Some(String::from("desk")),
             owner_user_id: None,
+            started_by: None,
         },
         SessionRow {
             session_id: shared_session_id,
             session_name: String::from("web"),
             server_name_or_address: Some(String::from("desk-ip")),
             owner_user_id: None,
+            started_by: None,
         },
     ];
 
     assert_eq!(
-        parse_session_selection(&session_rows, "1").expect("1 is in range"),
+        parse_session_selection(session_rows.len(), "1").expect("1 is in range"),
         0
     );
     assert_eq!(
-        parse_session_selection(&session_rows, "2").expect("2 is in range"),
+        parse_session_selection(session_rows.len(), "2").expect("2 is in range"),
         1,
         "the second row is reachable even though it shares the first row's id"
     );
@@ -470,19 +493,18 @@ fn two_rows_carrying_one_session_id_are_told_apart_by_their_place() {
 
 #[test]
 fn a_line_that_is_not_a_listed_number_is_refused() {
-    let session_rows = vec![
+    let session_rows = [
         build_test_session_row("a"),
         build_test_session_row("b"),
         build_test_session_row("c"),
     ];
     for typed_input in ["0", "4", "x"] {
-        let selection_error = parse_session_selection(&session_rows, typed_input)
+        let selection_error = parse_session_selection(session_rows.len(), typed_input)
             .expect_err("the line names no listed row");
         assert_eq!(
             selection_error.to_string(),
             format!(
-                "invalid arguments: `{typed_input}` is not one of the listed sessions; \
-                 expected a number 1 to 3"
+                "invalid arguments: `{typed_input}` is not one of the listed sessions. Expected a number 1 to 3."
             )
         );
         assert_eq!(
@@ -499,6 +521,24 @@ fn a_line_that_is_not_a_listed_number_is_refused() {
 /// It serves one connection and records each request before it answers it. A
 /// caller that has its answer finds its request already in the returned list.
 fn build_recording_router(runtime_directory: &Path) -> Arc<Mutex<Vec<&'static str>>> {
+    serve_stand_in_router(runtime_directory, |_| {
+        RouterResult::Error(IpcErrorPayload {
+            code: IpcErrorCode::BadToken,
+            message: String::from("the stand-in router refuses every request after the Hello"),
+        })
+    })
+}
+
+/// A stand-in router that records the name of every request it is asked. It
+/// answers a Hello with the settled protocol version and every other request
+/// with what `answer_request` gives for it.
+///
+/// It serves one connection and records each request before it answers it. A
+/// caller that has its answer finds its request already in the returned list.
+pub(super) fn serve_stand_in_router(
+    runtime_directory: &Path,
+    answer_request: impl Fn(&RouterRequestKind) -> RouterResult + Send + 'static,
+) -> Arc<Mutex<Vec<&'static str>>> {
     let socket_address = compute_router_socket_address(runtime_directory);
     let listener = Listener::bind(&socket_address).expect("bind the stand-in router");
     EndpointFile {
@@ -526,12 +566,7 @@ fn build_recording_router(runtime_directory: &Path) -> Arc<Mutex<Vec<&'static st
                     build_version: String::new(),
                     process_image_id: Some(ProcessImageId::get_own()),
                 },
-                _ => RouterResult::Error(IpcErrorPayload {
-                    code: IpcErrorCode::BadToken,
-                    message: String::from(
-                        "the stand-in router refuses every request after the Hello",
-                    ),
-                }),
+                other_request_kind => answer_request(&other_request_kind),
             };
             let _ = connection.send(&RouterResponse {
                 request_id: Some(request.request_id),
@@ -614,22 +649,6 @@ fn the_quit_frame_ends_the_stream_with_the_session() {
         Some(AttachmentEnding::SessionEnded)
     );
 }
-
-#[test]
-fn the_switch_frame_ends_the_stream_with_the_session_and_user_to_join_next() {
-    let session_id = SessionId::new();
-    assert_eq!(
-        classify_session_event(&Ok(SessionEvent::SwitchTo {
-            session_id,
-            owner_user_id: Some(1001),
-        })),
-        Some(AttachmentEnding::SwitchSession {
-            session_id,
-            owner_user_id: Some(1001),
-        })
-    );
-}
-
 #[test]
 fn a_closed_socket_ends_the_stream_as_a_death() {
     assert_eq!(
@@ -662,7 +681,6 @@ fn a_transport_failure_ends_the_stream_as_a_death() {
 
 #[test]
 fn every_other_frame_keeps_the_stream_reading() {
-    let tab_id = TabId::new();
     let mut notification_queue =
         NotificationQueue::from_owner(NotificationQueueOwner::Session(SessionId::new()));
     let posted_entry = notification_queue
@@ -677,17 +695,6 @@ fn every_other_frame_keeps_the_stream_reading() {
     let session_events = [
         SessionEvent::ImageContentReleased {
             image_content_ids: vec![7],
-        },
-        SessionEvent::PanePlacementCommitted {
-            command_id: CommandId::new(),
-            source_pane_ids: vec![PaneId::new()],
-            source_tab_id: Some(tab_id),
-            destination_tab_id: Some(tab_id),
-            placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Split {
-                destination_tab_id: tab_id,
-                anchor: PanePlacementAnchor::Tab,
-                direction: Direction::Right,
-            }),
         },
         SessionEvent::NotificationPosted {
             revision: 1,
@@ -868,9 +875,7 @@ fn a_death_reports_the_cause_and_how_to_reattach() {
     assert_eq!(
         ending_error.to_string(),
         format!(
-            "the session ended unexpectedly\n  \
-             run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi join {session_id}`"
+            "The session ended unexpectedly.\n  Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join {session_id}`."
         )
     );
     assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
@@ -1070,6 +1075,74 @@ fn a_restarted_remote_session_that_refuses_for_another_reason_is_dialed_again() 
 }
 
 #[test]
+fn a_restarted_remote_session_of_an_older_server_is_dialed_at_a_doubling_pause() {
+    let joined_client_id = ClientId::new();
+    let redial_start = Instant::now();
+    let mut dial_instants: Vec<Instant> = Vec::new();
+    let mut kept_connections = Vec::new();
+    let redial_result = redial_restarted_remote_session_with(
+        || {
+            dial_instants.push(Instant::now());
+            if dial_instants.len() < 4 {
+                return Err(DialError::Refused(CliError::OutdatedServer {
+                    detail: "the koshi on host:7654 runs an older release".to_string(),
+                }));
+            }
+            let (joined_session, connection) = build_joined_session(joined_client_id);
+            kept_connections.push(connection);
+            Ok(joined_session)
+        },
+        Instant::now() + RESTART_WINDOW_DURATION,
+        ClientId::new(),
+        None,
+    );
+
+    assert_eq!(
+        redial_result.map(|joined_session| joined_session.attach_answer.client_id),
+        Ok(joined_client_id)
+    );
+    // Each dial comes at least its pause after the one before: 250 ms, 500 ms,
+    // 1 s, then 2 s.
+    let pauses: Vec<Duration> = std::iter::once(redial_start)
+        .chain(dial_instants.iter().copied())
+        .zip(dial_instants.iter().copied())
+        .map(|(earlier_instant, dial_instant)| dial_instant - earlier_instant)
+        .collect();
+    assert_eq!(pauses.len(), 4);
+    for (pause, shortest_pause_ms) in pauses.iter().zip([250, 500, 1000, 2000]) {
+        assert!(
+            *pause >= Duration::from_millis(shortest_pause_ms),
+            "{pauses:?}"
+        );
+    }
+}
+
+#[test]
+fn a_restarted_remote_session_that_does_not_admit_the_secret_is_dialed_once() {
+    let mut dial_count = 0_u32;
+    let build_access_refusal = || CliError::AccessRefused {
+        detail: "the server host:7654 did not admit the connection".to_string(),
+    };
+    let redial_result = redial_restarted_remote_session_with(
+        || {
+            dial_count += 1;
+            Err(DialError::Refused(build_access_refusal()))
+        },
+        Instant::now() + RESTART_WINDOW_DURATION,
+        ClientId::new(),
+        None,
+    );
+
+    assert_eq!(
+        redial_result.map(|joined_session| joined_session.attach_answer.client_id),
+        Err(AttachmentEnding::RefusedAfterRestart(Box::new(
+            build_access_refusal()
+        )))
+    );
+    assert_eq!(dial_count, 1);
+}
+
+#[test]
 fn a_restarted_remote_session_still_refusing_past_the_deadline_ends_with_that_refusal() {
     let mut dial_count = 0_u32;
     let redial_result = redial_restarted_remote_session_with(
@@ -1147,7 +1220,7 @@ fn a_restarted_remote_session_still_unreachable_past_the_deadline_ends_the_redia
 }
 
 #[test]
-fn a_detach_and_a_session_end_both_succeed_and_name_no_session_to_join_next() {
+fn a_detach_and_a_session_end_both_succeed() {
     let session_id = SessionId::new();
     assert_eq!(
         report_attachment_ending(
@@ -1157,7 +1230,7 @@ fn a_detach_and_a_session_end_both_succeed_and_name_no_session_to_join_next() {
             None
         )
         .expect("a detach is a success"),
-        None
+        ()
     );
     assert_eq!(
         report_attachment_ending(
@@ -1167,28 +1240,9 @@ fn a_detach_and_a_session_end_both_succeed_and_name_no_session_to_join_next() {
             None,
         )
         .expect("a session ending is a success"),
-        None
+        ()
     );
 }
-
-#[test]
-fn a_switch_names_the_session_and_user_to_join_next() {
-    let target_session_id = SessionId::new();
-    assert_eq!(
-        report_attachment_ending(
-            &build_local_home(),
-            AttachmentEnding::SwitchSession {
-                session_id: target_session_id,
-                owner_user_id: Some(1001),
-            },
-            SessionId::new(),
-            None,
-        )
-        .expect("a switch is a success"),
-        Some((target_session_id, Some(1001)))
-    );
-}
-
 #[test]
 fn the_restarting_frame_ends_the_stream_to_come_back_on_the_new_socket() {
     assert_eq!(
@@ -1232,7 +1286,7 @@ fn build_attached_held_pane() -> HeldPane {
 /// and minting `resume_token`, with the empty notification queue
 /// [`build_fixed_epoch_notification_queue`] gives and the held pane
 /// [`build_attached_held_pane`] gives.
-fn build_attached_result(
+pub(super) fn build_attached_result(
     client_id: ClientId,
     session_id: SessionId,
     pane_area: Option<PaneArea>,
@@ -1266,7 +1320,7 @@ fn build_attached_result(
 /// resume token [`MINTED_RESUME_TOKEN`], and `Err` is the sentence it refuses
 /// with. A caller holding that answer finds its Attach already in the returned
 /// slot.
-fn spawn_restarted_session(
+pub(super) fn spawn_restarted_session(
     runtime_directory: &Path,
     session_id: SessionId,
     protocol_version_refusal_message: Option<&'static str>,
@@ -1356,7 +1410,7 @@ fn an_attach_commit_refused_while_restarting_is_session_restarting() {
     let CliError::SessionRestarting { detail } = attach_error else {
         panic!("expected SessionRestarting, got {attach_error:?}");
     };
-    assert_eq!(detail, "the session is restarting; ask again in a moment");
+    assert_eq!(detail, "The session is restarting. Ask again in a moment.");
 }
 
 #[test]
@@ -1666,6 +1720,7 @@ fn a_remote_join_whose_answer_receipt_cannot_be_written_leaves_its_attach_unansw
         },
         MIN_LINK_TIMEOUT_MS,
         &AtomicBool::new(false),
+        None,
     );
 
     let Err(DialError::Unreachable(CliError::CommittedRequestUnanswered { detail })) = join_result
@@ -1721,6 +1776,7 @@ fn a_remote_join_that_a_newer_dial_overtook_commits_nothing() {
         },
         MIN_LINK_TIMEOUT_MS,
         &AtomicBool::new(true),
+        None,
     );
 
     let Err(DialError::Unreachable(CliError::Runtime { detail })) = join_result else {
@@ -1765,6 +1821,7 @@ fn a_local_join_says_it_read_the_attached_answer_right_after_it() {
                 can_server_write_clipboard: true,
                 should_show_system_notifications: false,
             },
+            None,
             None,
         )
         .map(|attach_answer| attach_answer.client_id)
@@ -1871,6 +1928,7 @@ fn a_remote_join_prepares_under_the_link_deadline_commits_under_a_fresh_join_tim
         },
         MIN_LINK_TIMEOUT_MS,
         &AtomicBool::new(false),
+        None,
     )
     .expect("the session joins");
     let join_ended_at = Instant::now();
@@ -2095,6 +2153,7 @@ fn a_remote_join_carries_the_viewer_consent_it_is_given_in_its_attach() {
                 viewer_consent,
                 MIN_LINK_TIMEOUT_MS,
                 &AtomicBool::new(false),
+                None,
             );
             let _ = join_result_sender.send(join_result.map(|joined_session| {
                 (
@@ -2215,6 +2274,7 @@ fn a_remote_join_names_its_placement_target_painted_input_view_and_local_input_m
             },
             MIN_LINK_TIMEOUT_MS,
             &AtomicBool::new(false),
+            None,
         );
         let _ = join_result_sender.send(join_result.map(|joined_session| {
             (
@@ -2399,6 +2459,7 @@ fn a_remote_join_writes_the_prepare_before_it_reads_the_hello_answer() {
             },
             MIN_LINK_TIMEOUT_MS,
             &AtomicBool::new(false),
+            None,
         );
         let _ = join_result_sender.send(join_result.map(|joined_session| {
             (
@@ -2545,6 +2606,7 @@ fn coming_back_after_a_restart_presents_the_resume_token_and_keeps_the_one_it_mi
             resume_client_id: Some(client_id),
             resume_token: Some(ConnectionToken::from_secret(PREVIOUS_RESUME_TOKEN)),
             pane_area: Some(compute_core_pane_area(get_terminal_viewport_size())),
+            can_pan_panes: false,
             graphics_capabilities: koshi_ipc::protocol::GraphicsCapabilities {
                 supports_kitty: true,
                 supports_iterm: false,
@@ -2818,7 +2880,9 @@ fn a_restarted_session_that_never_answers_the_join_ends_as_restarting_at_the_dea
         }
         unanswered_request_count
     });
-    let restart_deadline = Instant::now() + Duration::from_millis(300);
+    // The connect and both writes of the client run inside this time, on a
+    // machine that runs other tests too.
+    let restart_deadline = Instant::now() + Duration::from_secs(3);
 
     let rejoin_result = rejoin_session(
         runtime_directory.path(),
@@ -2840,6 +2904,7 @@ fn a_restarted_session_that_never_answers_the_join_ends_as_restarting_at_the_dea
         rejoin_result.map(|joined_session| joined_session.attach_answer.client_id),
         Err(AttachmentEnding::Restarting)
     );
+    assert!(rejoin_returned_at >= restart_deadline);
     assert!(rejoin_returned_at < restart_deadline + Duration::from_secs(2));
     assert_eq!(
         stand_in_session_thread
@@ -3252,9 +3317,7 @@ fn a_restart_this_client_cannot_come_back_from_reports_the_restart_and_the_attac
     assert_eq!(
         ending_error.to_string(),
         format!(
-            "the session restarted and this client could not reconnect to it\n  \
-             run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi join {session_id}`"
+            "The session restarted, and this client could not reconnect to it.\n  Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join {session_id}`."
         )
     );
     assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
@@ -3275,9 +3338,7 @@ fn a_restart_whose_new_image_refuses_this_client_reports_the_refusal_and_the_att
     assert_eq!(
         ending_error.to_string(),
         format!(
-            "the session restarted and refused this client: IPC unavailable: this session holds \
-             no such client\n  run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi join {session_id}`"
+            "The session restarted and refused this client: IPC unavailable: this session holds no such client.\n  Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join {session_id}`."
         )
     );
     assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
@@ -3317,6 +3378,9 @@ fn a_dial_refused_for_the_old_token_joins_once_the_session_advertises_its_own() 
         30_000,
         &[],
         false,
+        None,
+        false,
+        None,
     )
     .expect("the second dial presents the session's own token");
 
@@ -3373,6 +3437,9 @@ fn a_first_join_whose_connection_ends_after_its_commit_reports_the_lost_connecti
         30_000,
         &[],
         false,
+        None,
+        false,
+        None,
     )
     .map(|joined_session| joined_session.attach_answer.client_id)
     .expect_err("the session closes the connection with no answer");
@@ -3638,10 +3705,7 @@ fn a_restart_into_an_incompatible_build_with_no_client_path_reports_the_attach_c
     assert_eq!(
         ending_error.to_string(),
         format!(
-            "the session restarted into another koshi build, and this client could not \
-             reconnect to the session: this client could not read the path it was started from\n  \
-             run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi join {session_id}`"
+            "the session restarted into another koshi build, and this client could not reconnect to the session: this client could not read the path it was started from.\n  Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join {session_id}`."
         )
     );
     assert_eq!(CliExitCode::from(&ending_error), CliExitCode::RuntimeAction);
@@ -3671,10 +3735,7 @@ fn a_restart_into_an_incompatible_build_whose_client_path_cannot_start_reports_w
     assert_eq!(
         ending_error.to_string(),
         format!(
-            "the session restarted into another koshi build, and this client could not \
-             reconnect to the session: could not start {}: {expected_start_error}\n  \
-             run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi join {session_id}`",
+            "the session restarted into another koshi build, and this client could not reconnect to the session: could not start {}: {expected_start_error}.\n  Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join {session_id}`.",
             missing_executable_path.display()
         )
     );
@@ -3915,9 +3976,7 @@ fn a_refused_build_reports_the_refusal_when_no_other_build_can_take_over() {
         assert_eq!(
             ending_error.to_string(),
             format!(
-                "the koshi on host:7654 runs a newer release\n  \
-                 the session continues without you\n  \
-                 {}",
+                "the koshi on host:7654 runs a newer release\n  The session continues without you.\n  {}",
                 build_reattach_instructions(&build_remote_home(), session_id)
             )
         );
@@ -3949,7 +4008,7 @@ fn a_refused_build_whose_replaced_program_cannot_start_reports_why_and_the_way_b
         ending_error.to_string(),
         format!(
             "another koshi build is installed now, and this client could not reconnect to the \
-             session: could not start {}: {expected_start_error}\n  {}",
+             session: could not start {}: {expected_start_error}.\n  {}",
             program_path.display(),
             build_reattach_instructions(&build_remote_home(), session_id)
         )
@@ -4059,9 +4118,7 @@ fn a_store_from_a_newer_koshi_gives_the_way_back_with_that_koshi() {
             session_id
         ),
         format!(
-            "with the newer koshi, run `koshi join --remote laptop.local:7654` to see that \
-             server's sessions; if session {session_id} is among them, reattach with \
-             `koshi join --remote laptop.local:7654 {session_id}`"
+            "With the newer koshi: Run `koshi join --remote laptop.local:7654` to see that server's sessions. If session {session_id} is among them, reattach with `koshi join --remote laptop.local:7654 {session_id}`."
         )
     );
 }
@@ -4169,6 +4226,9 @@ fn a_first_dial_with_a_claim_names_the_client_and_presents_its_token() {
         30_000,
         &[],
         false,
+        None,
+        false,
+        None,
     )
     .expect("the session accepts the attach");
 
@@ -4208,18 +4268,24 @@ fn a_target_with_a_slash_that_is_not_an_owned_session_id_is_refused() {
     );
 }
 
+/// A shared directory under `runtime_directory` that is a link to itself, and
+/// the error its read gives. A lookup that reads it fails naming it.
 #[cfg(unix)]
-#[test]
-fn attaching_searches_the_shared_directory_the_passed_koshi_kdl_names() {
-    // No config directory is given: only the passed `koshi.kdl` names a shared
-    // directory. That directory is a link to itself, so its read fails and the
-    // failure names it.
-    let runtime_directory = build_test_runtime_directory();
-    let shared_directory_link = runtime_directory.path().join("shared-link");
+fn build_unreadable_shared_directory(runtime_directory: &Path) -> (PathBuf, std::io::Error) {
+    let shared_directory_link = runtime_directory.join("shared-link");
     std::os::unix::fs::symlink(&shared_directory_link, &shared_directory_link)
         .expect("link the path to itself");
     let link_read_error =
         std::fs::read_dir(&shared_directory_link).expect_err("a link to itself cannot be listed");
+    (shared_directory_link, link_read_error)
+}
+
+#[cfg(unix)]
+#[test]
+fn attaching_a_session_of_this_user_reads_no_shared_directory() {
+    // Only the passed `koshi.kdl` names a shared directory, and its read fails.
+    let runtime_directory = build_test_runtime_directory();
+    let (shared_directory_link, _) = build_unreadable_shared_directory(runtime_directory.path());
     let loaded_app_config = koshi_link::config::build_loaded_app_config(
         &koshi_config::parser::ParsedConfigFile::parse(
             Path::new("koshi.kdl"),
@@ -4229,17 +4295,94 @@ fn attaching_searches_the_shared_directory_the_passed_koshi_kdl_names() {
             ),
         ),
     );
+    let session_id = SessionId::new();
 
     let attach_error = attach_session(
         runtime_directory.path(),
         None,
-        SessionId::new(),
+        session_id,
         loaded_app_config,
     )
-    .expect_err("the shared directory cannot be read");
+    .expect_err("no endpoint file advertises that session");
 
-    let CliError::IpcUnavailable { detail } = attach_error else {
-        panic!("expected IpcUnavailable, got {attach_error:?}");
+    let CliError::SessionNotFound { session_name } = attach_error else {
+        panic!("expected SessionNotFound, got {attach_error:?}");
+    };
+    assert_eq!(session_name, session_id.to_string());
+}
+
+/// Dial `home` for the session `session_id` with `shared_sessions_base_directory`
+/// and no router, and hand back the error.
+#[cfg(unix)]
+fn dial_missing_session(
+    home: &Home,
+    session_id: SessionId,
+    shared_sessions_base_directory: &Path,
+) -> CliError {
+    dial_session(
+        home,
+        &SessionSelector::SessionId(session_id),
+        None,
+        TEXT_ONLY_ATTACH_SETTINGS,
+        None,
+        Some(shared_sessions_base_directory),
+        0,
+        &[],
+        false,
+        None,
+        false,
+        None,
+    )
+    .err()
+    .expect("no session answers")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dial_of_a_session_of_this_user_reads_only_the_runtime_directory() {
+    let runtime_directory = build_test_runtime_directory();
+    let (shared_directory_link, _) = build_unreadable_shared_directory(runtime_directory.path());
+    let session_id = SessionId::new();
+
+    let dial_error = dial_missing_session(
+        &Home::Local {
+            runtime_directory: runtime_directory.path().to_path_buf(),
+            owner_user_id: None,
+        },
+        session_id,
+        &shared_directory_link,
+    );
+
+    let CliError::SessionNotFound { session_name } = dial_error else {
+        panic!("expected SessionNotFound, got {dial_error:?}");
+    };
+    assert_eq!(session_name, session_id.to_string());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dial_of_another_users_session_reads_the_shared_directory() {
+    use std::os::unix::fs::MetadataExt;
+
+    let runtime_directory = build_test_runtime_directory();
+    let (shared_directory_link, link_read_error) =
+        build_unreadable_shared_directory(runtime_directory.path());
+    let other_user_id = std::fs::metadata(runtime_directory.path())
+        .expect("read the runtime directory")
+        .uid()
+        + 1;
+
+    let dial_error = dial_missing_session(
+        &Home::Local {
+            runtime_directory: runtime_directory.path().to_path_buf(),
+            owner_user_id: Some(other_user_id),
+        },
+        SessionId::new(),
+        &shared_directory_link,
+    );
+
+    let CliError::IpcUnavailable { detail } = dial_error else {
+        panic!("expected IpcUnavailable, got {dial_error:?}");
     };
     assert_eq!(
         detail,
@@ -4292,6 +4435,90 @@ fn an_owned_target_keeps_its_owner_once_that_users_folder_advertises_it() {
     assert_eq!(session_name, owned_target_text);
 }
 
+/// Bind a socket for `session_id` in a folder of `shared_sessions_base_directory`
+/// named for another user, and hand back the user id that owns that folder.
+#[cfg(unix)]
+fn advertise_session_in_another_users_folder(
+    shared_sessions_base_directory: &Path,
+    session_id: SessionId,
+) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+
+    let folder_owner_user_id = std::fs::metadata(shared_sessions_base_directory)
+        .expect("read the shared directory")
+        .uid();
+    let user_directory =
+        shared_sessions_base_directory.join((folder_owner_user_id + 1).to_string());
+    std::fs::create_dir(&user_directory).expect("create a user's folder");
+    drop(
+        std::os::unix::net::UnixListener::bind(user_directory.join(format!("{session_id}.sock")))
+            .expect("bind the session socket"),
+    );
+    folder_owner_user_id
+}
+
+/// A stand-in router that finds the session `session_id` for every attach
+/// lookup.
+#[cfg(unix)]
+fn serve_router_finding_session(runtime_directory: &Path, session_id: SessionId) {
+    serve_stand_in_router(runtime_directory, move |_| {
+        RouterResult::Found(koshi_ipc::router::SessionAddress {
+            session_id,
+            session_name: String::from("quiet-lake"),
+            socket_address: String::from("/home/user/session.sock"),
+            process_id: 5000,
+        })
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_name_the_router_finds_in_another_users_folder_carries_that_folders_owner() {
+    let runtime_directory = build_test_runtime_directory();
+    let shared_sessions_base_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    serve_router_finding_session(runtime_directory.path(), session_id);
+    let folder_owner_user_id = advertise_session_in_another_users_folder(
+        shared_sessions_base_directory.path(),
+        session_id,
+    );
+
+    assert_eq!(
+        resolve_local_session_target(
+            runtime_directory.path(),
+            Some(shared_sessions_base_directory.path()),
+            "quiet-lake",
+        )
+        .expect("the router finds the session"),
+        (session_id, Some(folder_owner_user_id))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_name_the_router_finds_among_this_users_sessions_carries_no_owner() {
+    let runtime_directory = build_test_runtime_directory();
+    let shared_sessions_base_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    serve_router_finding_session(runtime_directory.path(), session_id);
+    advertise_session_in_another_users_folder(shared_sessions_base_directory.path(), session_id);
+    std::fs::write(
+        EndpointFile::resolve_endpoint_file_path(runtime_directory.path(), session_id),
+        "",
+    )
+    .expect("write this user's endpoint file");
+
+    assert_eq!(
+        resolve_local_session_target(
+            runtime_directory.path(),
+            Some(shared_sessions_base_directory.path()),
+            "quiet-lake",
+        )
+        .expect("the router finds the session"),
+        (session_id, None)
+    );
+}
+
 #[test]
 fn the_way_back_to_another_users_session_names_its_owner() {
     let session_id = SessionId::new();
@@ -4303,8 +4530,7 @@ fn the_way_back_to_another_users_session_names_its_owner() {
     assert_eq!(
         build_reattach_instructions(&home, session_id),
         format!(
-            "run `koshi list-sessions`; if session {session_id} is still listed, reattach with \
-             `koshi join 1001/{session_id}`"
+            "Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join 1001/{session_id}`."
         )
     );
 }
@@ -4424,6 +4650,14 @@ struct TestControlSocket {
     uplink: Uplink,
 }
 
+/// A mover whose input relay feeds a channel that nothing reads.
+fn build_test_session_mover() -> session_move::SessionMover {
+    session_move::SessionMover::from_input_relay(
+        session_move::InputRelay::start(build_incoming_channel().0),
+        session_move::StartedSessionEnds::default(),
+    )
+}
+
 /// An uplink numbered from [`FIRST_POST_ATTACH_REQUEST_ID`] that queues every
 /// request on `request_sender`, and whose writer thread reads as ended at once.
 pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Uplink {
@@ -4458,6 +4692,11 @@ pub(super) fn build_test_uplink(request_sender: mpsc::Sender<IpcRequest>) -> Upl
         session_os_family: OsFamily::Posix,
         waiting_link_click: None,
         session_folder_follow: None,
+        session_mover: build_test_session_mover(),
+        session_list_link: session_list_link::SessionListLink::default(),
+        shared_sessions_base_directory: None,
+        replayed_events: VecDeque::new(),
+        image_cache: paint::ImageCache::new(),
         untaken_inputs: VecDeque::new(),
         offline_hold: None,
         held_input_typed_at: None,
@@ -4536,6 +4775,11 @@ fn build_test_control_socket() -> TestControlSocket {
             session_os_family: OsFamily::Posix,
             waiting_link_click: None,
             session_folder_follow: None,
+            session_mover: build_test_session_mover(),
+            session_list_link: session_list_link::SessionListLink::default(),
+            shared_sessions_base_directory: None,
+            replayed_events: VecDeque::new(),
+            image_cache: paint::ImageCache::new(),
             untaken_inputs: VecDeque::new(),
             offline_hold: None,
             held_input_typed_at: None,
@@ -7489,6 +7733,7 @@ fn a_terminal_resize_moves_the_viewers_own_size_and_tells_the_session() {
             client_id,
             viewport_size: resized_viewport_size,
             pane_area: None,
+            can_pan_panes: false,
             cell_size: Some(measured_cell_size),
         },
         Instant::now(),
@@ -7515,6 +7760,7 @@ fn a_terminal_resize_moves_the_viewers_own_size_and_tells_the_session() {
             request_kind: IpcRequestKind::Resize {
                 viewport_size: resized_viewport_size,
                 pane_area: Some(compute_core_pane_area(resized_viewport_size)),
+                can_pan_panes: false,
                 cell_size: Some(measured_cell_size),
             },
         }
@@ -7543,6 +7789,7 @@ fn a_terminal_resize_reports_its_measured_cell_size() {
                     row_count: 40,
                 },
                 pane_area: None,
+                can_pan_panes: false,
                 cell_size: Some(measured_cell_size),
             },
             build_input_read_stamp(Instant::now()),
@@ -7887,7 +8134,7 @@ fn a_paste_too_big_for_one_frame_sends_nothing_and_warns() {
     assert_eq!(
         posted_texts,
         vec![String::from(
-            "The paste is larger than 16 MiB. Nothing was pasted."
+            "The paste is larger than 16 MiB. Nothing was pasted. Paste it in smaller parts."
         )]
     );
 }
@@ -8217,6 +8464,7 @@ fn build_native_image_snapshot() -> RenderSnapshot {
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tabs_metadata: vec![TabMetadata {
                 tab_id,
@@ -8224,6 +8472,8 @@ fn build_native_image_snapshot() -> RenderSnapshot {
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: false,
+                pane_name: None,
+                pane_folder: None,
             }],
             floating_pane_slots: Vec::new(),
             floating_panes: Vec::new(),
@@ -8234,7 +8484,8 @@ fn build_native_image_snapshot() -> RenderSnapshot {
             pane_id,
             hyperlink_pane_number: None,
             hyperlinks: Vec::new(),
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             cursor_snapshot: CursorSnapshot {
                 row_index: 0,
                 column_index: 0,
@@ -8633,6 +8884,7 @@ fn a_failed_paint_keeps_the_placement_confirmation_waiting_for_its_frame() {
     let command_id = CommandId::new();
     crate::tests::record_pending_placement_command(&mut client, command_id);
     next_frame.client_snapshot.last_applied_placement_command_id = Some(command_id);
+    next_frame.session_snapshot.session_name = "renamed".to_string();
     screen.paint_driver.backend.should_fail_draw = true;
 
     assert_eq!(
@@ -8685,6 +8937,29 @@ fn a_failed_native_frame_keeps_an_idle_retry_wakeup() {
 }
 
 #[test]
+fn a_screen_that_forgot_its_session_draws_no_frame_of_it_again() {
+    let mut screen = Screen::from_backend_with_graphics_support(
+        FailingBackend::from_terminal_size(TEST_VIEWPORT_SIZE),
+        TEST_VIEWPORT_SIZE,
+        terminal::GraphicsSupport::Unsupported,
+        None,
+    );
+    let mut client = build_test_client();
+    let render_snapshot = build_native_image_snapshot();
+    let active_tab_id = render_snapshot.client_snapshot.active_tab_id;
+    screen
+        .draw_snapshot(&mut client, render_snapshot)
+        .expect("the frame paints");
+
+    screen.forget_session();
+
+    assert!(screen.shown_tab_snapshot.is_none());
+    assert!(screen
+        .refresh(&mut build_test_client(), Some(active_tab_id))
+        .is_none());
+}
+
+#[test]
 fn a_repeated_native_frame_failure_uses_capped_retry_delay() {
     let mut screen = Screen::from_backend_with_graphics_support(
         FailingBackend::from_terminal_size(TEST_VIEWPORT_SIZE),
@@ -8730,7 +9005,7 @@ fn a_repeated_native_frame_failure_uses_capped_retry_delay() {
             screen.refresh_at(&mut client, Some(active_tab_id), retry_at);
             assert!(
                 Instant::now() < deadline,
-                "native image retry did not reach the next failed commit"
+                "native image retry did not reach the next failed commit."
             );
             if screen.native_retry_delay > expected_delay {
                 break;
@@ -9641,17 +9916,6 @@ fn assert_attachment_commits_pane_swap_without_waiting_for_resize(
             && confirmed_placement_target == producer_placement_target
             && confirmed_placed_tab_layout == expected_placed_tab_layout
             && confirmed_fired_action == expected_fired_action;
-        producer_sender
-            .send(build_session_event_incoming(
-                SessionEvent::PanePlacementCommitted {
-                    command_id,
-                    source_pane_ids: vec![source_pane_id],
-                    source_tab_id: Some(active_tab_id),
-                    destination_tab_id: Some(active_tab_id),
-                    placement_target: PanePlacementTarget::Tiled(producer_placement_target),
-                },
-            ))
-            .map_err(|send_error| send_error.to_string())?;
         committed_frame
             .client_snapshot
             .last_applied_placement_command_id = Some(command_id);
@@ -9783,12 +10047,15 @@ fn placement_presentation_describes_both_swap_destinations() {
         tab_index: 0,
         is_active: true,
         has_waiting_pane: false,
+        pane_name: None,
+        pane_folder: None,
     }];
     let build_pane_snapshot = |pane_id, pane_title| PaneSnapshot {
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: Some(String::from(pane_title)),
+        pane_name: Some(String::from(pane_title)),
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
             column_index: 0,
@@ -9884,6 +10151,8 @@ fn placement_presentation_describes_a_stack_target_and_names_the_tab_a_floating_
         tab_index: 0,
         is_active: true,
         has_waiting_pane: false,
+        pane_name: None,
+        pane_folder: None,
     }];
     client.set_frame_view(
         active_tab_id,
@@ -9935,7 +10204,7 @@ fn placement_presentation_describes_a_stack_target_and_names_the_tab_a_floating_
         .expect("the pane placement has a visible preview");
     assert_eq!(
         placement_presentation.source_message.detail_text.as_deref(),
-        Some("In main")
+        Some("In tab 1")
     );
     assert_eq!(
         placement_presentation.target_message,
@@ -9962,6 +10231,8 @@ fn placement_presentation_names_group_tab_and_cross_tab_results() {
             tab_index: 1,
             is_active: false,
             has_waiting_pane: false,
+            pane_name: None,
+            pane_folder: None,
         });
     client.set_frame_view(
         source_tab_id,
@@ -10092,7 +10363,7 @@ fn placement_presentation_names_group_tab_and_cross_tab_results() {
     );
     assert_eq!(
         cross_tab_presentation.source_message.detail_text.as_deref(),
-        Some("Other pane takes the old place in work")
+        Some("Other pane takes the old place in this tab")
     );
 }
 
@@ -10111,6 +10382,8 @@ fn placement_presentation_names_the_sessions_refusal_of_the_selected_target() {
             tab_index: 0,
             is_active: true,
             has_waiting_pane: false,
+            pane_name: None,
+            pane_folder: None,
         },
         TabMetadata {
             tab_id: destination_tab_id,
@@ -10118,6 +10391,8 @@ fn placement_presentation_names_the_sessions_refusal_of_the_selected_target() {
             tab_index: 1,
             is_active: false,
             has_waiting_pane: false,
+            pane_name: None,
+            pane_folder: None,
         },
     ];
     client.set_frame_view(
@@ -10183,17 +10458,17 @@ fn placement_presentation_names_the_sessions_refusal_of_the_selected_target() {
         build_refused_presentation(PlacementPreviewError::NoRoom {
             tab_id: destination_tab_id
         }),
-        build_expected_presentation("No room for this pane in logs", "No room")
+        build_expected_presentation("No room for this pane in tab 2", "No room")
     );
     assert_eq!(
         build_refused_presentation(PlacementPreviewError::NoRoom {
             tab_id: source_tab_id
         }),
-        build_expected_presentation("No room for the panes left in main", "No room")
+        build_expected_presentation("No room for the panes left in tab 1", "No room")
     );
     assert_eq!(
         build_refused_presentation(PlacementPreviewError::NoDestinationTabSize),
-        build_expected_presentation("No room to show logs", "No room")
+        build_expected_presentation("No room to show tab 2", "No room")
     );
     assert_eq!(
         build_refused_presentation(PlacementPreviewError::UnpreviewedTarget),
@@ -10287,7 +10562,7 @@ fn the_frame_that_locks_the_client_draws_the_locked_hint_bar() {
         locked_hint_row,
         format!(
             "{:<77}[?]",
-            " Ctrl +  l  Unlock  g  Mouse Select  q  Quit …"
+            " Ctrl +  l Unlock  g Mouse Select  q Quit  Alt +  v Upload Clipboard Image"
         )
     );
     assert_ne!(normal_hint_row, locked_hint_row);
@@ -11144,7 +11419,7 @@ fn run_attachment_until_first_request(
         screen,
         vec![first_incoming],
         false,
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         |_| true,
     )
 }
@@ -11313,7 +11588,7 @@ fn a_viewer_open_request_with_permission_is_answered_with_the_opened_outcome() {
             },
         )],
         true,
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         is_open_on_viewer_answer,
     );
 
@@ -11347,7 +11622,7 @@ fn a_viewer_open_answer_from_another_connection_is_discarded() {
             }),
         ],
         false,
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         is_clipboard_read_answer,
     );
 
@@ -11376,7 +11651,7 @@ fn a_clipboard_read_request_is_refused_as_not_read() {
             },
         )],
         false,
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         is_clipboard_read_answer,
     );
 
@@ -11429,7 +11704,7 @@ fn run_attachment_for_clipboard_copies(
         incoming_sender,
         incoming_receiver,
         None,
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         host_clipboard_writer,
         refuse_every_host_read,
     );
@@ -11583,7 +11858,7 @@ fn run_clipboard_read_after_copy(
         incoming_sender,
         incoming_receiver,
         None,
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         Some(host_clipboard_writer),
         host_clipboard_reader,
     );
@@ -12152,7 +12427,7 @@ fn build_blocked_attempt() -> (AttemptRejoin, mpsc::Receiver<()>, mpsc::Sender<(
 
 /// A session that `client_id` joined on a fresh local connection, and the
 /// session end of that connection.
-fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
+pub(super) fn build_joined_session(client_id: ClientId) -> (JoinedSession, Connection) {
     let (session_connection, reader, writer) = build_test_event_stream();
     let session_id = SessionId::new();
     let joined_session = JoinedSession {
@@ -12986,6 +13261,7 @@ fn keys_resizes_and_stale_frames_while_redialing_send_nothing_and_a_hangup_ends_
                 row_count: 40,
             },
             pane_area: None,
+            can_pan_panes: false,
             cell_size: None,
         },
         Instant::now(),
@@ -13948,8 +14224,8 @@ fn a_binding_typed_against_an_older_painted_frame_during_a_restart_is_held_as_no
     assert_eq!(
         posted_texts,
         vec![
-            String::from("core:toggle-lock: your view changed as you typed"),
-            String::from("core:toggle-notification-center: your view changed as you typed"),
+            String::from("core:toggle-lock: your view changed as you typed."),
+            String::from("core:toggle-notification-center: your view changed as you typed."),
         ]
     );
 
@@ -14017,7 +14293,7 @@ fn a_lock_binding_typed_against_an_older_painted_frame_keeps_the_lock_mode_and_w
     assert_eq!(
         posted_texts,
         vec![String::from(
-            "core:toggle-lock: your view changed as you typed"
+            "core:toggle-lock: your view changed as you typed."
         )]
     );
 }
@@ -14395,6 +14671,11 @@ fn quitting_waits_for_a_stalled_writer_no_longer_than_the_quit_write_wait() {
         session_os_family: OsFamily::Posix,
         waiting_link_click: None,
         session_folder_follow: None,
+        session_mover: build_test_session_mover(),
+        session_list_link: session_list_link::SessionListLink::default(),
+        shared_sessions_base_directory: None,
+        replayed_events: VecDeque::new(),
+        image_cache: paint::ImageCache::new(),
         untaken_inputs: VecDeque::new(),
         offline_hold: None,
         held_input_typed_at: None,
@@ -14690,7 +14971,7 @@ fn a_released_image_leaves_the_encode_cache_and_gives_its_bytes_back() {
 }
 
 #[test]
-fn leaving_while_reconnecting_exits_zero_and_names_no_next_session() {
+fn leaving_while_reconnecting_exits_zero() {
     let report_result = report_attachment_ending(
         &build_local_home(),
         AttachmentEnding::LeftWhileReconnecting,
@@ -14698,10 +14979,7 @@ fn leaving_while_reconnecting_exits_zero_and_names_no_next_session() {
         None,
     );
 
-    let Ok(next_session_id) = report_result else {
-        panic!("leaving while reconnecting is no error");
-    };
-    assert_eq!(next_session_id, None);
+    report_result.expect("leaving while reconnecting is no error");
 }
 
 #[test]
@@ -14722,6 +15000,7 @@ fn incoming_batch_leaves_events_past_the_per_pass_limit_queued() {
                     row_count: 30,
                 },
                 pane_area: None,
+                can_pan_panes: false,
                 cell_size: None,
             },
             Instant::now(),
@@ -14756,6 +15035,7 @@ fn incoming_batch_leaves_events_past_the_per_pass_limit_queued() {
             client_id: actual_client_id,
             viewport_size,
             pane_area,
+            can_pan_panes: false,
             cell_size,
         }] => {
             assert_eq!(*actual_client_id, client_id);
@@ -14797,6 +15077,7 @@ fn incoming_queue_stops_producers_at_its_fixed_capacity() {
                 row_count: 30,
             },
             pane_area: None,
+            can_pan_panes: false,
             cell_size: None,
         },
         Instant::now(),
@@ -14810,6 +15091,7 @@ fn incoming_queue_stops_producers_at_its_fixed_capacity() {
         client_id: actual_client_id,
         viewport_size,
         pane_area,
+        can_pan_panes: false,
         cell_size,
     }] = terminal_input.runtime_events.as_slice()
     else {
@@ -14865,6 +15147,7 @@ fn terminal_input_queue_stops_the_reader_at_its_fixed_capacity() {
             client_id,
             viewport_size: resized_viewport_size,
             pane_area: None,
+            can_pan_panes: false,
             cell_size: None,
         }],
         read_stamp: build_input_read_stamp(read_at),
@@ -14881,6 +15164,7 @@ fn terminal_input_queue_stops_the_reader_at_its_fixed_capacity() {
         client_id: actual_client_id,
         viewport_size,
         pane_area,
+        can_pan_panes: false,
         cell_size,
     }] = rejected_runtime_events.as_slice()
     else {
@@ -14983,6 +15267,7 @@ fn a_new_connection_is_told_the_size_the_terminal_is_now() {
     let IpcRequestKind::Resize {
         viewport_size,
         pane_area,
+        can_pan_panes,
         cell_size,
     } = request.request_kind
     else {
@@ -14999,6 +15284,7 @@ fn a_new_connection_is_told_the_size_the_terminal_is_now() {
         "this client reports the pane area left by the built-in rows"
     );
     assert_eq!(cell_size, None);
+    assert!(!can_pan_panes, "a terminal client pans no pane");
     assert_eq!(
         request_receiver.try_recv().err(),
         Some(mpsc::TryRecvError::Empty),
@@ -15236,14 +15522,13 @@ fn a_session_id_reads_as_an_id_and_every_other_value_as_a_display_name() {
 
 #[test]
 fn a_number_too_large_to_parse_is_refused_like_any_other_line() {
-    let session_rows = vec![build_test_session_row("a")];
-    let selection_error = parse_session_selection(&session_rows, "99999999999999999999999999")
+    let session_rows = [build_test_session_row("a")];
+    let selection_error = parse_session_selection(session_rows.len(), "99999999999999999999999999")
         .expect_err("a number past the end of `usize` names no listed row");
 
     assert_eq!(
         selection_error.to_string(),
-        "invalid arguments: `99999999999999999999999999` is not one of the listed \
-         sessions; expected a number 1 to 1"
+        "invalid arguments: `99999999999999999999999999` is not one of the listed sessions. Expected a number 1 to 1."
     );
     assert_eq!(
         CliExitCode::from(&selection_error),
@@ -15253,10 +15538,11 @@ fn a_number_too_large_to_parse_is_refused_like_any_other_line() {
 
 #[test]
 fn spaces_around_the_typed_number_still_pick_that_row() {
-    let session_rows = vec![build_test_session_row("a"), build_test_session_row("b")];
+    let session_rows = [build_test_session_row("a"), build_test_session_row("b")];
 
     assert_eq!(
-        parse_session_selection(&session_rows, "  2  \n").expect("the trimmed line names row 2"),
+        parse_session_selection(session_rows.len(), "  2  \n")
+            .expect("the trimmed line names row 2"),
         1
     );
 }
@@ -15309,6 +15595,10 @@ fn build_swapped_pane_frames(
         build_frame_slot(left_pane_id, right_outer_rect),
         build_frame_slot(right_pane_id, left_outer_rect),
     ];
+    committed_frame
+        .session_snapshot
+        .active_tab_snapshot
+        .last_pane_placement = Some(build_last_pane_placement(CommandId::new()));
     (initial_frame, committed_frame)
 }
 
@@ -15358,19 +15648,16 @@ fn another_viewers_accepted_swap_slides_both_panes_to_their_new_rects() {
         .active_tab_snapshot
         .clone();
 
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
-    assert_eq!(
-        screen.refresh_at(&mut client, Some(active_tab_id), started_at),
-        None,
-        "the notice waits for the session frame that carries the placement"
-    );
     screen.pending_snapshot = Some(committed_snapshot);
     let committed_mouse_frame = screen
         .commit_pending_snapshot(&mut client, started_at)
         .expect("the committed frame paints");
     assert_eq!(
-        screen.shown_tab_snapshot.as_ref(),
-        Some(&initial_tab_snapshot),
+        screen.shown_tab_snapshot,
+        Some(TabSnapshot {
+            last_pane_placement: committed_tab_snapshot.last_pane_placement.clone(),
+            ..initial_tab_snapshot
+        }),
         "the slide starts from the rects already on screen"
     );
     assert_eq!(
@@ -15422,7 +15709,7 @@ fn another_viewers_accepted_swap_slides_both_panes_to_their_new_rects() {
         "80 ms into 160 ms the ease-out has covered 0.875 of each 41-column move"
     );
 
-    let end_time = started_at + PLACEMENT_ANIMATION_DURATION;
+    let end_time = started_at + SLIDE_DURATION;
     assert_eq!(
         screen.compute_next_placement_animation_wakeup_at(
             end_time,
@@ -15456,48 +15743,21 @@ fn another_viewers_accepted_swap_slides_both_panes_to_their_new_rects() {
 }
 
 #[test]
-fn a_committed_frame_without_a_placement_notice_draws_the_new_rects_at_once() {
+fn a_committed_frame_with_no_new_placement_draws_the_new_rects_at_once() {
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (_, _, committed_snapshot) =
+    let (_, _, mut committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    committed_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .last_pane_placement = None;
     let committed_tab_snapshot = committed_snapshot
         .session_snapshot
         .active_tab_snapshot
         .clone();
 
-    screen.pending_snapshot = Some(committed_snapshot);
-    screen
-        .commit_pending_snapshot(&mut client, started_at)
-        .expect("the committed frame paints");
-
-    assert_eq!(
-        screen.shown_tab_snapshot.as_ref(),
-        Some(&committed_tab_snapshot)
-    );
-    assert_eq!(
-        screen.compute_next_placement_animation_wakeup_at(
-            started_at,
-            FRAME_INTERVAL_DURATION_AT_60_FRAMES_PER_SECOND
-        ),
-        None
-    );
-}
-
-#[test]
-fn a_placement_notice_for_another_tab_draws_the_new_rects_at_once() {
-    let mut client = build_test_client();
-    let mut screen = build_test_screen();
-    let started_at = Instant::now();
-    let (_, _, committed_snapshot) =
-        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
-    let committed_tab_snapshot = committed_snapshot
-        .session_snapshot
-        .active_tab_snapshot
-        .clone();
-
-    screen.note_committed_placement([Some(TabId::new()), Some(TabId::new())]);
     screen.pending_snapshot = Some(committed_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
@@ -15522,14 +15782,13 @@ fn reduced_motion_draws_another_viewers_accepted_placement_at_once() {
     client.client_config.should_reduce_motion = true;
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (active_tab_id, _, committed_snapshot) =
+    let (_, _, committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
     let committed_tab_snapshot = committed_snapshot
         .session_snapshot
         .active_tab_snapshot
         .clone();
 
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
     screen.pending_snapshot = Some(committed_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
@@ -15553,9 +15812,8 @@ fn a_frame_for_another_tab_during_a_committed_placement_slide_draws_that_tab_at_
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (active_tab_id, _, committed_snapshot) =
+    let (_, _, committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
     screen.pending_snapshot = Some(committed_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
@@ -15586,27 +15844,11 @@ fn a_frame_for_another_tab_during_a_committed_placement_slide_draws_that_tab_at_
     );
 }
 
-/// When [`run_attachment_with_committed_swap_notice`] detaches the viewer,
-/// counted from the draw of the committed frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ViewerDetachMoment {
-    /// Once twice [`PLACEMENT_ANIMATION_DURATION`] has passed.
-    AfterTwoSlideDurations,
-    /// Once the viewer has drawn a third frame and its drawn cells equal a
-    /// fresh viewer's draw of the committed frame.
-    AfterCommittedLayoutDrawn,
-}
-
-/// Run an attachment that paints the swapped-pane frames with a commit notice
-/// for `notice_command_id` between them. With `pending_command_id` set, the
-/// client waits for that placement command. The session detaches the viewer at
-/// `viewer_detach_moment`. Returns the draw count, the tab drawn last, and the
-/// committed frame's tab.
-fn run_attachment_with_committed_swap_notice(
-    pending_command_id: Option<CommandId>,
-    notice_command_id: CommandId,
-    viewer_detach_moment: ViewerDetachMoment,
-) -> (usize, Option<TabSnapshot>, TabSnapshot) {
+/// Run an attachment that paints the two swapped-pane frames. The session
+/// detaches the viewer once it has drawn a third frame whose cells equal a
+/// fresh viewer's draw of the second frame. Returns the draw count, the
+/// tab drawn last, and the second frame's tab.
+fn run_attachment_with_committed_swap() -> (usize, Option<TabSnapshot>, TabSnapshot) {
     let mut client = build_test_client();
     let client_id = client.get_client_id();
     let session_id = SessionId::new();
@@ -15614,7 +15856,6 @@ fn run_attachment_with_committed_swap_notice(
     let right_pane_id = PaneId::new();
     let (mut initial_frame, mut committed_frame) =
         build_swapped_pane_frames(left_pane_id, right_pane_id);
-    let active_tab_id = initial_frame.client_snapshot.active_tab_id;
     for painted_frame in [&mut initial_frame, &mut committed_frame] {
         painted_frame.session_snapshot.session_id = session_id;
         painted_frame.client_snapshot.client_id = client_id;
@@ -15626,19 +15867,6 @@ fn run_attachment_with_committed_swap_notice(
         .session_snapshot
         .active_tab_snapshot;
     client.set_session_id(session_id);
-    if let Some(pending_command_id) = pending_command_id {
-        client.placement_state.placement_mode = Some(PlacementMode {
-            source_pane_id: left_pane_id,
-            source_tab_id: Some(active_tab_id),
-            destination_tab_id: active_tab_id,
-            placement_direction: Direction::Right,
-            placement_target: Some(TiledPlacementTarget::Swap {
-                target_pane_id: right_pane_id,
-            }),
-            pending_placement_command_id: Some(pending_command_id),
-        });
-    }
-
     let draw_count = Arc::new(AtomicUsize::new(0));
     let failing_backend = FailingBackend::from_terminal_size_with_draw_count(
         TEST_VIEWPORT_SIZE,
@@ -15652,11 +15880,6 @@ fn run_attachment_with_committed_swap_notice(
     let producer_sender = incoming_sender.clone();
     let producer_draw_count = Arc::clone(&draw_count);
     let producer_thread = thread::spawn(move || -> Result<(), String> {
-        let send_session_event = |session_event: SessionEvent| {
-            producer_sender
-                .send(build_session_event_incoming(session_event))
-                .map_err(|send_error| send_error.to_string())
-        };
         producer_sender
             .send(Incoming::Painted {
                 connection_index: INITIAL_CONNECTION_INDEX,
@@ -15667,15 +15890,6 @@ fn run_attachment_with_committed_swap_notice(
             let _ = producer_sender.send(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
             return Err(String::from("the first frame was not drawn"));
         }
-        send_session_event(SessionEvent::PanePlacementCommitted {
-            command_id: notice_command_id,
-            source_pane_ids: vec![left_pane_id],
-            source_tab_id: Some(active_tab_id),
-            destination_tab_id: Some(active_tab_id),
-            placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Swap {
-                target_pane_id: right_pane_id,
-            }),
-        })?;
         producer_sender
             .send(Incoming::Painted {
                 connection_index: INITIAL_CONNECTION_INDEX,
@@ -15686,26 +15900,20 @@ fn run_attachment_with_committed_swap_notice(
             let _ = producer_sender.send(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
             return Err(String::from("the committed frame was not drawn"));
         }
-        match viewer_detach_moment {
-            ViewerDetachMoment::AfterTwoSlideDurations => {
-                thread::sleep(PLACEMENT_ANIMATION_DURATION * 2);
-            }
-            ViewerDetachMoment::AfterCommittedLayoutDrawn => {
-                if !wait_for_drawn_buffer(
-                    &producer_draw_count,
-                    3,
-                    &drawn_buffer,
-                    &committed_layout_buffer,
-                ) {
-                    let _ = producer_sender
-                        .send(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
-                    return Err(String::from(
-                        "the slide did not end on the committed layout",
-                    ));
-                }
-            }
+        if !wait_for_drawn_buffer(
+            &producer_draw_count,
+            3,
+            &drawn_buffer,
+            &committed_layout_buffer,
+        ) {
+            let _ = producer_sender.send(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
+            return Err(String::from(
+                "the slide did not end on the committed layout",
+            ));
         }
-        send_session_event(SessionEvent::Detached)
+        producer_sender
+            .send(build_session_event_incoming(SessionEvent::Detached))
+            .map_err(|send_error| send_error.to_string())
     });
     let mut cell_size_query = terminal::CellSizeQuery::from_current_measurement(None, false, false);
     let attachment_ending = run_attachment(
@@ -15739,11 +15947,7 @@ fn run_attachment_with_committed_swap_notice(
 #[test]
 fn an_attached_viewer_slides_a_placement_another_viewer_committed() {
     let (draw_count, shown_tab_snapshot, committed_tab_snapshot) =
-        run_attachment_with_committed_swap_notice(
-            None,
-            CommandId::new(),
-            ViewerDetachMoment::AfterCommittedLayoutDrawn,
-        );
+        run_attachment_with_committed_swap();
 
     assert!(
         draw_count >= 3,
@@ -15754,39 +15958,20 @@ fn an_attached_viewer_slides_a_placement_another_viewer_committed() {
 }
 
 #[test]
-fn an_attached_viewer_draws_its_own_committed_placement_without_a_second_slide() {
-    let command_id = CommandId::new();
-    let (draw_count, shown_tab_snapshot, committed_tab_snapshot) =
-        run_attachment_with_committed_swap_notice(
-            Some(command_id),
-            command_id,
-            ViewerDetachMoment::AfterTwoSlideDurations,
-        );
-
-    assert_eq!(
-        draw_count, 2,
-        "only the first frame and the committed frame draw"
-    );
-    assert_eq!(shown_tab_snapshot, Some(committed_tab_snapshot));
-}
-
-#[test]
-fn a_connection_reset_ends_a_committed_placement_slide_and_drops_waiting_notices() {
+fn a_connection_reset_ends_a_committed_placement_slide() {
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (active_tab_id, _, committed_snapshot) =
+    let (_, _, committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
     let committed_tab_snapshot = committed_snapshot
         .session_snapshot
         .active_tab_snapshot
         .clone();
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
     screen.pending_snapshot = Some(committed_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
         .expect("the committed frame paints");
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
 
     screen.reset_connection();
 
@@ -15804,7 +15989,7 @@ fn a_connection_reset_ends_a_committed_placement_slide_and_drops_waiting_notices
     assert_eq!(
         screen.shown_tab_snapshot.as_ref(),
         Some(&committed_tab_snapshot),
-        "a notice from before the reset starts no slide"
+        "the frame on the screen before the reset starts no slide"
     );
     assert_eq!(
         screen.compute_next_placement_animation_wakeup_at(
@@ -15816,22 +16001,35 @@ fn a_connection_reset_ends_a_committed_placement_slide_and_drops_waiting_notices
 }
 
 #[test]
-fn a_placement_notice_whose_frame_keeps_every_rect_starts_no_slide() {
+fn a_placement_whose_frame_keeps_every_rect_starts_no_slide() {
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (active_tab_id, initial_tab_snapshot, _) =
+    let (_, initial_tab_snapshot, _) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
 
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
-    screen.pending_snapshot = screen.last_snapshot.clone();
+    let mut unchanged_snapshot = screen.last_snapshot.clone().expect("the initial frame");
+    unchanged_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .last_pane_placement = Some(build_last_pane_placement(CommandId::new()));
+    screen.pending_snapshot = Some(unchanged_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
         .expect("the unchanged frame paints");
 
     assert_eq!(
         screen.shown_tab_snapshot.as_ref(),
-        Some(&initial_tab_snapshot)
+        Some(&TabSnapshot {
+            last_pane_placement: screen.last_snapshot.as_ref().and_then(|snapshot| {
+                snapshot
+                    .session_snapshot
+                    .active_tab_snapshot
+                    .last_pane_placement
+                    .clone()
+            }),
+            ..initial_tab_snapshot
+        })
     );
     assert_eq!(
         screen.compute_next_placement_animation_wakeup_at(
@@ -15881,7 +16079,7 @@ fn hold_same_tab_placement_preview(
     let tab_size = tab_snapshot.layout_area.solved_size;
     let placement_preview = Arc::new(PlacementPreview::Available(Box::new(PlacementSnapshot {
         source_pane_id,
-        source: PlacementSource::Tiled(build_frame_placement_tab_snapshot(tab_snapshot)),
+        source: PlacementSource::Tiled(Box::new(build_frame_placement_tab_snapshot(tab_snapshot))),
         destination_tab_id: active_tab_id,
         destination_tab_snapshot: None,
         pane_sizing: koshi_layout::solver::PaneSizing::default(),
@@ -15969,7 +16167,9 @@ fn a_floating_placement_source_paints_the_tab_as_it_is_until_it_selects_a_target
         screen.shown_placement_display,
         Some(PlacementDisplay {
             placement_preview: Arc::clone(&placement_preview),
-            displayed_tab_snapshot: get_displayed_tab_snapshot(&placement_preview).clone(),
+            displayed_tab_snapshot: get_displayed_tab_snapshot(&placement_preview)
+                .tab_snapshot
+                .clone(),
         })
     );
 
@@ -15998,7 +16198,7 @@ fn a_floating_placement_source_paints_the_tab_as_it_is_until_it_selects_a_target
         screen.shown_placement_display,
         Some(PlacementDisplay {
             placement_preview,
-            displayed_tab_snapshot: placed_tab_snapshot,
+            displayed_tab_snapshot: placed_tab_snapshot.tab_snapshot,
         }),
         "the selected target draws the tab with the floating pane placed"
     );
@@ -16026,6 +16226,8 @@ fn a_floating_source_target_with_no_room_paints_the_tab_as_it_is_and_names_the_r
         tab_index: 0,
         is_active: true,
         has_waiting_pane: false,
+        pane_name: None,
+        pane_folder: None,
     }];
     let mut placement_snapshot = placement_preview
         .find_placement_snapshot()
@@ -16048,7 +16250,9 @@ fn a_floating_source_target_with_no_room_paints_the_tab_as_it_is_and_names_the_r
 
     let expected_placement_display = PlacementDisplay {
         placement_preview: Arc::clone(&refused_placement_preview),
-        displayed_tab_snapshot: get_displayed_tab_snapshot(&refused_placement_preview).clone(),
+        displayed_tab_snapshot: get_displayed_tab_snapshot(&refused_placement_preview)
+            .tab_snapshot
+            .clone(),
     };
     let expected_placement_presentation = PanePlacementPresentation {
         source_pane_id: floating_slot_pane_id,
@@ -16059,7 +16263,7 @@ fn a_floating_source_target_with_no_room_paints_the_tab_as_it_is_and_names_the_r
             detail_text: Some("Choose another place · Esc to cancel".to_string()),
         },
         target_message: Some(PanePlacementMessage {
-            full_text: "No room for this pane in main".to_string(),
+            full_text: "No room for this pane in tab 1".to_string(),
             compact_text: "No room",
             detail_text: Some("Choose another place · Esc to cancel".to_string()),
         }),
@@ -16118,43 +16322,51 @@ fn a_new_preview_animation_starts_from_the_last_visible_layout() {
         .outer_rect
         .origin
         .column = 12;
-    screen.shown_placement_display = Some(PlacementDisplay {
-        placement_preview: Arc::clone(&placement_preview),
-        displayed_tab_snapshot: shown_tab_snapshot.clone(),
-    });
+    // The content stands one cell inside the moved box.
+    shown_tab_snapshot.tab_snapshot.layout_area.pane_slots[0]
+        .content_rect
+        .as_mut()
+        .expect("the first pane shows content")
+        .origin
+        .column = 13;
+    screen.shown_tab_snapshot = Some(shown_tab_snapshot.tab_snapshot.clone());
 
-    let placement_display = screen.update_placement_display(&mut client, started_at);
+    let displayed_layout = screen.update_layout_animation(&mut client, started_at);
 
     assert_eq!(
-        placement_display,
-        Some(PlacementDisplay {
-            placement_preview,
-            displayed_tab_snapshot: shown_tab_snapshot.clone(),
-        })
+        displayed_layout,
+        (
+            Some(PlacementDisplay {
+                placement_preview,
+                displayed_tab_snapshot: shown_tab_snapshot.tab_snapshot.clone(),
+            }),
+            None
+        )
     );
     assert_eq!(
-        screen.placement_animation,
-        Some(PlacementAnimation {
-            from_tab_snapshot: shown_tab_snapshot,
-            to_tab_snapshot: base_tab_snapshot,
+        screen.layout_animation,
+        Some(LayoutAnimation {
+            from_tab_snapshot: shown_tab_snapshot.tab_snapshot,
+            to_tab_snapshot: base_tab_snapshot.tab_snapshot,
+            raised_pane_ids: vec![source_pane_id],
             started_at,
         })
     );
 }
 
 #[test]
-fn a_placement_preview_ends_a_committed_placement_slide() {
+fn a_preview_of_the_tab_a_slide_reaches_keeps_the_slide() {
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
     let (active_tab_id, _, committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
-    let committed_tab_snapshot = committed_snapshot
+    let source_pane_id = committed_snapshot
         .session_snapshot
         .active_tab_snapshot
-        .clone();
-    let source_pane_id = committed_tab_snapshot.layout_area.pane_slots[0].pane_id;
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
+        .layout_area
+        .pane_slots[0]
+        .pane_id;
     screen.pending_snapshot = Some(committed_snapshot.clone());
     screen
         .commit_pending_snapshot(&mut client, started_at)
@@ -16167,16 +16379,16 @@ fn a_placement_preview_ends_a_committed_placement_slide() {
         .expect("the placement preview paints");
 
     assert_eq!(
-        screen.shown_tab_snapshot.as_ref(),
-        Some(&committed_tab_snapshot),
-        "the preview draws its own tab in place of the slide"
+        list_shown_pane_rects(&screen)[0].0.origin,
+        Point { column: 36, row: 0 },
+        "the preview draws the slide 80 ms in"
     );
     assert_eq!(
         screen.compute_next_placement_animation_wakeup_at(
             halfway_time,
             FRAME_INTERVAL_DURATION_AT_60_FRAMES_PER_SECOND
         ),
-        None
+        Some(FRAME_INTERVAL_DURATION_AT_60_FRAMES_PER_SECOND)
     );
 }
 
@@ -16208,12 +16420,16 @@ fn a_session_frame_with_no_preview_drops_the_placement_preview_before_painting()
         .expect("the committed frame paints");
 
     assert_eq!(client.find_held_placement_preview(), None);
-    assert_eq!(screen.placement_view, None);
     assert_eq!(screen.shown_placement_display, None);
     assert_eq!(
-        screen.shown_tab_snapshot.as_ref(),
-        Some(&committed_tab_snapshot),
-        "the committed rects draw in place of the preview"
+        screen.layout_animation,
+        Some(LayoutAnimation {
+            from_tab_snapshot: initial_tab_snapshot,
+            to_tab_snapshot: committed_tab_snapshot,
+            raised_pane_ids: vec![source_pane_id],
+            started_at,
+        }),
+        "the panes slide from the preview to the committed tab"
     );
 }
 
@@ -16234,34 +16450,31 @@ fn a_screen_preview_the_client_no_longer_holds_is_dropped_at_the_next_refresh() 
         initial_tab_snapshot.layout_area.pane_slots[0].pane_id,
     );
     client.cancel_placement_mode();
-    screen.placement_view = PlacementView::build(placement_preview, None);
+    screen.shown_placement_display = Some(PlacementDisplay {
+        placement_preview,
+        displayed_tab_snapshot: initial_tab_snapshot,
+    });
     assert_eq!(client.get_placement_snapshot(), None);
 
     screen.refresh_at(&mut client, Some(active_tab_id), started_at);
 
-    assert_eq!(screen.placement_view, None);
+    assert_eq!(screen.shown_placement_display, None);
 }
 
 #[test]
-fn a_frame_with_no_preview_slides_the_preview_back_to_its_tab_then_ends_it_while_the_placement_waits(
-) {
+fn a_frame_with_no_preview_slides_from_the_preview_to_its_tab_while_the_placement_waits() {
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (active_tab_id, initial_tab_snapshot, committed_snapshot) =
+    let (active_tab_id, initial_tab_snapshot, _) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
     let initial_snapshot = screen
         .last_snapshot
         .clone()
         .expect("the first frame is shown");
-    let committed_tab_snapshot = committed_snapshot
-        .session_snapshot
-        .active_tab_snapshot
-        .clone();
     let source_pane_id = initial_tab_snapshot.layout_area.pane_slots[0].pane_id;
     let target_pane_id = initial_tab_snapshot.layout_area.pane_slots[1].pane_id;
-    let placement_preview =
-        hold_same_tab_placement_preview(&mut client, &initial_snapshot, source_pane_id);
+    hold_same_tab_placement_preview(&mut client, &initial_snapshot, source_pane_id);
     let placement_mode = client
         .placement_state
         .placement_mode
@@ -16272,9 +16485,12 @@ fn a_frame_with_no_preview_slides_the_preview_back_to_its_tab_then_ends_it_while
     screen
         .refresh_at(&mut client, Some(active_tab_id), started_at)
         .expect("the swap target paints");
+    let frame_time = started_at + SLIDE_DURATION;
+    screen
+        .refresh_at(&mut client, Some(active_tab_id), frame_time)
+        .expect("the swap target settles");
 
-    let frame_time = started_at + Duration::from_millis(10);
-    screen.pending_snapshot = Some(committed_snapshot);
+    screen.pending_snapshot = Some(initial_snapshot);
     screen
         .commit_pending_snapshot(&mut client, frame_time)
         .expect("the frame with no preview paints");
@@ -16282,23 +16498,20 @@ fn a_frame_with_no_preview_slides_the_preview_back_to_its_tab_then_ends_it_while
     assert!(client.is_placement_confirmation_pending());
     assert_eq!(client.find_held_placement_preview(), None);
     assert_eq!(
-        screen
-            .placement_animation
-            .as_ref()
-            .map(|placement_animation| (
-                &placement_animation.to_tab_snapshot,
-                placement_animation.started_at
-            )),
-        Some((get_displayed_tab_snapshot(&placement_preview), frame_time)),
-        "the preview slides back to its tab as it is"
+        screen.layout_animation.as_ref().map(|layout_animation| (
+            &layout_animation.to_tab_snapshot,
+            layout_animation.started_at
+        )),
+        Some((&initial_tab_snapshot, frame_time)),
+        "the panes slide to the frame's tab"
     );
 
-    let settled_time = frame_time + PLACEMENT_ANIMATION_DURATION;
+    let settled_time = frame_time + SLIDE_DURATION;
     screen
         .refresh_at(&mut client, Some(active_tab_id), settled_time)
         .expect("the frame without the preview paints");
 
-    assert_eq!(screen.placement_view, None);
+    assert_eq!(screen.shown_placement_display, None);
     assert_eq!(
         screen.compute_next_placement_animation_wakeup_at(
             settled_time,
@@ -16308,7 +16521,7 @@ fn a_frame_with_no_preview_slides_the_preview_back_to_its_tab_then_ends_it_while
     );
     assert_eq!(
         screen.shown_tab_snapshot.as_ref(),
-        Some(&committed_tab_snapshot)
+        Some(&initial_tab_snapshot)
     );
 }
 
@@ -16322,7 +16535,7 @@ fn assert_committed_tab_change_starts_no_slide(
     let mut client = build_test_client();
     let mut screen = build_test_screen();
     let started_at = Instant::now();
-    let (active_tab_id, _, mut committed_snapshot) =
+    let (_, _, mut committed_snapshot) =
         paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
     apply_tab_change(&mut committed_snapshot.session_snapshot.active_tab_snapshot);
     let committed_tab_snapshot = committed_snapshot
@@ -16330,7 +16543,6 @@ fn assert_committed_tab_change_starts_no_slide(
         .active_tab_snapshot
         .clone();
 
-    screen.note_committed_placement([Some(active_tab_id), Some(active_tab_id)]);
     screen.pending_snapshot = Some(committed_snapshot);
     screen
         .commit_pending_snapshot(&mut client, started_at)
@@ -16369,15 +16581,536 @@ fn a_committed_frame_with_another_tab_size_layout_mode_or_no_room_starts_no_slid
     });
 }
 
+/// How a test ends the pane placement mode or keeps it after a confirmation.
+const CONFIRMING_MODES: [(PlacementModeLifetime, bool); 3] = [
+    (PlacementModeLifetime::UntilDragEnds, false),
+    (PlacementModeLifetime::UntilCancelled, false),
+    (PlacementModeLifetime::UntilCancelled, true),
+];
+
+/// How far each pane `screen` drew last is from its slot in `end_tab_snapshot`:
+/// the columns and rows between the two outer rects, added up, in slot order of
+/// `end_tab_snapshot`. A pane that is not drawn is left out.
+fn list_pane_distances(screen: &Screen<TestBackend>, end_tab_snapshot: &TabSnapshot) -> Vec<u32> {
+    let shown_tab_snapshot = screen
+        .shown_tab_snapshot
+        .as_ref()
+        .expect("the screen drew a tab");
+    end_tab_snapshot
+        .layout_area
+        .pane_slots
+        .iter()
+        .filter_map(|end_pane_slot| {
+            let shown_rect = shown_tab_snapshot
+                .layout_area
+                .pane_slots
+                .iter()
+                .find(|pane_slot| pane_slot.pane_id == end_pane_slot.pane_id)?
+                .outer_rect;
+            let end_rect = end_pane_slot.outer_rect;
+            Some(
+                [
+                    (shown_rect.origin.column, end_rect.origin.column),
+                    (shown_rect.origin.row, end_rect.origin.row),
+                    (shown_rect.size.column_count, end_rect.size.column_count),
+                    (shown_rect.size.row_count, end_rect.size.row_count),
+                ]
+                .map(|(shown, end)| u32::from(shown.abs_diff(end)))
+                .iter()
+                .sum(),
+            )
+        })
+        .collect()
+}
+
+/// Put `client` in pane placement mode on the drawn swapped-pane frame, select
+/// `placement_target` for the left pane, draw the preview at `started_at`, and
+/// record a pending confirmation. Returns the confirmed frame, which shows the
+/// preview's placed tab, and that tab.
+fn confirm_placement_from_preview(
+    client: &mut Client,
+    screen: &mut Screen<TestBackend>,
+    (lifetime, should_stay): (PlacementModeLifetime, bool),
+    build_placement_target: impl Fn(TabId, PaneId) -> TiledPlacementTarget,
+    started_at: Instant,
+) -> (RenderSnapshot, TabSnapshot) {
+    client
+        .client_config
+        .should_stay_in_pane_placement_mode_after_placement = should_stay;
+    let (active_tab_id, initial_tab_snapshot, _) =
+        paint_initial_swapped_pane_frame(client, screen, started_at);
+    let initial_snapshot = screen.last_snapshot.clone().expect("the first frame");
+    let source_pane_id = initial_tab_snapshot.layout_area.pane_slots[0].pane_id;
+    let target_pane_id = initial_tab_snapshot.layout_area.pane_slots[1].pane_id;
+    let placement_preview =
+        hold_same_tab_placement_preview(client, &initial_snapshot, source_pane_id);
+    client.placement_state.placement_mode_lifetime = lifetime;
+    let placement_target = build_placement_target(active_tab_id, target_pane_id);
+    let command_id = CommandId::new();
+    let placement_mode = client
+        .placement_state
+        .placement_mode
+        .as_mut()
+        .expect("pane placement mode is on");
+    placement_mode.placement_target = Some(placement_target.clone());
+    screen
+        .refresh_at(client, Some(active_tab_id), started_at)
+        .expect("the target paints");
+    let placed_tab_snapshot = placement_preview
+        .find_placement_snapshot()
+        .and_then(|placement_snapshot| {
+            placement_snapshot
+                .build_placed_preview(&placement_target)
+                .ok()
+        })
+        .expect("the tab takes the placement")
+        .placed_tab_snapshot
+        .tab_snapshot;
+    client
+        .placement_state
+        .placement_mode
+        .as_mut()
+        .expect("pane placement mode is on")
+        .pending_placement_command_id = Some(command_id);
+
+    let mut confirmed_snapshot = initial_snapshot;
+    confirmed_snapshot.session_snapshot.active_tab_snapshot = TabSnapshot {
+        last_pane_placement: Some(build_last_pane_placement(command_id)),
+        ..placed_tab_snapshot.clone()
+    };
+    confirmed_snapshot
+        .client_snapshot
+        .last_applied_placement_command_id = Some(command_id);
+    confirmed_snapshot.placement_preview = should_stay.then(|| {
+        let mut confirmed_client = build_test_client();
+        hold_same_tab_placement_preview(&mut confirmed_client, &confirmed_snapshot, source_pane_id)
+    });
+    (confirmed_snapshot, placed_tab_snapshot)
+}
+
 #[test]
-fn a_committed_placement_records_only_the_tab_ids_it_names() {
+fn a_confirmed_placement_draws_no_frame_with_a_pane_farther_from_its_new_place() {
+    let placement_targets: [fn(TabId, PaneId) -> TiledPlacementTarget; 3] = [
+        |_, target_pane_id| TiledPlacementTarget::Swap { target_pane_id },
+        |destination_tab_id, target_pane_id| TiledPlacementTarget::Split {
+            destination_tab_id,
+            anchor: PanePlacementAnchor::Pane(target_pane_id),
+            direction: Direction::Down,
+        },
+        |_, target_pane_id| TiledPlacementTarget::Stack { target_pane_id },
+    ];
+    // Before the preview's slide ends, and 400 ms after the confirmation.
+    let answer_delays = [Duration::from_millis(40), Duration::from_millis(400)];
+
+    for confirming_mode in CONFIRMING_MODES {
+        for build_placement_target in placement_targets {
+            for (answer_delay, is_reconnected) in answer_delays
+                .into_iter()
+                .flat_map(|answer_delay| [(answer_delay, false), (answer_delay, true)])
+            {
+                let mut client = build_test_client();
+                let mut screen = build_test_screen();
+                let started_at = Instant::now();
+                let (confirmed_snapshot, placed_tab_snapshot) = confirm_placement_from_preview(
+                    &mut client,
+                    &mut screen,
+                    confirming_mode,
+                    build_placement_target,
+                    started_at,
+                );
+                let active_tab_id = placed_tab_snapshot.tab_id;
+                let mut distances = vec![list_pane_distances(&screen, &placed_tab_snapshot)];
+
+                let frame_time = started_at + answer_delay;
+                screen.refresh_at(&mut client, Some(active_tab_id), frame_time);
+                distances.push(list_pane_distances(&screen, &placed_tab_snapshot));
+                if is_reconnected {
+                    screen.reset_connection();
+                }
+                screen.pending_snapshot = Some(confirmed_snapshot);
+                screen
+                    .commit_pending_snapshot(&mut client, frame_time)
+                    .expect("the confirmed frame paints");
+                distances.push(list_pane_distances(&screen, &placed_tab_snapshot));
+                for elapsed_ms in [20, 60, 100, 160, 200] {
+                    screen.refresh_at(
+                        &mut client,
+                        Some(active_tab_id),
+                        frame_time + Duration::from_millis(elapsed_ms),
+                    );
+                    distances.push(list_pane_distances(&screen, &placed_tab_snapshot));
+                }
+
+                for drawn_pair in distances.windows(2) {
+                    assert!(
+                        drawn_pair[1]
+                            .iter()
+                            .zip(&drawn_pair[0])
+                            .all(|(next_distance, previous_distance)| next_distance <= previous_distance),
+                        "{confirming_mode:?} after {answer_delay:?}, reconnected {is_reconnected}: {distances:?}"
+                    );
+                }
+                assert_eq!(
+                    distances
+                        .last()
+                        .map(|pane_distances| pane_distances.iter().sum()),
+                    Some(0_u32),
+                    "{confirming_mode:?} after {answer_delay:?}, reconnected {is_reconnected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_confirmed_placement_another_person_changed_slides_from_the_screen_to_the_new_tab() {
+    let mut client = build_test_client();
     let mut screen = build_test_screen();
-    let destination_tab_id = TabId::new();
+    let started_at = Instant::now();
+    let (mut confirmed_snapshot, placed_tab_snapshot) = confirm_placement_from_preview(
+        &mut client,
+        &mut screen,
+        CONFIRMING_MODES[1],
+        |_, target_pane_id| TiledPlacementTarget::Swap { target_pane_id },
+        started_at,
+    );
+    let active_tab_id = placed_tab_snapshot.tab_id;
+    // The preview swapped the moved pane into the second slot.
+    let source_pane_id = placed_tab_snapshot.layout_area.pane_slots[1].pane_id;
+    let frame_time = started_at + SLIDE_DURATION;
+    screen.refresh_at(&mut client, Some(active_tab_id), frame_time);
+    // Another person moves the panes back before the confirmed frame arrives.
+    let tab_snapshot = &mut confirmed_snapshot.session_snapshot.active_tab_snapshot;
+    let first_rect = tab_snapshot.layout_area.pane_slots[0].outer_rect;
+    let second_rect = tab_snapshot.layout_area.pane_slots[1].outer_rect;
+    tab_snapshot.layout_area.pane_slots[0].outer_rect = second_rect;
+    tab_snapshot.layout_area.pane_slots[1].outer_rect = first_rect;
+    tab_snapshot.last_pane_placement = Some(build_last_pane_placement(CommandId::new()));
+    let changed_tab_snapshot = tab_snapshot.clone();
 
-    screen.note_committed_placement([None, Some(destination_tab_id)]);
-    screen.note_committed_placement([None, None]);
+    screen.pending_snapshot = Some(confirmed_snapshot);
+    screen
+        .commit_pending_snapshot(&mut client, frame_time)
+        .expect("the confirmed frame paints");
 
-    assert_eq!(screen.committed_placement_tab_ids, vec![destination_tab_id]);
+    assert_eq!(
+        screen.layout_animation,
+        Some(LayoutAnimation {
+            from_tab_snapshot: placed_tab_snapshot,
+            to_tab_snapshot: changed_tab_snapshot,
+            raised_pane_ids: vec![source_pane_id],
+            started_at: frame_time,
+        })
+    );
+}
+
+#[test]
+fn a_refused_or_cancelled_placement_slides_back_to_the_frames_tab() {
+    for is_refused in [true, false] {
+        let mut client = build_test_client();
+        let mut screen = build_test_screen();
+        let started_at = Instant::now();
+        let (_, placed_tab_snapshot) = confirm_placement_from_preview(
+            &mut client,
+            &mut screen,
+            CONFIRMING_MODES[1],
+            |_, target_pane_id| TiledPlacementTarget::Swap { target_pane_id },
+            started_at,
+        );
+        let active_tab_id = placed_tab_snapshot.tab_id;
+        // The preview swapped the moved pane into the second slot.
+        let source_pane_id = placed_tab_snapshot.layout_area.pane_slots[1].pane_id;
+        let frame_tab_snapshot = screen
+            .last_snapshot
+            .as_ref()
+            .expect("the first frame")
+            .session_snapshot
+            .active_tab_snapshot
+            .clone();
+        let settled_time = started_at + SLIDE_DURATION;
+        screen.refresh_at(&mut client, Some(active_tab_id), settled_time);
+
+        let command_id = client
+            .placement_state
+            .placement_mode
+            .as_ref()
+            .and_then(|placement_mode| placement_mode.pending_placement_command_id)
+            .expect("a confirmation waits");
+        if is_refused {
+            client.reject_sent_command(command_id);
+        } else {
+            client.cancel_placement_mode();
+            client.clear_placement_draft();
+            client.cancel_placement_mode();
+        }
+        screen.refresh_at(&mut client, Some(active_tab_id), settled_time);
+
+        assert_eq!(
+            screen.layout_animation,
+            Some(LayoutAnimation {
+                from_tab_snapshot: placed_tab_snapshot,
+                to_tab_snapshot: frame_tab_snapshot,
+                raised_pane_ids: vec![source_pane_id],
+                started_at: settled_time,
+            }),
+            "is_refused: {is_refused}"
+        );
+    }
+}
+
+#[test]
+fn a_confirmed_dock_moves_no_pane() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (active_tab_id, target_pane_id, placement_preview) =
+        select_floating_placement_source(&mut client, &mut screen, started_at);
+    let placement_target = TiledPlacementTarget::Split {
+        destination_tab_id: active_tab_id,
+        anchor: PanePlacementAnchor::Pane(target_pane_id),
+        direction: Direction::Right,
+    };
+    let placed_tab_snapshot = placement_preview
+        .find_placement_snapshot()
+        .and_then(|placement_snapshot| {
+            placement_snapshot
+                .build_placed_preview(&placement_target)
+                .ok()
+        })
+        .expect("the tab takes the floating pane")
+        .placed_tab_snapshot
+        .tab_snapshot;
+
+    assert_confirmed_frame_moves_no_pane(
+        &mut client,
+        &mut screen,
+        placement_target,
+        placed_tab_snapshot,
+        started_at,
+    );
+}
+
+#[test]
+fn a_confirmed_move_to_another_tab_moves_no_pane() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (active_tab_id, initial_tab_snapshot, _) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    let initial_snapshot = screen.last_snapshot.clone().expect("the first frame");
+    let source_pane_id = initial_tab_snapshot.layout_area.pane_slots[0].pane_id;
+    let mut destination_tab_snapshot = initial_tab_snapshot.clone();
+    destination_tab_snapshot.tab_id = TabId::new();
+    destination_tab_snapshot.layout_area.pane_slots[0].pane_id = PaneId::new();
+    destination_tab_snapshot.layout_area.pane_slots[1].pane_id = PaneId::new();
+    let destination_tab_id = destination_tab_snapshot.tab_id;
+    let target_pane_id = destination_tab_snapshot.layout_area.pane_slots[0].pane_id;
+    let placement_preview = Arc::new(PlacementPreview::Available(Box::new(PlacementSnapshot {
+        source_pane_id,
+        source: PlacementSource::Tiled(Box::new(build_frame_placement_tab_snapshot(
+            initial_tab_snapshot,
+        ))),
+        destination_tab_id,
+        destination_tab_snapshot: Some(build_frame_placement_tab_snapshot(
+            destination_tab_snapshot.clone(),
+        )),
+        pane_sizing: koshi_layout::solver::PaneSizing::default(),
+        insertion_tab_sizes: koshi_layout::placement::PlacementTabSizes {
+            destination_tab_size: Some(
+                initial_snapshot
+                    .session_snapshot
+                    .active_tab_snapshot
+                    .layout_area
+                    .solved_size,
+            ),
+            source_tab_size: None,
+        },
+        swap_tab_sizes: Vec::new(),
+    })));
+    client.placement_state.placement_preview = Some(Arc::clone(&placement_preview));
+    client.placement_state.placement_mode = Some(PlacementMode {
+        source_pane_id,
+        source_tab_id: Some(active_tab_id),
+        destination_tab_id,
+        placement_direction: Direction::Right,
+        placement_target: None,
+        pending_placement_command_id: None,
+    });
+    client.placement_state.placement_mode_lifetime = PlacementModeLifetime::UntilDragEnds;
+    let placement_target = TiledPlacementTarget::Split {
+        destination_tab_id,
+        anchor: PanePlacementAnchor::Pane(target_pane_id),
+        direction: Direction::Right,
+    };
+    let placed_tab_snapshot = placement_preview
+        .find_placement_snapshot()
+        .and_then(|placement_snapshot| {
+            placement_snapshot
+                .build_placed_preview(&placement_target)
+                .ok()
+        })
+        .expect("the other tab takes the pane")
+        .placed_tab_snapshot
+        .tab_snapshot;
+
+    assert_confirmed_frame_moves_no_pane(
+        &mut client,
+        &mut screen,
+        placement_target,
+        placed_tab_snapshot,
+        started_at,
+    );
+}
+
+/// Select `placement_target` in the pane placement mode `client` is in, draw
+/// its preview until the preview's slide ends, and confirm it. Then draw the
+/// confirmed frame, whose active tab is `placed_tab_snapshot`, and assert that
+/// it draws that tab with no slide.
+fn assert_confirmed_frame_moves_no_pane(
+    client: &mut Client,
+    screen: &mut Screen<TestBackend>,
+    placement_target: TiledPlacementTarget,
+    placed_tab_snapshot: TabSnapshot,
+    started_at: Instant,
+) {
+    let initial_snapshot = screen.last_snapshot.clone().expect("the first frame");
+    let active_tab_id = initial_snapshot.client_snapshot.active_tab_id;
+    client
+        .placement_state
+        .placement_mode
+        .as_mut()
+        .expect("pane placement mode is on")
+        .placement_target = Some(placement_target);
+    screen.refresh_at(client, Some(active_tab_id), started_at);
+    let settled_time = started_at + SLIDE_DURATION;
+    screen.refresh_at(client, Some(active_tab_id), settled_time);
+    assert_eq!(
+        screen.shown_tab_snapshot.as_ref(),
+        Some(&placed_tab_snapshot)
+    );
+
+    let command_id = CommandId::new();
+    client
+        .placement_state
+        .placement_mode
+        .as_mut()
+        .expect("pane placement mode is on")
+        .pending_placement_command_id = Some(command_id);
+    let confirmed_tab_snapshot = TabSnapshot {
+        last_pane_placement: Some(build_last_pane_placement(command_id)),
+        ..placed_tab_snapshot
+    };
+    let mut confirmed_snapshot = initial_snapshot;
+    confirmed_snapshot.client_snapshot.active_tab_id = confirmed_tab_snapshot.tab_id;
+    confirmed_snapshot
+        .client_snapshot
+        .last_applied_placement_command_id = Some(command_id);
+    confirmed_snapshot.session_snapshot.active_tab_snapshot = confirmed_tab_snapshot.clone();
+    screen.pending_snapshot = Some(confirmed_snapshot);
+    screen
+        .commit_pending_snapshot(client, settled_time)
+        .expect("the confirmed frame paints");
+
+    assert_eq!(screen.layout_animation, None);
+    assert_eq!(screen.shown_tab_snapshot, Some(confirmed_tab_snapshot));
+}
+
+#[test]
+fn a_frame_whose_tab_names_no_placement_starts_no_slide_from_a_tab_that_named_one() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (_, initial_tab_snapshot, mut committed_snapshot) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    screen.shown_tab_snapshot = Some(TabSnapshot {
+        last_pane_placement: Some(build_last_pane_placement(CommandId::new())),
+        ..initial_tab_snapshot
+    });
+    committed_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .last_pane_placement = None;
+    screen.pending_snapshot = Some(committed_snapshot);
+
+    screen
+        .commit_pending_snapshot(&mut client, started_at)
+        .expect("the frame paints");
+
+    assert_eq!(screen.layout_animation, None);
+}
+
+#[test]
+fn a_tab_renamed_during_a_slide_draws_the_new_name_and_keeps_the_slide() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (_, _, committed_snapshot) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    let mut renamed_snapshot = committed_snapshot.clone();
+    renamed_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .tab_name = "logs".to_string();
+    screen.pending_snapshot = Some(committed_snapshot);
+    screen
+        .commit_pending_snapshot(&mut client, started_at)
+        .expect("the committed frame paints");
+
+    screen.pending_snapshot = Some(renamed_snapshot);
+    screen
+        .commit_pending_snapshot(&mut client, started_at + Duration::from_millis(80))
+        .expect("the renamed frame paints");
+
+    assert_eq!(
+        screen
+            .shown_tab_snapshot
+            .as_ref()
+            .map(|tab_snapshot| tab_snapshot.tab_name.as_str()),
+        Some("logs")
+    );
+    assert_eq!(
+        list_shown_pane_rects(&screen)[0].0.origin,
+        Point { column: 36, row: 0 },
+        "80 ms into the slide that began with the first committed frame"
+    );
+}
+
+#[test]
+fn a_preview_of_a_zoomed_tab_slides_from_the_preview_tab() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (active_tab_id, initial_tab_snapshot, _) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    let initial_snapshot = screen.last_snapshot.clone().expect("the first frame");
+    let source_pane_id = initial_tab_snapshot.layout_area.pane_slots[0].pane_id;
+    let target_pane_id = initial_tab_snapshot.layout_area.pane_slots[1].pane_id;
+    screen.shown_tab_snapshot = Some(TabSnapshot {
+        layout_area: LayoutAreaSnapshot {
+            layout_mode: LayoutMode::Fullscreen {
+                focused_pane_id: source_pane_id,
+            },
+            ..initial_tab_snapshot.layout_area.clone()
+        },
+        ..initial_tab_snapshot.clone()
+    });
+    hold_same_tab_placement_preview(&mut client, &initial_snapshot, source_pane_id);
+    client
+        .placement_state
+        .placement_mode
+        .as_mut()
+        .expect("pane placement mode is on")
+        .placement_target = Some(TiledPlacementTarget::Swap { target_pane_id });
+
+    screen.refresh_at(&mut client, Some(active_tab_id), started_at);
+
+    assert_eq!(
+        screen
+            .layout_animation
+            .as_ref()
+            .map(|layout_animation| &layout_animation.from_tab_snapshot),
+        Some(&initial_tab_snapshot)
+    );
 }
 
 #[test]
@@ -16408,6 +17141,53 @@ fn an_attach_request_carries_the_link_timeout_it_is_given() {
         };
         assert_eq!(sent_link_timeout_ms, link_timeout_ms);
     }
+}
+
+/// The frame that moves a viewer to a session that does not run.
+fn build_switch_to_no_session() -> Incoming {
+    build_session_event_incoming(SessionEvent::SwitchTo {
+        target: koshi_core::command::SwitchTarget::Session {
+            session_id: SessionId::new(),
+            owner_user_id: None,
+            session_name: None,
+        },
+        pane_id: None,
+    })
+}
+
+#[test]
+fn a_detach_while_a_move_runs_ends_the_attachment() {
+    let (attachment_ending, _) = run_attachment_until_the_terminal_goes(
+        build_local_home(),
+        30_000,
+        vec![
+            build_switch_to_no_session(),
+            build_session_event_incoming(SessionEvent::Detached),
+        ],
+        Duration::ZERO,
+    );
+
+    assert_eq!(attachment_ending, AttachmentEnding::Detached);
+}
+
+#[test]
+fn a_session_that_ends_while_a_move_fails_ends_the_attachment_after_the_move() {
+    let (incoming_sender, _request_receiver, attachment_ending_receiver) = start_test_attachment(
+        build_local_home(),
+        30_000,
+        vec![
+            build_switch_to_no_session(),
+            build_session_event_incoming(SessionEvent::Quit),
+        ],
+    );
+
+    // No other event reaches the loop: the report of the failed move ends it.
+    let attachment_ending = attachment_ending_receiver
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the attachment ended");
+    drop(incoming_sender);
+
+    assert_eq!(attachment_ending, AttachmentEnding::SessionEnded);
 }
 
 /// Run one attachment in `home` with `remote_link_timeout_ms`, with
@@ -16812,35 +17592,6 @@ fn a_local_link_sends_no_ping() {
         }]
     );
 }
-
-#[test]
-fn a_viewer_the_session_moves_away_says_it_does_not_return() {
-    let next_session_id = SessionId::new();
-    let (attachment_ending, sent_request_kinds) = run_attachment_until_the_terminal_goes(
-        build_local_home(),
-        30_000,
-        vec![build_session_event_incoming(SessionEvent::SwitchTo {
-            session_id: next_session_id,
-            owner_user_id: None,
-        })],
-        Duration::ZERO,
-    );
-
-    assert_eq!(
-        attachment_ending,
-        AttachmentEnding::SwitchSession {
-            session_id: next_session_id,
-            owner_user_id: None,
-        }
-    );
-    assert_eq!(
-        sent_request_kinds,
-        vec![IpcRequestKind::Leaving {
-            is_returning: false
-        }]
-    );
-}
-
 #[test]
 fn a_remote_viewer_leaving_a_dropped_link_to_dial_again_says_it_returns() {
     // Both events wait in the queue before the loop starts, so the loop reads
@@ -16879,15 +17630,12 @@ pub(crate) fn set_signal_actions(signals: &[libc::c_int], signal_action: libc::s
     }
 }
 
-/// Wait for the quit a termination signal puts on the loop's channel.
+/// Wait for the quit a termination signal puts on the input channel.
 #[cfg(unix)]
-fn receive_signal_quit(incoming_receiver: &mpsc::Receiver<Incoming>) {
-    let Incoming::Input(terminal_input) = incoming_receiver
+fn receive_signal_quit(input_receiver: &mpsc::Receiver<TerminalInput>) {
+    let terminal_input = input_receiver
         .recv_timeout(Duration::from_secs(10))
-        .expect("the signal reaches the attachment channel")
-    else {
-        panic!("the channel contained a session event");
-    };
+        .expect("the signal reaches the input channel");
     let [RuntimeEvent::Quit] = terminal_input.runtime_events.as_slice() else {
         panic!("the channel contained another input event");
     };
@@ -16898,12 +17646,12 @@ fn receive_signal_quit(incoming_receiver: &mpsc::Receiver<Incoming>) {
 fn a_termination_signal_ends_the_attachment_and_is_recorded_unless_this_process_ignores_it() {
     // This is the only test that starts a watch or raises a termination
     // signal: the signals' actions belong to the whole test process.
-    let (incoming_sender, incoming_receiver) = mpsc::sync_channel(INCOMING_QUEUE_CAPACITY);
+    let (input_sender, input_receiver) = mpsc::sync_channel(INCOMING_QUEUE_CAPACITY);
     let should_run_default_action = &TERMINATION_SIGNAL_ACTIONS.should_run_default_action;
 
     set_signal_actions(&TERMINATION_SIGNALS, libc::SIG_IGN);
     let watch_of_ignored_signals =
-        TerminalCloseWatch::start_terminal_close_watch(incoming_sender.clone())
+        TerminalCloseWatch::start_terminal_close_watch(input_sender.clone())
             .expect("the signal actions are read");
     assert!(
         watch_of_ignored_signals.is_none(),
@@ -16911,14 +17659,13 @@ fn a_termination_signal_ends_the_attachment_and_is_recorded_unless_this_process_
     );
 
     set_signal_actions(&[libc::SIGTERM, libc::SIGINT, libc::SIGQUIT], libc::SIG_DFL);
-    let watch_without_hangup =
-        TerminalCloseWatch::start_terminal_close_watch(incoming_sender.clone())
-            .expect("the termination signals are registered")
-            .expect("a process that ignores only SIGHUP starts a watch");
+    let watch_without_hangup = TerminalCloseWatch::start_terminal_close_watch(input_sender.clone())
+        .expect("the termination signals are registered")
+        .expect("a process that ignores only SIGHUP starts a watch");
     assert!(!should_run_default_action.load(Ordering::SeqCst));
     signal_hook::low_level::raise(libc::SIGHUP).expect("SIGHUP is raised");
     signal_hook::low_level::raise(libc::SIGTERM).expect("SIGTERM is raised");
-    receive_signal_quit(&incoming_receiver);
+    receive_signal_quit(&input_receiver);
     assert_eq!(
         take_received_termination_signal(),
         Some(libc::SIGTERM),
@@ -16932,20 +17679,19 @@ fn a_termination_signal_ends_the_attachment_and_is_recorded_unless_this_process_
 
     set_signal_actions(&[libc::SIGHUP], libc::SIG_DFL);
     let watch_of_every_signal =
-        TerminalCloseWatch::start_terminal_close_watch(incoming_sender.clone())
+        TerminalCloseWatch::start_terminal_close_watch(input_sender.clone())
             .expect("the termination signals are registered")
             .expect("a process that ignores no termination signal starts a watch");
     assert!(!should_run_default_action.load(Ordering::SeqCst));
     signal_hook::low_level::raise(libc::SIGHUP).expect("SIGHUP is raised");
-    receive_signal_quit(&incoming_receiver);
+    receive_signal_quit(&input_receiver);
     assert_eq!(take_received_termination_signal(), Some(libc::SIGHUP));
     assert_eq!(take_received_termination_signal(), None);
     drop(watch_of_every_signal);
 
-    let watch_that_takes_no_signal =
-        TerminalCloseWatch::start_terminal_close_watch(incoming_sender)
-            .expect("the termination signals are registered")
-            .expect("a process that ignores no termination signal starts a watch");
+    let watch_that_takes_no_signal = TerminalCloseWatch::start_terminal_close_watch(input_sender)
+        .expect("the termination signals are registered")
+        .expect("a process that ignores no termination signal starts a watch");
     assert!(!should_run_default_action.load(Ordering::SeqCst));
     drop(watch_that_takes_no_signal);
     assert!(
@@ -16953,9 +17699,7 @@ fn a_termination_signal_ends_the_attachment_and_is_recorded_unless_this_process_
         "a stopped watch lets the default action run"
     );
     assert_eq!(
-        incoming_receiver
-            .recv_timeout(Duration::from_secs(10))
-            .err(),
+        input_receiver.recv_timeout(Duration::from_secs(10)).err(),
         Some(mpsc::RecvTimeoutError::Disconnected),
         "each stopped watch ends its thread and sends nothing more"
     );
@@ -17232,6 +17976,7 @@ fn a_pass_leaves_an_expired_deadline_alone_while_a_key_read_before_it_is_on_its_
                 client_id,
                 viewport_size: resized_viewport_size,
                 pane_area: None,
+                can_pan_panes: false,
                 cell_size: None,
             },
             resize_read_at,
@@ -17244,6 +17989,7 @@ fn a_pass_leaves_an_expired_deadline_alone_while_a_key_read_before_it_is_on_its_
         Ok(IpcRequestKind::Resize {
             viewport_size: resized_viewport_size,
             pane_area: Some(compute_core_pane_area(resized_viewport_size)),
+            can_pan_panes: false,
             cell_size: None,
         })
     );
@@ -17692,6 +18438,7 @@ fn a_tab_hover_that_lasted_its_delay_when_an_event_was_read_previews_its_tab() {
             client_id,
             viewport_size: resized_viewport_size,
             pane_area: None,
+            can_pan_panes: false,
             cell_size: None,
         },
         hover_started_at + crate::PLACEMENT_TAB_HOVER_DELAY_DURATION,
@@ -17706,6 +18453,7 @@ fn a_tab_hover_that_lasted_its_delay_when_an_event_was_read_previews_its_tab() {
         vec![IpcRequestKind::Resize {
             viewport_size: resized_viewport_size,
             pane_area: Some(compute_core_pane_area(resized_viewport_size)),
+            can_pan_panes: false,
             cell_size: None,
         }]
     );
@@ -17952,6 +18700,10 @@ fn build_undocked_pane_frames(
         floating_pane_id: build_floating_pane_id(undocked_pane_id),
         pane_id: undocked_pane_id,
     }];
+    undocked_frame
+        .session_snapshot
+        .active_tab_snapshot
+        .last_pane_placement = Some(build_last_pane_placement(CommandId::new()));
     (initial_frame, undocked_frame)
 }
 
@@ -17973,7 +18725,6 @@ fn paint_undocked_pane_frames<B: Backend>(
         .commit_pending_snapshot(client, started_at)
         .expect("the first frame paints");
     let active_tab_id = initial_frame.client_snapshot.active_tab_id;
-    screen.note_committed_placement([Some(active_tab_id), None]);
     let undocked_snapshot = build_render_snapshot(&build_received_painted_frame(undocked_frame));
     screen.pending_snapshot = Some(undocked_snapshot.clone());
     (active_tab_id, undocked_snapshot)
@@ -18039,7 +18790,7 @@ fn an_undocked_pane_slides_from_its_tiled_box_to_its_floating_box() {
         "80 ms into 160 ms the ease-out has covered 0.875 of the way"
     );
 
-    let end_time = started_at + PLACEMENT_ANIMATION_DURATION;
+    let end_time = started_at + SLIDE_DURATION;
     screen
         .refresh_at(&mut client, Some(active_tab_id), end_time)
         .expect("the slide's last repaint draws the floating box");
@@ -18291,7 +19042,6 @@ fn an_undock_slide_with_no_tab_slide_keeps_the_screen_waking() {
     let started_at = Instant::now();
     let (initial_frame, undocked_frame) =
         build_sole_pane_undock_frames(PaneId::new(), undocked_pane_id);
-    let source_tab_id = initial_frame.client_snapshot.active_tab_id;
     let landing_tab_id = undocked_frame.client_snapshot.active_tab_id;
     screen.pending_snapshot = Some(build_render_snapshot(&build_received_painted_frame(
         initial_frame,
@@ -18299,7 +19049,6 @@ fn an_undock_slide_with_no_tab_slide_keeps_the_screen_waking() {
     screen
         .commit_pending_snapshot(&mut client, started_at)
         .expect("the first frame paints");
-    screen.note_committed_placement([Some(source_tab_id), None]);
     screen.pending_snapshot = Some(build_render_snapshot(&build_received_painted_frame(
         undocked_frame,
     )));
@@ -18307,7 +19056,7 @@ fn an_undock_slide_with_no_tab_slide_keeps_the_screen_waking() {
         .commit_pending_snapshot(&mut client, started_at)
         .expect("the undocked frame paints");
     assert!(
-        screen.committed_placement_animation.is_none(),
+        screen.layout_animation.is_none(),
         "the landing tab is not a tab the placement changed"
     );
 
@@ -18346,7 +19095,6 @@ fn an_attached_viewer_redraws_an_undock_slide_with_no_new_session_frame() {
     let undocked_pane_id = PaneId::new();
     let (mut initial_frame, mut undocked_frame) =
         build_sole_pane_undock_frames(PaneId::new(), undocked_pane_id);
-    let source_tab_id = initial_frame.client_snapshot.active_tab_id;
     for painted_frame in [&mut initial_frame, &mut undocked_frame] {
         painted_frame.session_snapshot.session_id = session_id;
         painted_frame.client_snapshot.client_id = client_id;
@@ -18378,17 +19126,6 @@ fn an_attached_viewer_redraws_an_undock_slide_with_no_new_session_frame() {
             let _ = send_incoming(build_input_incoming(RuntimeEvent::Quit, Instant::now()));
             return Err(String::from("the first frame was not drawn"));
         }
-        send_incoming(build_session_event_incoming(
-            SessionEvent::PanePlacementCommitted {
-                command_id: CommandId::new(),
-                source_pane_ids: vec![undocked_pane_id],
-                source_tab_id: Some(source_tab_id),
-                destination_tab_id: None,
-                placement_target: PanePlacementTarget::Floating {
-                    top_left_cell: None,
-                },
-            },
-        ))?;
         send_incoming(Incoming::Painted {
             connection_index: INITIAL_CONNECTION_INDEX,
             received_painted_frame: Box::new(build_received_painted_frame(undocked_frame)),
@@ -18487,13 +19224,7 @@ fn a_placement_preview_ends_running_undock_slides() {
         Vec::new(),
         "the preview draws the floated pane at its floating box"
     );
-    assert_eq!(
-        screen.compute_next_placement_animation_wakeup_at(
-            halfway_time,
-            FRAME_INTERVAL_DURATION_AT_60_FRAMES_PER_SECOND
-        ),
-        None
-    );
+    assert!(screen.floating_pane_slide_animations.is_empty());
 }
 
 // ---------------------------- the keys of one read go up in one request ----
@@ -18872,7 +19603,8 @@ fn build_minimized_pane_snapshots(
     minimized_frame.session_snapshot.floating_panes = vec![FrameFloatingPane::Minimized {
         floating_pane_id: build_floating_pane_id(floating_slot_pane_id),
         pane_id: floating_slot_pane_id,
-        pane_title: Some(String::from("htop")),
+        pane_name: Some(String::from("htop")),
+        pane_folder: None,
         pane_count: NonZeroUsize::MIN,
         is_waiting: false,
     }];
@@ -18889,7 +19621,8 @@ fn build_minimized_pane_snapshots(
     }];
     let mut shown_snapshot = build_render_snapshot(&build_received_painted_frame(shown_frame));
     shown_snapshot.pane_snapshots.push(PaneSnapshot {
-        pane_title: Some(String::from("htop")),
+        pane_name: Some(String::from("htop")),
+        pane_folder: None,
         image_placement_snapshots: build_native_image_snapshot().pane_snapshots[0]
             .image_placement_snapshots
             .clone(),
@@ -19103,14 +19836,15 @@ fn a_minimized_pane_slides_into_the_cell_under_the_closed_trays_button() {
     assert_eq!(
         displayed_snapshot.find_pane_snapshot(floating_slot_pane_id),
         Some(&PaneSnapshot {
-            pane_title: Some(String::from("htop")),
+            pane_name: Some(String::from("htop")),
+            pane_folder: None,
             ..PaneSnapshot::from_empty_pane(floating_slot_pane_id)
         }),
         "the slide draws the pane's last content without its image"
     );
 
     // 80 ms into 160 ms the ease-out has covered 0.875 of the way to the
-    // pane-area cell (72, 0) under the button glyph at screen (72, 0).
+    // pane-area cell (78, 0) under the button glyph at screen (78, 0).
     let halfway_time = started_at + Duration::from_millis(80);
     assert_eq!(
         screen.compute_next_placement_animation_wakeup_at(
@@ -19127,14 +19861,14 @@ fn a_minimized_pane_slides_into_the_cell_under_the_closed_trays_button() {
         screen.shown_animated_floating_pane_slots,
         vec![build_sliding_floating_pane_slot(
             floating_slot_pane_id,
-            65,
+            70,
             1,
             7,
-            3
+            2
         )]
     );
 
-    let end_time = started_at + PLACEMENT_ANIMATION_DURATION;
+    let end_time = started_at + SLIDE_DURATION;
     screen
         .refresh_at(&mut client, Some(active_tab_id), end_time)
         .expect("the slide's last repaint draws no pane");
@@ -19174,15 +19908,15 @@ fn a_minimized_pane_slides_into_its_tile_while_the_tray_is_open() {
         )
         .expect("the slide repaints without a session frame");
 
-    // Tile 0 sits at screen (7, 4), pane-area (7, 3) 10x3.
+    // Tile 0 sits at screen (7, 2), pane-area (7, 1) 10x3.
     assert_eq!(
         screen.shown_animated_floating_pane_slots,
         vec![build_sliding_floating_pane_slot(
             floating_slot_pane_id,
             8,
-            3,
+            1,
             15,
-            4
+            5
         )]
     );
 }
@@ -19202,7 +19936,7 @@ fn a_restored_pane_slides_out_of_the_cell_under_the_closed_trays_button() {
         screen.shown_animated_floating_pane_slots,
         vec![build_sliding_floating_pane_slot(
             floating_slot_pane_id,
-            72,
+            78,
             0,
             1,
             1
@@ -19220,10 +19954,10 @@ fn a_restored_pane_slides_out_of_the_cell_under_the_closed_trays_button() {
         screen.shown_animated_floating_pane_slots,
         vec![build_sliding_floating_pane_slot(
             floating_slot_pane_id,
-            23,
+            24,
             4,
             42,
-            12
+            11
         )]
     );
 }
@@ -19239,7 +19973,8 @@ fn a_restored_floating_pane_slides_when_another_of_its_panes_takes_the_input() {
     minimized_snapshot.session_snapshot.floating_panes = vec![FloatingPane::Minimized {
         floating_pane_id: build_floating_pane_id(htop_pane_id),
         pane_id: PaneId::new(),
-        pane_title: Some(String::from("vim")),
+        pane_name: Some(String::from("vim")),
+        pane_folder: None,
         pane_count: NonZeroUsize::new(2).expect("two panes"),
         is_waiting: false,
     }];
@@ -19250,7 +19985,7 @@ fn a_restored_floating_pane_slides_when_another_of_its_panes_takes_the_input() {
 
     assert_eq!(
         screen.shown_animated_floating_pane_slots,
-        vec![build_sliding_floating_pane_slot(htop_pane_id, 72, 0, 1, 1)]
+        vec![build_sliding_floating_pane_slot(htop_pane_id, 78, 0, 1, 1)]
     );
 }
 
@@ -19273,10 +20008,10 @@ fn a_restore_during_a_minimize_slides_back_from_where_the_minimize_reached() {
         screen.shown_animated_floating_pane_slots,
         vec![build_sliding_floating_pane_slot(
             floating_slot_pane_id,
-            65,
+            70,
             1,
             7,
-            3
+            2
         )]
     );
 }
@@ -19443,7 +20178,7 @@ fn each_rejection_posts_one_warning_led_by_the_action_its_key_fired() {
                 fired_action: Some(build_test_action_reference("confirm-floating-pane-move")),
                 reject_reason: RejectReason::InvalidState,
                 help: Some(format!(
-                    "{tiled_pane_id} is tiled; only a floating pane moves this way"
+                    "{tiled_pane_id} is tiled. Only a floating pane moves this way."
                 )),
             }),
             build_session_event_incoming(SessionEvent::CommandRejected {
@@ -19462,22 +20197,21 @@ fn each_rejection_posts_one_warning_led_by_the_action_its_key_fired() {
             (
                 client_owner,
                 NotificationSeverity::Warning,
-                String::from("core:resize-pane-left: below minimum size"),
+                String::from("core:resize-pane-left: below minimum size."),
                 1,
             ),
             (
                 client_owner,
                 NotificationSeverity::Warning,
                 format!(
-                    "core:confirm-floating-pane-move: {tiled_pane_id} is tiled; only a floating \
-                     pane moves this way"
+                    "core:confirm-floating-pane-move: {tiled_pane_id} is tiled. Only a floating pane moves this way."
                 ),
                 1,
             ),
             (
                 client_owner,
                 NotificationSeverity::Warning,
-                String::from("invalid in the current state"),
+                String::from("invalid in the current state."),
                 1,
             ),
         ]
@@ -19493,7 +20227,7 @@ fn the_viewer_holds_each_session_post_once_and_a_resync_adds_only_what_it_missed
     let first_entry = session_notification_queue
         .post_core_entry(
             NotificationSeverity::Error,
-            "pane …a1b2 killed by signal 9",
+            "pane …a1b2 killed by signal 9.",
             None,
             NonZeroU32::MIN,
             SystemTime::UNIX_EPOCH,
@@ -19538,7 +20272,7 @@ fn the_viewer_holds_each_session_post_once_and_a_resync_adds_only_what_it_missed
             (
                 session_owner,
                 NotificationSeverity::Error,
-                String::from("pane …a1b2 killed by signal 9"),
+                String::from("pane …a1b2 killed by signal 9."),
                 1,
             ),
             (
@@ -19600,13 +20334,13 @@ fn a_resync_posts_each_held_rejection_run_once_with_its_count_and_counts_the_dro
             (
                 client_owner,
                 NotificationSeverity::Warning,
-                String::from("core:resize-pane-left: below minimum size"),
+                String::from("core:resize-pane-left: below minimum size."),
                 4,
             ),
             (
                 client_owner,
                 NotificationSeverity::Warning,
-                String::from("target no longer exists"),
+                String::from("target no longer exists."),
                 1,
             ),
         ]
@@ -19629,7 +20363,7 @@ fn a_resync_carrying_another_sessions_queue_leaves_the_history_as_it_was() {
         NotificationQueue::from_owner(NotificationQueueOwner::Session(SessionId::new()));
     foreign_notification_queue.post_core_entry(
         NotificationSeverity::Error,
-        "pane …a1b2 killed by signal 9",
+        "pane …a1b2 killed by signal 9.",
         None,
         NonZeroU32::MIN,
         SystemTime::UNIX_EPOCH,
@@ -19674,6 +20408,8 @@ fn the_notification_center_binding_opens_the_center_and_sends_no_request() {
         Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: false,
+            has_cleared_entries: false,
             hidden_per_mille: 1000,
         })
     );
@@ -19822,7 +20558,7 @@ fn a_continuous_command_fired_in_the_center_drops_the_prefix_it_rearmed() {
 
 /// `mouse_frame` as `client` paints it now: with the viewer chrome `client`
 /// holds.
-fn paint_viewer_chrome(client: &Client, mouse_frame: &MouseFrame) -> MouseFrame {
+fn paint_viewer_chrome(client: &mut Client, mouse_frame: &MouseFrame) -> MouseFrame {
     let mut painted_mouse_frame = mouse_frame.clone();
     painted_mouse_frame.viewer_chrome = client.build_viewer_chrome(
         mouse_frame.client_snapshot.active_tab_id,
@@ -19888,7 +20624,7 @@ fn a_press_on_the_toast_close_control_beside_the_open_tray_withdraws_the_toast_a
     let start = Instant::now();
     client.advance_notification_clocks(start, false, &|_| false);
     client.advance_notification_clocks(start + Duration::from_secs(1), false, &|_| false);
-    let painted_mouse_frame = paint_viewer_chrome(&client, &mouse_frame);
+    let painted_mouse_frame = paint_viewer_chrome(&mut client, &mouse_frame);
 
     let pending_mouse_actions = press_once(
         &mut client,
@@ -19925,7 +20661,7 @@ fn a_press_on_the_notification_button_while_the_tray_is_open_closes_the_tray_and
         NonZeroU32::MIN,
         SystemTime::UNIX_EPOCH,
     );
-    let painted_mouse_frame = paint_viewer_chrome(&client, &mouse_frame);
+    let painted_mouse_frame = paint_viewer_chrome(&mut client, &mouse_frame);
     let button_cell = (0..TEST_VIEWPORT_SIZE.column_count)
         .map(|column| Point { column, row: 0 })
         .find(|cell| {
@@ -19961,7 +20697,7 @@ fn a_press_on_the_notification_button_while_the_center_is_open_closes_it_and_sen
         SystemTime::UNIX_EPOCH,
     );
     client.open_notification_center(Some(&mouse_frame));
-    let painted_mouse_frame = paint_viewer_chrome(&client, &mouse_frame);
+    let painted_mouse_frame = paint_viewer_chrome(&mut client, &mouse_frame);
     let button_cell = (0..TEST_VIEWPORT_SIZE.column_count)
         .map(|column| Point { column, row: 0 })
         .find(|cell| {
@@ -19991,7 +20727,7 @@ fn a_press_on_the_tray_button_while_the_center_is_open_closes_the_center_and_ope
     let mut client = build_client_viewing(&mouse_frame);
     client.client_config.should_reduce_motion = true;
     client.open_notification_center(Some(&mouse_frame));
-    let painted_mouse_frame = paint_viewer_chrome(&client, &mouse_frame);
+    let painted_mouse_frame = paint_viewer_chrome(&mut client, &mouse_frame);
     let tray_button_cell = (0..TEST_VIEWPORT_SIZE.column_count)
         .map(|column| Point { column, row: 0 })
         .find(|cell| {
@@ -20018,8 +20754,8 @@ fn a_press_on_the_tray_button_while_the_center_is_open_closes_the_center_and_ope
 
 /// The toast of the frame `screen` last drew, and the notification revision
 /// that frame drew.
-fn find_shown_toast_paint(
-    screen: &Screen<TestBackend>,
+fn find_shown_toast_paint<B: Backend>(
+    screen: &Screen<B>,
 ) -> Option<(Option<NotificationToast>, u64)> {
     screen.shown_viewer_paint.as_ref().map(|viewer_paint| {
         (
@@ -20036,6 +20772,7 @@ fn build_one_row_toast(hidden_per_mille: u16) -> Option<NotificationToast> {
         toast_control: None,
         toast_position: ToastPosition::TopRight,
         text_row_count: 1,
+        has_more_text_rows: false,
         hidden_per_mille,
     })
 }
@@ -20064,7 +20801,7 @@ fn a_refresh_advances_the_toast_clock_and_draws_each_step() {
     assert_eq!(first_paint, Some((build_one_row_toast(1000), revision)));
     assert_eq!(
         find_shown_toast_paint(&screen),
-        Some((build_one_row_toast(500), revision))
+        Some((build_one_row_toast(125), revision))
     );
 }
 
@@ -20193,7 +20930,7 @@ fn the_toast_clock_stops_while_no_pane_has_room() {
     assert_eq!(
         find_shown_toast_paint(&screen),
         Some((
-            build_one_row_toast(500),
+            build_one_row_toast(125),
             client.get_notification_history().get_revision()
         ))
     );
@@ -20233,7 +20970,7 @@ fn the_toast_clock_stops_while_the_viewport_has_no_cell() {
     assert_eq!(
         find_shown_toast_paint(&screen),
         Some((
-            build_one_row_toast(500),
+            build_one_row_toast(125),
             client.get_notification_history().get_revision()
         ))
     );
@@ -20273,7 +21010,7 @@ fn the_toast_clock_stops_while_the_viewport_differs_from_the_shown_frames() {
     assert_eq!(
         find_shown_toast_paint(&screen),
         Some((
-            build_one_row_toast(500),
+            build_one_row_toast(125),
             client.get_notification_history().get_revision()
         ))
     );
@@ -20304,8 +21041,8 @@ fn the_toast_clock_stops_while_the_pane_area_holds_no_row_for_the_first_text_row
     let wakeup_with_room = compute_wakeup_at_row_count(24);
 
     assert_ne!(wakeup_with_room, None);
-    assert_eq!(compute_wakeup_at_row_count(6), wakeup_with_room);
-    assert_eq!(compute_wakeup_at_row_count(5), None);
+    assert_eq!(compute_wakeup_at_row_count(5), wakeup_with_room);
+    assert_eq!(compute_wakeup_at_row_count(4), None);
 }
 
 #[test]
@@ -20337,7 +21074,7 @@ fn the_toast_clock_stops_while_no_frame_shows() {
     assert_eq!(
         find_shown_toast_paint(&screen),
         Some((
-            build_one_row_toast(500),
+            build_one_row_toast(125),
             client.get_notification_history().get_revision()
         ))
     );
@@ -20412,9 +21149,9 @@ fn a_requested_action_that_builds_a_session_command_is_refused_and_sends_nothing
         ),
         Some(ClientActionRefusal {
             reject_reason: RejectReason::InvalidState,
-            help: "core:next-tab builds a session command; a viewer runs only viewer-local \
-                   actions"
-                .to_string(),
+            help:
+                "core:next-tab builds a session command. A viewer runs only viewer-local actions."
+                    .to_string(),
         })
     );
     assert_eq!(
@@ -20438,8 +21175,7 @@ fn a_requested_clipboard_upload_is_unauthorized_and_starts_no_upload() {
         ),
         Some(ClientActionRefusal {
             reject_reason: RejectReason::Unauthorized,
-            help: "core:upload-clipboard-image reads or writes files on this machine; it runs \
-                   only from this terminal's own keys"
+            help: "core:upload-clipboard-image reads or writes files on this machine. It runs only from this terminal's own keys."
                 .to_string(),
         })
     );
@@ -20485,8 +21221,7 @@ fn a_requested_placement_action_in_normal_mode_is_refused_and_changes_nothing() 
         ),
         Some(ClientActionRefusal {
             reject_reason: RejectReason::InvalidState,
-            help: "core:select-pane-target-left runs only in pane-placement mode; the client \
-                   is in normal mode"
+            help: "core:select-pane-target-left runs only in pane-placement mode, and the client is in normal mode."
                 .to_string(),
         })
     );
@@ -20652,8 +21387,8 @@ fn a_binding_typed_against_an_older_painted_frame_runs_nothing_and_warns() {
     assert_eq!(
         posted_texts,
         vec![
-            String::from("core:toggle-notification-center: your view changed as you typed"),
-            String::from("core:next-tab: your view changed as you typed"),
+            String::from("core:toggle-notification-center: your view changed as you typed."),
+            String::from("core:next-tab: your view changed as you typed."),
         ]
     );
 
@@ -20825,9 +21560,21 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
             start_column: 75,
         }))
     );
-    for blank_column in [62, 66, 70, 74] {
+    for blank_column in [66, 70, 74] {
         assert_eq!(displayed_chip(blank_column), None);
     }
+    // The pane buttons end where the chips start.
+    assert_eq!(
+        displayed_chip(62),
+        Some(TooltipHover::ChromeButton(ChromeButtonHover {
+            chrome_button: ChromeButton::Pane {
+                pane_id,
+                pane_button: PaneButton::Close,
+            },
+            row_index: 3,
+            start_column: 61,
+        }))
+    );
     assert_eq!(
         find_tooltip_hover(
             displayed_layout,
@@ -21660,4 +22407,515 @@ fn a_lost_link_tells_the_forward_worker() {
         forward_job_receiver.try_recv().map(|_| ()),
         Err(mpsc::TryRecvError::Empty)
     );
+}
+
+#[test]
+fn a_bare_join_with_no_session_names_the_start_of_each_server_that_can_start_one() {
+    assert_eq!(
+        build_no_local_session_error(&[]).to_string(),
+        "no koshi session is running"
+    );
+    assert_eq!(
+        build_no_local_session_error(&["desk".to_string(), "studio".to_string()]).to_string(),
+        "no koshi session is running. To start one on a saved server, run `koshi --remote desk` or `koshi --remote studio`."
+    );
+}
+
+/// A tab's last pane placement, committed by `command_id`, that names no pane.
+fn build_last_pane_placement(command_id: CommandId) -> LastPanePlacement {
+    LastPanePlacement {
+        command_id,
+        source_pane_ids: Vec::new(),
+    }
+}
+
+/// A screen whose every frame byte goes to the returned recorder.
+fn build_recorded_screen() -> (
+    Screen<terminal::TerminalOutputBackend>,
+    crate::terminal::tests::FrameWriteRecorder,
+) {
+    let frame_write_recorder = crate::terminal::tests::FrameWriteRecorder::default();
+    let frame_output =
+        terminal::TerminalOutput::from_terminal_sink(Box::new(frame_write_recorder.clone()));
+    let screen = Screen::with_graphics_support(
+        terminal::PaintDriver::from_backend(
+            terminal::TerminalOutputBackend::from_terminal_output(&frame_output),
+            TEST_VIEWPORT_SIZE,
+        ),
+        frame_output,
+        TEST_VIEWPORT_SIZE,
+        terminal::GraphicsSupport::Unsupported,
+        None,
+        Arc::new(|| {}),
+    );
+    (screen, frame_write_recorder)
+}
+
+#[test]
+fn a_toast_step_that_draws_the_shown_cells_writes_no_byte() {
+    let (mut screen, frame_write_recorder) = build_recorded_screen();
+    let mut client = build_test_client();
+    let painted_frame = build_test_painted_frame();
+    let active_tab_id = painted_frame.client_snapshot.active_tab_id;
+    screen
+        .draw_painted_frame(&mut client, Box::new(painted_frame))
+        .expect("paint");
+    post_one_row_notification(&mut client);
+    let started_at = Instant::now();
+    screen.refresh_at(&mut client, Some(active_tab_id), started_at);
+    screen.refresh_at(
+        &mut client,
+        Some(active_tab_id),
+        started_at + Duration::from_millis(600),
+    );
+    frame_write_recorder.take_frame_writes();
+    let shown_toast_paint = find_shown_toast_paint(&screen);
+
+    // Two milliseconds on, the toast stands another thousandth along and in
+    // the same column.
+    screen.refresh_at(
+        &mut client,
+        Some(active_tab_id),
+        started_at + Duration::from_millis(602),
+    );
+
+    assert_ne!(find_shown_toast_paint(&screen), shown_toast_paint);
+    assert_eq!(
+        frame_write_recorder.take_frame_writes(),
+        Vec::<Vec<u8>>::new()
+    );
+}
+
+#[test]
+fn a_slide_draws_the_panes_its_placement_moved_over_the_others() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (active_tab_id, initial_tab_snapshot, mut committed_snapshot) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    let moved_pane_id = initial_tab_snapshot.layout_area.pane_slots[0].pane_id;
+    committed_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .last_pane_placement = Some(LastPanePlacement {
+        command_id: CommandId::new(),
+        source_pane_ids: vec![moved_pane_id],
+    });
+    let find_raised_pane_ids = |screen: &Screen<TestBackend>| {
+        screen
+            .shown_viewer_paint
+            .as_ref()
+            .expect("a frame is shown")
+            .chrome
+            .raised_pane_ids
+            .clone()
+    };
+
+    commit_test_snapshot(&mut client, &mut screen, &committed_snapshot, started_at);
+    assert_eq!(find_raised_pane_ids(&screen), [moved_pane_id]);
+    screen
+        .refresh_at(
+            &mut client,
+            Some(active_tab_id),
+            started_at + SLIDE_DURATION,
+        )
+        .expect("the last step paints");
+    assert_eq!(find_raised_pane_ids(&screen), Vec::<PaneId>::new());
+}
+
+#[test]
+fn a_target_that_changes_each_frame_slides_from_what_the_screen_shows() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (_, initial_tab_snapshot, committed_snapshot) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    let mut initial_snapshot = committed_snapshot.clone();
+    initial_snapshot.session_snapshot.active_tab_snapshot = initial_tab_snapshot;
+
+    for frame_index in 0..12_u32 {
+        let mut next_snapshot = if frame_index % 2 == 0 {
+            committed_snapshot.clone()
+        } else {
+            initial_snapshot.clone()
+        };
+        next_snapshot
+            .session_snapshot
+            .active_tab_snapshot
+            .last_pane_placement = Some(build_last_pane_placement(CommandId::new()));
+        let shown_tab_snapshot = screen.shown_tab_snapshot.clone().expect("a drawn tab");
+        let frame_time = started_at + Duration::from_millis(10) * frame_index;
+
+        commit_test_snapshot(&mut client, &mut screen, &next_snapshot, frame_time);
+
+        let drawn_tab_snapshot = screen.shown_tab_snapshot.as_ref().expect("a drawn tab");
+        assert_eq!(
+            drawn_tab_snapshot.layout_area, shown_tab_snapshot.layout_area,
+            "frame {frame_index} draws no jump"
+        );
+    }
+}
+
+#[test]
+fn a_floating_slide_whose_pane_moves_goes_on_from_where_it_stands() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let floating_slot_pane_id = PaneId::new();
+    let (shown_snapshot, minimized_snapshot) =
+        build_minimized_pane_snapshots(floating_slot_pane_id);
+    let started_at = Instant::now();
+    commit_test_snapshot(&mut client, &mut screen, &minimized_snapshot, started_at);
+    commit_test_snapshot(&mut client, &mut screen, &shown_snapshot, started_at);
+    let halfway_time = started_at + Duration::from_millis(80);
+    commit_test_snapshot(&mut client, &mut screen, &shown_snapshot, halfway_time);
+    let drawn_slots = screen.shown_animated_floating_pane_slots.clone();
+    let mut moved_snapshot = shown_snapshot.clone();
+    moved_snapshot.session_snapshot.floating_pane_slots[0]
+        .outer_rect
+        .origin
+        .column = 2;
+
+    commit_test_snapshot(&mut client, &mut screen, &moved_snapshot, halfway_time);
+
+    assert_eq!(screen.shown_animated_floating_pane_slots, drawn_slots);
+    assert_eq!(
+        screen.floating_pane_slide_animations[0].started_at,
+        halfway_time
+    );
+}
+
+#[test]
+fn a_minimize_slide_whose_tray_opens_goes_on_to_the_tile_from_where_it_stands() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let floating_slot_pane_id = PaneId::new();
+    let (shown_snapshot, minimized_snapshot) =
+        build_minimized_pane_snapshots(floating_slot_pane_id);
+    let started_at = Instant::now();
+    commit_test_snapshot(&mut client, &mut screen, &shown_snapshot, started_at);
+    let minimized_mouse_frame =
+        commit_test_snapshot(&mut client, &mut screen, &minimized_snapshot, started_at);
+    let active_tab_id = minimized_snapshot.client_snapshot.active_tab_id;
+    let halfway_time = started_at + Duration::from_millis(80);
+    screen
+        .refresh_at(&mut client, Some(active_tab_id), halfway_time)
+        .expect("the slide draws");
+    let drawn_slots = screen.shown_animated_floating_pane_slots.clone();
+    client.apply_client_action(
+        ClientActionKind::ToggleFloatingPaneTray,
+        Some(&minimized_mouse_frame),
+    );
+
+    screen
+        .refresh_at(&mut client, Some(active_tab_id), halfway_time)
+        .expect("the open tray draws");
+
+    assert_eq!(screen.shown_animated_floating_pane_slots, drawn_slots);
+    // Tile 0 sits at pane-area (7, 1) 10x3.
+    assert_eq!(
+        screen.floating_pane_minimize_animations[0].to_outer_rect,
+        koshi_test_support::fixtures::build_cell_rect(7, 1, 10, 3)
+    );
+}
+
+#[test]
+fn a_slide_wakes_once_per_frame_interval_at_each_frame_rate_and_not_after_it_ends() {
+    let mut client = build_test_client();
+    let mut screen = build_test_screen();
+    let started_at = Instant::now();
+    let (active_tab_id, _, mut committed_snapshot) =
+        paint_initial_swapped_pane_frame(&mut client, &mut screen, started_at);
+    assert_eq!(
+        screen.compute_next_placement_animation_wakeup_at(started_at, Duration::from_millis(1)),
+        None,
+        "no motion runs"
+    );
+    committed_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .last_pane_placement = Some(build_last_pane_placement(CommandId::new()));
+    commit_test_snapshot(&mut client, &mut screen, &committed_snapshot, started_at);
+
+    for frame_rate in [10, 30, 60, 120] {
+        let frame_interval = compute_frame_interval(frame_rate);
+        assert_eq!(
+            screen.compute_next_placement_animation_wakeup_at(started_at, frame_interval),
+            Some(frame_interval.min(SLIDE_DURATION)),
+            "{frame_rate} frames per second"
+        );
+    }
+    screen.refresh_at(
+        &mut client,
+        Some(active_tab_id),
+        started_at + SLIDE_DURATION,
+    );
+    assert_eq!(
+        screen.compute_next_placement_animation_wakeup_at(
+            started_at + SLIDE_DURATION,
+            Duration::from_millis(1)
+        ),
+        None
+    );
+}
+
+/// A viewer whose screen shows the center that opened on the question whether
+/// `desk` may act on this machine.
+fn build_viewer_with_question_center() -> TestViewerWithoutLink {
+    let mut viewer = TestViewerWithoutLink::new();
+    viewer.client.client_config.should_reduce_motion = true;
+    assert!(viewer
+        .client
+        .post_remote_action_request_notification("desk", SystemTime::UNIX_EPOCH));
+    viewer.client.apply_client_action(
+        ClientActionKind::ToggleNotificationCenter,
+        Some(&viewer.mouse_frame),
+    );
+    let active_tab_id = viewer.mouse_frame.client_snapshot.active_tab_id;
+    viewer.mouse_frame = viewer
+        .screen
+        .refresh(&mut viewer.client, Some(active_tab_id))
+        .expect("the frame with the center is drawn");
+    viewer
+}
+
+#[test]
+fn a_key_pressed_while_the_closed_center_is_drawn_reaches_no_pane() {
+    let mut viewer = build_viewer_with_question_center();
+    let client_id = viewer.client.get_client_id();
+    let active_tab_id = viewer.mouse_frame.client_snapshot.active_tab_id;
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    let build_press = |character| RuntimeEvent::KeyInput {
+        client_id,
+        key_input: crate::tests::build_key_input_for_chord(build_plain_chord(character)),
+    };
+
+    process_runtime_input_over_frame(
+        &mut viewer.client,
+        &mut uplink,
+        Some(&viewer.mouse_frame),
+        build_press('y'),
+        Instant::now(),
+    );
+    let pressed_before_paint_at = Instant::now();
+    process_runtime_input(
+        &mut viewer.client,
+        &mut uplink,
+        build_press('y'),
+        pressed_before_paint_at,
+    );
+    viewer
+        .screen
+        .refresh(&mut viewer.client, Some(active_tab_id));
+    process_runtime_input(
+        &mut viewer.client,
+        &mut uplink,
+        build_press('y'),
+        pressed_before_paint_at,
+    );
+    process_runtime_input(
+        &mut viewer.client,
+        &mut uplink,
+        build_press('a'),
+        Instant::now(),
+    );
+
+    let keyboard_requests: Vec<IpcRequestKind> = request_receiver
+        .try_iter()
+        .map(|sent_request| sent_request.request_kind)
+        .filter(|request_kind| matches!(request_kind, IpcRequestKind::Keyboard { .. }))
+        .collect();
+    assert_eq!(
+        keyboard_requests,
+        vec![IpcRequestKind::Keyboard {
+            key_inputs: vec![crate::tests::build_key_input_for_chord(build_plain_chord(
+                'a'
+            ))],
+            painted_input_pane_moved_by_others_count: 0,
+        }]
+    );
+}
+
+#[test]
+fn a_center_opened_and_answered_between_two_frames_holds_back_no_key() {
+    let mut viewer = TestViewerWithoutLink::new();
+    viewer.client.client_config.should_reduce_motion = true;
+    let client_id = viewer.client.get_client_id();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+    assert!(viewer
+        .client
+        .post_remote_action_request_notification("desk", SystemTime::UNIX_EPOCH));
+    viewer.client.apply_client_action(
+        ClientActionKind::ToggleNotificationCenter,
+        Some(&viewer.mouse_frame),
+    );
+
+    for character in ['n', 'a'] {
+        process_runtime_input(
+            &mut viewer.client,
+            &mut uplink,
+            RuntimeEvent::KeyInput {
+                client_id,
+                key_input: crate::tests::build_key_input_for_chord(build_plain_chord(character)),
+            },
+            Instant::now(),
+        );
+    }
+
+    let keyboard_requests: Vec<IpcRequestKind> = request_receiver
+        .try_iter()
+        .map(|sent_request| sent_request.request_kind)
+        .filter(|request_kind| matches!(request_kind, IpcRequestKind::Keyboard { .. }))
+        .collect();
+    assert_eq!(
+        keyboard_requests,
+        vec![IpcRequestKind::Keyboard {
+            key_inputs: vec![crate::tests::build_key_input_for_chord(build_plain_chord(
+                'a'
+            ))],
+            painted_input_pane_moved_by_others_count: 0,
+        }]
+    );
+}
+
+#[test]
+fn a_center_whose_frame_failed_to_draw_holds_back_no_key() {
+    let mut viewer = TestViewerWithoutLink::new();
+    let active_tab_id = viewer.mouse_frame.client_snapshot.active_tab_id;
+    assert!(viewer
+        .client
+        .post_remote_action_request_notification("desk", SystemTime::UNIX_EPOCH));
+    viewer.client.apply_client_action(
+        ClientActionKind::ToggleNotificationCenter,
+        Some(&viewer.mouse_frame),
+    );
+    let mut failing_screen = build_failing_screen();
+    failing_screen.paint_driver.backend.should_fail_draw = true;
+    assert!(failing_screen
+        .draw_snapshot(
+            &mut viewer.client,
+            build_render_snapshot_from_mouse_frame(&viewer.mouse_frame),
+        )
+        .is_none());
+    assert!(failing_screen
+        .refresh(&mut viewer.client, Some(active_tab_id))
+        .is_none());
+
+    viewer.client.remove_remote_action_request_notification();
+
+    assert!(!viewer.client.is_key_for_closed_center(Instant::now()));
+}
+
+#[test]
+fn a_lost_link_holds_back_the_key_of_the_closed_center_and_keeps_the_next_one() {
+    let mut viewer = build_viewer_with_question_center();
+    let client_id = viewer.client.get_client_id();
+    let pressed_at = Instant::now();
+    let leftover_events = vec![viewer.build_key_press_event(build_plain_chord('y'))];
+    viewer.queue_incoming_event(build_input_incoming(
+        RuntimeEvent::KeyInput {
+            client_id,
+            key_input: crate::tests::build_key_input_for_chord(build_plain_chord('a')),
+        },
+        pressed_at + Duration::from_secs(60),
+    ));
+    let (joined_answer, _session_connection) = build_joined_answer(client_id);
+    viewer.queue_incoming_event(joined_answer);
+    let (attempt_rejoin, _attempt_start_receiver, _attempt_release_sender) =
+        build_blocked_attempt();
+
+    let stretch_result =
+        viewer.run_without_link(LinkRecovery::RestartRejoin, leftover_events, attempt_rejoin);
+
+    let Ok((_joined_session, held_inputs)) = stretch_result else {
+        panic!("the queued join ends the stretch");
+    };
+    let [HeldInput::Keyboard { key_inputs, .. }] = held_inputs.as_slice() else {
+        panic!("one run of keys is held, not {held_inputs:?}");
+    };
+    assert_eq!(
+        key_inputs,
+        &vec![crate::tests::build_key_input_for_chord(build_plain_chord(
+            'a'
+        ))]
+    );
+}
+
+/// The text of the bottom row `screen` drew last: its hint bar.
+fn find_drawn_hint_bar_text(screen: &Screen<TestBackend>) -> String {
+    let screen_buffer = screen.paint_driver.backend.buffer();
+    let column_count = screen_buffer.area.width as usize;
+    screen_buffer
+        .content()
+        .chunks(column_count)
+        .next_back()
+        .expect("a drawn frame has at least one row")
+        .iter()
+        .map(|buffer_cell| buffer_cell.symbol())
+        .collect::<String>()
+}
+
+#[test]
+fn the_hint_bar_names_the_undo_key_only_while_a_clear_can_be_undone() {
+    let mut viewer = build_viewer_with_question_center();
+    let active_tab_id = viewer.mouse_frame.client_snapshot.active_tab_id;
+    viewer.client.post_core_notification(
+        NotificationSeverity::Info,
+        "entry 0",
+        NonZeroU32::MIN,
+        SystemTime::UNIX_EPOCH,
+    );
+    viewer
+        .screen
+        .refresh(&mut viewer.client, Some(active_tab_id));
+
+    viewer.client.apply_client_action(
+        ClientActionKind::ClearNotifications,
+        Some(&viewer.mouse_frame),
+    );
+    viewer
+        .screen
+        .refresh(&mut viewer.client, Some(active_tab_id));
+    assert!(find_drawn_hint_bar_text(&viewer.screen).contains("Undo Clear"));
+
+    viewer.client.apply_client_action(
+        ClientActionKind::UndoNotificationClear,
+        Some(&viewer.mouse_frame),
+    );
+    viewer
+        .screen
+        .refresh(&mut viewer.client, Some(active_tab_id));
+    assert!(!find_drawn_hint_bar_text(&viewer.screen).contains("Undo Clear"));
+}
+
+#[test]
+fn a_session_frame_without_the_closed_center_lets_the_next_key_through() {
+    let mut viewer = build_viewer_with_question_center();
+    viewer.client.remove_remote_action_request_notification();
+    viewer.client.close_notification_center_without_questions();
+
+    let render_snapshot = build_render_snapshot_from_mouse_frame(&viewer.mouse_frame);
+    viewer
+        .screen
+        .draw_snapshot(&mut viewer.client, render_snapshot);
+
+    assert!(!viewer.client.is_key_for_closed_center(Instant::now()));
+}
+
+#[test]
+fn a_resized_terminal_holds_back_no_key_for_a_center_it_no_longer_shows() {
+    let mut viewer = build_viewer_with_question_center();
+    let active_tab_id = viewer.mouse_frame.client_snapshot.active_tab_id;
+    viewer.client.set_viewport_size(Size {
+        column_count: 90,
+        row_count: 30,
+    });
+    viewer.client.remove_remote_action_request_notification();
+
+    viewer
+        .screen
+        .refresh(&mut viewer.client, Some(active_tab_id));
+
+    assert!(!viewer.client.is_key_for_closed_center(Instant::now()));
 }

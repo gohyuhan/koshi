@@ -144,7 +144,7 @@ fn run_router_watch(
 ///
 /// # Errors
 /// As [`run_router_watch`] states.
-fn wait_for_router_end(
+pub(crate) fn wait_for_router_end(
     runtime_directory: &Path,
     last_router_token: &mut Option<ConnectionToken>,
 ) -> io::Result<Option<ConnectionToken>> {
@@ -159,7 +159,12 @@ fn wait_for_router_end(
                     continue;
                 };
                 let restart_deadline = Instant::now() + RESTART_WINDOW_DURATION;
-                if wait_for_router_restart(runtime_directory, last_router_token, restart_deadline) {
+                if wait_for_router_restart(
+                    runtime_directory,
+                    last_router_token,
+                    restart_deadline,
+                    None,
+                ) {
                     continue;
                 }
                 return Ok(None);
@@ -198,7 +203,7 @@ fn wait_for_router_end(
                 }
             }
         }
-        if !wait_for_router_restart(runtime_directory, &router_token, Instant::now()) {
+        if !wait_for_router_restart(runtime_directory, &router_token, Instant::now(), None) {
             return Ok(Some(router_token));
         }
     }
@@ -211,7 +216,7 @@ fn wait_for_router_end(
 ///
 /// # Errors
 /// The error of a [`RouterEndLog`] that could not be locked, read or written.
-fn start_router_after_end(
+pub(crate) fn start_router_after_end(
     runtime_directory: &Path,
     ended_router_token: Option<&ConnectionToken>,
     start_next_router: &mut impl FnMut() -> io::Result<()>,

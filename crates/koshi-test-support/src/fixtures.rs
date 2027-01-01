@@ -645,14 +645,14 @@ pub fn spawn_stand_in_session(
     });
 }
 
-/// The refusal a session answers a request with once it has started to
-/// replace its process image: `Restarting`, reading `the session is
-/// restarting; ask again in a moment`.
+/// The refusal a session answers a request with once it has started to replace
+/// its process image: `Restarting`, reading `The session is restarting. Ask
+/// again in a moment.`.
 #[must_use]
 pub fn build_restarting_refusal() -> IpcResult {
     IpcResult::Error(IpcErrorPayload {
         code: IpcErrorCode::Restarting,
-        message: "the session is restarting; ask again in a moment".to_string(),
+        message: "The session is restarting. Ask again in a moment.".to_string(),
     })
 }
 
@@ -995,6 +995,7 @@ pub fn build_session_overview(
             created_at: SystemTime::UNIX_EPOCH,
             attached_client_ids: client_ids.to_vec(),
             pane_count: pane_records.len(),
+            started_by: None,
         },
         tabs: tab_records
             .iter()
@@ -1017,7 +1018,8 @@ pub fn build_session_overview(
                 pane_id: *pane_id,
                 layout_area_id: LayoutAreaId::Tab(*tab_id),
                 session_id,
-                pane_title: None,
+                pane_name: None,
+                pane_folder: None,
                 working_directory: None,
                 command_argv: None,
                 lifecycle: PaneLifecycle::Running,
@@ -1047,6 +1049,7 @@ pub fn build_session_overview(
                 terminal_focus: TerminalFocus::Unreported,
             })
             .collect(),
+        session_start: None,
     }
 }
 
@@ -1059,7 +1062,8 @@ pub fn build_floating_pane_discovery(pane_id: PaneId, session_id: SessionId) -> 
         pane_id,
         layout_area_id: LayoutAreaId::FloatingPane(FloatingPaneId::new()),
         session_id,
-        pane_title: None,
+        pane_name: None,
+        pane_folder: None,
         working_directory: None,
         command_argv: None,
         lifecycle: PaneLifecycle::Running,

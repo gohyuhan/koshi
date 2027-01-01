@@ -65,8 +65,7 @@ pub(super) fn ask_remote_action_question(
         client.post_core_notification(
             NotificationSeverity::Warning,
             &format!(
-                "could not ask whether {server_reference} may act on this machine: {}; koshi asks \
-                 again at the next join",
+                "koshi could not ask whether {server_reference} may act on this machine, because {}. koshi asks again at the next join.",
                 format_waiting_questions_text()
             ),
             NonZeroU32::MIN,
@@ -136,8 +135,8 @@ pub(super) fn start_remote_action_save(
 }
 
 /// Post `remote_action_save_failure_detail` on `client` as a `Warning`
-/// `allow-remote-actions was not saved: <detail>; koshi asks again at the next
-/// join`.
+/// `allow-remote-actions was not saved: <detail>. koshi asks again at the next
+/// join.`.
 pub(super) fn post_remote_action_save_failure(
     client: &mut Client,
     remote_action_save_failure_detail: &str,
@@ -145,8 +144,7 @@ pub(super) fn post_remote_action_save_failure(
     client.post_core_notification(
         NotificationSeverity::Warning,
         &format!(
-            "allow-remote-actions was not saved: {remote_action_save_failure_detail}; koshi asks \
-             again at the next join"
+            "allow-remote-actions was not saved: {remote_action_save_failure_detail}. koshi asks again at the next join."
         ),
         NonZeroU32::MIN,
         SystemTime::now(),

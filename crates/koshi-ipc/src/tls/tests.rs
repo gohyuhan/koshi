@@ -29,13 +29,17 @@ use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{NamedGroup, ServerConfig, ServerConnection};
 
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::forward_stream::{ForwardStreamEngine, ForwardStreamRole};
 use crate::protocol::ConnectionToken;
 use crate::remote_invites::CollectRefusal;
 use crate::remote_wire::{
-    open_remote_connection, request_invite_collect, InviteCollectAnswer, InviteCollectError,
-    OpenedRemoteConnection, RemoteClientFrame, RemoteServerFrame, RemoteSessionListing,
-    RemoteSessionRow, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
+    generate_session_start_id, open_remote_connection, open_remote_connection_with_request,
+    request_invite_collect, InviteCollectAnswer, InviteCollectError, OpenedRemoteConnection,
+    RemoteClientFrame, RemoteRequest, RemoteServerFrame, RemoteSessionListing, RemoteSessionRow,
+    MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
+use crate::transfer::TransferStop;
 use crate::transport::{
     build_frame_halves, connect_first_reachable_address, order_addresses_by_family, Deadlined,
     CONNECTION_ATTEMPT_DELAY_DURATION,
@@ -718,6 +722,7 @@ fn build_remote_session_row() -> RemoteSessionRow {
     RemoteSessionRow {
         session_id: SessionId::new(),
         session_name: "quiet-lake".to_string(),
+        started_by: None,
     }
 }
 
@@ -1252,6 +1257,118 @@ fn serve_opening_exchange(
         Some(opening_frame)
     });
     (server_address.to_string(), server_thread)
+}
+
+/// Serve `server_config` on a loopback port. The thread takes one connection,
+/// runs the handshake, reads the Hello and the frame behind it, sends that
+/// frame on `request_sender`, and waits for `answer_gate`. Then it answers
+/// each of the two frames with a `Welcome`, and reads until the stream ends.
+fn serve_gated_request_answer(
+    server_config: ServerConfig,
+    request_sender: mpsc::Sender<RemoteClientFrame>,
+    answer_gate: mpsc::Receiver<()>,
+) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let server_address = listener.local_addr().expect("read the bound address");
+    let server_thread = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept the client");
+        socket
+            .set_read_timeout(Some(LOOPBACK_TIMEOUT_DURATION))
+            .expect("bound the reads");
+        let mut tls_connection = rustls::Connection::Server(
+            ServerConnection::new(Arc::new(server_config)).expect("a server connection"),
+        );
+        run_tls_handshake(
+            &mut tls_connection,
+            &mut socket,
+            Instant::now() + LOOPBACK_TIMEOUT_DURATION,
+        )
+        .expect("the handshake finishes");
+        let (reader, writer) =
+            split_tls_stream(tls_connection, socket).expect("split the loopback stream");
+        let (mut frame_reader, mut frame_writer) =
+            build_frame_halves(Box::new(reader), Box::new(writer));
+        let _hello_frame: RemoteClientFrame = frame_reader.recv().expect("read the Hello");
+        let request_frame: RemoteClientFrame = frame_reader.recv().expect("read the request");
+        request_sender
+            .send(request_frame)
+            .expect("the test waits for the request");
+        answer_gate.recv().expect("the test opens the gate");
+        let welcome_frame = RemoteServerFrame::Welcome {
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            access_term: None,
+        };
+        for _ in 0..2 {
+            frame_writer.send(&welcome_frame).expect("answer a frame");
+        }
+        while frame_reader.recv::<RemoteClientFrame>().is_ok() {}
+    });
+    (server_address.to_string(), server_thread)
+}
+
+#[test]
+fn a_stop_after_a_request_left_leaves_its_answer_readable_until_the_keep_is_cleared() {
+    let (server_config, certificate_fingerprint) = build_fresh_server_config();
+    let (request_sender, request_receiver) = mpsc::channel();
+    let (answer_gate_sender, answer_gate) = mpsc::channel();
+    let (server_address, server_thread) =
+        serve_gated_request_answer(server_config, request_sender, answer_gate);
+    let request_frame = RemoteClientFrame::Request(Box::new(RemoteRequest::StartSession {
+        session_start_id: generate_session_start_id(),
+        profile: None,
+        is_sent_again: false,
+    }));
+    let transfer_stop = Arc::new(TransferStop::default());
+    let client_transfer_stop = Arc::clone(&transfer_stop);
+    let client_request_frame = request_frame.clone();
+    let client_thread = std::thread::spawn(move || {
+        let mut opened_connection = open_remote_connection_with_request(
+            &[server_address],
+            &certificate_fingerprint,
+            &build_opening_frame(),
+            Some(&client_request_frame),
+            LOOPBACK_TIMEOUT_DURATION,
+            Some(LOOPBACK_TIMEOUT_DURATION),
+            Some(&client_transfer_stop),
+            || {},
+        )
+        .expect("the connection opens");
+        let answer_frame = opened_connection.frame_reader.recv::<RemoteServerFrame>();
+        (opened_connection, answer_frame)
+    });
+
+    assert_eq!(
+        request_receiver
+            .recv_timeout(LOOPBACK_TIMEOUT_DURATION)
+            .expect("the request arrives"),
+        request_frame
+    );
+    transfer_stop.stop();
+    answer_gate_sender.send(()).expect("the server waits");
+    let (mut opened_connection, answer_frame) =
+        client_thread.join().expect("the client thread ends");
+
+    let welcome_frame = RemoteServerFrame::Welcome {
+        remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+        access_term: None,
+    };
+    assert_eq!(opened_connection.opening_answer, welcome_frame);
+    assert_eq!(
+        answer_frame.expect("the answer is read after the stop"),
+        welcome_frame
+    );
+
+    let keep_cleared_at = Instant::now();
+    transfer_stop.clear_attempt_connection_keep();
+    let read_after_clear = opened_connection.frame_reader.recv::<RemoteServerFrame>();
+    assert!(read_after_clear.is_err(), "{read_after_clear:?}");
+    assert!(
+        keep_cleared_at.elapsed() < DEADLINE_SLACK_DURATION,
+        "the read ended {:?} after the keep was cleared",
+        keep_cleared_at.elapsed()
+    );
+    drop(opened_connection);
+    server_thread.join().expect("the server thread ends");
 }
 
 /// Open a connection to the first of `server_addresses` that presents the
@@ -3666,4 +3783,129 @@ fn a_handshake_with_a_silent_peer_ends_at_its_deadline_with_no_read_timeout_on_t
         "the TLS handshake did not finish in time"
     );
     assert_eq!(dialled.read_timeout().expect("read the timeout"), None);
+}
+
+/// Poll the check of `viewer_engine`, as a waiting call does, for
+/// `wait_duration` or until the link has no check.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_on_link(viewer_engine: &ForwardStreamEngine, wait_duration: Duration) {
+    let deadline = Instant::now() + wait_duration;
+    let mut seen_read_count = None;
+    while let Some(check_wait) = viewer_engine.check_waiting_link(&mut seen_read_count) {
+        if Instant::now() >= deadline {
+            return;
+        }
+        // Another call starts to wait.
+        viewer_engine.check_waiting_link(&mut None);
+        std::thread::sleep(check_wait.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+/// A peer whose engine answers each probe keeps its link. A peer that takes the
+/// bytes and answers nothing loses it within 4 seconds.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_waiting_call_keeps_a_link_that_answers_and_ends_a_silent_one() {
+    for is_peer_answering in [true, false] {
+        let (server_config, certificate_fingerprint) = build_fresh_server_config();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let server_address = listener.local_addr().expect("read the bound address");
+        let (test_ended_sender, test_ended_receiver) = std::sync::mpsc::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept the client");
+            let mut tls_connection = rustls::Connection::Server(
+                ServerConnection::new(Arc::new(server_config)).expect("a server connection"),
+            );
+            run_tls_handshake(
+                &mut tls_connection,
+                &mut socket,
+                Instant::now() + LOOPBACK_TIMEOUT_DURATION,
+            )
+            .expect("the loopback handshake finishes");
+            let (reader, writer) =
+                split_tls_stream(tls_connection, socket).expect("split the loopback stream");
+            let (frame_reader, frame_writer) =
+                build_frame_halves(Box::new(reader), Box::new(writer));
+            let router_engine =
+                ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Router, None)
+                    .expect("an engine");
+            let silent_halves = if is_peer_answering {
+                let generation = router_engine.claim_link_generation().expect("a generation");
+                router_engine
+                    .attach_link(generation, frame_reader, frame_writer)
+                    .expect("the link attaches");
+                None
+            } else {
+                Some((frame_reader, frame_writer))
+            };
+            let _ = test_ended_receiver.recv();
+            drop(silent_halves);
+            router_engine.close_all();
+        });
+        let (reader, writer) = dial_tls_stream(
+            &server_address.to_string(),
+            &certificate_fingerprint,
+            LOOPBACK_TIMEOUT_DURATION,
+        )
+        .expect("the dial opens");
+        let (frame_reader, frame_writer) = build_frame_halves(Box::new(reader), Box::new(writer));
+        let viewer_engine =
+            ForwardStreamEngine::try_new_file_service(ForwardStreamRole::Viewer, None)
+                .expect("an engine");
+        let generation = viewer_engine.claim_link_generation().expect("a generation");
+        viewer_engine
+            .attach_link(generation, frame_reader, frame_writer)
+            .expect("the link attaches");
+        viewer_engine.measure_round_trip(Duration::from_millis(1));
+
+        wait_on_link(&viewer_engine, Duration::from_secs(4));
+
+        assert_eq!(viewer_engine.is_link_silent(), !is_peer_answering);
+        viewer_engine.close_all();
+        drop(test_ended_sender);
+        server_thread.join().expect("the server thread ends");
+    }
+}
+
+#[test]
+fn a_stop_ends_every_handshake_of_a_server_with_several_addresses() {
+    // Bound and never accepted: each TCP connect ends, and each handshake
+    // waits.
+    let silent_listeners: Vec<TcpListener> = (0..2)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind loopback"))
+        .collect();
+    let server_addresses: Vec<String> = silent_listeners
+        .iter()
+        .map(|listener| {
+            listener
+                .local_addr()
+                .expect("read the bound address")
+                .to_string()
+        })
+        .collect();
+    let dial_stop = Arc::new(TransferStop::default());
+    let stopping_dial_stop = Arc::clone(&dial_stop);
+    let stopping_thread = std::thread::spawn(move || {
+        // Both dials run by then.
+        std::thread::sleep(CONNECTION_ATTEMPT_DELAY_DURATION * 2);
+        stopping_dial_stop.stop();
+    });
+
+    let dial_started_at = Instant::now();
+    let dial_result = connect_first_checked_tls_stream(
+        &server_addresses,
+        None,
+        Duration::from_secs(60),
+        Some(&dial_stop),
+    );
+    let dial_duration = dial_started_at.elapsed();
+
+    stopping_thread
+        .join()
+        .expect("the stopping thread finished");
+    assert!(dial_result.is_err());
+    assert!(
+        dial_duration < Duration::from_secs(30),
+        "the dial took {dial_duration:?}"
+    );
 }

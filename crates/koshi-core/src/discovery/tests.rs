@@ -21,6 +21,7 @@ fn build_session_discovery(created_at: SystemTime) -> SessionDiscovery {
         created_at,
         attached_client_ids: Vec::new(),
         pane_count: 0,
+        started_by: None,
     }
 }
 
@@ -30,7 +31,8 @@ fn build_pane_discovery(working_directory: Option<PathBuf>) -> PaneDiscovery {
         pane_id: PaneId::from_uuid(build_fixed_uuid()),
         layout_area_id: LayoutAreaId::Tab(TabId::from_uuid(build_fixed_uuid())),
         session_id: SessionId::from_uuid(build_fixed_uuid()),
-        pane_title: None,
+        pane_name: None,
+        pane_folder: None,
         working_directory,
         command_argv: None,
         lifecycle: PaneLifecycle::Running,
@@ -243,7 +245,8 @@ fn a_non_utf8_working_directory_decodes_as_its_lossy_path() {
 #[test]
 fn pane_discovery_round_trips_with_every_optional_field_set() {
     let pane_discovery = PaneDiscovery {
-        pane_title: Some("vim".to_string()),
+        pane_name: Some("vim".to_string()),
+        pane_folder: None,
         command_argv: Some(vec!["htop".to_string(), "-d".to_string()]),
         lifecycle: PaneLifecycle::Running,
         focused_by_client_ids: vec![ClientId::from_uuid(build_fixed_uuid())],
@@ -351,6 +354,7 @@ fn session_overview_round_trips_through_json() {
         clients: vec![build_client_discovery(ClientOrigin::Local {
             is_same_user: false,
         })],
+        session_start: None,
     };
 
     let session_overview_json = serde_json::to_string(&session_overview).expect("serializes");
@@ -367,6 +371,7 @@ fn an_empty_session_overview_round_trips_through_json() {
         tabs: Vec::new(),
         panes: Vec::new(),
         clients: Vec::new(),
+        session_start: None,
     };
 
     let session_overview_json = serde_json::to_string(&session_overview).expect("serializes");

@@ -21,6 +21,13 @@
 //! draft names is placed at the draft's top-left cell, moved inside the pane
 //! area.
 
+use crate::floating_chrome::{
+    FILE_UPLOAD_PROGRESS_FRAME_KEYS, FILE_UPLOAD_QUESTION_FRAME_KEYS,
+    FLOATING_PANE_TRAY_FRAME_KEYS, KEYBINDING_HINT_POPUP_FRAME_KEYS,
+    NOTIFICATION_CENTER_FRAME_KEYS, SEND_ENTER_QUESTION_FRAME_KEYS,
+};
+use koshi_config::hints::KeymapHintCatalog;
+use koshi_core::registry::ActionRegistry;
 use koshi_test_support::fixtures::build_floating_pane_id;
 
 use std::num::{NonZeroU16, NonZeroU32};
@@ -67,7 +74,8 @@ fn build_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: None,
+        pane_name: None,
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
             column_index: 0,
@@ -120,6 +128,7 @@ fn build_tiled_render_snapshot(viewport_size: Size, tab_size: Size) -> RenderSna
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tabs_metadata: vec![TabMetadata {
                 tab_id,
@@ -127,6 +136,8 @@ fn build_tiled_render_snapshot(viewport_size: Size, tab_size: Size) -> RenderSna
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: false,
+                pane_name: None,
+                pane_folder: None,
             }],
             floating_pane_slots: Vec::new(),
             floating_panes: Vec::new(),
@@ -186,7 +197,7 @@ fn push_floating_pane_slot(
         .push(floating_pane_slot);
     for &(pane_id, pane_title) in titled_pane_ids {
         let mut pane_snapshot = build_pane_snapshot(pane_id);
-        pane_snapshot.pane_title = (!pane_title.is_empty()).then(|| pane_title.to_string());
+        pane_snapshot.pane_name = (!pane_title.is_empty()).then(|| pane_title.to_string());
         render_snapshot.pane_snapshots.push(pane_snapshot);
     }
 }
@@ -285,7 +296,6 @@ fn render_core_frame(
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
-        None,
         None,
         DrawnRows::Every,
         &mut render_buffer,
@@ -634,11 +644,11 @@ fn a_one_pane_floating_pane_draws_its_strip_over_a_bordered_pane_box() {
         &[
             format!("│{}│", " ".repeat(38)),
             format!("│      ⣿⣿{}[ ]  –  ✕ {}│", " ".repeat(13), " ".repeat(7)),
-            format!("│     ┌─── htop {}┐       │", "─".repeat(15)),
+            format!("│     ╭─── htop {}╮       │", "─".repeat(15)),
             format!("│     │top{}│       │", " ".repeat(21)),
             format!("│     │{}│       │", " ".repeat(24)),
             format!("│     │{}│       │", " ".repeat(24)),
-            format!("│     └{}┘       │", "─".repeat(24)),
+            format!("│     ╰{}╯       │", "─".repeat(24)),
             format!("│{}│", " ".repeat(38)),
         ],
     );
@@ -661,12 +671,12 @@ fn a_split_floating_pane_draws_each_pane_box_under_one_strip() {
         &render_buffer,
         &[
             format!("│  ⣿⣿{}[ ]  –  ✕  │", " ".repeat(23)),
-            "│ ┌─── vim ────────┐┌─── htop ───────┐ │".to_string(),
+            "│ ╭─── vim ────────╮╭─── htop ───────╮ │".to_string(),
             format!("│ │vim{}││htop{}│ │", " ".repeat(13), " ".repeat(12)),
             format!("│ │{0}││{0}│ │", " ".repeat(16)),
             format!("│ │{0}││{0}│ │", " ".repeat(16)),
             format!("│ │{0}││{0}│ │", " ".repeat(16)),
-            format!("│ └{0}┘└{0}┘ │", "─".repeat(16)),
+            format!("│ ╰{0}╯╰{0}╯ │", "─".repeat(16)),
         ],
     );
 }
@@ -701,11 +711,11 @@ fn a_stack_inside_a_floating_pane_draws_its_header_strip_and_its_open_member() {
         &[
             format!("│  ⣿⣿{}[ ]  –  ✕  │", " ".repeat(23)),
             format!("│ ▸ logs{}[1/2] │", " ".repeat(25)),
-            format!("│ ┌─── vim {}┐ │", "─".repeat(26)),
+            format!("│ ╭─── vim {}╮ │", "─".repeat(26)),
             format!("│ │vim{}│ │", " ".repeat(31)),
             format!("│ │{}│ │", " ".repeat(34)),
             format!("│ │{}│ │", " ".repeat(34)),
-            format!("│ └{}┘ │", "─".repeat(34)),
+            format!("│ ╰{}╯ │", "─".repeat(34)),
         ],
     );
     assert_eq!(
@@ -727,12 +737,12 @@ fn a_zoomed_pane_inside_a_floating_pane_fills_its_tree_and_tags_its_label() {
         &render_buffer,
         &[
             format!("│  ⣿⣿{}[ ]  –  ✕  │", " ".repeat(23)),
-            format!("│ ┌─── vim [fullscreen] {}┐ │", "─".repeat(13)),
+            format!("│ ╭─── vim [fullscreen] {}╮ │", "─".repeat(13)),
             format!("│ │vim{}│ │", " ".repeat(31)),
             format!("│ │{}│ │", " ".repeat(34)),
             format!("│ │{}│ │", " ".repeat(34)),
             format!("│ │{}│ │", " ".repeat(34)),
-            format!("│ └{}┘ │", "─".repeat(34)),
+            format!("│ ╰{}╯ │", "─".repeat(34)),
         ],
     );
 }
@@ -1047,7 +1057,7 @@ fn a_floating_pane_label_takes_one_column_for_the_khmer_sign_beyyal() {
     let narrow_label_cells: Vec<&str> = (6..11)
         .map(|column_index| render_buffer[(column_index, 8)].symbol())
         .collect();
-    assert_eq!(narrow_label_cells, [" ", "\u{17D8}", "x", "─", "┐"]);
+    assert_eq!(narrow_label_cells, [" ", "\u{17D8}", "x", "─", "╮"]);
     assert_eq!(render_buffer[(7, 8)].cell_width(), 1);
     let wide_label_cells: Vec<&str> = (6..12)
         .map(|column_index| render_buffer[(column_index, 3)].symbol())
@@ -1071,7 +1081,7 @@ fn floating_panes_draw_back_to_front_in_slot_order() {
         .floating_pane_slots
         .reverse();
     let render_buffer = render_default_core_frame(&render_snapshot);
-    assert_eq!(render_buffer[(21, 7)].symbol(), "┘");
+    assert_eq!(render_buffer[(21, 7)].symbol(), "╯");
 }
 
 #[test]
@@ -1092,10 +1102,10 @@ fn a_floating_pane_draws_over_the_letterbox_margin_at_its_own_cells() {
 
     // The tiled layout starts at `(10, 2)`; the floating pane starts at the
     // pane area's origin `(0, 1)`, and its pane box one row below.
-    assert_eq!(render_buffer[(10, 2)].symbol(), "┌");
+    assert_eq!(render_buffer[(10, 2)].symbol(), "╭");
     assert_eq!(render_buffer[(1, 1)].symbol(), "⣿");
     assert_eq!(render_buffer[(0, 1)].bg, Color::Reset);
-    assert_eq!(render_buffer[(0, 2)].symbol(), "┌");
+    assert_eq!(render_buffer[(0, 2)].symbol(), "╭");
     assert_eq!(render_buffer[(3, 3)].bg, Color::Reset);
     assert_eq!(render_buffer[(9, 6)].bg, Theme::default().letterbox_color);
 }
@@ -1126,7 +1136,7 @@ fn a_floating_pane_draws_over_a_fullscreen_tiled_pane() {
     );
     assert_eq!(
         format_rendered_cells(&render_buffer, 4, 6..32),
-        format!("┌─── htop {}┐", "─".repeat(15))
+        format!("╭─── htop {}╮", "─".repeat(15))
     );
 }
 
@@ -1266,7 +1276,7 @@ fn a_scrolled_back_floating_pane_shows_its_scroll_position_in_its_bottom_border(
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 7, 2..22),
-        format!("└{} 5/200 ┘", "─".repeat(11))
+        format!("╰{} 5/200 ╯", "─".repeat(11))
     );
 }
 
@@ -1283,7 +1293,7 @@ fn a_long_label_is_cut_to_the_label_cells() {
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 4, 6..18),
-        "┌─── abcde─┐"
+        "╭─── abcd…─╮"
     );
 }
 
@@ -1323,7 +1333,7 @@ fn an_untitled_floating_pane_draws_a_plain_top_border() {
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 4, 6..32),
-        format!("┌{}┐", "─".repeat(24))
+        format!("╭{}╮", "─".repeat(24))
     );
 }
 
@@ -1420,7 +1430,7 @@ fn a_floating_pane_covers_a_tiled_images_unavailable_text_in_placeholder_mode_an
     let placeholder_render_buffer = render_default_core_frame(&render_snapshot);
     assert_eq!(
         format_rendered_cells(&placeholder_render_buffer, 2, 1..31),
-        "terminal ┌─── hto─┐ailable    "
+        "terminal ╭─── ht…─╮ailable    "
     );
 
     let native_render_buffer = render_core_frame(
@@ -1430,7 +1440,7 @@ fn a_floating_pane_covers_a_tiled_images_unavailable_text_in_placeholder_mode_an
     );
     assert_eq!(
         format_rendered_cells(&native_render_buffer, 2, 1..31),
-        "         ┌─── hto─┐           "
+        "         ╭─── ht…─╮           "
     );
 }
 
@@ -1517,4 +1527,89 @@ fn an_overlay_over_a_linked_cell_clears_the_link_and_leaves_the_rest() {
         );
     }
     assert_eq!(screen_buffer[(1, 0)].symbol(), " ");
+}
+
+/// The hint data of `lock_mode` under the built-in keybindings.
+fn build_default_keymap_hints(lock_mode: LockMode) -> KeymapHints {
+    KeymapHintCatalog::from_registry(&ActionRegistry::new())
+        .build_frame_hints(lock_mode, false, false)
+}
+
+#[test]
+fn every_surface_shows_the_default_keys_of_its_mode() {
+    for (lock_mode, frame_keys, expected_key_text) in [
+        (
+            LockMode::NotificationCenter,
+            NOTIFICATION_CENTER_FRAME_KEYS,
+            "u undo · ↑↓ move · Enter open · c clear · ? keys · Esc close",
+        ),
+        (
+            LockMode::FloatingPaneTray,
+            FLOATING_PANE_TRAY_FRAME_KEYS,
+            "←↓↑→ move · Enter open · a minimize all · ? keys · Esc close",
+        ),
+        (
+            LockMode::KeybindingHintPopup,
+            KEYBINDING_HINT_POPUP_FRAME_KEYS,
+            "↑↓ scroll · Esc close",
+        ),
+        (
+            LockMode::FileUploadQuestion,
+            FILE_UPLOAD_QUESTION_FRAME_KEYS,
+            "Enter upload · Esc paste text",
+        ),
+        (
+            LockMode::FileUploadProgress,
+            FILE_UPLOAD_PROGRESS_FRAME_KEYS,
+            "Esc stop",
+        ),
+        (
+            LockMode::SendEnterQuestion,
+            SEND_ENTER_QUESTION_FRAME_KEYS,
+            "Ctrl+y send · Esc cancel",
+        ),
+    ] {
+        assert_eq!(
+            format_frame_key_text(frame_keys, &build_default_keymap_hints(lock_mode), u16::MAX),
+            expected_key_text,
+            "{lock_mode:?}"
+        );
+    }
+}
+
+#[test]
+fn a_narrow_border_drops_the_entry_before_the_last_one_first() {
+    let keymap_hints = build_default_keymap_hints(LockMode::NotificationCenter);
+
+    for (column_count, expected_key_text) in [
+        (
+            60,
+            "u undo · ↑↓ move · Enter open · c clear · ? keys · Esc close",
+        ),
+        (59, "u undo · ↑↓ move · Enter open · c clear · Esc close"),
+        (50, "u undo · ↑↓ move · Enter open · Esc close"),
+        (40, "u undo · ↑↓ move · Esc close"),
+        (27, "u undo · Esc close"),
+        (17, "Esc close"),
+        (8, ""),
+        (0, ""),
+    ] {
+        assert_eq!(
+            format_frame_key_text(NOTIFICATION_CENTER_FRAME_KEYS, &keymap_hints, column_count),
+            expected_key_text,
+            "{column_count} columns"
+        );
+    }
+}
+
+#[test]
+fn a_surface_with_no_bound_key_shows_no_entry() {
+    assert_eq!(
+        format_frame_key_text(
+            NOTIFICATION_CENTER_FRAME_KEYS,
+            &KeymapHints::default(),
+            u16::MAX
+        ),
+        ""
+    );
 }

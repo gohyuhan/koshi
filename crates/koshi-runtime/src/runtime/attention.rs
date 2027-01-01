@@ -45,11 +45,11 @@ use koshi_core::event::{
 };
 use koshi_core::ids::{ClientId, PaneId};
 use koshi_core::notification::NotificationSubject;
+use koshi_renderer::pane_label::fit_pane_label;
 use koshi_terminal::engine::TimedProgramFact;
 use koshi_terminal::state::{ProgramFact, ProgramStatusFact};
 
 use crate::runtime::program_status::apply_program_status_fact;
-use crate::runtime::snapshot::resolve_pane_title;
 use crate::server::Server;
 
 impl Server {
@@ -290,11 +290,11 @@ impl Server {
     /// ([`Self::post_session_program_notification`]), and add the kind to the
     /// pane's `notified_attention_kinds`.
     ///
-    /// `<pane>` is the pane's border title ([`resolve_pane_title`]), or
-    /// `pane …a1b2` ([`PaneId::format_short_label`]) when the title is
-    /// missing or empty. The entry text reads `<place> · <what>`. `<place>` is
-    /// the name of the tab that holds the pane, or `floating` for a floating
-    /// pane. `<what>` and the severity come from
+    /// `<pane>` is the pane's name and folder, two blank cells between them
+    /// ([`fit_pane_label`]), or `pane …a1b2` ([`PaneId::format_short_label`])
+    /// for a pane with neither. The entry text reads `<place> · <what>`.
+    /// `<place>` is the name of the tab that holds the pane, or `floating` for
+    /// a floating pane. `<what>` and the severity come from
     /// [`AttentionReason::format_notification_entry`], and ` · <what>` drops
     /// out when `<what>` is empty.
     ///
@@ -357,12 +357,16 @@ impl Server {
             .expect("the record read above")
             .notified_attention_kinds
             .push(attention_reason_kind);
-        let pane_label = self
-            .terminal_engine_by_pane_id
-            .get(&pane_id)
-            .and_then(|terminal_engine| resolve_pane_title(terminal_engine.get_terminal_state()))
-            .filter(|pane_title| !pane_title.is_empty())
-            .unwrap_or_else(|| pane_id.format_short_label());
+        let resolved_label = self.resolve_pane_label(pane_id);
+        let mut pane_label = fit_pane_label(
+            resolved_label.pane_name.as_deref(),
+            resolved_label.pane_folder.as_deref(),
+            u16::MAX,
+        )
+        .into_text();
+        if pane_label.is_empty() {
+            pane_label = pane_id.format_short_label();
+        }
         let notification_text = if reason_text.is_empty() {
             place
         } else {

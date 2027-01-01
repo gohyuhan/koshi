@@ -847,13 +847,13 @@ impl PartialThemeConfig {
 /// keeps the lower layer's color.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PartialColorPalette {
-    /// First endpoint of the chrome gradient.
+    /// The block of the active tab and of a key cap.
     pub ramp_start: Option<RgbColor>,
-    /// Second endpoint of the chrome gradient.
+    /// Keys, buttons and the mode tag.
     pub ramp_end: Option<RgbColor>,
-    /// Text drawn over a ramp-colored block.
+    /// Text on the block of the active tab and of a key cap.
     pub on_ramp: Option<RgbColor>,
-    /// Text drawn over a dimmed ramp block.
+    /// Plain text on the bars.
     pub on_ramp_dim: Option<RgbColor>,
     /// The in-progress accent for the pending-sequence breadcrumb.
     pub accent: Option<RgbColor>,
@@ -891,7 +891,8 @@ impl PartialColorPalette {
         merge_override_field(&mut color_palette.border_attention, self.border_attention);
         merge_override_field(&mut color_palette.stack_header_fg, self.stack_header_fg);
         merge_override_field(&mut color_palette.stack_header_bg, self.stack_header_bg);
-        merge_override_field(&mut color_palette.letterbox, self.letterbox);
+        // With no letterbox color, the letterbox takes the bar background.
+        merge_override_field(&mut color_palette.letterbox, self.letterbox.or(self.bar_bg));
         merge_override_field(&mut color_palette.bar_bg, self.bar_bg);
     }
 }

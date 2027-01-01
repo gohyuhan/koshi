@@ -137,7 +137,6 @@ fn render_popup_frame_rows(
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         popup_content,
-        None,
         drawn_rows,
         render_buffer,
     );
@@ -166,6 +165,13 @@ fn format_popup_row(render_buffer: &Buffer, row_index: u16) -> String {
     format_rendered_cells(render_buffer, row_index, POPUP_COLUMNS)
 }
 
+/// The top border of a 32-column popup: its title and its close button.
+fn format_top_border() -> String {
+    let title_text = concat!("Keybindings · v", env!("CARGO_PKG_VERSION"));
+    let dash_text = "─".repeat(25 - title_text.chars().count());
+    format!("╭ {title_text} {dash_text} ✕ ╮")
+}
+
 /// A body row of a 30-column body that shows `text` from its second cell.
 fn format_body_text_row(text: &str) -> String {
     format!("│ {text:<28} │")
@@ -192,16 +198,16 @@ fn an_open_popup_draws_its_chrome_its_title_and_its_rows_from_the_first_row() {
             .map(|row_index| format_popup_row(&render_buffer, row_index))
             .collect::<Vec<String>>(),
         vec![
-            format!("┌{}┐", "─".repeat(30)),
-            format!("│ Keybindings{}✕  │", " ".repeat(15)),
-            format!("├{}┤", "─".repeat(30)),
+            format_top_border(),
             format_body_text_row("Normal  ● current"),
             format_body_text_row(&"─".repeat(28)),
             format_body_text_row("Ctrl+p  PANE"),
             format_body_text_row("Ctrl+q  Quit"),
             format_body_text_row(""),
             format_body_text_row("Normal › Ctrl+p PANE"),
-            format!("└{} 1–6 of 12 ─┘", "─".repeat(18)),
+            format_body_text_row("n       New Pane"),
+            format_body_text_row("s       +1"),
+            format!("╰{} 1–8 of 12 ─╯", "─".repeat(18)),
         ]
     );
 }
@@ -216,7 +222,7 @@ fn a_scrolled_popup_draws_its_rows_from_the_scrolled_row() {
     );
 
     assert_eq!(
-        (4..11)
+        (2..11)
             .map(|row_index| format_popup_row(&render_buffer, row_index))
             .collect::<Vec<String>>(),
         vec![
@@ -226,7 +232,9 @@ fn a_scrolled_popup_draws_its_rows_from_the_scrolled_row() {
             format_body_text_row("Locked"),
             format_body_text_row(&"─".repeat(28)),
             format_body_text_row("Ctrl+g  Unlock"),
-            format!("└{} 7–12 of 12 ─┘", "─".repeat(17)),
+            format_body_text_row(""),
+            format_body_text_row(""),
+            format!("╰{} 7–12 of 12 ─╯", "─".repeat(17)),
         ]
     );
 }
@@ -244,19 +252,17 @@ fn a_popup_takes_the_rows_of_its_content_and_draws_no_row_count_when_they_fit() 
         Some(&popup_content),
     );
 
-    // Three rows give a popup of 7 rows, centered on rows 2 to 8.
+    // Three rows give a popup of 5 rows, centered on rows 3 to 7.
     assert_eq!(
-        (2..9)
+        (3..8)
             .map(|row_index| format_popup_row(&render_buffer, row_index))
             .collect::<Vec<String>>(),
         vec![
-            format!("┌{}┐", "─".repeat(30)),
-            format!("│ Keybindings{}✕  │", " ".repeat(15)),
-            format!("├{}┤", "─".repeat(30)),
+            format_top_border(),
             format_body_text_row("Locked  ● current"),
             format_body_text_row(&"─".repeat(28)),
             format_body_text_row("Ctrl+g  Unlock"),
-            format!("└{}┘", "─".repeat(30)),
+            format!("╰{}╯", "─".repeat(30)),
         ]
     );
 }
@@ -273,10 +279,10 @@ fn a_current_mode_mark_on_a_row_of_its_own_starts_at_the_text_start() {
         Some(&popup_content),
     );
 
-    // Two rows give a popup of 6 rows on rows 3 to 8, its body on rows 6
-    // and 7.
+    // Two rows give a popup of 4 rows on rows 4 to 7, its body on rows 5
+    // and 6.
     assert_eq!(
-        (6..8)
+        (5..7)
             .map(|row_index| format_popup_row(&render_buffer, row_index))
             .collect::<Vec<String>>(),
         vec![
@@ -302,9 +308,9 @@ fn a_label_wider_than_its_cells_ends_in_an_ellipsis() {
         Some(&popup_content),
     );
 
-    // One row gives a popup of 5 rows on rows 3 to 7, its body on row 6.
+    // One row gives a popup of 3 rows on rows 4 to 6, its body on row 5.
     assert_eq!(
-        format_popup_row(&render_buffer, 6),
+        format_popup_row(&render_buffer, 5),
         format_body_text_row("Alt+/  Toggle Keybinding Hi…")
     );
 }
@@ -313,8 +319,8 @@ fn a_label_wider_than_its_cells_ends_in_an_ellipsis() {
 fn each_row_part_takes_its_theme_color() {
     let popup_content = build_twelve_row_content();
     let theme = Theme::default();
-    let ramp_start_color = theme.get_ramp_color(0, 2);
-    let ramp_end_color = theme.get_ramp_color(1, 2);
+    let ramp_start_color = theme.get_ramp_start_color();
+    let ramp_end_color = theme.get_ramp_end_color();
     let default_style = (Color::Reset, Color::Reset, Modifier::empty());
 
     let render_buffer = render_popup_frame(
@@ -332,34 +338,34 @@ fn each_row_part_takes_its_theme_color() {
         "the border ring"
     );
     assert_eq!(
-        get_cell_style(&render_buffer, 6, 2),
+        get_cell_style(&render_buffer, 6, 1),
         (theme.focused_border_color, Color::Reset, Modifier::BOLD),
         "the title"
     );
     for column in [6, 11] {
         assert_eq!(
-            get_cell_style(&render_buffer, column, 4),
+            get_cell_style(&render_buffer, column, 2),
             (ramp_start_color, Color::Reset, Modifier::BOLD),
             "the current mode's heading, column {column}"
         );
     }
     for column in [12, 13, 23] {
         assert_eq!(
-            get_cell_style(&render_buffer, column, 4),
+            get_cell_style(&render_buffer, column, 2),
             default_style,
             "a blank cell around the current mode mark, column {column}"
         );
     }
     for column in [14, 22] {
         assert_eq!(
-            get_cell_style(&render_buffer, column, 4),
+            get_cell_style(&render_buffer, column, 2),
             (theme.accent_color, Color::Reset, Modifier::empty()),
             "the current mode mark, column {column}"
         );
     }
     for column in [6, 33] {
         assert_eq!(
-            get_cell_style(&render_buffer, column, 5),
+            get_cell_style(&render_buffer, column, 3),
             (
                 theme.unfocused_border_color,
                 Color::Reset,
@@ -370,52 +376,52 @@ fn each_row_part_takes_its_theme_color() {
     }
     for column in [5, 34] {
         assert_eq!(
-            get_cell_style(&render_buffer, column, 5),
+            get_cell_style(&render_buffer, column, 3),
             default_style,
             "a blank padding cell beside the heading rule, column {column}"
         );
     }
     for column in [6, 11] {
         assert_eq!(
-            get_cell_style(&render_buffer, column, 6),
+            get_cell_style(&render_buffer, column, 4),
             (ramp_end_color, Color::Reset, Modifier::BOLD),
             "a binding's keys, column {column}"
         );
     }
     assert_eq!(
-        get_cell_style(&render_buffer, 12, 6),
+        get_cell_style(&render_buffer, 12, 4),
         default_style,
         "the gap between a binding's keys and its label"
     );
     assert_eq!(
-        get_cell_style(&render_buffer, 14, 6),
+        get_cell_style(&render_buffer, 14, 4),
         (theme.accent_color, Color::Reset, Modifier::BOLD),
         "the label of a key that opens longer bindings"
     );
     assert_eq!(
-        get_cell_style(&render_buffer, 14, 7),
+        get_cell_style(&render_buffer, 14, 5),
         default_style,
         "the label of a key that fires an action"
     );
     for column in [6, 13] {
         assert_eq!(
-            get_cell_style(&render_buffer, column, 9),
+            get_cell_style(&render_buffer, column, 7),
             (Color::Reset, Color::Reset, Modifier::DIM),
             "a prefix heading's mode name, column {column}"
         );
     }
     assert_eq!(
-        get_cell_style(&render_buffer, 15, 9),
+        get_cell_style(&render_buffer, 15, 7),
         (theme.accent_color, Color::Reset, Modifier::BOLD),
         "a prefix heading's keys and label"
     );
     assert_eq!(
-        get_cell_style(&scrolled_render_buffer, 6, 7),
+        get_cell_style(&scrolled_render_buffer, 6, 5),
         (ramp_start_color, Color::Reset, Modifier::BOLD),
         "another mode's heading"
     );
     assert_eq!(
-        get_cell_style(&scrolled_render_buffer, 14, 7),
+        get_cell_style(&scrolled_render_buffer, 14, 5),
         default_style,
         "no current mode mark after another mode's heading"
     );
@@ -436,7 +442,7 @@ fn a_popup_draws_over_the_too_small_overlay() {
     );
 
     assert_eq!(
-        (4..10)
+        (2..10)
             .map(|row_index| format_popup_row(&render_buffer, row_index))
             .collect::<Vec<String>>(),
         vec![
@@ -446,6 +452,8 @@ fn a_popup_draws_over_the_too_small_overlay() {
             format_body_text_row("Ctrl+q  Quit"),
             format_body_text_row(""),
             format_body_text_row("Normal › Ctrl+p PANE"),
+            format_body_text_row("n       New Pane"),
+            format_body_text_row("s       +1"),
         ],
         "the popup's rows cover the overlay's message"
     );
@@ -468,9 +476,9 @@ fn a_key_drawn_over_the_too_small_overlay_takes_its_display_width() {
         &mut render_buffer,
     );
 
-    // One row gives a popup of 5 rows on rows 3 to 7, its body on row 6.
-    assert_eq!(render_buffer[(6, 6)].symbol(), "\u{17D8}");
-    assert_eq!(render_buffer[(6, 6)].cell_width(), 1);
+    // One row gives a popup of 3 rows on rows 4 to 6, its body on row 5.
+    assert_eq!(render_buffer[(6, 5)].symbol(), "\u{17D8}");
+    assert_eq!(render_buffer[(6, 5)].cell_width(), 1);
 }
 
 #[test]

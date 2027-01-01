@@ -103,6 +103,7 @@ fn build_render_snapshot_fixture(terminal_grid: Grid) -> RenderSnapshot {
             is_every_pane_suppressed: false,
             gap_cell_count: 0,
         },
+        last_pane_placement: None,
     };
 
     let session_snapshot = SessionSnapshot {
@@ -115,6 +116,8 @@ fn build_render_snapshot_fixture(terminal_grid: Grid) -> RenderSnapshot {
             tab_index: 0,
             is_active: true,
             has_waiting_pane: false,
+            pane_name: None,
+            pane_folder: None,
         }],
         floating_pane_slots: Vec::new(),
         floating_panes: Vec::new(),
@@ -126,7 +129,8 @@ fn build_render_snapshot_fixture(terminal_grid: Grid) -> RenderSnapshot {
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: Some("bash".to_string()),
+        pane_name: Some("bash".to_string()),
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
             column_index: 5,
@@ -241,7 +245,7 @@ fn render_snapshot_fixture_has_exact_field_values() {
     assert_eq!(render_snapshot.pane_snapshots.len(), 1);
     let pane_snapshot = &render_snapshot.pane_snapshots[0];
     assert_eq!(pane_snapshot.pane_id, pane_slot.pane_id);
-    assert_eq!(pane_snapshot.pane_title.as_deref(), Some("bash"));
+    assert_eq!(pane_snapshot.pane_name.as_deref(), Some("bash"));
     assert_eq!(
         pane_snapshot.cursor_snapshot,
         CursorSnapshot {
@@ -692,6 +696,8 @@ fn viewer_chrome_defaults_to_no_pointer_no_tab_offset_and_no_reconnect() {
     assert_eq!(
         ViewerChrome::default(),
         ViewerChrome {
+            session_list: None,
+            raised_pane_ids: Vec::new(),
             hovered_pane_id: None,
             tooltip_hover: None,
             placement_handle_hover: None,
@@ -1105,13 +1111,17 @@ fn a_placement_snapshot_shows_the_source_tab_only_when_it_is_the_destination() {
 
     let same_tab_placement_snapshot = build_placement_snapshot(
         tiled_pane_id,
-        PlacementSource::Tiled(build_placement_tab_snapshot(source_tab_snapshot.clone())),
+        PlacementSource::Tiled(Box::new(build_placement_tab_snapshot(
+            source_tab_snapshot.clone(),
+        ))),
         source_tab_id,
         None,
     );
     let other_tab_placement_snapshot = build_placement_snapshot(
         tiled_pane_id,
-        PlacementSource::Tiled(build_placement_tab_snapshot(source_tab_snapshot.clone())),
+        PlacementSource::Tiled(Box::new(build_placement_tab_snapshot(
+            source_tab_snapshot.clone(),
+        ))),
         destination_tab_id,
         Some(build_placement_tab_snapshot(
             destination_tab_snapshot.clone(),
@@ -1165,7 +1175,8 @@ fn same_floating_pane_visibility_needs_the_same_panes_in_order_each_shown_or_min
         |pane_id: PaneId, pane_title: &str| FloatingPane::Minimized {
             floating_pane_id: build_floating_pane_id(pane_id),
             pane_id,
-            pane_title: Some(pane_title.to_string()),
+            pane_name: Some(pane_title.to_string()),
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         };
@@ -1422,6 +1433,7 @@ fn a_frame_draws_a_floating_pane_slot_as_placement_mode_and_room_allow() {
             build_placement_chrome(PaneId::new())
                 .is_floating_pane_slot_drawn(active_tab_layout_area, &floating_pane_slot),
             ViewerChrome {
+                session_list: None,
                 is_pane_placement_visible: true,
                 ..ViewerChrome::default()
             }

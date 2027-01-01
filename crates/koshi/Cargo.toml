@@ -5,13 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
 flate2.workspace = true
+image = { workspace = true, features = ["png"] }
 koshi-client.workspace = true
 koshi-config.workspace = true
 koshi-core.workspace = true
 koshi-daemon.workspace = true
 koshi-host.workspace = true
+koshi-image.workspace = true
 koshi-ipc.workspace = true
 koshi-layout.workspace = true
 koshi-link.workspace = true
@@ -20,6 +23,7 @@ koshi-paths.workspace = true
 koshi-pty.workspace = true
 koshi-runtime.workspace = true
 koshi-storage.workspace = true
+qrcodegen = "1.8.0"
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,6 +36,7 @@ zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+rustix = { workspace = true, features = ["termios"] }
 signal-hook.workspace = true
 
 [target."cfg(windows)".dev-dependencies]
@@ -44,8 +49,8 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 koshi-terminal.workspace = true
 koshi-test-support.workspace = true
 notify = "9.0.0"
-rcgen.workspace = true
 rustls.workspace = true
+rxing = { version = "0.9.4", default-features = false, features = ["decoders", "qrcode", "encoding_rs"] }
 uuid.workspace = true
 
 [lints]

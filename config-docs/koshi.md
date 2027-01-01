@@ -178,22 +178,40 @@ Example: a `40`-column pane pinned at column `20` of a `50`-column pane area is
 drawn at column `10`. Its right border dragged 3 columns left makes it `37`
 columns wide, drawn at column `13`.
 
-### Opening a file with Ctrl+click
+### Opening a link, a file or a folder with Ctrl+click
 
-When your session runs on another machine, Ctrl+click a file path in the
-focused pane to open that file on your own machine. koshi opens it through the
-[session folder](cli.md#the-session-folder), in the app that your machine opens
-that file type with.
+Ctrl+click in the focused pane of a session of another machine to open what is
+under the pointer. It opens on the machine of your terminal. koshi reads three
+things, in this order:
+
+1. a link that a program prints with `OSC 8`;
+2. a plain address that starts with `http://`, `https://` or `file://`;
+3. a path of a file or a folder that exists on the machine of the session.
 
 Example: you are on your laptop, and a pane of `desk` shows
 `src/main.rs:42: error`. Ctrl+click `src/main.rs`, and `src/main.rs` of `desk`
-opens on your laptop. The app opens the file at its start, not at line 42.
+opens on your laptop, through the [session folder](cli.md#the-session-folder).
+The app opens the file at its start, not at line 42. In a session of your own
+machine, a Ctrl+click goes to the program in the pane, as every other click does.
+
+**Addresses.** A plain address ends before a blank, a quote, `<`, `>` or any
+character that is not plain ASCII. A `.`, `,`, `:`, `;`, `!` or `?` at its end is
+not part of it, and neither is a `)` or `]` with no partner inside it. An address
+that the terminal wrapped onto the next row is read whole. An address that a
+program broke onto two lines itself ends at the end of the first line. An
+address opens as one that `koshi open` sends: the same addresses are refused, and
+the same ones ask first. An address of a port of `desk`, such as
+`http://localhost:5173`, asks before koshi forwards the port.
+
+**Paths.**
 
 - A path may be absolute, start with `~/`, or start at the pane's working
   directory. A line and a column may follow it, such as `src/main.rs:42:7`. On
   a Windows session machine, `C:\src\main.rs:42` works too.
-- A link that a program prints with `OSC 8` and a `file://` address of the
-  session machine opens the same way.
+- A path needs a `/`, or a `\` on Windows, or an ending such as `.rs`. So
+  `src/` opens a folder, and the word `src` alone does not.
+- In a diff, `b/src/main.rs` opens `src/main.rs` of the repository when no
+  `b/src/main.rs` exists. `/dev/null` opens nothing.
 - A path with blanks opens when quotes stand around it, or a `\` before each
   blank: `"/work/my report.pdf"` or `/work/my\ report.pdf`. Without them, the
   path ends at the blank. Inside quotes every character counts, blanks too. A
@@ -201,33 +219,55 @@ opens on your laptop. The app opens the file at its start, not at line 42.
 - Outside quotes on Linux and macOS, a `\` makes the next character a part of
   the name: `my\ notes\!.md` is `my notes!.md`, and `\~/a.md` is in a folder
   named `~`. A file with a `\` in its own path does not open.
-- When the text on your screen does not clearly name the file, koshi asks first:
-  `Open run.sh of desk? The text you clicked may name another file. The file is
-  /home/user/run.sh`. `Open` opens it, and `Deny` opens nothing. This happens
-  when a link's text says something else, when a symbolic link leads to a file of
-  another name, when you click a part that has another color than the name, such
-  as the line number that `rg` prints, when the text changed as you clicked, when
-  a part of the name is or may be off your screen, and when the name is a part of
-  a longer text in quotes. A name may go on off your screen when it touches a
-  floating pane, an image or an edge of the view: `run.sh` right before a
-  floating pane may be the start of `run.sh.pdf`.
-- The path must name a file that exists. A folder does not open.
 - A path in a pane whose shell runs on a third machine over ssh does not open
   when that shell reports its working directory with `OSC 7`. A `file://`
   address there opens only when it holds the name of the session machine, not
   `localhost`. For a shell that reports none, koshi looks for the path on the
   session machine.
-- When the click names no file, the program in the pane gets the click. koshi
-  holds the click until the session answers, and for 5 seconds at most. A key
-  press, a paste or another click sends it at once.
+- On Windows, koshi reads no path of a network share and no device name, such as
+  `NUL`.
+
+**When koshi asks first.** The text comes from a program, and a program can
+print anything. `Open` opens, and `Deny` opens nothing.
+
+- The text on your screen does not clearly name what would open:
+  `Open run.sh of desk? The text you clicked may name another file. The file is
+  /home/user/run.sh`. This happens when a link's text says something else, when
+  a link shows another address than its own, when a symbolic link leads to a
+  file of another name, when you click a part that has another color than the
+  name, such as the line number that `rg` prints, when the text changed as you
+  clicked, when a part of the name is or may be off your screen, and when the
+  name is a part of a longer text in quotes. A name may go on off your screen
+  when it touches a floating pane, an image or an edge of the view.
+- Opening it can run a program. Your terminal reads the real file on your own
+  machine just before it opens it, with every link followed. A file can run a
+  program when its name ends like a program, a shortcut or a disk image, such
+  as `.app`, `.command`, `.desktop`, `.exe`, `.iso`, `.lnk` or `.url`. A file of
+  your own machine can also run a program when it has an execute bit. The
+  folder of a saved server runs no program, so an execute bit in it does not
+  count. The question is `Open run of desk? Opening it can
+  run a program. The file is /home/user/run`. When the text on your screen did
+  not clearly name the file, this is a second question, after the first one. A
+  file that your terminal cannot read does not open.
+- A name in the path holds a character that does not show, such as one that
+  turns the text around.
+- More than 5 things opened in 10 seconds.
+
+**What the click does.**
+
+- When koshi takes the click, the program in the pane gets nothing of it. Else
+  the program gets the click. koshi holds the click until the session answers,
+  and for 5 seconds at most. A key press, a paste or another click sends it at
+  once.
+- A path that names no file or folder posts `No file or folder src/gone.rs on
+  desk`, while the program in the pane takes no mouse input.
 - Hold Ctrl alone. Ctrl+Shift+click, and a click in a pane that is not focused,
   open nothing.
-- The click works with any `allow-remote-actions`. Your access must open the
-  whole session machine: a terminal that joined with access to one session
-  opens nothing.
-- A Windows machine shows no session folder. There the click posts `this
-  Windows machine shows no folder of desk; koshi download
-  /home/user/report.pdf in the pane brings a copy`.
+- The click works with any `allow-remote-actions`. A terminal that joined with
+  access to one session opens nothing.
+- A Windows machine shows no session folder. There a click on a file of `desk`
+  posts `This Windows machine shows no folder of desk. For a copy, run `koshi
+  download /home/user/report.pdf` in the pane.`. Addresses open.
 
 ## `copy`
 
@@ -247,7 +287,8 @@ notification whatever these keys say (see the notification center in
 
 A toast slides in from the side edge of its corner in 1 s, stays in place for
 `toast-duration-ms`, then slides out in 1 s. When more notifications wait,
-each of the three parts takes 0.5 s. With `reduced-motion #true`, the toast
+each of the three parts takes 0.5 s. A part that slides and has more than 0.5 s
+left then ends in 0.5 s. With `reduced-motion #true`, the toast
 appears and goes in one frame, and it stays in place as long.
 
 With `attention-bell #true`, a toast about a program that reports `blocked`
@@ -278,6 +319,82 @@ there for 5 s.
 | `system-notifications` | boolean — pass a program's desktop notification (OSC 9, OSC 777 `notify`, OSC 99) from a pane you typed in last to this terminal app, which shows it as a system notification | `#false` | ≥ 0.8.0 |
 | `toast-position` | `"top-right"`, `"top-left"`, `"bottom-right"` or `"bottom-left"` — the corner of the pane area the toast sits in | `"top-right"` | ≥ 0.6.0 |
 | `toast-duration-ms` | integer, `1000` to `60000` — how long a toast stays in place, in milliseconds | `3000` | ≥ 0.6.0 |
+
+## Pane name and folder
+
+The top border of a pane reads its name, two spaces, then its folder. The
+collapsed stack header, the tray, a floating pane's strip, the window title of
+your terminal, a notification, `koshi list-panes` and `koshi inspect pane`
+give the same name and folder.
+
+```text
+╭─── claude  ~/code/storefront ────────╮╭─── zsh  ~/code/api ──╮
+```
+
+The name is:
+
+1. The title that the program set with `OSC 0`, `OSC 1` or `OSC 2`. Windows
+   titles a pane with the path of its program. Koshi leaves that path out:
+   `C:\Windows\system32\cmd.exe - ping host` reads `ping host`.
+2. Else the file name of the program that the pane was started with, such as
+   `zsh`. Koshi does not look at the process that runs in the pane.
+
+If the shell reports the end of a command (`OSC 133 ; D`), the title that was
+set before it no longer counts. A shell that reports the start of a command
+(`OSC 133 ; C`) and no end ends the title at its next prompt
+(`OSC 133 ; A`).
+
+A pane that an older release started with the default shell has no file name,
+so it shows its title or only its folder.
+
+The folder is:
+
+1. The folder that the program reports with `OSC 7`. A folder on another host
+   reads `host:/path`.
+2. Else the folder of the pane's own process, on Linux and macOS. Koshi reads
+   it when the pane prints output, at most once a second.
+
+A folder on this machine starts with `~` in place of your home directory. If
+the name already holds the folder text, the folder is left out. If the two do
+not fit, the folder is left out first, and then the name ends in `…`.
+
+A pane that waits for a person has `●` before its name. The name of the
+focused pane is bold.
+
+Box corners are round: `╭ ╮ ╰ ╯`. A client whose console cannot draw them
+draws `┌ ┐ └ ┘`: the Linux virtual console (`TERM=linux`), and a Windows
+console with a raster font. No setting changes this.
+
+### Pane buttons
+
+If your pointer is on the top border of a tiled pane, the border shows the grab
+handle `⠿⠿⠿` and five buttons at its right end:
+
+```text
+╭⠿⠿⠿ claude  ~/code/storefront ─ │ ─ ⧉ □ ✕ ╮
+```
+
+| Button | Name | Action it runs on that pane |
+|---|---|---|
+| `│` | Split right | `core:new-pane-right` |
+| `─` | Split down | `core:new-pane-down` |
+| `⧉` | Float | `core:toggle-pane-floating` |
+| `□` | Zoom, or Unzoom on a zoomed pane | `core:toggle-pane-fullscreen` |
+| `✕` | Close | `core:close-pane` |
+
+1. Move the pointer to a button. A tooltip names the action and its key in your
+   current mode.
+2. Press the left button, then release it on the same button. The action runs.
+   A release at any other place runs nothing.
+
+The buttons act on the pane that holds them, and it does not need the focus. A
+press on a button starts no drag, and the program in the pane gets no mouse
+event. A press on the rest of the border drags as before. The buttons show in
+locked mode. If the session refuses an action, a notification says why.
+
+The buttons stay left of the number chips of other clients. A pane narrower
+than 19 columns shows none, and a zoomed pane narrower than 33 columns shows
+none. A floating pane keeps the controls of its own titlebar.
 
 ## `attention`
 
@@ -331,8 +448,9 @@ client, one change at most for each read of the program's output.
 Every attached client marks a waiting pane in the `border-attention` color of
 its theme ([theme.md](theme.md)):
 
-- The pane's border. A collapsed stack member marks its header row, and the
-  front pane of a floating pane marks the floating pane's strip.
+- The pane's border, and `●` before the pane's name. A collapsed stack member
+  marks its header row, and the front pane of a floating pane marks the
+  floating pane's strip.
 - `●` in place of the leading space of the name of each tab that holds a
   waiting pane: ` build ` becomes `● build`, at the same width.
 - ` N waiting ` at the right end of the statusline, left of the button
@@ -357,12 +475,14 @@ reason each pane shows in its `attention` column ([cli.md](cli.md)).
 Each reason a pane takes also posts one notification to the session. Every
 attached client lists it in its notification center
 ([`notifications`](#notifications)). A bell posts no notification. The
-notification's header reads `<pane> · <level>`, and its text reads
+notification's header reads `<level> · <pane>`, and its text reads
 `<place> · <what>`:
 
-- `<pane>` is the title on the pane's border, or `pane …a1b2` (the last four
-  hex digits of the pane id) when the pane has no title. The header drops
-  every `[` and `]` of it, so only koshi's own notifications read `[Koshi]`.
+- `<pane>` is the pane's [name and folder](#pane-name-and-folder), or
+  `pane …a1b2` (the last four hex digits of the pane id) when the pane has
+  neither. The header starts with the level, so only koshi's own notifications
+  start with `[Koshi]`. A header too wide for its row loses the end of
+  `<pane>`.
 - `<place>` is the name of the tab that holds the pane, or `floating` for a
   floating pane.
 - `<what>` is what the program sent:
@@ -384,9 +504,9 @@ has one.
 Examples:
 
 ```text
-pane …a1b2 · Warning     agents · codex: blocked (question) — Which branch?
-cargo test · Warning      build · failed — exit 101 after 2m 14s
-pane …09f3 · Info         floating · Claude Code: Waiting for input
+Warning · pane …a1b2      agents · codex: blocked (question) — Which branch?
+Warning · cargo test      build · failed — exit 101 after 2m 14s
+Info · pane …09f3         floating · Claude Code: Waiting for input
 ```
 
 A pane posts each reason at most once between two visits. A visit is one of
@@ -434,12 +554,12 @@ folder, such as `uploads/20261127T100000Z-3f9a0c1d/shot.png`.
 `koshi download` and `koshi upload` ([cli.md](cli.md#moving-files)) read the
 same block.
 
-`download-folder` takes an absolute path. An empty value or a relative path
-is ignored with a warning, such as ``ignored `file-transfer.download-folder`:
-`Downloads` is not an absolute path``. koshi does not expand `~` and does
-not create the folder. If the folder does not exist when a download starts,
-the download is refused:
-`download-folder /media/usb does not exist; create it or change download-folder`.
+`download-folder` takes an absolute path. An empty value or a relative path is
+ignored with a warning, such as ``ignored `file-transfer.download-folder`:
+`Downloads` is not an absolute path``. koshi does not expand `~` and does not
+create the folder. If the folder does not exist when a download starts, the
+download is refused: `download-folder /media/usb does not exist. Create it or
+change download-folder.`.
 
 On macOS and Windows, every file and folder that a download saves carries the
 download mark of the OS: the `com.apple.quarantine` attribute on macOS, and the
@@ -490,9 +610,30 @@ server may reach through a forward with no question
 such as `localhost:3000` or `[::1]:3000`. The question for a forward adds a
 target to this list when you choose `Always`. A text that is no such target
 ignores the key with a warning.
-When another koshi terminal on this machine already forwards the same port,
-this terminal shows a notice. It forwards the port once that terminal lets go
-of it. A terminal on another machine shows a program's notification only when
+`auto-forward-ports` forwards two kinds of port:
+
+1. A port that a program under a pane listens on.
+2. A port that a pane printed in a loopback address, such as
+   `localhost:8080` or `127.0.0.1:8080`, when a program of the account that
+   runs the session listens on it. A container or a background service is such
+   a program. A printed port that no listener answers is forgotten after 30
+   seconds of looking. A session looks for at most 64 printed ports: a new
+   port takes the place of the port printed first. The session reads its
+   panes for printed ports only while a terminal with `auto-forward-ports` on
+   is attached. A port printed before that terminal attached is not looked
+   for.
+
+A port of another account is never forwarded. A program in a pane can print any
+port, so with this key on it can bring any loopback service of the session's
+account to `localhost` on this machine. Each forward shows a notice.
+
+When a port is in use on this machine, the forward listens on the next free
+port of the 19 after it. A port below 1024 that this account cannot listen on
+moves up by 8000, so port 80 listens on 8080. The notice names both ports:
+`localhost:3001 → desk port 3000 (pane …a1b2, node)`. A link to
+`localhost:3000` that koshi opens for this server then opens port 3001. The
+forward stays on port 3001 when port 3000 becomes free. Two sessions that both
+forward port 3000 use 3000 and 3001. A terminal on another machine shows a program's notification only when
 `allow-remote-actions #true` for that server and `system-notifications #true`
 ([`notifications`](#notifications)) are both set. A terminal on the session
 machine needs `system-notifications #true` alone.
@@ -526,16 +667,16 @@ the session machine and shows on the session machine. Linux uses the D-Bus
 notification service there. macOS runs
 `osascript -e 'display notification …'`. Windows shows a toast.
 
-A block with no string argument is ignored with a warning, such as
-``ignored `remote-server`: expected a string``. A second block that names the
-same server is ignored with a warning. An unknown key in a block is ignored
-with a warning. A change applies at once to each server this terminal
-connects to next, and to each connection this terminal already holds.
-When `allow-remote-actions` becomes `#false`, or its block goes, this terminal
-ends every forward that it carries for the server, also while it reconnects.
-The open connections of these forwards close. A notice reads `the forwards of
-desk ended: allow-remote-actions is off`. A forward that a `koshi forward`
-command in a shell of this machine carries stays.
+A block with no string argument is ignored with a warning, such as ``ignored
+`remote-server`: expected a string``. A second block that names the same server
+is ignored with a warning. An unknown key in a block is ignored with a warning.
+A change applies at once to each server this terminal connects to next, and to
+each connection this terminal already holds. When `allow-remote-actions`
+becomes `#false`, or its block goes, this terminal ends every forward that it
+carries for the server, also while it reconnects. The open connections of these
+forwards close. A notice reads `The forwards of desk ended, because
+allow-remote-actions is off.`. A forward that a `koshi forward` command in a
+shell of this machine carries stays.
 
 ### The question at the first join
 
@@ -571,8 +712,8 @@ it later in koshi.kdl.` The question shows as a toast and as a card in the
   question.
 - If koshi cannot write the file, a warning states the reason, such as
   `allow-remote-actions was not saved: config failed:
-  /home/user/.config/koshi/koshi.kdl is not KDL; add allow-remote-actions by
-  hand; koshi asks again at the next join`.
+  /home/user/.config/koshi/koshi.kdl is not KDL. Add allow-remote-actions by
+  hand. koshi asks again at the next join.`.
 - A join with a secret that opens one session only does not ask. To allow such
   a server, write the block by hand.
 - A join whose standard input is not a terminal does not ask.
@@ -639,16 +780,15 @@ loopback ports, the question also names each port to forward, such as `pane
 
 A question shows ` Open` and ` Deny` on its toast and on its card in the
 notification center. When the one reason to ask is a scheme that this list does
-not name, and every link that asks has that scheme, the question shows
-` Always` too. `Always` adds that scheme to `open-url-schemes` in this
-terminal's `koshi.kdl`, then opens the request. If the file cannot be
-written, the request still opens, and a toast reads
-`open-url-schemes was not saved: <reason>`. A question waits until you
-answer it. It goes when the program that asked ends, and when this terminal's
-connection to the session ends. At most
-255 questions wait at once. The next request that asks is refused, and a
-notification says so: `pane …a1b2 on desk asks to open zoommtg://join?id=1, and
-koshi could not ask you: 255 questions wait in this terminal`.
+not name, and every link that asks has that scheme, the question shows `
+Always` too. `Always` adds that scheme to `open-url-schemes` in this terminal's
+`koshi.kdl`, then opens the request. If the file cannot be written, the request
+still opens, and a toast reads `open-url-schemes was not saved: <reason>`. A
+question waits until you answer it. It goes when the program that asked ends,
+and when this terminal's connection to the session ends. At most 255 questions
+wait at once. The next request that asks is refused, and a notification says
+so: `pane …a1b2 on desk asks to open zoommtg://join?id=1 … koshi could not ask
+you, because 255 questions wait in this terminal`.
 
 Before an `http` or `https` link opens, each port it names on `localhost`,
 `127.0.0.1` or `[::1]` is forwarded from this machine to the same port on
@@ -707,20 +847,20 @@ that receives the pane of the connecting program at that moment:
 goes to the session machine's own socket. Example: a terminal on the session
 machine types in the pane, and the session machine's `ssh-agent` answers.
 2. If the receiving terminal is on another machine, the session sends that
-terminal a viewer socket question. The question names the pane, the server
-and the variable, such as `pane …a1b2 on desk asks to use your ssh agent
-(SSH_AUTH_SOCK)`. For another variable it reads `pane …a1b2 on desk asks to
-use your local socket (VAR)`. Its buttons are `Allow once`, `Always for
-desk` and `Deny`. When the card or toast is too narrow for the full buttons,
-they read `Yes`, `Always` and `Deny`, chosen by display width.
+terminal a viewer socket question. The question names the pane, the server and
+the variable, such as `pane …a1b2 on desk asks to use your ssh agent
+(SSH_AUTH_SOCK).`. For another variable it reads `pane …a1b2 on desk asks to
+use your local socket (VAR).`. Its buttons are `Allow once`, `Always for desk`
+and `Deny`. When the card or toast is too narrow for the full buttons, they
+read `Yes`, `Always` and `Deny`, chosen by display width.
 3. `Allow once` connects the receiving terminal's own local socket for this
 connection only. The next connection asks again.
 4. `Always for desk` connects the local socket and adds the variable to this
 attachment's shared list. It queues a write that adds the variable to
 `share-sockets` in this terminal's `koshi.kdl` for that server; later
 connections from this attachment use the local socket with no question. A
-failed write posts `share-sockets was not saved: <detail>` and the config
-file keeps its old list.
+failed write posts `share-sockets was not saved: <detail>` and the config file
+keeps its old list.
 5. `Deny` gives the program the refusal bytes below. A question with no answer
 in 30 seconds gets the same refusal. A late accepted answer ends its stream.
 
@@ -1178,7 +1318,7 @@ carry a session protocol or a resume format in a shape that the next build
 cannot read. Example: after an update from 0.7.0-pr.1, every pane and its
 program keep running, but each pane comes back in a tab of its own, and a
 floating pane becomes a tab. A client of the new build that attaches to a
-session that 0.7.0-pr.1 still runs exits with `koshi: the session ended
+session that 0.7.0-pr.1 still runs exits with `koshi: The session ended.
 unexpectedly`.
 
 ## `allow-beta-features`
@@ -1341,8 +1481,8 @@ is saved under now, and `koshi invite` to save it again:
 
 ```text
 koshi: the server at laptop.local:7654 is not saved any more: it was forgotten, saved under another address, or replaced by another machine
-  the session continues without you
-  run `koshi remote list` to find the name that server is saved under now, then reattach with `koshi join --remote <server> session-<uuid>`; if it is not saved, run `koshi invite` on that machine, then `koshi join --invite` on this one
+  The session continues without you.
+  Run `koshi remote list` to find the name that server is saved under now, then reattach with `koshi join --remote <server> session-<uuid>`. If it is not saved, run `koshi invite` on that machine, then `koshi join --invite` on this one
 ```
 
 Saved servers that cannot be read print `the saved servers could not be
@@ -1352,9 +1492,9 @@ program file is still the old one, print both format numbers, then the two
 commands, after `with the newer koshi,`:
 
 ```text
-koshi: the saved servers file at /home/user/.local/share/koshi/remote/servers is from a newer koshi: it is in format 4, and this koshi reads format 3; use the newer koshi
-  the session continues without you
-  with the newer koshi, run `koshi join --remote laptop.local:7654` to see that server's sessions; if session session-<uuid> is among them, reattach with `koshi join --remote laptop.local:7654 session-<uuid>`
+koshi: the saved servers file at /home/user/.local/share/koshi/remote/servers is from a newer koshi: it is in format 4, and this koshi reads format 3. Use the newer koshi.
+  The session continues without you.
+  With the newer koshi: Run `koshi join --remote laptop.local:7654` to see that server's sessions. If session session-<uuid> is among them, reattach with `koshi join --remote laptop.local:7654 session-<uuid>`
 ```
 
 Off, a dropped link ends the terminal, printing how to attach again by hand.
@@ -1501,7 +1641,16 @@ session. A link that drops and comes back keeps the value its attach read.
 Controls placement interpolation for this viewer. With `#false`, the pane
 placement preview slides to each new destination, a pane that another viewer
 places slides to its new place on this screen in 160 ms, and a pane that this
-viewer undocks slides from its tiled place to its floating place in 160 ms.
+viewer undocks slides from its tiled place to its floating place in 160 ms. A
+pane that this viewer places stays where the preview drew it. A cancelled or
+refused placement slides the panes back.
+
+A slide moves each edge of a pane, so a border keeps its width and two panes
+that touch at both ends touch all the way. While two panes cross, the pane that
+the placement moved is on top. Every motion starts fast and slows to its end,
+and it is drawn once per [`max-frames-per-second`](#max-frames-per-second)
+interval. If the target changes during a motion, the motion goes on from where
+it stands.
 `#true` shows the selected destination and confirmation state without moving
 the preview through intermediate rectangles, and draws another viewer's
 accepted placement and an undocked pane at their final places at once. It
@@ -1515,7 +1664,7 @@ Example: another viewer swaps panes `A` and `B` in the tab you watch. With
 
 | Setting | Meaning | Default | Since |
 |---|---|---|---|
-| `reduced-motion` | boolean — skip placement preview interpolation, the slide after another viewer's accepted placement, the slide of an undocked pane, the slide of a minimized or restored floating pane, the slide of the notification center, and the slide of a notification toast | `#false` | ≥ 0.5.0 |
+| `reduced-motion` | boolean — skip placement preview interpolation, the slide after another viewer's accepted placement, the slide after a cancelled or refused placement, the slide of an undocked pane, the slide of a minimized or restored floating pane, the slide of the notification center, and the slide of a notification toast | `#false` | ≥ 0.5.0 |
 
 ## `stay-in-pane-placement-mode-after-placement`
 
@@ -1527,17 +1676,17 @@ after the session accepts a placement. Each terminal reads this for itself.
   swaps the pane with its right neighbor, and the tab bar still shows
   `PLACE PANE`.
 - `#false`: pane placement mode ends once the new layout arrives. The same keys
-  swap the panes, and the tab bar returns to `BASE`.
+  swap the panes, and the tab bar shows no mode tag.
 
 A placement the session rejects, such as one built on a layout that changed
 before it arrived, leaves that mode on.
 
 The setting does not apply to a drag started on a pane's grab handle outside
 pane placement mode. That drag ends with its drop, and the tab bar shows the
-mode you were in before the drag, such as `BASE` or `LOCK`, whether the session
-accepts or rejects the placement. For example, in normal mode, a drag of the
-left pane's grab handle onto the right pane swaps the two panes, and the keys
-you type next go to the focused pane.
+mode you were in before the drag, such as `LOCK` or no mode tag, whether the
+session accepts or rejects the placement. For example, in normal mode, a drag of
+the left pane's grab handle onto the right pane swaps the two panes, and the
+keys you type next go to the focused pane.
 
 The setting also covers floating pane move mode (`MOVE FLOAT`). `#true` keeps
 the mode on after the session runs a floating pane move sent with Enter or a
@@ -1593,16 +1742,16 @@ that terminal has not left, so the session keeps running.
 A restart into a new build, such as the one `koshi update` starts, is not a
 leaving. Each attached terminal reconnects by itself. Keys and pastes typed
 while it reconnects go to the restarted session under the rules of
-[`remote-reconnect`](#remote-reconnect). If the pane that takes your input after the restart is not
-the pane your screen showed, the keys and pastes typed before your screen shows
-the restarted session are dropped, and koshi shows `Keys not sent: your view
-changed as you typed`. A keybinding typed in that time does not run. The quit
-keybinding leaves at once. A terminal that does not
-come back is dropped, for example a terminal that runs koshi 0.4.0, which
-cannot attach to a newer session. A terminal on this machine that ends while
-it joins the restarted session, before it has sent anything there, has not
-left either. The session keeps running even when no terminal is left; rejoin
-it with `koshi join <session>`.
+[`remote-reconnect`](#remote-reconnect). If the pane that takes your input
+after the restart is not the pane your screen showed, the keys and pastes typed
+before your screen shows the restarted session are dropped, and koshi shows
+`Keys not sent: your view changed as you typed. Type them again.`. A keybinding
+typed in that time does not run. The quit keybinding leaves at once. A terminal
+that does not come back is dropped, for example a terminal that runs koshi
+0.4.0, which cannot attach to a newer session. A terminal on this machine that
+ends while it joins the restarted session, before it has sent anything there,
+has not left either. The session keeps running even when no terminal is left;
+rejoin it with `koshi join <session>`.
 
 Quit leaves the session; it never ends one on its own. With this setting off,
 `<leader>q` detaches your terminal and the session keeps running. With it on,
@@ -1675,13 +1824,13 @@ While this is on, your `koshi` lists the other users' sessions with limits:
   folder, within the same limits. A lookup by `<user id>/<session id>`, such
   as `1001/session-3f2a…`, reads that path only in the folders that user owns,
   and reads no file of yours.
-- A session id that two sockets advertise is reached through neither by its
-  id alone. `koshi join <id>` is refused with `session <id> is advertised 2
-  times in the shared directory, by user ids 1001, 1002; koshi reaches none of
-  them; name the owner to reach one, such as 1001/<id>`, and a listing counts
-  that session among the sessions that did not answer. The example names the
-  lowest user id whose folders advertise the id once. When the folders of every
-  owner advertise it more than once, the sentence ends at `none of them`.
+- A session id that two sockets advertise is reached through neither by its id
+  alone. `koshi join <id>` is refused with `Session <id> is advertised 2 times
+  in the shared directory, by user ids 1001, 1002. koshi reaches none of them.
+  Name the owner to reach one, such as 1001/<id>`, and a listing counts that
+  session among the sessions that did not answer. The example names the lowest
+  user id whose folders advertise the id once. When the folders of every owner
+  advertise it more than once, the sentence ends at `none of them`.
 - A socket that another user names after one of your session ids is never
   taken for that session, also while that session restarts.
 - `koshi list-sessions` and `koshi server-version` ask up to 16 sessions at
@@ -1696,12 +1845,12 @@ While this is on, your `koshi` lists the other users' sessions with limits:
   code 4. A lookup is refused and names the path, for example ``cannot tell
   whether `quiet-lake` is unique (/tmp/koshi/1002 could not be read:
   Input/output error (os error 5))``.
-- The router asks at most 16 of the other users' sessions at once, and a
-  lookup by session id asks only that session. A session past that limit is
-  not asked. A lookup by its id is refused with `session <id> is running but
-  did not answer: 16 sessions other local users started are already being
-  asked; run the command again`. A lookup by name counts it among the running
-  sessions that did not answer.
+- The router asks at most 16 of the other users' sessions at once, and a lookup
+  by session id asks only that session. A session past that limit is not asked.
+  A lookup by its id is refused with `session <id> is running but did not
+  answer: 16 sessions other local users started are already being asked. Run
+  the command again.`. A lookup by name counts it among the running sessions
+  that did not answer.
 - A lookup by name that matches one session another user started, while any
   other session did not answer, is refused with ``cannot tell whether
   `quiet-lake` is unique (1 running session did not answer)``. A session of
@@ -1769,7 +1918,8 @@ seconds, and the port opens again. The terminals of other machines come back by
 themselves. After the router ended 3 times in 5 minutes, no session starts it
 again: each session shows a notification, and the next `koshi list-sessions`
 starts the router. A router that ends while no session runs starts at the next
-koshi command. Koshi does not start with the machine.
+koshi command. Koshi does not start with the machine until you run
+`koshi autostart on` ([cli.md](cli.md#starting-koshi-with-the-machine)).
 
 The router reads the `koshi.kdl` of the environment that started it, and only
 that file gives the address of the port. When the `koshi` command you run reads
@@ -1793,7 +1943,7 @@ are commented out — they have no fixed default. `default-shell` comes from `$S
 
 ```kdl
 // koshi.kdl — the complete default configuration.
-version 2
+version 3
 
 theme "default"
 allow-beta-features #false

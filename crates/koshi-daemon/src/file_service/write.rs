@@ -568,7 +568,9 @@ pub(crate) fn map_write_io_error(write_error: &io::Error) -> FileServiceRefusal 
     let not_writable_reason: Option<NotWritableReason> = None;
     match not_writable_reason {
         Some(reason) => FileServiceRefusal::NotWritable { reason },
-        None => map_io_error_to_refusal(io::Error::from(write_error.kind())),
+        None => {
+            map_io_error_to_refusal(io::Error::new(write_error.kind(), write_error.to_string()))
+        }
     }
 }
 
@@ -620,9 +622,6 @@ fn receive_range_bytes(
     staging_file: &mut File,
     total_byte_count: u64,
 ) -> ReceiveOutcome {
-    if stream_socket.clear_read_timeout().is_err() {
-        return ReceiveOutcome::StreamEnded;
-    }
     let mut remaining_byte_count = total_byte_count;
     let mut transfer_buffer = vec![0u8; 64 * 1024];
     while remaining_byte_count > 0 {
@@ -1187,7 +1186,7 @@ impl StagedCommit<'_> {
             self.hold_target();
             return CommitFailure::Refused(FileServiceRefusal::IoError {
                 error_detail: format!(
-                    "the old bytes could not be put back ({restore_error}); a restore is pending"
+                    "The old bytes could not be put back ({restore_error}). A restore is pending."
                 ),
             });
         }

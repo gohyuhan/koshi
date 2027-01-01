@@ -62,6 +62,7 @@ fn build_test_session_discovery() -> SessionDiscovery {
         created_at: build_fixed_test_time(),
         attached_client_ids: vec![ClientId::from_uuid(build_fixed_test_uuid())],
         pane_count: 3,
+        started_by: None,
     }
 }
 
@@ -81,7 +82,8 @@ fn build_test_pane_discovery() -> PaneDiscovery {
         pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
         layout_area_id: LayoutAreaId::Tab(TabId::from_uuid(build_fixed_test_uuid())),
         session_id: SessionId::from_uuid(build_fixed_test_uuid()),
-        pane_title: Some("htop".to_string()),
+        pane_name: Some("htop".to_string()),
+        pane_folder: Some("~".to_string()),
         working_directory: Some(PathBuf::from("/home/user")),
         command_argv: Some(vec!["htop".to_string(), "--tree".to_string()]),
         lifecycle: PaneLifecycle::Running,
@@ -97,6 +99,7 @@ fn build_test_session_row() -> SessionRow {
         session_name: "quiet-lake".to_string(),
         server_name_or_address: None,
         owner_user_id: None,
+        started_by: None,
     }
 }
 
@@ -113,6 +116,7 @@ fn build_test_pane_row() -> PaneRow {
     PaneRow {
         pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
         pane_name: Some("htop".to_string()),
+        pane_folder: Some("~".to_string()),
         layout_area: PaneRowLayoutArea::Tab {
             tab_id: TabId::from_uuid(build_fixed_test_uuid()),
             tab_name: "amber-fox".to_string(),
@@ -174,7 +178,8 @@ fn session_json_schema_is_stable() {
   "attached_client_ids": [
     "client-00000000-0000-0000-0000-000000000001"
   ],
-  "pane_count": 3
+  "pane_count": 3,
+  "started_by": null
 }
 "#;
     assert_eq!(
@@ -190,7 +195,8 @@ fn session_list_json_is_an_array_of_id_name_server_and_owner() {
     "session_id": "session-00000000-0000-0000-0000-000000000001",
     "session_name": "quiet-lake",
     "server_name_or_address": null,
-    "owner_user_id": null
+    "owner_user_id": null,
+    "started_by": null
   }
 ]
 "#;
@@ -209,7 +215,8 @@ fn session_list_json_names_the_server_of_a_remote_row() {
     "session_id": "session-00000000-0000-0000-0000-000000000001",
     "session_name": "quiet-lake",
     "server_name_or_address": "desk",
-    "owner_user_id": null
+    "owner_user_id": null,
+    "started_by": null
   }
 ]
 "#;
@@ -228,7 +235,8 @@ fn session_list_json_names_the_owner_of_another_users_session() {
     "session_id": "session-00000000-0000-0000-0000-000000000001",
     "session_name": "quiet-lake",
     "server_name_or_address": null,
-    "owner_user_id": 1001
+    "owner_user_id": 1001,
+    "started_by": null
   }
 ]
 "#;
@@ -261,6 +269,7 @@ fn pane_list_json_carries_the_whole_id_chain() {
   {
     "pane_id": "pane-00000000-0000-0000-0000-000000000001",
     "pane_name": "htop",
+    "pane_folder": "~",
     "tab_id": "tab-00000000-0000-0000-0000-000000000001",
     "tab_name": "amber-fox",
     "floating_pane_id": null,
@@ -289,6 +298,7 @@ fn an_untitled_pane_lists_a_null_name_in_json() {
   {
     "pane_id": "pane-00000000-0000-0000-0000-000000000001",
     "pane_name": null,
+    "pane_folder": "~",
     "tab_id": "tab-00000000-0000-0000-0000-000000000001",
     "tab_name": "amber-fox",
     "floating_pane_id": null,
@@ -344,7 +354,8 @@ fn pane_json_schema_is_stable() {
   "tab_id": "tab-00000000-0000-0000-0000-000000000001",
   "floating_pane_id": null,
   "session_id": "session-00000000-0000-0000-0000-000000000001",
-  "pane_title": "htop",
+  "pane_name": "htop",
+  "pane_folder": "~",
   "working_directory": "/home/user",
   "command_argv": [
     "htop",
@@ -371,7 +382,8 @@ fn a_non_utf8_working_directory_renders_lossily_in_json() {
   "tab_id": "tab-00000000-0000-0000-0000-000000000001",
   "floating_pane_id": null,
   "session_id": "session-00000000-0000-0000-0000-000000000001",
-  "pane_title": "htop",
+  "pane_name": "htop",
+  "pane_folder": "~",
   "working_directory": "/tmp/f�oo",
   "command_argv": [
     "htop",
@@ -527,6 +539,7 @@ fn every_lock_mode_prints_its_keymap_name_in_the_table_and_in_json() {
         (LockMode::FloatingPaneMove, "floating-pane-move"),
         (LockMode::FloatingPaneTray, "floating-pane-tray"),
         (LockMode::NotificationCenter, "notification-center"),
+        (LockMode::SessionList, "session-list"),
         (LockMode::KeybindingHintPopup, "keybinding-hint-popup"),
         (LockMode::FileUploadQuestion, "file-upload-question"),
         (LockMode::FileUploadProgress, "file-upload-progress"),
@@ -566,10 +579,10 @@ fn session_table_marks_where_each_session_runs_and_whose_it_is() {
     let mut foreign_session_row = build_test_session_row();
     foreign_session_row.owner_user_id = Some(1001);
     let expected_text = "\
-id                                            name        server  owner
-session-00000000-0000-0000-0000-000000000001  quiet-lake  local   -
-session-00000000-0000-0000-0000-000000000001  quiet-lake  desk    -
-session-00000000-0000-0000-0000-000000000001  quiet-lake  local   1001
+id                                            name        server  owner  started_by
+session-00000000-0000-0000-0000-000000000001  quiet-lake  local   -      -
+session-00000000-0000-0000-0000-000000000001  quiet-lake  desk    -      -
+session-00000000-0000-0000-0000-000000000001  quiet-lake  local   1001   -
 ";
     assert_eq!(
         render_sessions(
@@ -588,7 +601,7 @@ session-00000000-0000-0000-0000-000000000001  quiet-lake  local   1001
 fn empty_list_table_is_just_the_header() {
     assert_eq!(
         render_sessions(&[], OutputFormat::Table),
-        "id  name  server  owner\n"
+        "id  name  server  owner  started_by\n"
     );
 }
 
@@ -607,8 +620,8 @@ tab-00000000-0000-0000-0000-000000000001  amber-fox  session-00000000-0000-0000-
 #[test]
 fn pane_table_names_the_owning_tab_and_session() {
     let expected_text = "\
-id                                         name  tab                                       tab_name   floating_pane  session                                       session_name  attention  program_status
-pane-00000000-0000-0000-0000-000000000001  htop  tab-00000000-0000-0000-0000-000000000001  amber-fox  -              session-00000000-0000-0000-0000-000000000001  quiet-lake    -          -
+id                                         name  folder  tab                                       tab_name   floating_pane  session                                       session_name  attention  program_status
+pane-00000000-0000-0000-0000-000000000001  htop  ~       tab-00000000-0000-0000-0000-000000000001  amber-fox  -              session-00000000-0000-0000-0000-000000000001  quiet-lake    -          -
 ";
     assert_eq!(
         render_panes(&[build_test_pane_row()], OutputFormat::Table),
@@ -630,6 +643,7 @@ fn an_untitled_pane_lists_a_dash_for_its_name() {
         vec![
             "pane-00000000-0000-0000-0000-000000000001",
             "-",
+            "~",
             "tab-00000000-0000-0000-0000-000000000001",
             "amber-fox",
             "-",
@@ -687,6 +701,7 @@ fn a_waiting_pane_lists_its_attention_kind_and_raise_time_in_json() {
   {
     "pane_id": "pane-00000000-0000-0000-0000-000000000001",
     "pane_name": "htop",
+    "pane_folder": "~",
     "tab_id": "tab-00000000-0000-0000-0000-000000000001",
     "tab_name": "amber-fox",
     "floating_pane_id": null,
@@ -717,6 +732,7 @@ fn a_floating_pane_lists_its_floating_pane_id_and_a_null_tab_in_json() {
   {
     "pane_id": "pane-00000000-0000-0000-0000-000000000001",
     "pane_name": "htop",
+    "pane_folder": "~",
     "tab_id": null,
     "tab_name": null,
     "floating_pane_id": "floating-pane-00000000-0000-0000-0000-000000000011",
@@ -739,10 +755,10 @@ fn panes_of_one_floating_pane_list_the_same_floating_pane_id_and_dashes_for_thei
         ..build_test_pane_row()
     });
     let expected_text = "\
-id                                         name  tab  tab_name  floating_pane                                       session                                       session_name  attention  program_status
-pane-00000000-0000-0000-0000-000000000001  htop  -    -         floating-pane-00000000-0000-0000-0000-000000000011  session-00000000-0000-0000-0000-000000000001  quiet-lake    -          -
-pane-00000000-0000-0000-0000-000000000001  htop  -    -         floating-pane-00000000-0000-0000-0000-000000000011  session-00000000-0000-0000-0000-000000000001  quiet-lake    -          -
-pane-00000000-0000-0000-0000-000000000001  htop  -    -         floating-pane-00000000-0000-0000-0000-000000000012  session-00000000-0000-0000-0000-000000000001  quiet-lake    -          -
+id                                         name  folder  tab  tab_name  floating_pane                                       session                                       session_name  attention  program_status
+pane-00000000-0000-0000-0000-000000000001  htop  ~       -    -         floating-pane-00000000-0000-0000-0000-000000000011  session-00000000-0000-0000-0000-000000000001  quiet-lake    -          -
+pane-00000000-0000-0000-0000-000000000001  htop  ~       -    -         floating-pane-00000000-0000-0000-0000-000000000011  session-00000000-0000-0000-0000-000000000001  quiet-lake    -          -
+pane-00000000-0000-0000-0000-000000000001  htop  ~       -    -         floating-pane-00000000-0000-0000-0000-000000000012  session-00000000-0000-0000-0000-000000000001  quiet-lake    -          -
 ";
     assert_eq!(render_panes(&pane_rows, OutputFormat::Table), expected_text);
 }
@@ -761,7 +777,8 @@ id: pane-00000000-0000-0000-0000-000000000001
 tab: -
 floating_pane: floating-pane-00000000-0000-0000-0000-000000000011
 session: session-00000000-0000-0000-0000-000000000001
-title: htop
+name: htop
+folder: ~
 cwd: /home/user
 command: htop --tree
 state: running
@@ -773,7 +790,8 @@ focused_by: 1
 #[test]
 fn absent_pane_fields_render_as_dashes() {
     let mut pane_discovery = build_test_pane_discovery();
-    pane_discovery.pane_title = None;
+    pane_discovery.pane_name = None;
+    pane_discovery.pane_folder = None;
     pane_discovery.working_directory = None;
     pane_discovery.command_argv = None;
     let rendered_text = render_pane(&pane_discovery, OutputFormat::Table);
@@ -784,7 +802,8 @@ id: pane-00000000-0000-0000-0000-000000000001
 tab: tab-00000000-0000-0000-0000-000000000001
 floating_pane: -
 session: session-00000000-0000-0000-0000-000000000001
-title: -
+name: -
+folder: -
 cwd: -
 command: -
 state: running
@@ -1927,6 +1946,7 @@ name: quiet-lake
 created_at: 1970-01-01T00:20:34Z
 clients: 1
 panes: 3
+started_by: -
 ";
     assert_eq!(
         render_session(&build_test_session_discovery(), OutputFormat::Table),
@@ -1957,7 +1977,8 @@ id: pane-00000000-0000-0000-0000-000000000001
 tab: tab-00000000-0000-0000-0000-000000000001
 floating_pane: -
 session: session-00000000-0000-0000-0000-000000000001
-title: htop
+name: htop
+folder: ~
 cwd: /home/user
 command: htop --tree
 state: running
@@ -2014,6 +2035,7 @@ fn build_test_session_overview() -> SessionOverview {
         tabs: vec![build_test_tab_discovery()],
         panes: vec![build_test_pane_discovery()],
         clients: vec![build_test_client_discovery()],
+        session_start: None,
     }
 }
 
@@ -2118,16 +2140,16 @@ fn dump_state_table_prints_one_named_table_per_record_kind() {
     // Each section is its own table, and a blank line closes it.
     let expected_text = "\
 sessions
-id                                            name        created_at            clients  panes
-session-00000000-0000-0000-0000-000000000001  quiet-lake  1970-01-01T00:20:34Z  1        3
+id                                            name        created_at            clients  panes  started_by
+session-00000000-0000-0000-0000-000000000001  quiet-lake  1970-01-01T00:20:34Z  1        3      -
 
 tabs
 id                                        session                                       name       index  active_pane                                panes
 tab-00000000-0000-0000-0000-000000000001  session-00000000-0000-0000-0000-000000000001  amber-fox  1      pane-00000000-0000-0000-0000-000000000001  2
 
 panes
-id                                         tab                                       floating_pane  session                                       title  cwd         command      state    focused_by
-pane-00000000-0000-0000-0000-000000000001  tab-00000000-0000-0000-0000-000000000001  -              session-00000000-0000-0000-0000-000000000001  htop   /home/user  htop --tree  running  1
+id                                         tab                                       floating_pane  session                                       name  folder  cwd         command      state    focused_by
+pane-00000000-0000-0000-0000-000000000001  tab-00000000-0000-0000-0000-000000000001  -              session-00000000-0000-0000-0000-000000000001  htop  ~       /home/user  htop --tree  running  1
 
 clients
 id                                           number  label          session                                       attached_at           viewport  pane_area  active_tab                                focused_pane  lock    origin  terminal_focus
@@ -2144,13 +2166,13 @@ client-00000000-0000-0000-0000-000000000001  12      C-swift-otter  session-0000
 fn dump_state_table_with_no_sessions_prints_four_empty_tables() {
     let expected_text = "\
 sessions
-id  name  created_at  clients  panes
+id  name  created_at  clients  panes  started_by
 
 tabs
 id  session  name  index  active_pane  panes
 
 panes
-id  tab  floating_pane  session  title  cwd  command  state  focused_by
+id  tab  floating_pane  session  name  folder  cwd  command  state  focused_by
 
 clients
 id  number  label  session  attached_at  viewport  pane_area  active_tab  focused_pane  lock  origin  terminal_focus
@@ -2172,16 +2194,16 @@ fn dump_state_table_prints_a_hidden_argument_as_it_was_given() {
     assert_eq!(
         render_dump_state(&[hidden_session_overview], OutputFormat::Table),
         r#"sessions
-id                                            name        created_at            clients  panes
-session-00000000-0000-0000-0000-000000000001  quiet-lake  1970-01-01T00:20:34Z  1        3
+id                                            name        created_at            clients  panes  started_by
+session-00000000-0000-0000-0000-000000000001  quiet-lake  1970-01-01T00:20:34Z  1        3      -
 
 tabs
 id                                        session                                       name       index  active_pane                                panes
 tab-00000000-0000-0000-0000-000000000001  session-00000000-0000-0000-0000-000000000001  amber-fox  1      pane-00000000-0000-0000-0000-000000000001  2
 
 panes
-id                                         tab                                       floating_pane  session                                       title  cwd         command    state    focused_by
-pane-00000000-0000-0000-0000-000000000001  tab-00000000-0000-0000-0000-000000000001  -              session-00000000-0000-0000-0000-000000000001  htop   /home/user  mysql ***  running  1
+id                                         tab                                       floating_pane  session                                       name  folder  cwd         command    state    focused_by
+pane-00000000-0000-0000-0000-000000000001  tab-00000000-0000-0000-0000-000000000001  -              session-00000000-0000-0000-0000-000000000001  htop  ~       /home/user  mysql ***  running  1
 
 clients
 id                                           number  label          session                                       attached_at           viewport  pane_area  active_tab                                focused_pane  lock    origin  terminal_focus
@@ -2207,9 +2229,9 @@ fn dump_state_table_spans_every_session_given() {
             OutputFormat::Table,
         ),
         r#"sessions
-id                                            name             created_at            clients  panes
-session-00000000-0000-0000-0000-000000000001  quiet-lake       1970-01-01T00:20:34Z  1        3
-session-00000000-0000-0000-0000-000000000001  wandering-heron  1970-01-01T00:20:34Z  1        3
+id                                            name             created_at            clients  panes  started_by
+session-00000000-0000-0000-0000-000000000001  quiet-lake       1970-01-01T00:20:34Z  1        3      -
+session-00000000-0000-0000-0000-000000000001  wandering-heron  1970-01-01T00:20:34Z  1        3      -
 
 tabs
 id                                        session                                       name       index  active_pane                                panes
@@ -2217,9 +2239,9 @@ tab-00000000-0000-0000-0000-000000000001  session-00000000-0000-0000-0000-000000
 tab-00000000-0000-0000-0000-000000000001  session-00000000-0000-0000-0000-000000000001  amber-fox  1      pane-00000000-0000-0000-0000-000000000001  2
 
 panes
-id                                         tab                                       floating_pane  session                                       title  cwd         command      state    focused_by
-pane-00000000-0000-0000-0000-000000000001  tab-00000000-0000-0000-0000-000000000001  -              session-00000000-0000-0000-0000-000000000001  htop   /home/user  htop --tree  running  1
-pane-00000000-0000-0000-0000-000000000001  tab-00000000-0000-0000-0000-000000000001  -              session-00000000-0000-0000-0000-000000000001  htop   /home/user  htop --tree  running  1
+id                                         tab                                       floating_pane  session                                       name  folder  cwd         command      state    focused_by
+pane-00000000-0000-0000-0000-000000000001  tab-00000000-0000-0000-0000-000000000001  -              session-00000000-0000-0000-0000-000000000001  htop  ~       /home/user  htop --tree  running  1
+pane-00000000-0000-0000-0000-000000000001  tab-00000000-0000-0000-0000-000000000001  -              session-00000000-0000-0000-0000-000000000001  htop  ~       /home/user  htop --tree  running  1
 
 clients
 id                                           number  label          session                                       attached_at           viewport  pane_area  active_tab                                focused_pane  lock    origin  terminal_focus
@@ -2244,7 +2266,8 @@ fn dump_state_json_is_an_array_of_whole_overviews() {
                 "session_name": "quiet-lake",
                 "created_at": "1970-01-01T00:20:34Z",
                 "attached_client_ids": ["client-00000000-0000-0000-0000-000000000001"],
-                "pane_count": 3
+                "pane_count": 3,
+              "started_by": null
             },
             "tabs": [{
                 "tab_id": "tab-00000000-0000-0000-0000-000000000001",
@@ -2259,7 +2282,8 @@ fn dump_state_json_is_an_array_of_whole_overviews() {
                 "tab_id": "tab-00000000-0000-0000-0000-000000000001",
                 "floating_pane_id": null,
                 "session_id": "session-00000000-0000-0000-0000-000000000001",
-                "pane_title": "htop",
+                "pane_name": "htop",
+                "pane_folder": "~",
                 "working_directory": "/home/user",
                 "command_argv": ["htop", "--tree"],
                 "lifecycle": "running",
@@ -3749,7 +3773,7 @@ fn a_pane_lists_its_root_program_status_as_the_last_table_cell() {
         assert_eq!(
             rendered_row.strip_suffix(expected_cell).map(str::trim_end),
             Some(
-                "pane-00000000-0000-0000-0000-000000000001  htop  \
+                "pane-00000000-0000-0000-0000-000000000001  htop  ~       \
                  tab-00000000-0000-0000-0000-000000000001  amber-fox  -              \
                  session-00000000-0000-0000-0000-000000000001  quiet-lake    -"
             ),
@@ -3775,6 +3799,7 @@ fn a_pane_lists_its_root_program_status_in_json_without_title_or_message() {
   {
     "pane_id": "pane-00000000-0000-0000-0000-000000000001",
     "pane_name": "htop",
+    "pane_folder": "~",
     "tab_id": "tab-00000000-0000-0000-0000-000000000001",
     "tab_name": "amber-fox",
     "floating_pane_id": null,

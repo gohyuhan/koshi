@@ -72,6 +72,9 @@ pub enum RuntimeEvent {
         /// The pane region the client draws the tab's panes in at the new
         /// size; `None` replaces any earlier report.
         pane_area: Option<PaneArea>,
+        /// Whether the client can move its view over a pane that is larger
+        /// than its content rect.
+        can_pan_panes: bool,
         /// The cell dimensions measured for the new viewport, or `None` when
         /// the previous measurement must be cleared.
         cell_size: Option<koshi_core::geometry::PixelCellSize>,
@@ -482,12 +485,11 @@ pub enum RuntimeEvent {
         pane_link: koshi_ipc::protocol::PaneLink,
     },
     /// One finished pane listening-port scan from the scan thread:
-    /// the whole scanned set in port order, or the error naming the
-    /// table that did not read.
+    /// what it found, or the error naming the table that did not read.
     ListeningPortScanFinished {
         /// What the scan settled.
         scan_result: Result<
-            Vec<koshi_core::forward::PaneListeningPort>,
+            crate::runtime::command::port_detection::PaneListeningPortScanResult,
             koshi_host::socket_table::ListeningPortScanError,
         >,
     },
@@ -528,6 +530,9 @@ pub enum RuntimeEvent {
         viewport_size: Size,
         /// The pane region the client reported, recorded on its record.
         pane_area: Option<PaneArea>,
+        /// Whether the client can move its view over a pane that is larger
+        /// than its content rect.
+        can_pan_panes: bool,
         /// The cell dimensions measured before this attach, if available.
         cell_size: Option<koshi_core::geometry::PixelCellSize>,
         /// Whether the caller's terminal paints native images: Kitty, iTerm2

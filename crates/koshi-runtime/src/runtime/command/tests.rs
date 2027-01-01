@@ -12,6 +12,7 @@
 //! that need a live child use [`build_runtime_with_fake`], which hands back the
 //! fake backend so spawns, resizes, writes and kills can be read back.
 
+use koshi_core::command::TogglePaneFullscreenArgs;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -30,10 +31,12 @@ use koshi_core::command::{
 };
 use koshi_core::constant::{GRACEFUL_TIMEOUT_DURATION, MAX_FLOATING_PANES_PER_SESSION};
 use koshi_core::geometry::{
-    AxisPercent, Direction, FloatingPaneDimension, FloatingPaneSize, PaneArea, PixelCellSize, Size,
-    SplitDirection,
+    AxisPercent, Direction, FloatingPaneDimension, FloatingPaneSize, PaneArea, PixelCellSize,
+    Point, Size, SplitDirection,
 };
 use koshi_core::ids::{ClientId, FloatingPaneId, PaneId, SessionId, TabId};
+use koshi_core::key::BindingModifierFlags;
+use koshi_core::mouse::{MouseButton, MouseKind};
 use koshi_core::process::{ExitStatus, PtySize, ShellKind, SpawnSpec};
 use koshi_layout::edit::split_leaf;
 use koshi_layout::mode::LayoutMode;
@@ -309,6 +312,7 @@ pub(crate) fn attach_client_through_server(
         attached_client_id,
         viewport_size,
         pane_area,
+        false,
         active_tab_id,
         None,
         true,
@@ -377,6 +381,7 @@ pub(crate) fn build_remote_viewer_runtime(
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -425,6 +430,7 @@ pub(crate) fn attach_client_to_only_tab(
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -487,7 +493,7 @@ fn commands_needing_a_session_are_not_found_without_one() {
             is_locked: true,
             client_id: None,
         }),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     ];
 
     for command in command_records {
@@ -643,7 +649,7 @@ fn build_every_command(tab_id: TabId, pane_id: PaneId) -> Vec<Command> {
         Command::Visual(VisualCommand::ClearSelection(ClearSelectionArgs {
             pane_id,
         })),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
         Command::MoveTab(MoveTabArgs {
             tab_reference: Some(TabReference::TabId(tab_id)),
             target_tab_index: 1,
@@ -689,8 +695,11 @@ fn build_every_command(tab_id: TabId, pane_id: PaneId) -> Vec<Command> {
         Command::DetachAll,
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id: SessionId::new(),
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: SessionId::new(),
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
     ]
 }
@@ -711,7 +720,7 @@ fn get_command_name(command: &Command) -> &'static str {
         Command::SetLockMode(_) => "SetLockMode",
         Command::ToggleMouseSelect => "ToggleMouseSelect",
         Command::Visual(_) => "Visual",
-        Command::TogglePaneFullscreen => "TogglePaneFullscreen",
+        Command::TogglePaneFullscreen(_) => "TogglePaneFullscreen",
         Command::MoveTab(_) => "MoveTab",
         Command::MovePane(_) => "MovePane",
         Command::PlacePane(_) => "PlacePane",
@@ -1336,6 +1345,7 @@ fn write_to_a_suppressed_pane_still_reaches_its_shell() {
             row_count: 3,
         },
         None,
+        false,
         None,
     );
     assert!(
@@ -1383,15 +1393,15 @@ fn keys_reach_a_pane_when_the_tab_grows_after_the_focused_pane_closed_with_no_ro
         column_count: 80,
         row_count: 24,
     };
-    runtime.handle_client_resize(client_id, small_viewport_size, None, None);
-    runtime.handle_client_resize(client_id, large_viewport_size, None, None);
+    runtime.handle_client_resize(client_id, small_viewport_size, None, false, None);
+    runtime.handle_client_resize(client_id, large_viewport_size, None, false, None);
     assert_eq!(
         runtime.find_typed_pane(client_id),
         Some(split_pane_id),
         "a shrink and a regrow keep the focus on the split pane"
     );
 
-    runtime.handle_client_resize(client_id, small_viewport_size, None, None);
+    runtime.handle_client_resize(client_id, small_viewport_size, None, false, None);
     let command_envelope =
         build_sessionless_cli_command_envelope(Command::ClosePane(ClosePaneArgs {
             pane_id: Some(split_pane_id),
@@ -1408,7 +1418,7 @@ fn keys_reach_a_pane_when_the_tab_grows_after_the_focused_pane_closed_with_no_ro
             "TerminalTooSmallEntered"
         ])
     );
-    runtime.handle_client_resize(client_id, large_viewport_size, None, None);
+    runtime.handle_client_resize(client_id, large_viewport_size, None, false, None);
 
     assert_eq!(runtime.find_typed_pane(client_id), Some(root_pane_id));
 }
@@ -1444,6 +1454,7 @@ fn keys_skip_a_focused_floating_pane_whose_pane_is_suppressed_and_reach_it_once_
             column_count: 24,
             row_count: 30,
         })),
+        false,
         None,
     );
     assert_eq!(runtime.find_typed_pane(alice_client_id), None);
@@ -1458,6 +1469,7 @@ fn keys_skip_a_focused_floating_pane_whose_pane_is_suppressed_and_reach_it_once_
             column_count: 120,
             row_count: 40,
         })),
+        false,
         None,
     );
     assert_eq!(runtime.find_typed_pane(alice_client_id), Some(htop_pane_id));
@@ -1478,24 +1490,30 @@ fn merged_content_rects_keep_the_first_viewers_order_and_each_panes_smallest_axe
 
     assert_eq!(
         Server::merge_smallest_content_rects(&[
-            vec![
-                (vim_pane_id, Some(build_rect(1, 1, 80, 20))),
-                (htop_pane_id, None)
-            ],
-            vec![
-                (htop_pane_id, Some(build_rect(41, 1, 30, 10))),
-                (vim_pane_id, Some(build_rect(1, 1, 60, 24)))
-            ],
+            (
+                false,
+                vec![
+                    (vim_pane_id, Some(build_rect(1, 1, 80, 20))),
+                    (htop_pane_id, None)
+                ]
+            ),
+            (
+                false,
+                vec![
+                    (htop_pane_id, Some(build_rect(41, 1, 30, 10))),
+                    (vim_pane_id, Some(build_rect(1, 1, 60, 24)))
+                ]
+            ),
         ]),
         [
-            (vim_pane_id, Some(build_rect(1, 1, 60, 20))),
-            (htop_pane_id, Some(build_rect(41, 1, 30, 10))),
+            (vim_pane_id, Some(build_rect(0, 0, 60, 20))),
+            (htop_pane_id, Some(build_rect(0, 0, 30, 10))),
         ]
     );
     assert_eq!(
         Server::merge_smallest_content_rects(&[
-            vec![(vim_pane_id, None)],
-            vec![(vim_pane_id, None)]
+            (false, vec![(vim_pane_id, None)]),
+            (false, vec![(vim_pane_id, None)])
         ]),
         [(vim_pane_id, None)]
     );
@@ -1779,8 +1797,11 @@ fn a_client_that_takes_back_a_view_showing_a_floating_pane_sizes_its_panes_again
     let (htop_pane_id, zsh_pane_id) =
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     // alice zooms `zsh` while she alone shows the floating pane.
-    let _ =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let _ = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_last_pty_size(&fake_pty_backend, zsh_pane_id),
         Some(PtySize {
@@ -1797,6 +1818,7 @@ fn a_client_that_takes_back_a_view_showing_a_floating_pane_sizes_its_panes_again
                 row_count: 24,
             },
             None,
+            false,
             None,
             true,
             SystemTime::UNIX_EPOCH,
@@ -1823,6 +1845,9 @@ fn a_client_that_takes_back_a_view_showing_a_floating_pane_sizes_its_panes_again
     );
 
     runtime.record_pane_operator(bob_attachment.client_id, zsh_pane_id);
+    let zsh_pty_sizes_before = fake_pty_backend
+        .list_pane_sizes(zsh_pane_id)
+        .expect("zsh spawned");
     // bob dials again with his token: his record goes, and the new client
     // takes back his view.
     let taken_over_attachment = runtime
@@ -1834,6 +1859,7 @@ fn a_client_that_takes_back_a_view_showing_a_floating_pane_sizes_its_panes_again
                 row_count: 24,
             },
             None,
+            false,
             None,
             true,
             SystemTime::UNIX_EPOCH,
@@ -1855,33 +1881,11 @@ fn a_client_that_takes_back_a_view_showing_a_floating_pane_sizes_its_panes_again
     );
 
     assert_eq!(
-        get_last_pty_size(&fake_pty_backend, zsh_pane_id),
-        Some(PtySize {
-            column_count: 22,
-            row_count: 10
-        }),
-        "the view bob took back shows the floating pane tiled"
-    );
-    assert_eq!(
         fake_pty_backend
             .list_pane_sizes(zsh_pane_id)
-            .expect("zsh spawned")
-            .iter()
-            .rev()
-            .take(2)
-            .copied()
-            .collect::<Vec<PtySize>>(),
-        vec![
-            PtySize {
-                column_count: 22,
-                row_count: 10
-            },
-            PtySize {
-                column_count: 46,
-                row_count: 10
-            },
-        ],
-        "zsh grew to alice's zoom while bob's record was gone"
+            .expect("zsh spawned"),
+        zsh_pty_sizes_before,
+        "the view bob took back shows the floating pane tiled, and the takeover resizes nothing"
     );
 }
 
@@ -3581,7 +3585,7 @@ fn client_without_focused_pane_is_not_found() {
     // Fullscreen acts on the focused pane; this client has none.
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
     assert_eq!(
@@ -3606,7 +3610,7 @@ fn focused_pane_that_no_longer_exists_is_not_found() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
     assert_eq!(
@@ -4078,7 +4082,7 @@ fn quit_from_an_external_cli_naming_no_client_among_two_is_ambiguous() {
             command_id,
             reason: RejectReason::TargetAmbiguous,
             help: Some(format!(
-                "several clients are attached; specify the client: {}",
+                "Several clients are attached. Specify the client: {}",
                 attached_client_ids.join(", ")
             )),
         }
@@ -4108,8 +4112,11 @@ fn a_command_that_removes_or_moves_a_reconnecting_client_is_refused_and_every_re
         |reconnecting_client_id| {
             Command::SwitchSession(SwitchSessionArgs {
                 client_id: Some(reconnecting_client_id),
-                session_id: SessionId::new(),
-                owner_user_id: None,
+                target: koshi_core::command::SwitchTarget::Session {
+                    session_id: SessionId::new(),
+                    owner_user_id: None,
+                    session_name: None,
+                },
             })
         },
         |_| Command::DetachAll,
@@ -4491,7 +4498,7 @@ fn focus_pane_in_another_tab_with_no_room_there_is_refused_and_changes_nothing()
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some("pane is suppressed; not enough space to show it".to_string()),
+            help: Some("Pane is suppressed. There is not enough space to show it.".to_string()),
         }
     );
     let session = &runtime.session_by_id[&session_id];
@@ -4749,7 +4756,7 @@ fn focus_suppressed_pane_is_rejected_and_mutates_nothing() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some("pane is suppressed; not enough space to show it".to_string()),
+            help: Some("Pane is suppressed. There is not enough space to show it.".to_string()),
         }
     );
     // Nothing moved: focus and MRU are untouched.
@@ -6410,7 +6417,7 @@ fn focused_default_outside_active_tab_is_not_found() {
     // Fullscreen defaults through the focused pane; it is outside the tab.
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
     assert_eq!(
@@ -10558,6 +10565,13 @@ fn move_pane_swaps_the_focused_pane_with_its_directional_neighbor_and_announces_
         session.tabs[&tab_id].get_layout_tree().list_leaf_pane_ids(),
         vec![split_pane_id, root_pane_id]
     );
+    assert_eq!(
+        session.tabs[&tab_id].get_last_pane_placement(),
+        Some(&koshi_core::event::LastPanePlacement {
+            command_id,
+            source_pane_ids: vec![split_pane_id],
+        })
+    );
 }
 
 #[test]
@@ -11339,10 +11353,15 @@ fn a_cross_tab_split_commits_at_the_destination_tab_size_its_preview_shows() {
         previewed_destination_tab_size
     );
 
+    let source_tab_id = runtime.session_by_id[&session_id]
+        .find_tab_by_pane_id(moved_pane_id)
+        .expect("the moved pane is tiled")
+        .get_tab_id();
+    let command_id = CommandId::new();
     let command_result = confirm_previewed_placement(
         &mut runtime,
         acting_client_id,
-        CommandId::new(),
+        command_id,
         &placement_snapshot,
         TiledPlacementTarget::Split {
             destination_tab_id,
@@ -11358,6 +11377,21 @@ fn a_cross_tab_split_commits_at_the_destination_tab_size_its_preview_shows() {
     assert_eq!(
         runtime.session_by_id[&session_id].get_tab_size(destination_tab_id),
         Some(previewed_destination_tab_size)
+    );
+    for tab_id in [source_tab_id, destination_tab_id] {
+        if let Some(tab) = runtime.session_by_id[&session_id].tabs.get(&tab_id) {
+            assert_eq!(
+                tab.get_last_pane_placement()
+                    .map(|last_pane_placement| last_pane_placement.command_id),
+                Some(command_id)
+            );
+        }
+    }
+    assert_eq!(
+        runtime.session_by_id[&session_id].tabs[&destination_tab_id]
+            .get_last_pane_placement()
+            .map(|last_pane_placement| last_pane_placement.command_id),
+        Some(command_id)
     );
 }
 
@@ -11482,7 +11516,7 @@ fn a_cross_tab_preview_is_stale_once_a_following_client_moves_its_input_away() {
         )),
         Err((
             RejectReason::InvalidState,
-            Some("placement preview is stale; confirm again")
+            Some("Placement preview is stale. Confirm again.")
         ))
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);
@@ -11859,7 +11893,7 @@ fn a_confirmation_that_no_longer_matches_the_session_is_rejected_and_answered() 
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some("placement preview is stale; confirm again".to_string()),
+            help: Some("Placement preview is stale. Confirm again.".to_string()),
         },
         "the second client's `40x10` pane area solves the tab smaller than the preview"
     );
@@ -11878,7 +11912,7 @@ fn a_confirmation_that_no_longer_matches_the_session_is_rejected_and_answered() 
             command_id,
             fired_action: None,
             reject_reason: RejectReason::InvalidState,
-            help: Some("placement preview is stale; confirm again".to_string()),
+            help: Some("Placement preview is stale. Confirm again.".to_string()),
         }]
     );
     assert_eq!(
@@ -12533,7 +12567,7 @@ fn resize_pane_at_the_neighbors_minimum_is_refused_naming_the_pane_and_direction
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{split_pane_id} cannot grow left here; the pane next to it has no room to give"
+                "{split_pane_id} cannot grow left here: the pane next to it has no room to give."
             )),
         }
     );
@@ -12593,7 +12627,7 @@ fn resize_pane_shrink_past_the_panes_own_minimum_stops_there_then_is_refused() {
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{split_pane_id} cannot shrink from the left here; it has no room to give"
+                "{split_pane_id} cannot shrink from the left here: it has no room to give."
             )),
         }
     );
@@ -12642,7 +12676,7 @@ fn resize_pane_at_the_tab_edge_moves_the_opposite_border_to_the_minimum_then_nam
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{split_pane_id} cannot shrink from the left here; it has no room to give"
+                "{split_pane_id} cannot shrink from the left here: it has no room to give."
             )),
         }
     );
@@ -12723,7 +12757,7 @@ fn a_vertical_resize_past_the_minimum_stops_there_and_names_up_and_the_bottom_bo
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{bottom_pane_id} cannot grow up here; the pane next to it has no room to give"
+                "{bottom_pane_id} cannot grow up here: the pane next to it has no room to give."
             )),
         }
     );
@@ -12743,7 +12777,7 @@ fn a_vertical_resize_past_the_minimum_stops_there_and_names_up_and_the_bottom_bo
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{split_pane_id} cannot shrink from the bottom here; it has no room to give"
+                "{split_pane_id} cannot shrink from the bottom here: it has no room to give."
             )),
         }
     );
@@ -12836,14 +12870,14 @@ fn resize_pane_toward_a_suppressed_pane_is_refused_as_held_and_changes_nothing()
             split_pane_id,
             Direction::Left,
             5,
-            format!("{split_pane_id} cannot grow left here; the layout holds this border in place"),
+            format!("{split_pane_id} cannot grow left here: the layout holds this border in place."),
         ),
         (
             root_pane_id,
             Direction::Right,
             -1,
             format!(
-                "{root_pane_id} cannot shrink from the right here; the layout holds this border in place"
+                "{root_pane_id} cannot shrink from the right here: the layout holds this border in place."
             ),
         ),
     ];
@@ -12910,7 +12944,7 @@ fn dispatch_reporting_moved_cells_hands_back_the_cells_the_border_moved() {
     let (command_result, moved_cell_count) =
         runtime.dispatch_reporting_moved_cells(command_envelope, None);
     let expected_help =
-        format!("{split_pane_id} cannot grow left here; the pane next to it has no room to give");
+        format!("{split_pane_id} cannot grow left here: the pane next to it has no room to give.");
     assert_eq!(
         get_command_outcome(&command_result),
         Err((RejectReason::MinimumSize, Some(expected_help.as_str())))
@@ -12950,7 +12984,7 @@ fn a_border_refused_at_the_pane_minimum_writes_no_log_line() {
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{split_pane_id} cannot grow left here; the pane next to it has no room to give"
+                "{split_pane_id} cannot grow left here: the pane next to it has no room to give."
             )),
         }
     );
@@ -13736,6 +13770,7 @@ fn attach_new_client(runtime: &mut Server, viewport_size: Size) -> (ClientId, Ta
             None,
             viewport_size,
             None,
+            false,
             None,
             true,
             SystemTime::UNIX_EPOCH,
@@ -13984,6 +14019,7 @@ fn attach_client_viewing(runtime: &mut Server, session_id: SessionId, tab_id: Ta
         client_id,
         STANDARD_VIEWPORT,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -14088,7 +14124,7 @@ fn next_tab_fullscreen_and_detach_from_a_pane_change_the_view_of_the_client_that
 
     let zoom_result = runtime.dispatch(build_command_envelope(
         command_source.clone(),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     ));
     assert_eq!(get_command_outcome(&zoom_result), Ok(vec!["LayoutChanged"]));
     let tab_result = runtime.dispatch(build_command_envelope(
@@ -14843,14 +14879,14 @@ fn move_tab_to_the_last_slot_moves_it_behind_every_other_tab() {
 #[test]
 fn move_tab_past_the_last_slot_is_refused_and_names_the_session_and_its_indexes() {
     for (tab_count, target_tab_index, expected_help) in [
-        (3, 3, "session `s` has 3 tabs; --index takes 0 to 2"),
-        (3, 99, "session `s` has 3 tabs; --index takes 0 to 2"),
+        (3, 3, "Session `s` has 3 tabs. --index takes 0 to 2."),
+        (3, 99, "Session `s` has 3 tabs. --index takes 0 to 2."),
         (
             3,
             usize::MAX,
-            "session `s` has 3 tabs; --index takes 0 to 2",
+            "Session `s` has 3 tabs. --index takes 0 to 2.",
         ),
-        (1, 1, "session `s` has 1 tab; --index takes 0"),
+        (1, 1, "Session `s` has 1 tab. --index takes 0."),
     ] {
         let (mut runtime, _runtime_event_sender) = build_runtime();
         let client_id = ClientId::new();
@@ -15326,13 +15362,13 @@ fn focus_tab_with_an_unknown_id_is_not_found() {
 #[test]
 fn focus_tab_with_an_index_past_the_last_tab_names_the_session_and_its_indexes() {
     for (tab_count, tab_index, expected_help) in [
-        (3, 3, "session `s` has 3 tabs; --index takes 0 to 2"),
+        (3, 3, "Session `s` has 3 tabs. --index takes 0 to 2."),
         (
             3,
             usize::MAX,
-            "session `s` has 3 tabs; --index takes 0 to 2",
+            "Session `s` has 3 tabs. --index takes 0 to 2.",
         ),
-        (1, 1, "session `s` has 1 tab; --index takes 0"),
+        (1, 1, "Session `s` has 1 tab. --index takes 0."),
         (0, 0, "session `s` has no tab"),
     ] {
         let (mut runtime, _runtime_event_sender) = build_runtime();
@@ -15784,7 +15820,7 @@ fn build_fullscreen_fixture() -> ResizeFixture {
     let mut fullscreen_fixture = build_resize_fixture();
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(fullscreen_fixture.client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(
         get_command_outcome(&fullscreen_fixture.runtime.dispatch(command_envelope)),
@@ -15848,7 +15884,7 @@ fn toggle_fullscreen_promotes_the_focused_pane_and_reflows_its_pty() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
     match runtime.dispatch(command_envelope) {
@@ -15920,7 +15956,7 @@ fn toggle_fullscreen_off_restores_the_exact_prior_layout_and_sizes() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     match runtime.dispatch(command_envelope) {
         CommandResult::Ok { emitted_events, .. } => {
@@ -15970,7 +16006,10 @@ fn toggle_fullscreen_from_the_issuing_pane_moves_the_acting_focus() {
     // Issued from inside root's pane while the client's focus is on the
     // split pane: root is promoted and the focus follows it.
     let command_source = build_in_session_source(session_id, Some(client_id), root_pane_id);
-    let command_envelope = build_command_envelope(command_source, Command::TogglePaneFullscreen);
+    let command_envelope = build_command_envelope(
+        command_source,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     match runtime.dispatch(command_envelope) {
         CommandResult::Ok { emitted_events, .. } => {
             // LayoutChanged plus PaneFocused: root has no PTY to resize, and
@@ -16017,6 +16056,90 @@ fn toggle_fullscreen_from_the_issuing_pane_moves_the_acting_focus() {
 }
 
 #[test]
+fn toggle_fullscreen_of_a_named_pane_zooms_that_pane_and_rejects_a_closed_one() {
+    let ResizeFixture {
+        mut runtime,
+        session_id,
+        client_id,
+        root_pane_id,
+        ..
+    } = build_resize_fixture();
+    let tab_id = get_only_tab_id(&runtime, session_id);
+    let build_zoom_envelope = |pane_id| {
+        build_command_envelope(
+            CommandSource::from_key_binding(client_id),
+            Command::TogglePaneFullscreen(TogglePaneFullscreenArgs {
+                pane_id: Some(pane_id),
+            }),
+        )
+    };
+
+    // The client's focus is on the split pane, and the command names root.
+    assert_eq!(
+        get_command_outcome(&runtime.dispatch(build_zoom_envelope(root_pane_id))),
+        Ok(vec!["LayoutChanged", "PaneFocused"])
+    );
+    assert_eq!(
+        get_client_layout_mode(&runtime, session_id, client_id, tab_id),
+        LayoutMode::Fullscreen {
+            focused_pane_id: root_pane_id
+        }
+    );
+
+    let gone_pane_id = PaneId::new();
+    assert_eq!(
+        get_command_outcome(&runtime.dispatch(build_zoom_envelope(gone_pane_id)))
+            .map_err(|(reject_reason, _)| reject_reason),
+        Err(RejectReason::TargetNotFound)
+    );
+    assert_eq!(
+        get_client_layout_mode(&runtime, session_id, client_id, tab_id),
+        LayoutMode::Fullscreen {
+            focused_pane_id: root_pane_id
+        }
+    );
+}
+
+#[test]
+fn two_clients_closing_one_pane_close_it_once() {
+    let ResizeFixture {
+        mut runtime,
+        client_id,
+        root_pane_id,
+        split_pane_id,
+        ..
+    } = build_resize_fixture();
+    let second_client_id = attach_second_client(&mut runtime, client_id, Some(root_pane_id));
+    let build_close_envelope = |closing_client_id| {
+        build_command_envelope(
+            CommandSource::Mouse {
+                client_id: closing_client_id,
+            },
+            Command::ClosePane(ClosePaneArgs {
+                pane_id: Some(split_pane_id),
+                should_force_close: false,
+                should_kill_process_tree: false,
+            }),
+        )
+    };
+
+    assert!(matches!(
+        runtime.dispatch(build_close_envelope(client_id)),
+        CommandResult::Ok { .. }
+    ));
+    assert_eq!(
+        get_command_outcome(&runtime.dispatch(build_close_envelope(second_client_id)))
+            .map_err(|(reject_reason, _)| reject_reason),
+        Err(RejectReason::TargetNotFound)
+    );
+    let session = runtime
+        .get_session_for_client_mut(client_id)
+        .expect("the session stays");
+    assert!(session.panes.get_pane_record_by_id(root_pane_id).is_some());
+    assert!(session.panes.get_pane_record_by_id(split_pane_id).is_none());
+}
+
+#[test]
 fn toggle_fullscreen_on_an_unviewed_tab_is_rejected() {
     let (mut runtime, _runtime_event_sender) = build_runtime();
     let client_id = ClientId::new();
@@ -16036,7 +16159,10 @@ fn toggle_fullscreen_on_an_unviewed_tab_is_rejected() {
     // Issued from inside the pane of the tab that no client views: the toggle
     // is refused, and the tab stays tiled.
     let command_source = build_in_session_source(session_id, Some(client_id), second_pane_id);
-    let command_envelope = build_command_envelope(command_source, Command::TogglePaneFullscreen);
+    let command_envelope = build_command_envelope(
+        command_source,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     let command_id = command_envelope.command_id;
     assert_eq!(
         runtime.dispatch(command_envelope),
@@ -16084,7 +16210,7 @@ fn toggle_fullscreen_below_the_pane_floor_is_rejected() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
     assert_eq!(
@@ -16177,7 +16303,7 @@ fn toggle_fullscreen_uses_the_acting_clients_pane_area() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(large_client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     match runtime.dispatch(command_envelope) {
         CommandResult::Ok { .. } => {}
@@ -16373,7 +16499,7 @@ fn one_clients_zoom_leaves_another_clients_view_alone() {
     // The first client zooms the pane it has focused.
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(first_client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(
         get_command_outcome(&runtime.dispatch(command_envelope)),
@@ -16453,7 +16579,7 @@ fn a_zoom_does_not_grow_a_pane_another_client_still_shows_tiled() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(first_client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(
         get_command_outcome(&runtime.dispatch(command_envelope)),
@@ -16502,7 +16628,7 @@ fn a_zoomed_pane_grows_once_the_client_holding_it_tiled_detaches() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(first_client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(
         get_command_outcome(&runtime.dispatch(command_envelope)),
@@ -16552,7 +16678,7 @@ fn focusing_another_pane_while_zoomed_swaps_what_the_zoom_shows() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(
         get_command_outcome(&runtime.dispatch(command_envelope)),
@@ -17234,6 +17360,7 @@ fn client_attach_records_the_view_of_the_joining_client_only() {
         joining_client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -17514,12 +17641,12 @@ fn a_pane_exit_the_session_survives_posts_by_its_outcome_and_never_the_pane_cont
         (
             false,
             UNOBSERVED_EXIT,
-            Some("ended; its exit status was not received"),
+            Some("ended. Its exit status was not received"),
         ),
         (
             true,
             UNOBSERVED_EXIT,
-            Some("ended; its exit status was not received"),
+            Some("ended. Its exit status was not received"),
         ),
     ] {
         let (mut runtime, _runtime_event_sender, session_id, exiting_pane_id) =
@@ -17547,7 +17674,7 @@ fn a_pane_exit_the_session_survives_posts_by_its_outcome_and_never_the_pane_cont
             .map(|outcome_text| {
                 (
                     NotificationSeverity::Error,
-                    format!("{} {outcome_text}", exiting_pane_id.format_short_label()),
+                    format!("{} {outcome_text}.", exiting_pane_id.format_short_label()),
                 )
             })
             .into_iter()
@@ -17586,7 +17713,7 @@ fn a_floating_pane_whose_child_is_killed_posts_one_error() {
         list_session_notifications(&runtime, session_id),
         vec![(
             NotificationSeverity::Error,
-            format!("{} killed by signal 9", htop_pane_id.format_short_label())
+            format!("{} killed by signal 9.", htop_pane_id.format_short_label())
         )]
     );
 }
@@ -17763,6 +17890,7 @@ fn client_attach_reflows_the_shared_pty_to_the_smaller_effective_size() {
         joining_client_id,
         small_viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -17935,6 +18063,7 @@ fn a_smaller_client_shrinks_every_floating_pane_and_its_detach_regrows_them() {
             row_count: 24,
         },
         None,
+        false,
         tab_id,
         None,
         true,
@@ -18002,6 +18131,7 @@ fn dropping_a_client_that_did_not_attach_again_regrows_every_floating_pane() {
             row_count: 24,
         },
         None,
+        false,
         tab_id,
         None,
         true,
@@ -18073,6 +18203,7 @@ fn a_client_too_small_for_the_floating_minimum_shrinks_the_pane_to_its_cap() {
             row_count: 24,
         },
         None,
+        false,
         tab_id,
         None,
         true,
@@ -18097,6 +18228,7 @@ fn a_client_too_small_for_the_floating_minimum_shrinks_the_pane_to_its_cap() {
             column_count: 21,
             row_count: 30,
         })),
+        false,
         None,
     );
 
@@ -18156,6 +18288,7 @@ fn a_client_too_small_for_the_floating_minimum_shrinks_the_pane_to_its_cap() {
             column_count: 100,
             row_count: 30,
         })),
+        false,
         None,
     );
 
@@ -18199,6 +18332,7 @@ fn a_starving_client_beside_a_roomy_one_leaves_every_floating_pane_as_it_is() {
             row_count: 3,
         },
         Some(PaneArea::Starving),
+        false,
         tab_id,
         None,
         true,
@@ -18245,6 +18379,7 @@ fn every_client_starving_freezes_every_floating_pane_until_one_reports_room() {
         alice_client_id,
         alice_viewport_size,
         Some(PaneArea::Starving),
+        false,
         None,
     );
 
@@ -18264,6 +18399,7 @@ fn every_client_starving_freezes_every_floating_pane_until_one_reports_room() {
             column_count: 80,
             row_count: 22,
         })),
+        false,
         None,
     );
 
@@ -18308,6 +18444,7 @@ fn detaching_the_last_client_freezes_every_floating_pane_until_a_client_attaches
             row_count: 24,
         },
         None,
+        false,
         tab_id,
         None,
         true,
@@ -18359,6 +18496,7 @@ fn a_client_viewing_another_tab_still_shrinks_every_floating_pane() {
             row_count: 24,
         },
         None,
+        false,
         other_tab_id,
         None,
         true,
@@ -18421,6 +18559,7 @@ fn a_floating_pane_takes_the_cell_size_of_the_earliest_attached_client_on_any_ta
             row_count: 24,
         },
         None,
+        false,
         other_tab_id,
         Some(bob_cell_size),
         true,
@@ -18458,6 +18597,7 @@ fn attach_applies_cell_measurement_before_reflow_and_resize_can_clear_it() {
         measured_client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         Some(cell_size),
         true,
@@ -18477,7 +18617,7 @@ fn attach_applies_cell_measurement_before_reflow_and_resize_can_clear_it() {
         Some(cell_size)
     );
 
-    runtime.handle_client_resize(measured_client_id, viewport_size, None, None);
+    runtime.handle_client_resize(measured_client_id, viewport_size, None, false, None);
     assert_eq!(
         runtime.session_by_id[&session_id]
             .clients
@@ -18541,7 +18681,8 @@ fn client_resize_updates_full_viewport_and_reflows_middle_pane_region() {
     .expect("bootstrap");
     let (_session_id, _tab_id, pane_id) = get_only_session_slot(&runtime);
 
-    let emitted_events = runtime.handle_client_resize(client_id, resized_viewport_size, None, None);
+    let emitted_events =
+        runtime.handle_client_resize(client_id, resized_viewport_size, None, false, None);
     let expected_pty_size = compute_root_pane_pty_size(
         pane_id,
         compute_default_pane_area_size(resized_viewport_size),
@@ -18607,6 +18748,7 @@ fn client_attach_of_a_larger_client_leaves_the_tab_size_unchanged() {
         joining_client_id,
         large_viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -18666,6 +18808,7 @@ fn attaching_to_a_session_seeded_with_no_client_lands_on_the_tabs_first_pane() {
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -18720,6 +18863,7 @@ fn reattaching_keeps_the_pane_the_client_already_focused() {
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -18740,6 +18884,7 @@ fn reattaching_keeps_the_pane_the_client_already_focused() {
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -18804,6 +18949,7 @@ fn attaching_passes_over_a_focus_history_entry_collapsed_to_a_stack_header() {
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -18875,6 +19021,7 @@ fn client_detach_reflows_the_shared_tab_back_to_the_remaining_viewport() {
         small_client_id,
         small_viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -18939,6 +19086,7 @@ fn client_detach_records_the_leaving_client_and_its_peer_entry_and_no_other_view
         leaving_client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -19061,6 +19209,7 @@ fn auto_close_keeps_the_session_while_another_client_is_still_attached() {
         additional_client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -19144,6 +19293,7 @@ fn auto_close_ends_the_session_when_detach_all_empties_it() {
         ClientId::new(),
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -19196,6 +19346,7 @@ fn detach_all_leaves_the_session_running_while_auto_close_is_off() {
         ClientId::new(),
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -19346,6 +19497,7 @@ fn quit_from_one_of_two_clients_keeps_the_session_under_auto_close() {
         additional_client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -19464,6 +19616,7 @@ fn client_attach_to_an_unknown_session_is_dropped() {
             row_count: 24,
         },
         None,
+        false,
         TabId::new(),
         None,
         true,
@@ -19510,6 +19663,7 @@ fn client_attach_to_an_unknown_tab_is_dropped() {
         stranger_client_id,
         viewport_size,
         None,
+        false,
         TabId::new(),
         None,
         true,
@@ -19576,6 +19730,7 @@ fn client_reattach_onto_a_different_tab_reflows_the_tab_it_left() {
         second_client_id,
         large_viewport_size,
         None,
+        false,
         first_tab_id,
         None,
         true,
@@ -19589,6 +19744,7 @@ fn client_reattach_onto_a_different_tab_reflows_the_tab_it_left() {
         third_client_id,
         small_viewport_size,
         None,
+        false,
         first_tab_id,
         None,
         true,
@@ -19622,6 +19778,7 @@ fn client_reattach_onto_a_different_tab_reflows_the_tab_it_left() {
         third_client_id,
         large_viewport_size,
         None,
+        false,
         second_tab_id,
         None,
         true,
@@ -19714,6 +19871,7 @@ fn a_larger_client_attach_changes_only_the_peer_list_of_an_existing_subscribers_
             row_count: 40,
         },
         None,
+        false,
         tab_id,
         None,
         true,
@@ -19757,6 +19915,7 @@ fn client_detach_marks_the_view_of_every_other_subscriber() {
             row_count: 40,
         },
         None,
+        false,
         tab_id,
         None,
         true,
@@ -19959,6 +20118,7 @@ fn same_session_reattach_preserves_client_view_state() {
         client_id,
         grown_viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -20879,7 +21039,10 @@ fn fullscreen_from_a_clientless_pane_zooms_the_sole_client() {
     // The zoom is per-client state; with one client attached, the pane the CLI
     // was issued from fills that client's view.
     let command_source = build_in_session_source(session_id, None, split_pane_id);
-    let command_envelope = build_command_envelope(command_source, Command::TogglePaneFullscreen);
+    let command_envelope = build_command_envelope(
+        command_source,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&runtime.dispatch(command_envelope)),
         Ok(vec!["LayoutChanged", "PtyResized"])
@@ -20953,9 +21116,11 @@ fn an_explicit_target_client_zooms_that_client() {
     // The named client decides both halves: its own view flips, and the pane is
     // the one it has focused in the tab it is looking at.
     let command_source = CommandSource::from_external_cli(Some(session_id), Some(second_client_id));
-    let Ok(ClientViewPaneTarget::Tiled(fullscreen_target)) = runtime
-        .resolve_fullscreen_target(&command_source, Some(&runtime.session_by_id[&session_id]))
-    else {
+    let Ok(ClientViewPaneTarget::Tiled(fullscreen_target)) = runtime.resolve_fullscreen_target(
+        None,
+        &command_source,
+        Some(&runtime.session_by_id[&session_id]),
+    ) else {
         panic!("the named client is attached and focuses a tiled pane");
     };
 
@@ -20992,7 +21157,11 @@ fn a_target_client_in_another_session_is_not_found() {
     let command_source =
         CommandSource::from_external_cli(Some(session_id), Some(stranger_client_id));
     let rejection = runtime
-        .resolve_fullscreen_target(&command_source, Some(&runtime.session_by_id[&session_id]))
+        .resolve_fullscreen_target(
+            None,
+            &command_source,
+            Some(&runtime.session_by_id[&session_id]),
+        )
         .err()
         .expect("a client of another session is not a target here");
 
@@ -21011,7 +21180,11 @@ fn no_flag_with_two_clients_is_ambiguous() {
     // single view to flip.
     let command_source = CommandSource::from_external_cli(Some(session_id), None);
     let rejection = runtime
-        .resolve_fullscreen_target(&command_source, Some(&runtime.session_by_id[&session_id]))
+        .resolve_fullscreen_target(
+            None,
+            &command_source,
+            Some(&runtime.session_by_id[&session_id]),
+        )
         .err()
         .expect("two attached clients and no flag has no single answer");
 
@@ -21031,9 +21204,11 @@ fn no_flag_with_one_client_takes_that_client() {
 
     // One client is attached: the command acts on its view.
     let command_source = CommandSource::from_external_cli(Some(session_id), None);
-    let Ok(ClientViewPaneTarget::Tiled(fullscreen_target)) = runtime
-        .resolve_fullscreen_target(&command_source, Some(&runtime.session_by_id[&session_id]))
-    else {
+    let Ok(ClientViewPaneTarget::Tiled(fullscreen_target)) = runtime.resolve_fullscreen_target(
+        None,
+        &command_source,
+        Some(&runtime.session_by_id[&session_id]),
+    ) else {
         panic!("the sole attached client stands in and focuses a tiled pane");
     };
 
@@ -21047,7 +21222,11 @@ fn no_flag_with_no_client_is_no_client_attached() {
     // Nobody is attached, so there is no view to flip at all.
     let command_source = CommandSource::from_external_cli(Some(session_id), None);
     let rejection = runtime
-        .resolve_fullscreen_target(&command_source, Some(&runtime.session_by_id[&session_id]))
+        .resolve_fullscreen_target(
+            None,
+            &command_source,
+            Some(&runtime.session_by_id[&session_id]),
+        )
         .err()
         .expect("no attached client is no target");
 
@@ -21079,7 +21258,7 @@ fn a_named_client_zooms_only_its_own_view() {
 
     let command_envelope = build_command_envelope(
         CommandSource::from_external_cli(Some(session_id), Some(second_client_id)),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
     match runtime.dispatch(command_envelope) {
@@ -21125,8 +21304,10 @@ fn naming_the_same_client_twice_returns_that_client_to_tiled() {
 
     let command_source = CommandSource::from_external_cli(Some(session_id), Some(second_client_id));
     for _ in 0..2 {
-        let command_envelope =
-            build_command_envelope(command_source.clone(), Command::TogglePaneFullscreen);
+        let command_envelope = build_command_envelope(
+            command_source.clone(),
+            Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+        );
         let command_id = command_envelope.command_id;
         match runtime.dispatch(command_envelope) {
             CommandResult::Ok {
@@ -21288,7 +21469,10 @@ fn fullscreen_from_a_pane_on_a_tab_nobody_views_is_refused() {
     // Zooming changes what a client draws, and nobody draws this pane's tab, so
     // there is no view to change and nothing is mutated.
     let command_source = build_in_session_source(session_id, None, background_pane_id);
-    let command_envelope = build_command_envelope(command_source, Command::TogglePaneFullscreen);
+    let command_envelope = build_command_envelope(
+        command_source,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     let command_id = command_envelope.command_id;
     assert_eq!(
         runtime.dispatch(command_envelope),
@@ -22164,6 +22348,7 @@ fn detach_all_takes_every_attached_client() {
         additional_client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -22285,6 +22470,7 @@ fn detach_with_several_attached_and_none_named_lists_the_ids_to_choose_from() {
         additional_client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -22314,7 +22500,7 @@ fn detach_with_several_attached_and_none_named_lists_the_ids_to_choose_from() {
             command_id,
             reason: RejectReason::TargetAmbiguous,
             help: Some(format!(
-                "several clients are attached; specify the client: {}, {}",
+                "Several clients are attached. Specify the client: {}, {}",
                 client_id_strings[0], client_id_strings[1]
             )),
         }
@@ -22491,8 +22677,11 @@ fn a_switch_puts_the_session_to_join_on_the_clients_queue() {
         build_in_session_source(session_id, Some(client_id), pane_id),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id: target_session_id,
-            owner_user_id: Some(1001),
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: target_session_id,
+                owner_user_id: Some(1001),
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22509,8 +22698,13 @@ fn a_switch_puts_the_session_to_join_on_the_clients_queue() {
         .try_iter()
         .filter_map(|delivery| match delivery {
             Delivery::SwitchTo {
-                session_id,
-                owner_user_id,
+                target:
+                    koshi_core::command::SwitchTarget::Session {
+                        session_id,
+                        owner_user_id,
+                        ..
+                    },
+                ..
             } => Some((session_id, owner_user_id)),
             _ => None,
         })
@@ -22522,7 +22716,7 @@ fn a_switch_puts_the_session_to_join_on_the_clients_queue() {
 }
 
 #[test]
-fn a_switch_into_the_session_the_client_is_already_in_is_refused() {
+fn a_switch_into_the_session_the_client_is_already_in_is_refused_and_still_sent() {
     let (mut runtime, _fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
     let client_id = create_session_with_attached_client(
         &mut runtime,
@@ -22542,8 +22736,11 @@ fn a_switch_into_the_session_the_client_is_already_in_is_refused() {
         build_in_session_source(session_id, Some(client_id), pane_id),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id,
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id,
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22556,10 +22753,17 @@ fn a_switch_into_the_session_the_client_is_already_in_is_refused() {
             help: Some("this client is already in that session".to_string()),
         }
     );
+    // The viewer takes it as "stay", and cancels a move it runs.
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<Delivery>>(),
-        Vec::new(),
-        "a refused switch queues nothing"
+        vec![Delivery::SwitchTo {
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id,
+                owner_user_id: None,
+                session_name: None,
+            },
+            pane_id: Some(pane_id),
+        }]
     );
 }
 
@@ -22584,8 +22788,11 @@ fn a_switch_to_another_users_session_with_this_sessions_id_is_queued() {
         build_in_session_source(session_id, Some(client_id), pane_id),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id,
-            owner_user_id: Some(1001),
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id,
+                owner_user_id: Some(1001),
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22601,8 +22808,13 @@ fn a_switch_to_another_users_session_with_this_sessions_id_is_queued() {
         .try_iter()
         .filter_map(|delivery| match delivery {
             Delivery::SwitchTo {
-                session_id,
-                owner_user_id,
+                target:
+                    koshi_core::command::SwitchTarget::Session {
+                        session_id,
+                        owner_user_id,
+                        ..
+                    },
+                ..
             } => Some((session_id, owner_user_id)),
             _ => None,
         })
@@ -22631,8 +22843,11 @@ fn a_switch_naming_a_client_that_is_not_attached_is_refused() {
         build_in_session_source(session_id, Some(client_id), pane_id),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: Some(stranger_client_id),
-            session_id: SessionId::new(),
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: SessionId::new(),
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22673,8 +22888,11 @@ fn a_client_that_switched_away_ends_the_session_under_auto_close() {
         build_in_session_source(session_id, Some(client_id), pane_id),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id: SessionId::new(),
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: SessionId::new(),
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22731,8 +22949,11 @@ fn a_switch_moves_the_client_it_names_with_several_attached() {
         CommandSource::from_external_cli(Some(session_id), None),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: Some(initial_client_id),
-            session_id: target_session_id,
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: target_session_id,
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22749,8 +22970,13 @@ fn a_switch_moves_the_client_it_names_with_several_attached() {
             .try_iter()
             .filter_map(|delivery| match delivery {
                 Delivery::SwitchTo {
-                    session_id,
-                    owner_user_id,
+                    target:
+                        koshi_core::command::SwitchTarget::Session {
+                            session_id,
+                            owner_user_id,
+                            ..
+                        },
+                    ..
                 } => Some((session_id, owner_user_id)),
                 _ => None,
             })
@@ -22779,7 +23005,7 @@ fn a_switch_is_refused_when_the_clients_queue_is_full() {
 
     // Nothing reads the queue: publishing its whole capacity fills it.
     let queued_events: Vec<Event> = (0..crate::runtime::bus::SUBSCRIBER_QUEUE_CAPACITY)
-        .map(|_| crate::runtime::bus::tests::build_test_placement_event(tab_id))
+        .map(|_| crate::runtime::bus::tests::build_test_removal_event(tab_id))
         .collect();
     runtime.publish_events(&queued_events);
 
@@ -22787,8 +23013,11 @@ fn a_switch_is_refused_when_the_clients_queue_is_full() {
         build_in_session_source(session_id, Some(client_id), pane_id),
         Command::SwitchSession(SwitchSessionArgs {
             client_id: None,
-            session_id: SessionId::new(),
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: SessionId::new(),
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
     );
     let command_id = command_envelope.command_id;
@@ -22798,7 +23027,9 @@ fn a_switch_is_refused_when_the_clients_queue_is_full() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some("the client is too far behind to be moved right now; try again".to_string()),
+            help: Some(
+                "The client is too far behind to be moved right now. Try again.".to_string()
+            ),
         }
     );
 }
@@ -22825,6 +23056,7 @@ fn a_client_the_router_bridged_from_another_machine_is_recorded_remote() {
         joining_client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -22873,6 +23105,7 @@ fn a_client_that_reached_this_machine_directly_is_recorded_local() {
         joining_client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -22917,6 +23150,7 @@ fn resuming_a_local_clients_id_over_a_remote_connection_records_it_remote() {
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -22942,6 +23176,7 @@ fn resuming_a_local_clients_id_over_a_remote_connection_records_it_remote() {
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -22991,6 +23226,7 @@ fn a_remote_client_that_comes_back_on_a_local_connection_records_it_local() {
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -23007,6 +23243,7 @@ fn a_remote_client_that_comes_back_on_a_local_connection_records_it_local() {
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -23210,6 +23447,7 @@ fn a_resize_reporting_a_smaller_pane_area_resizes_each_pane_once() {
         client_id,
         viewport_size,
         Some(PaneArea::Reported(reported_pane_size)),
+        false,
         None,
     );
 
@@ -23285,6 +23523,7 @@ fn a_resize_reporting_a_zero_pane_area_resizes_no_pty() {
             column_count: 0,
             row_count: 0,
         })),
+        false,
         None,
     );
 
@@ -23335,7 +23574,13 @@ fn a_client_reporting_a_size_after_starving_resizes_each_pane_again() {
     ));
     let second_pane_id = find_other_pane_id(&runtime, session_id, &[first_pane_id]);
     assert_eq!(
-        runtime.handle_client_resize(client_id, viewport_size, Some(PaneArea::Starving), None),
+        runtime.handle_client_resize(
+            client_id,
+            viewport_size,
+            Some(PaneArea::Starving),
+            false,
+            None
+        ),
         Vec::new()
     );
 
@@ -23347,6 +23592,7 @@ fn a_client_reporting_a_size_after_starving_resizes_each_pane_again() {
         client_id,
         viewport_size,
         Some(PaneArea::Reported(reported_pane_size)),
+        false,
         None,
     );
 
@@ -23451,8 +23697,13 @@ fn a_resize_reporting_starving_leaves_the_tab_sizes_unchanged() {
     let pane_sizes_before_starving_resize =
         fake_pty_backend.list_pane_sizes(pane_id).expect("resizes");
 
-    let emitted_events =
-        runtime.handle_client_resize(client_id, viewport_size, Some(PaneArea::Starving), None);
+    let emitted_events = runtime.handle_client_resize(
+        client_id,
+        viewport_size,
+        Some(PaneArea::Starving),
+        false,
+        None,
+    );
 
     assert_eq!(emitted_events, Vec::new());
     assert_eq!(
@@ -23488,6 +23739,7 @@ fn a_re_attach_reporting_no_pane_area_replaces_the_earlier_report() {
         client_id,
         viewport_size,
         Some(reported_pane_size),
+        false,
         tab_id,
         None,
         true,
@@ -23510,6 +23762,7 @@ fn a_re_attach_reporting_no_pane_area_replaces_the_earlier_report() {
         client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -23741,6 +23994,7 @@ fn attach_bob(
         bob_client_id,
         viewport_size,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -24792,8 +25046,11 @@ fn a_split_while_zoomed_in_a_floating_pane_drops_the_splitting_clients_zoom() {
     let (htop_pane_id, zsh_pane_id) =
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
-    let (_, zoom_command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (_, zoom_command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&zoom_command_result),
         Ok(vec!["FloatingPaneLayoutChanged", "PtyResized"])
@@ -24873,8 +25130,11 @@ fn a_split_naming_no_client_drops_every_zoom_in_the_floating_pane_and_moves_no_f
     } = build_floating_command_fixture();
     let htop_pane_id = create_alice_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
-    let (_, zoom_command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (_, zoom_command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&zoom_command_result),
         Ok(vec!["FloatingPaneLayoutChanged"])
@@ -25017,7 +25277,7 @@ fn a_zoom_from_a_floating_panes_shell_for_a_client_that_cannot_draw_it_is_refuse
     let session_records_before = serialize_session_records(&runtime);
     let command_envelope = build_command_envelope(
         build_in_session_source(session_id, Some(bob_client_id), htop_pane_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let command_id = command_envelope.command_id;
 
@@ -25076,8 +25336,11 @@ fn a_zoom_inside_a_floating_pane_too_small_for_the_pane_is_refused() {
     );
     let session_records_before = serialize_session_records(&runtime);
 
-    let (command_id, command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (command_id, command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
 
     assert_eq!(
         command_result,
@@ -25102,7 +25365,7 @@ fn a_swap_between_a_floating_pane_and_a_tiled_pane_is_refused() {
     } = build_floating_command_fixture();
     let htop_pane_id = create_alice_floating_pane(&mut runtime, alice_client_id);
     let session_records_before = serialize_session_records(&runtime);
-    let expected_help = format!("{htop_pane_id} is floating; a swap exchanges tiled slots");
+    let expected_help = format!("{htop_pane_id} is floating. A swap exchanges tiled slots.");
 
     for (source_pane_id, target_pane_id) in
         [(htop_pane_id, tiled_pane_id), (tiled_pane_id, htop_pane_id)]
@@ -25238,7 +25501,7 @@ fn move_pane_inside_a_floating_pane_the_client_minimized_is_refused_without_chan
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some(format!("{htop_pane_id} is minimized; restore it first")),
+            help: Some(format!("{htop_pane_id} is minimized. Restore it first.")),
         }
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);
@@ -25276,7 +25539,10 @@ fn a_tab_command_from_a_floating_panes_shell_is_refused_and_a_zoom_acts_inside_i
         .contains_key(&tab_id));
 
     // A zoom of the one pane `htop` shows it at the same `46x10`.
-    let command_envelope = build_command_envelope(in_session_source, Command::TogglePaneFullscreen);
+    let command_envelope = build_command_envelope(
+        in_session_source,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     let command_id = command_envelope.command_id;
     assert_eq!(
         runtime.dispatch(command_envelope),
@@ -25316,8 +25582,11 @@ fn fullscreen_inside_a_floating_pane_gives_the_zoomed_pane_the_whole_tree_area()
 
     // The key names no pane: alice's focused `zsh` fills the `48x12` tree,
     // `46x10` of content. The hidden `htop` keeps its `22x10`.
-    let (command_id, command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (command_id, command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         command_result,
         CommandResult::Ok {
@@ -25342,8 +25611,11 @@ fn fullscreen_inside_a_floating_pane_gives_the_zoomed_pane_the_whole_tree_area()
         }
     );
 
-    let (command_id, command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (command_id, command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         command_result,
         CommandResult::Ok {
@@ -25373,8 +25645,11 @@ fn leaving_a_zoom_on_a_pane_the_floating_panes_tree_suppresses_focuses_a_pane_it
     let (htop_pane_id, zsh_pane_id) =
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
-    let _ =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let _ = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     // alice's own `8x8` viewport gives an `8x6` pane area, which cuts the
     // floating pane to `7x4`: its `7x3` tree has no room for `zsh` beside
     // `htop`, and alice's zoom of `zsh` still fits.
@@ -25385,6 +25660,7 @@ fn leaving_a_zoom_on_a_pane_the_floating_panes_tree_suppresses_focuses_a_pane_it
             row_count: 8,
         },
         None,
+        false,
         None,
     );
     let htop_floating_pane = get_floating_pane_holding(&runtime, session_id, htop_pane_id);
@@ -25401,8 +25677,11 @@ fn leaving_a_zoom_on_a_pane_the_floating_panes_tree_suppresses_focuses_a_pane_it
     );
     assert_eq!(runtime.find_typed_pane(alice_client_id), Some(zsh_pane_id));
 
-    let (command_id, command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (command_id, command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
 
     // Only alice shows the floating pane. While her zoom of `zsh` hid `htop`,
     // `htop` kept its PTY size; her split draws `htop` at `5x1`.
@@ -25479,8 +25758,11 @@ fn two_clients_keep_their_own_focus_and_zoom_inside_one_floating_pane() {
 
     // alice zooms `zsh`. bob still draws `zsh` tiled at `22x10`, so no PTY
     // changes size.
-    let (command_id, command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (command_id, command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         command_result,
         CommandResult::Ok {
@@ -25735,8 +26017,11 @@ fn focusing_another_pane_while_zoomed_inside_a_floating_pane_moves_the_zoom_to_i
     let (htop_pane_id, zsh_pane_id) =
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
-    let (_, zoom_command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (_, zoom_command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&zoom_command_result),
         Ok(vec!["FloatingPaneLayoutChanged", "PtyResized"])
@@ -25834,7 +26119,7 @@ fn a_floating_pane_too_narrow_for_its_tree_hands_the_focus_off_and_refuses_the_h
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some("pane is suppressed; not enough space to show it".to_string()),
+            help: Some("Pane is suppressed. There is not enough space to show it.".to_string()),
         }
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);
@@ -25871,8 +26156,11 @@ fn closing_a_pane_inside_a_floating_pane_removes_its_leaf_and_repairs_each_clien
         get_command_outcome(&focus_command_result),
         Ok(vec!["FloatingPaneMinimizedChanged", "PaneFocused"])
     );
-    let (_, zoom_command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (_, zoom_command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&zoom_command_result),
         Ok(vec!["FloatingPaneLayoutChanged"])
@@ -26260,7 +26548,7 @@ fn an_inner_border_whose_donor_is_at_its_minimum_refuses_to_move() {
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{htop_pane_id} cannot grow right here; the pane next to it has no room to give"
+                "{htop_pane_id} cannot grow right here: the pane next to it has no room to give."
             )),
         }
     );
@@ -26285,8 +26573,11 @@ fn a_resize_while_zoomed_inside_a_floating_pane_moves_its_outer_edge_and_keeps_t
     let (htop_pane_id, zsh_pane_id) =
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
-    let (_, zoom_command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (_, zoom_command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&zoom_command_result),
         Ok(vec!["FloatingPaneLayoutChanged", "PtyResized"])
@@ -26347,8 +26638,11 @@ fn a_resize_naming_no_client_moves_the_inner_border_under_a_zoom() {
     let (htop_pane_id, zsh_pane_id) =
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let htop_floating_pane_id = get_floating_pane_id_holding(&runtime, htop_pane_id);
-    let (_, zoom_command_result) =
-        dispatch_key_binding_command(&mut runtime, alice_client_id, Command::TogglePaneFullscreen);
+    let (_, zoom_command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        alice_client_id,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    );
     assert_eq!(
         get_command_outcome(&zoom_command_result),
         Ok(vec!["FloatingPaneLayoutChanged", "PtyResized"])
@@ -26451,7 +26745,7 @@ fn scrolling_a_floating_pane_needs_it_shown_on_the_client() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some(format!("{htop_pane_id} is minimized; restore it first")),
+            help: Some(format!("{htop_pane_id} is minimized. Restore it first.")),
         }
     );
 
@@ -26465,7 +26759,7 @@ fn scrolling_a_floating_pane_needs_it_shown_on_the_client() {
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some(format!("{htop_pane_id} is minimized; restore it first")),
+            help: Some(format!("{htop_pane_id} is minimized. Restore it first.")),
         }
     );
 }
@@ -26695,7 +26989,7 @@ fn a_pinned_floating_pane_refuses_its_left_and_top_edges_and_stays_pinned_on_the
                 command_id,
                 reason: RejectReason::InvalidState,
                 help: Some(format!(
-                    "{htop_pane_id} is pinned; unpin it to move its left or top edge"
+                    "{htop_pane_id} is pinned. Unpin it to move its left or top edge."
                 )),
             }
         );
@@ -26839,6 +27133,7 @@ fn resizing_a_pinned_floating_pane_in_a_narrower_pane_area_keeps_its_pinned_cell
             row_count: 24,
         },
         Some(PaneArea::Reported(narrow_pane_area_size)),
+        false,
         None,
     );
     let pinned_view = FloatingPaneView {
@@ -27043,7 +27338,7 @@ fn a_floating_pane_resize_past_the_minimum_or_the_cap_is_refused() {
             command_id,
             reason: RejectReason::MinimumSize,
             help: Some(format!(
-                "{smallest_pane_id} cannot shrink from the left here; it is at its minimum size"
+                "{smallest_pane_id} cannot shrink from the left here: it is at its minimum size."
             )),
         }
     );
@@ -27546,6 +27841,7 @@ fn a_floating_pane_resize_with_no_reported_pane_area_is_refused() {
             row_count: 24,
         },
         Some(PaneArea::Starving),
+        false,
         None,
     );
 
@@ -28045,7 +28341,7 @@ fn a_pane_one_client_pinned_refuses_that_clients_move_and_another_client_still_m
         CommandResult::Rejected {
             command_id,
             reason: RejectReason::InvalidState,
-            help: Some(format!("{htop_pane_id} is pinned; unpin it to move it")),
+            help: Some(format!("{htop_pane_id} is pinned. Unpin it to move it.")),
         }
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);
@@ -28100,7 +28396,7 @@ fn moving_or_pinning_a_tiled_pane_is_refused_naming_what_only_a_floating_pane_do
             command_id,
             reason: RejectReason::InvalidState,
             help: Some(format!(
-                "{tiled_pane_id} is tiled; only a floating pane moves this way"
+                "{tiled_pane_id} is tiled. Only a floating pane moves this way."
             )),
         }
     );
@@ -28118,7 +28414,7 @@ fn moving_or_pinning_a_tiled_pane_is_refused_naming_what_only_a_floating_pane_do
                 command_id,
                 reason: RejectReason::InvalidState,
                 help: Some(format!(
-                    "{tiled_pane_id} is tiled; only a floating pane pins"
+                    "{tiled_pane_id} is tiled. Only a floating pane pins."
                 )),
             },
             "is_pinned: {is_pinned}"
@@ -28406,6 +28702,7 @@ fn a_pin_for_a_client_that_reports_no_pane_area_is_refused() {
             row_count: 24,
         },
         Some(PaneArea::Starving),
+        false,
         None,
     );
     // bob's pane area still sizes the pane.
@@ -28647,7 +28944,7 @@ fn an_in_session_move_and_pin_act_on_the_pane_they_were_issued_from() {
             command_id,
             reason: RejectReason::InvalidState,
             help: Some(format!(
-                "{tiled_pane_id} is tiled; only a floating pane pins"
+                "{tiled_pane_id} is tiled. Only a floating pane pins."
             )),
         }
     );
@@ -29305,7 +29602,7 @@ fn a_minimize_of_a_pane_the_client_does_not_show_or_a_restore_of_a_shown_pane_ch
             command_id,
             reason: RejectReason::InvalidState,
             help: Some(format!(
-                "{tiled_pane_id} is tiled; only a floating pane minimizes"
+                "{tiled_pane_id} is tiled. Only a floating pane minimizes."
             )),
         }
     );
@@ -29439,7 +29736,7 @@ fn a_minimize_toggle_naming_no_pane_takes_the_focused_floating_pane_and_refuses_
             command_id,
             reason: RejectReason::InvalidState,
             help: Some(format!(
-                "{tiled_pane_id} is tiled; only a floating pane minimizes"
+                "{tiled_pane_id} is tiled. Only a floating pane minimizes."
             )),
         }
     );
@@ -31198,10 +31495,16 @@ fn an_undock_naming_no_pane_floats_the_issuing_pane_or_the_focused_pane() {
 
     // An in-session CLI floats the pane it runs in: `tiled_pane_id`, not the
     // split pane that takes alice's input.
-    let CommandResult::Ok { .. } = runtime.dispatch(build_command_envelope(
+    let tab_id = runtime.session_by_id[&session_id]
+        .find_tab_by_pane_id(tiled_pane_id)
+        .expect("the pane is tiled")
+        .get_tab_id();
+    let command_envelope = build_command_envelope(
         build_in_session_source(session_id, Some(alice_client_id), tiled_pane_id),
         undock_naming_no_pane.clone(),
-    )) else {
+    );
+    let undock_command_id = command_envelope.command_id;
+    let CommandResult::Ok { .. } = runtime.dispatch(command_envelope) else {
         panic!("the in-session undock applies");
     };
     let floating_set_pane_ids: Vec<PaneId> = runtime.session_by_id[&session_id]
@@ -31229,6 +31532,13 @@ fn an_undock_naming_no_pane_floats_the_issuing_pane_or_the_focused_pane() {
             .map(|tab| tab.get_layout_tree().clone())
             .collect::<Vec<LayoutNode>>(),
         vec![LayoutNode::Pane(split_pane_id)]
+    );
+    assert_eq!(
+        runtime.session_by_id[&session_id].tabs[&tab_id]
+            .get_last_pane_placement()
+            .map(|last_pane_placement| last_pane_placement.command_id),
+        Some(undock_command_id),
+        "the refused undock leaves the tab naming the undock that ran"
     );
 }
 
@@ -31380,6 +31690,7 @@ fn undocking_while_no_client_has_a_floating_viewport_sizes_the_pty_to_the_floati
             row_count: 24,
         },
         Some(PaneArea::Starving),
+        false,
         None,
     );
 
@@ -32147,7 +32458,7 @@ fn docking_into_the_tab_the_issuer_zooms_leaves_the_zoom() {
         split_alice_tiled_pane(&mut runtime, session_id, alice_client_id, tiled_pane_id);
     let CommandResult::Ok { .. } = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(alice_client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     )) else {
         panic!("expected alice to zoom the split pane");
     };
@@ -32212,8 +32523,8 @@ fn dock_refusals_name_the_reason_and_change_nothing() {
         htop_pane_id,
         build_dock_beside_pane_target(tab_id, htop_pane_id, Direction::Right),
     );
-    let swap_help = format!("{htop_pane_id} is floating; a swap exchanges tiled slots");
-    let stack_help = format!("{htop_pane_id} is floating; a stack holds tiled panes");
+    let swap_help = format!("{htop_pane_id} is floating. A swap exchanges tiled slots.");
+    let stack_help = format!("{htop_pane_id} is floating. A stack holds tiled panes.");
 
     for (command, expected_outcome) in [
         (
@@ -32260,7 +32571,7 @@ fn dock_refusals_name_the_reason_and_change_nothing() {
         )),
         Err((
             RejectReason::InvalidState,
-            Some("placement preview is stale; confirm again")
+            Some("Placement preview is stale. Confirm again.")
         ))
     );
     assert_eq!(serialize_session_records(&runtime), session_records_before);
@@ -32376,10 +32687,12 @@ fn a_dock_that_names_no_tab_goes_to_the_tab_of_the_client_that_typed_or_of_the_i
             Direction::Right,
         ),
     ] {
-        let command_result = runtime.dispatch(build_command_envelope(
+        let command_envelope = build_command_envelope(
             build_in_session_source(session_id, Some(alice_client_id), issuing_pane_id),
             command,
-        ));
+        );
+        let command_id = command_envelope.command_id;
+        let command_result = runtime.dispatch(command_envelope);
         let CommandResult::Ok { emitted_events, .. } = command_result else {
             panic!("the pane docks: {command_result:?}");
         };
@@ -32403,6 +32716,12 @@ fn a_dock_that_names_no_tab_goes_to_the_tab_of_the_client_that_typed_or_of_the_i
                 .find_tab_by_pane_id(docked_pane_id)
                 .map(|tab| tab.get_tab_id()),
             Some(expected_tab_id)
+        );
+        assert_eq!(
+            runtime.session_by_id[&session_id].tabs[&expected_tab_id]
+                .get_last_pane_placement()
+                .map(|last_pane_placement| last_pane_placement.command_id),
+            Some(command_id)
         );
     }
 }
@@ -32749,8 +33068,8 @@ fn dock_floating_pane_refusals_name_the_reason_and_change_nothing() {
         create_alice_split_floating_pane(&mut runtime, alice_client_id);
     let session_records_before = serialize_session_records(&runtime);
     let tiled_help = format!("{tiled_pane_id} is not in a floating pane");
-    let swap_help = format!("{htop_pane_id} is floating; a swap exchanges tiled slots");
-    let stack_help = format!("{zsh_pane_id} is floating; a stack holds tiled panes");
+    let swap_help = format!("{htop_pane_id} is floating. A swap exchanges tiled slots.");
+    let stack_help = format!("{zsh_pane_id} is floating. A stack holds tiled panes.");
 
     for (command, expected_outcome) in [
         (
@@ -33141,7 +33460,7 @@ fn toggling_a_floating_pane_over_a_zoomed_pane_docks_it_beside_the_zoomed_pane()
         split_alice_tiled_pane(&mut runtime, session_id, alice_client_id, tiled_pane_id);
     let CommandResult::Ok { .. } = runtime.dispatch(build_command_envelope(
         CommandSource::from_key_binding(alice_client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     )) else {
         panic!("expected alice to zoom the split pane");
     };
@@ -33500,12 +33819,689 @@ fn a_command_with_a_name_of_two_tabs_is_refused_with_both_tab_ids() {
                 command_id,
                 reason: RejectReason::TargetAmbiguous,
                 help: Some(format!(
-                    "several tabs are named `t` in session `s`: {first_tab_id}, \
-                     {second_tab_id}; use the tab id"
+                    "Several tabs are named `t` in session `s`: {first_tab_id}, {second_tab_id}. Use the tab id."
                 )),
             },
             "{command:?}"
         );
         assert_eq!(serialize_session_records(&runtime), session_records_before);
     }
+}
+
+/// The pane area of a desktop terminal: its pane is `178x48`.
+const DESKTOP_PANE_AREA: Size = Size {
+    column_count: 180,
+    row_count: 50,
+};
+
+/// The pane area of a phone: a pane that fills it is `46x38`.
+const PHONE_PANE_AREA: Size = Size {
+    column_count: 48,
+    row_count: 40,
+};
+
+const fn build_pty_size(column_count: u16, row_count: u16) -> PtySize {
+    PtySize {
+        column_count,
+        row_count,
+    }
+}
+
+/// Attach a client whose terminal is `pane_area` and that reports it as its
+/// pane area, on `tab_id`.
+fn attach_viewer(
+    runtime: &mut Server,
+    session_id: SessionId,
+    tab_id: TabId,
+    pane_area: Size,
+    can_pan_panes: bool,
+) -> ClientId {
+    let client_id = ClientId::new();
+    let _ = runtime.handle_client_attach(
+        session_id,
+        client_id,
+        pane_area,
+        Some(PaneArea::Reported(pane_area)),
+        can_pan_panes,
+        tab_id,
+        None,
+        true,
+        SystemTime::UNIX_EPOCH,
+        ClientOrigin::Local { is_same_user: true },
+        None,
+        None,
+    );
+    client_id
+}
+
+fn resize_viewer(runtime: &mut Server, client_id: ClientId, pane_area: Size, can_pan_panes: bool) {
+    let _ = runtime.handle_client_resize(
+        client_id,
+        pane_area,
+        Some(PaneArea::Reported(pane_area)),
+        can_pan_panes,
+        None,
+    );
+}
+
+fn report_starving(runtime: &mut Server, client_id: ClientId, can_pan_panes: bool) {
+    let _ = runtime.handle_client_resize(
+        client_id,
+        DESKTOP_PANE_AREA,
+        Some(PaneArea::Starving),
+        can_pan_panes,
+        None,
+    );
+}
+
+/// Run `event`, then assert that `pane_id` has `expected_pty_size` and that the
+/// event resized it once when that size differs from the one before, and not at
+/// all otherwise.
+#[track_caller]
+fn assert_one_resize_at_most(
+    runtime: &mut Server,
+    fake_pty_backend: &FakePtyBackend,
+    pane_id: PaneId,
+    expected_pty_size: PtySize,
+    event: impl FnOnce(&mut Server),
+) {
+    let pty_sizes_before = fake_pty_backend
+        .list_pane_sizes(pane_id)
+        .expect("the pane spawned");
+    event(runtime);
+    let pty_sizes_after = fake_pty_backend
+        .list_pane_sizes(pane_id)
+        .expect("the pane spawned");
+    let expected_new_sizes = if pty_sizes_before.last() == Some(&expected_pty_size) {
+        Vec::new()
+    } else {
+        vec![expected_pty_size]
+    };
+    assert_eq!(
+        pty_sizes_after[pty_sizes_before.len()..],
+        expected_new_sizes[..]
+    );
+}
+
+#[test]
+fn a_client_that_pans_changes_no_pty_that_a_client_that_cannot_pan_draws() {
+    let (mut runtime, fake, session_id, tab_id, pane_id) = build_unattended_runtime();
+    let desktop_pty_size = build_pty_size(178, 48);
+    attach_viewer(&mut runtime, session_id, tab_id, DESKTOP_PANE_AREA, false);
+    assert_eq!(get_last_pty_size(&fake, pane_id), Some(desktop_pty_size));
+
+    let mut phone_client_id = ClientId::new();
+    assert_one_resize_at_most(&mut runtime, &fake, pane_id, desktop_pty_size, |runtime| {
+        phone_client_id = attach_viewer(runtime, session_id, tab_id, PHONE_PANE_AREA, true);
+    });
+    // Smaller, larger on one axis, larger on both, rotated, no room.
+    for phone_pane_area in [
+        Size {
+            column_count: 10,
+            row_count: 8,
+        },
+        Size {
+            column_count: 200,
+            row_count: 8,
+        },
+        Size {
+            column_count: 200,
+            row_count: 60,
+        },
+        Size {
+            column_count: 40,
+            row_count: 48,
+        },
+    ] {
+        assert_one_resize_at_most(&mut runtime, &fake, pane_id, desktop_pty_size, |runtime| {
+            resize_viewer(runtime, phone_client_id, phone_pane_area, true);
+        });
+    }
+    assert_one_resize_at_most(&mut runtime, &fake, pane_id, desktop_pty_size, |runtime| {
+        report_starving(runtime, phone_client_id, true);
+    });
+    assert_one_resize_at_most(&mut runtime, &fake, pane_id, desktop_pty_size, |runtime| {
+        resize_viewer(runtime, phone_client_id, PHONE_PANE_AREA, true);
+    });
+    for command in [
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+        Command::NewTab(NewTabArgs::default()),
+        Command::FocusTab(FocusTabArgs {
+            focus_target: TabTarget::Previous,
+            client_id: None,
+        }),
+    ] {
+        assert_one_resize_at_most(&mut runtime, &fake, pane_id, desktop_pty_size, |runtime| {
+            let (_, command_result) =
+                dispatch_key_binding_command(runtime, phone_client_id, command);
+            assert!(
+                matches!(command_result, CommandResult::Ok { .. }),
+                "{command_result:?}"
+            );
+        });
+    }
+    assert_one_resize_at_most(&mut runtime, &fake, pane_id, desktop_pty_size, |runtime| {
+        let _ = runtime.handle_client_detach(phone_client_id);
+    });
+    assert_eq!(get_last_pty_size(&fake, pane_id), Some(desktop_pty_size));
+}
+
+#[test]
+fn the_size_moves_to_the_clients_that_pan_while_none_that_cannot_draws_the_pane() {
+    let (mut runtime, fake, session_id, tab_id, pane_id) = build_unattended_runtime();
+    let desktop_pty_size = build_pty_size(178, 48);
+    let phone_pty_size = build_pty_size(46, 38);
+    let desktop_client_id =
+        attach_viewer(&mut runtime, session_id, tab_id, DESKTOP_PANE_AREA, false);
+    let phone_client_id = attach_viewer(&mut runtime, session_id, tab_id, PHONE_PANE_AREA, true);
+
+    let desktop_key = |runtime: &mut Server, command: Command| {
+        let (_, command_result) = dispatch_key_binding_command(runtime, desktop_client_id, command);
+        assert!(
+            matches!(command_result, CommandResult::Ok { .. }),
+            "{command_result:?}"
+        );
+    };
+    // The desktop changes its tab and comes back.
+    assert_one_resize_at_most(&mut runtime, &fake, pane_id, phone_pty_size, |runtime| {
+        desktop_key(runtime, Command::NewTab(NewTabArgs::default()));
+    });
+    assert_one_resize_at_most(&mut runtime, &fake, pane_id, desktop_pty_size, |runtime| {
+        desktop_key(
+            runtime,
+            Command::FocusTab(FocusTabArgs {
+                focus_target: TabTarget::Previous,
+                client_id: None,
+            }),
+        );
+    });
+    // The desktop has no room and gets it again.
+    assert_one_resize_at_most(&mut runtime, &fake, pane_id, phone_pty_size, |runtime| {
+        report_starving(runtime, desktop_client_id, false);
+    });
+    assert_one_resize_at_most(&mut runtime, &fake, pane_id, desktop_pty_size, |runtime| {
+        resize_viewer(runtime, desktop_client_id, DESKTOP_PANE_AREA, false);
+    });
+    // The phone asks to fit the pane to it, then to pan it again.
+    assert_one_resize_at_most(&mut runtime, &fake, pane_id, phone_pty_size, |runtime| {
+        resize_viewer(runtime, phone_client_id, PHONE_PANE_AREA, false);
+    });
+    assert_one_resize_at_most(&mut runtime, &fake, pane_id, desktop_pty_size, |runtime| {
+        resize_viewer(runtime, phone_client_id, PHONE_PANE_AREA, true);
+    });
+    // The desktop detaches and attaches again.
+    assert_one_resize_at_most(&mut runtime, &fake, pane_id, phone_pty_size, |runtime| {
+        let _ = runtime.handle_client_detach(desktop_client_id);
+    });
+    assert_one_resize_at_most(&mut runtime, &fake, pane_id, desktop_pty_size, |runtime| {
+        attach_viewer(runtime, session_id, tab_id, DESKTOP_PANE_AREA, false);
+    });
+}
+
+#[test]
+fn two_clients_of_each_kind_size_a_pane_from_the_ones_that_cannot_pan() {
+    let (mut runtime, fake, session_id, tab_id, pane_id) = build_unattended_runtime();
+    let desktop_client_id =
+        attach_viewer(&mut runtime, session_id, tab_id, DESKTOP_PANE_AREA, false);
+    let phone_client_id = attach_viewer(&mut runtime, session_id, tab_id, PHONE_PANE_AREA, true);
+    let laptop_area = Size {
+        column_count: 120,
+        row_count: 60,
+    };
+    let mut laptop_client_id = ClientId::new();
+    assert_one_resize_at_most(
+        &mut runtime,
+        &fake,
+        pane_id,
+        build_pty_size(118, 48),
+        |runtime| {
+            laptop_client_id = attach_viewer(runtime, session_id, tab_id, laptop_area, false);
+        },
+    );
+    let tablet_area = Size {
+        column_count: 90,
+        row_count: 30,
+    };
+    assert_one_resize_at_most(
+        &mut runtime,
+        &fake,
+        pane_id,
+        build_pty_size(118, 48),
+        |runtime| {
+            attach_viewer(runtime, session_id, tab_id, tablet_area, true);
+        },
+    );
+    assert_one_resize_at_most(
+        &mut runtime,
+        &fake,
+        pane_id,
+        build_pty_size(118, 58),
+        |runtime| {
+            let _ = runtime.handle_client_detach(desktop_client_id);
+        },
+    );
+    // Both left can pan: the per-axis minimum of `48x40` and `90x30`.
+    assert_one_resize_at_most(
+        &mut runtime,
+        &fake,
+        pane_id,
+        build_pty_size(46, 28),
+        |runtime| {
+            let _ = runtime.handle_client_detach(laptop_client_id);
+        },
+    );
+    assert_one_resize_at_most(
+        &mut runtime,
+        &fake,
+        pane_id,
+        build_pty_size(88, 28),
+        |runtime| {
+            let _ = runtime.handle_client_detach(phone_client_id);
+        },
+    );
+}
+
+#[test]
+fn a_pane_of_a_tab_that_only_a_client_that_pans_views_takes_its_size() {
+    let (mut runtime, fake, session_id, tab_id, pane_id) = build_unattended_runtime();
+    let desktop_client_id =
+        attach_viewer(&mut runtime, session_id, tab_id, DESKTOP_PANE_AREA, false);
+    let phone_client_id = attach_viewer(&mut runtime, session_id, tab_id, PHONE_PANE_AREA, true);
+    let _ = dispatch_key_binding_command(
+        &mut runtime,
+        phone_client_id,
+        Command::NewTab(NewTabArgs::default()),
+    );
+    let phone_pane_id = find_other_pane_id(&runtime, session_id, &[pane_id]);
+
+    assert_eq!(
+        get_last_pty_size(&fake, pane_id),
+        Some(build_pty_size(178, 48))
+    );
+    assert_eq!(
+        get_last_pty_size(&fake, phone_pane_id),
+        Some(build_pty_size(46, 38))
+    );
+
+    // A split and `koshi resize-pane` from the desktop take the desktop's size
+    // while the phone views the tab.
+    let _ = dispatch_key_binding_command(
+        &mut runtime,
+        phone_client_id,
+        Command::FocusTab(FocusTabArgs {
+            focus_target: TabTarget::Previous,
+            client_id: None,
+        }),
+    );
+    let _ = dispatch_key_binding_command(
+        &mut runtime,
+        desktop_client_id,
+        Command::NewPane(build_new_pane_args()),
+    );
+    let command_result = runtime.dispatch(build_sessionless_cli_command_envelope(
+        Command::ResizePane(ResizePaneArgs {
+            pane_id: Some(pane_id),
+            direction: Direction::Right,
+            resize_amount_cells: 10,
+        }),
+    ));
+    assert!(
+        matches!(command_result, CommandResult::Ok { .. }),
+        "{command_result:?}"
+    );
+    assert_eq!(
+        get_last_pty_size(&fake, pane_id),
+        Some(build_pty_size(98, 48))
+    );
+}
+
+#[test]
+fn a_split_that_only_the_client_that_pans_has_no_room_for_is_applied() {
+    let (mut runtime, fake, session_id, tab_id, pane_id) = build_unattended_runtime();
+    let desktop_client_id =
+        attach_viewer(&mut runtime, session_id, tab_id, DESKTOP_PANE_AREA, false);
+    attach_viewer(
+        &mut runtime,
+        session_id,
+        tab_id,
+        Size {
+            column_count: 6,
+            row_count: 40,
+        },
+        true,
+    );
+
+    let (_, command_result) = dispatch_key_binding_command(
+        &mut runtime,
+        desktop_client_id,
+        Command::NewPane(build_new_pane_args()),
+    );
+
+    assert!(
+        matches!(command_result, CommandResult::Ok { .. }),
+        "{command_result:?}"
+    );
+    assert_eq!(
+        get_last_pty_size(&fake, pane_id),
+        Some(build_pty_size(88, 48))
+    );
+}
+
+#[test]
+fn a_floating_pane_takes_its_size_from_the_clients_that_cannot_pan_and_show_it() {
+    let (mut runtime, fake, session_id, tab_id, _) = build_unattended_runtime();
+    let desktop_client_id =
+        attach_viewer(&mut runtime, session_id, tab_id, DESKTOP_PANE_AREA, false);
+    let phone_client_id = attach_viewer(&mut runtime, session_id, tab_id, PHONE_PANE_AREA, true);
+    // The phone alone shows the floating pane it opens: `60%` of `48x40`.
+    let floating_member_pane_id = create_alice_floating_pane(&mut runtime, phone_client_id);
+    let phone_floating_pty_size =
+        get_last_pty_size(&fake, floating_member_pane_id).expect("the floating pane has a size");
+    assert!(phone_floating_pty_size.column_count < 46);
+
+    // The desktop shows it too: `60%` of `180x50`.
+    let (_, restore_result) = dispatch_set_floating_pane_minimized(
+        &mut runtime,
+        CommandSource::from_key_binding(desktop_client_id),
+        Some(floating_member_pane_id),
+        false,
+    );
+    assert!(
+        matches!(restore_result, CommandResult::Ok { .. }),
+        "{restore_result:?}"
+    );
+    let desktop_floating_pty_size =
+        get_last_pty_size(&fake, floating_member_pane_id).expect("the floating pane has a size");
+    assert_eq!(desktop_floating_pty_size, build_pty_size(106, 27));
+
+    // Nothing the phone does changes it.
+    assert_one_resize_at_most(
+        &mut runtime,
+        &fake,
+        floating_member_pane_id,
+        desktop_floating_pty_size,
+        |runtime| resize_viewer(runtime, phone_client_id, PHONE_PANE_AREA, true),
+    );
+    assert_one_resize_at_most(
+        &mut runtime,
+        &fake,
+        floating_member_pane_id,
+        desktop_floating_pty_size,
+        |runtime| {
+            let _ = runtime.handle_client_detach(phone_client_id);
+        },
+    );
+}
+
+#[test]
+fn a_client_that_takes_back_a_zoomed_view_resizes_the_pane_once() {
+    let (mut runtime, fake, session_id, tab_id, pane_id) = build_unattended_runtime();
+    let attach_desktop =
+        |runtime: &mut Server, resume_token: Option<koshi_ipc::protocol::ConnectionToken>| {
+            runtime
+                .handle_ipc_attach(
+                    None,
+                    resume_token,
+                    DESKTOP_PANE_AREA,
+                    Some(PaneArea::Reported(DESKTOP_PANE_AREA)),
+                    false,
+                    None,
+                    true,
+                    SystemTime::UNIX_EPOCH,
+                    ClientOrigin::Local { is_same_user: true },
+                    None,
+                    60,
+                    None,
+                    None,
+                    false,
+                )
+                .expect("the session takes the client")
+        };
+    let desktop = attach_desktop(&mut runtime, None);
+    for command in [
+        Command::NewPane(build_new_pane_args()),
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+    ] {
+        let _ = dispatch_key_binding_command(&mut runtime, desktop.client_id, command);
+    }
+    let zoomed_pane_id = find_other_pane_id(&runtime, session_id, &[pane_id]);
+    attach_viewer(&mut runtime, session_id, tab_id, PHONE_PANE_AREA, true);
+    runtime.save_client_view(desktop.client_id, SystemTime::UNIX_EPOCH);
+    let _ = runtime.handle_returning_client_detach(desktop.client_id);
+    // The phone alone draws the pane: tiled, half of `48x40`.
+    assert_eq!(
+        get_last_pty_size(&fake, zoomed_pane_id),
+        Some(build_pty_size(22, 38))
+    );
+
+    // The desktop comes back zoomed: one resize, to its zoomed size.
+    assert_one_resize_at_most(
+        &mut runtime,
+        &fake,
+        zoomed_pane_id,
+        build_pty_size(178, 48),
+        |runtime| {
+            attach_desktop(runtime, Some(desktop.resume_token));
+        },
+    );
+}
+
+/// Three terminals of different sizes view one pane, and each one alone would
+/// give it another size.
+#[test]
+fn detach_all_resizes_no_pane() {
+    let (mut runtime, fake, session_id, tab_id, pane_id) = build_unattended_runtime();
+    let small_pane_area = Size {
+        column_count: 80,
+        row_count: 22,
+    };
+    for pane_area in [small_pane_area, DESKTOP_PANE_AREA, PHONE_PANE_AREA] {
+        attach_viewer(&mut runtime, session_id, tab_id, pane_area, false);
+    }
+    assert_one_resize_at_most(
+        &mut runtime,
+        &fake,
+        pane_id,
+        build_pty_size(46, 20),
+        |runtime| {
+            let command_envelope = build_command_envelope(
+                CommandSource::from_external_cli(Some(session_id), None),
+                Command::DetachAll,
+            );
+            assert_eq!(
+                get_command_outcome(&runtime.dispatch(command_envelope)),
+                Ok(vec![])
+            );
+        },
+    );
+    assert!(!runtime.session_by_id[&session_id].clients.has_clients());
+}
+
+#[test]
+fn detach_all_resizes_no_floating_pane() {
+    let FloatingPaneFixture {
+        mut runtime,
+        session_id,
+        tab_id,
+        htop_pane_id,
+        ..
+    } = build_floating_pane_fixture();
+    attach_viewer(
+        &mut runtime,
+        session_id,
+        tab_id,
+        Size {
+            column_count: 80,
+            row_count: 24,
+        },
+        false,
+    );
+    let pty_size_before = runtime.pty_size_by_pane_id[&htop_pane_id];
+    assert_ne!(pty_size_before, build_pty_size(70, 21));
+
+    let command_envelope = build_command_envelope(
+        CommandSource::from_external_cli(Some(session_id), None),
+        Command::DetachAll,
+    );
+
+    assert_eq!(
+        get_command_outcome(&runtime.dispatch(command_envelope)),
+        Ok(vec![])
+    );
+    assert_eq!(runtime.pty_size_by_pane_id[&htop_pane_id], pty_size_before);
+    assert!(!runtime.session_by_id[&session_id].clients.has_clients());
+}
+
+#[test]
+fn dropping_two_clients_that_did_not_attach_again_resizes_a_pane_once() {
+    let (mut runtime, fake, session_id, tab_id, pane_id) = build_unattended_runtime();
+    attach_viewer(&mut runtime, session_id, tab_id, DESKTOP_PANE_AREA, false);
+    let larger_pane_area = Size {
+        column_count: 90,
+        row_count: 44,
+    };
+    for pane_area in [PHONE_PANE_AREA, larger_pane_area] {
+        let client_id = attach_viewer(&mut runtime, session_id, tab_id, pane_area, false);
+        runtime.client_ids_awaiting_reconnect.insert(client_id);
+    }
+    assert_eq!(
+        get_last_pty_size(&fake, pane_id),
+        Some(build_pty_size(46, 38))
+    );
+    assert_one_resize_at_most(
+        &mut runtime,
+        &fake,
+        pane_id,
+        build_pty_size(178, 48),
+        |runtime| {
+            let _ = runtime.handle_drop_unclaimed_clients(SystemTime::UNIX_EPOCH);
+        },
+    );
+}
+
+/// A phone views a pane that a desktop sizes. Its frame holds every row and
+/// column of the pane, and a cell outside its content rect works as one
+/// inside it: the cursor, a highlight and a mouse report.
+#[test]
+fn a_client_that_pans_gets_the_whole_pane_and_reaches_every_cell_of_it() {
+    let (mut runtime, fake, session_id, tab_id, pane_id) = build_unattended_runtime();
+    attach_viewer(&mut runtime, session_id, tab_id, DESKTOP_PANE_AREA, false);
+    let phone_client_id = attach_viewer(&mut runtime, session_id, tab_id, PHONE_PANE_AREA, true);
+    // Mouse tracking with SGR encoding, then the cursor to row 46, column 171,
+    // and one character there.
+    runtime.handle_pty_output(
+        pane_id,
+        b"\x1b[?1000h\x1b[?1006h\x1b[46;171Hx",
+        SystemTime::UNIX_EPOCH,
+        Instant::now(),
+    );
+    let selection = Selection {
+        selection_kind: SelectionKind::Character,
+        anchor: GridPosition {
+            row_index: 45,
+            column_index: 170,
+        },
+        cursor: GridPosition {
+            row_index: 45,
+            column_index: u16::MAX,
+        },
+    };
+    let _ = dispatch_key_binding_command(
+        &mut runtime,
+        phone_client_id,
+        Command::Visual(VisualCommand::SetSelection(SetSelectionArgs {
+            pane_id,
+            selection,
+        })),
+    );
+
+    let snapshot = runtime
+        .build_snapshot(phone_client_id)
+        .expect("the phone has a frame");
+    let pane_snapshot = &snapshot.pane_snapshots[0];
+    let grid_view = pane_snapshot
+        .terminal_grid_view
+        .as_ref()
+        .expect("the pane has rows");
+    assert_eq!(grid_view.get_view_dimensions(), (48, 178));
+    assert_eq!(
+        (
+            pane_snapshot.cursor_snapshot.row_index,
+            pane_snapshot.cursor_snapshot.column_index
+        ),
+        (45, 171)
+    );
+    assert_eq!(
+        pane_snapshot
+            .selection_spans
+            .as_ref()
+            .expect("the highlight is on screen")
+            .row_spans,
+        vec![(45, 170, 177)]
+    );
+
+    // A cell the phone's content rect does not reach, then one past the pane.
+    for (column, row) in [(170, 45), (u16::MAX, u16::MAX)] {
+        runtime.forward_mouse_to_pane_with_input_sequence(
+            phone_client_id,
+            pane_id,
+            MouseKind::Press(MouseButton::Left),
+            BindingModifierFlags::NONE,
+            Point { column, row },
+            None,
+        );
+    }
+    assert_eq!(
+        fake.list_pane_write_bytes(pane_id).expect("writes"),
+        vec![b"\x1b[<0;171;46M".to_vec(), b"\x1b[<0;178;48M".to_vec()]
+    );
+}
+
+#[test]
+fn a_switch_to_a_saved_server_goes_to_the_client_that_typed_it_alone() {
+    let (mut runtime, _fake_pty_backend, _runtime_event_sender) = build_runtime_with_fake();
+    let client_id = create_session_with_attached_client(
+        &mut runtime,
+        SessionId::new(),
+        Size {
+            column_count: 80,
+            row_count: 24,
+        },
+        SystemTime::now(),
+    )
+    .expect("bootstrap the genesis client");
+    let (session_id, _tab_id, pane_id) = get_only_session_slot(&runtime);
+    let (delivery_receiver, _) = runtime.subscribe(client_id, 60, None);
+    runtime.handle_attach_answer_received(client_id);
+    // The queue holds what the subscribe put there.
+    delivery_receiver.try_iter().for_each(drop);
+    let target = koshi_core::command::SwitchTarget::SavedServer {
+        server_reference: "a server nobody saved".to_string(),
+        session_argument: None,
+    };
+
+    let command_envelope = build_command_envelope(
+        build_in_session_source(session_id, Some(client_id), pane_id),
+        Command::SwitchSession(SwitchSessionArgs {
+            client_id: None,
+            target: target.clone(),
+        }),
+    );
+    let command_id = command_envelope.command_id;
+
+    assert_eq!(
+        runtime.dispatch(command_envelope),
+        CommandResult::Ok {
+            command_id,
+            emitted_events: Vec::new(),
+        }
+    );
+    assert_eq!(
+        delivery_receiver.try_iter().collect::<Vec<Delivery>>(),
+        vec![Delivery::SwitchTo {
+            target,
+            pane_id: Some(pane_id),
+        }]
+    );
 }

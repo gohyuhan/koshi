@@ -154,12 +154,12 @@ fn a_register_refusal_names_the_machine_that_listens() {
         (
             ForwardRegisterRefusal::ListenPortTaken { port: 3000 },
             ForwardDirection::ViewerListen,
-            "localhost:3000 is in use on desk; koshi forward -L 3001:5173 listens on another port",
+            "localhost:3000 is in use on desk. To listen on another port, run `koshi forward -L 3001:5173`.",
         ),
         (
             ForwardRegisterRefusal::ListenPortTaken { port: 3000 },
             ForwardDirection::RouterListen,
-            "localhost:3000 is in use on desk; koshi forward -R 3001:5173 listens on another port",
+            "localhost:3000 is in use on desk. To listen on another port, run `koshi forward -R 3001:5173`.",
         ),
         (
             ForwardRegisterRefusal::ListenPermissionDenied { port: 80 },

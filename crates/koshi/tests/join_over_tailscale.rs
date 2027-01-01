@@ -13,6 +13,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
 
 use koshi_core::command::CliExitCode;
+use koshi_core::notification::end_sentence;
 use koshi_ipc::invite_code::{parse_invite_code, InviteAddress, InviteCode};
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_servers::{
@@ -33,10 +34,11 @@ use common::tailscale_stand_in::{
 use common::terminal_client::start_terminal_koshi_command;
 use common::{
     build_saved_server, build_short_test_directory, connect_to_router, create_session,
-    resolve_data_directory_under_home, resolve_runtime_directory_under_home,
-    spawn_stand_in_remote_server, wait_for_client_count, write_saved_server_store,
-    write_test_config, KoshiRunOutput, RouterStartedByClient, RunningSessions,
+    resolve_data_directory_under_home, resolve_runtime_directory_under_home, wait_for_client_count,
+    write_saved_server_store, write_test_config, KoshiRunOutput, RouterStartedByClient,
+    RunningSessions,
 };
+use koshi_test_support::stand_in_remote_server::spawn_stand_in_remote_server;
 
 /// How many free ports a scene tries before it gives up.
 const MAX_ADDRESS_ATTEMPT_COUNT: usize = 8;
@@ -45,8 +47,7 @@ const MAX_ADDRESS_ATTEMPT_COUNT: usize = 8;
 /// `server_reference` on `laptop`.
 fn build_no_invite_text(server_reference: &str) -> String {
     format!(
-        "desk has no invite for laptop; run `koshi invite --tailscale laptop` on desk, then \
-         `koshi join --remote {server_reference}` here"
+        "desk has no invite for laptop. Run `koshi invite --tailscale laptop` on desk, then `koshi join --remote {server_reference}` here."
     )
 }
 
@@ -204,8 +205,10 @@ impl Laptop {
 /// What a join that saved `desk` prints with no terminal.
 fn build_joined_output() -> KoshiRunOutput {
     KoshiRunOutput {
-        standard_output: "Saved desk. Run `koshi join --remote desk` to open its sessions.\n"
-            .to_string(),
+        standard_output:
+            "Saved desk. Run `koshi join --remote desk` to open its sessions, or `koshi \
+                          --headless --remote desk` to start one.\n"
+                .to_string(),
         standard_error: String::new(),
         exit_code: Some(0),
     }
@@ -214,17 +217,14 @@ fn build_joined_output() -> KoshiRunOutput {
 /// The failure of a command for the server `server_label`, which runs no
 /// session.
 fn format_no_session_text(server_label: &str) -> String {
-    format!(
-        "{server_label} runs no session; run `koshi` on {server_label} to start one, then `koshi \
-         join --remote {server_label}` here to open it"
-    )
+    format!("{server_label} runs no session. `koshi --headless --remote {server_label}` starts one")
 }
 
 /// What a command that failed with `error_text` prints.
 fn build_failed_output(error_text: &str, cli_exit_code: CliExitCode) -> KoshiRunOutput {
     KoshiRunOutput {
         standard_output: String::new(),
-        standard_error: format!("koshi: {error_text}\n"),
+        standard_error: format!("koshi: {}\n", end_sentence(error_text)),
         exit_code: Some(cli_exit_code.get_exit_code()),
     }
 }
@@ -413,7 +413,7 @@ fn a_device_with_another_certificate_than_the_saved_one_gives_no_new_invite() {
             "IPC unavailable: the certificate {device_address} presented is not the expected one: \
              expected sha256:{saved_fingerprint}, presented sha256:{device_fingerprint}. the \
              secret was not sent. if that machine was installed again, run `koshi remote forget \
-             desk` here and `koshi invite` there, then `koshi join --invite` here\n"
+             desk` here and `koshi invite` there, then `koshi join --invite` here.\n"
         )
     );
     assert_eq!(laptop.load_saved_server(), saved_desk);
@@ -504,7 +504,7 @@ fn every_other_remote_command_keeps_its_refusal_and_asks_no_tailscale() {
         assert_eq!(
             laptop.run_koshi(&command_arguments),
             build_failed_output(
-                "invalid arguments: no saved server is named desk; run `koshi remote list`",
+                "invalid arguments: No saved server is named desk. Run `koshi remote list`.",
                 CliExitCode::UsageOrConfig
             )
         );
@@ -523,16 +523,14 @@ fn a_word_that_names_no_device_or_a_device_of_another_owner_is_refused() {
     assert_eq!(
         laptop.join("work"),
         build_failed_output(
-            "invalid arguments: no saved server and no Tailscale device is named work; run \
-             `koshi remote list` or `tailscale status`",
+            "invalid arguments: No saved server and no Tailscale device is named work. Run `koshi remote list` or `tailscale status`.",
             CliExitCode::UsageOrConfig
         )
     );
     assert_eq!(
         laptop.join("192.0.2.20:7654"),
         build_failed_output(
-            "invalid arguments: 192.0.2.20:7654 is not saved; run `koshi invite` on that \
-             machine, then `koshi join --invite` on this one",
+            "invalid arguments: 192.0.2.20:7654 is not saved. Run `koshi invite` on that machine, then `koshi join --invite` on this one.",
             CliExitCode::UsageOrConfig
         )
     );
@@ -710,7 +708,7 @@ fn a_join_that_names_a_session_asks_for_it_when_the_device_lists_none() {
         ],
     );
 
-    terminal_join.wait_for_terminal_text("koshi: desk runs no session web, and no other session;");
+    terminal_join.wait_for_terminal_text("koshi: desk runs no session web, and no other session.");
     assert_eq!(
         terminal_join.wait_for_exit().code(),
         Some(CliExitCode::SessionNotFound.get_exit_code())

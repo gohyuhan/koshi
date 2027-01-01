@@ -302,6 +302,16 @@ pub struct PanePlacementCommitted {
     pub placement_target: PanePlacementTarget,
 }
 
+/// The last committed pane placement that named one tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastPanePlacement {
+    /// The command whose transaction committed the placement.
+    pub command_id: CommandId,
+    /// The panes the placement took from their source
+    /// ([`PanePlacementCommitted::source_pane_ids`]).
+    pub source_pane_ids: Vec<PaneId>,
+}
+
 /// Payload for [`Event::TabCreated`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabCreated {

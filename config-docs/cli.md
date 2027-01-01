@@ -14,6 +14,8 @@ from standard input.
 | `koshi` | Open one session, tab, and shell pane |
 | `koshi --profile <NAME>` | Open `profile/<NAME>.kdl` |
 | `koshi --headless` | Open a session with no terminal attached, print its id, and return to the shell |
+| `koshi --remote <SERVER>` | Start a session on a saved server and open it |
+| `koshi --headless --remote <SERVER>` | Start a session on a saved server, attach nothing, and print its id |
 | `koshi --headless --allow-other-users` | Open that session so the other users of this machine may reach it (macOS and Linux only) |
 | `koshi update` | Check for and install the latest release |
 | `koshi restart-servers` | Restart the router and every running session into the koshi program on disk; every pane keeps running |
@@ -128,8 +130,8 @@ A router that took the request and gave no answer may still restart, and the
 update waits 20 seconds for it to come back on the new release, as for a router
 that answered. A session keeps its panes, the programs
 running in them and their scrollback. A client from the installed build can
-reattach to that session. The installed build migrates `version 1` KDL files to
-`version 2` when a running session asks it which resume formats it reads, before
+reattach to that session. The installed build migrates `version 1` and `version 2`
+KDL files to `version 3` when a running session asks it which resume formats it reads, before
 that session restarts. A session server or router migrates them again when it
 starts. A file with an unknown key or a bad value migrates and keeps that
 setting in its text. If a file cannot be read, holds KDL that does not parse, or
@@ -215,13 +217,13 @@ A session whose saved state is partly damaged still comes back. A pane whose
 screen could not be read comes back blank with a notice, and its program keeps
 running. When the layout could not be read, each program comes back in a tab of
 its own. When nothing could be brought back, the session starts one new shell
-with a notice, and every program it ran is ended. The new shell shows
-`[koshi] The session could not be restored after the restart. This is a new
-shell; the previous panes are unavailable.`, and every client that attaches
-gets the error notification `the session could not be restored after the
-restart; a new shell started`. If the new shell clears its screen at startup,
-the notification still reports the failed restore. A client from the installed
-build can attach in each of these cases.
+with a notice, and every program it ran is ended. The new shell shows `[koshi]
+The session could not be restored after the restart. This is a new shell; the
+previous panes are unavailable.`, and every client that attaches gets the error
+notification `The session could not be restored after the restart. A new shell
+started.`. If the new shell clears its screen at startup, the notification
+still reports the failed restore. A client from the installed build can attach
+in each of these cases.
 
 `koshi update` names every session that did not move on standard error, and that
 session keeps the old build until you end it and start it again. A session
@@ -250,7 +252,7 @@ When `koshi.kdl` turns logging on, it writes the cause to
 
 A session or router that koshi 0.3.0 or 0.4.0 started does not restart by
 itself when a package manager replaces its program file. A koshi command that
-reaches such a server prints the failure, then `; the user who started it runs:
+reaches such a server prints the failure, then `. The user who started it runs:
 koshi restart-servers`. `koshi restart-servers` asks such a session to restart
 into the program file it started from, in the request format of its release.
 It ends such a router as the router paragraph below states, and starts a router
@@ -345,15 +347,15 @@ for the session `session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40`:
 
 | Program file | Text after the refusal |
 |---|---|
-| Newer koshi 0.7.0 | `it runs koshi 0.7.0 from /usr/local/bin/koshi, which is newer than this koshi 0.6.0; use /usr/local/bin/koshi for it` |
-| Older koshi 0.5.0, same program file | `it runs koshi 0.5.0 and has not restarted into this koshi 0.6.0 yet; it tries again at each command from this koshi, and its log says what stopped it` |
-| Older koshi 0.5.0, a program file that exists but that koshi cannot compare with its own | `it runs koshi 0.5.0 from /opt/koshi/koshi and has not restarted into this koshi 0.6.0 yet; it tries again at each command from this koshi, and its log says what stopped it` |
-| Older koshi 0.5.0, the same version or a version that is not semver, a program file that no longer exists | `it runs koshi 0.5.0 from /opt/koshi/koshi, which no longer exists; end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
-| Older koshi 0.5.0, another program file | `it runs koshi 0.5.0 from /opt/koshi/koshi, a program file this koshi does not replace; use that koshi for it, or end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
-| The same version 0.6.0, or a version that is not semver, same program file | `it runs another build of koshi 0.6.0 from /usr/local/bin/koshi, the program file of this koshi; end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
-| The same version 0.6.0, or a version that is not semver, another program file | `it runs koshi 0.6.0 from /opt/koshi/koshi; use that koshi for it, or end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
-| No program file | `it runs a koshi older than 0.6.0 that cannot restart into it; end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
-| A program file that cannot be read | `koshi cannot tell which koshi it runs (<reason>); end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
+| Newer koshi 0.7.0 | `It runs koshi 0.7.0 from /usr/local/bin/koshi, which is newer than this koshi 0.6.0. Use /usr/local/bin/koshi for it.` |
+| Older koshi 0.5.0, same program file | `It runs koshi 0.5.0 and has not restarted into this koshi 0.6.0 yet. It tries again at each command from this koshi, and its log says what stopped it.` |
+| Older koshi 0.5.0, a program file that exists but that koshi cannot compare with its own | `It runs koshi 0.5.0 from /opt/koshi/koshi and has not restarted into this koshi 0.6.0 yet. It tries again at each command from this koshi, and its log says what stopped it.` |
+| Older koshi 0.5.0, the same version or a version that is not semver, a program file that no longer exists | `It runs koshi 0.5.0 from /opt/koshi/koshi, which no longer exists. To recover, end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
+| Older koshi 0.5.0, another program file | `It runs koshi 0.5.0 from /opt/koshi/koshi, a program file this koshi does not replace. Use that koshi for it, or end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
+| The same version 0.6.0, or a version that is not semver, same program file | `It runs another build of koshi 0.6.0 from /usr/local/bin/koshi, the program file of this koshi. To recover, end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
+| The same version 0.6.0, or a version that is not semver, another program file | `It runs koshi 0.6.0 from /opt/koshi/koshi. Use that koshi for it, or end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
+| No program file | `It runs a koshi older than 0.6.0 that cannot restart into it. To recover, end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
+| A program file that cannot be read | `koshi cannot tell which koshi it runs (<reason>). To recover, end it with: koshi kill-session session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40` |
 
 If the router refuses the protocol version, the command reads `router.program`
 the same way. When the router may still restart, the command waits up to 3
@@ -368,7 +370,7 @@ restart, and asks again. The text ends the same way. Example, for `koshi
 invite` of koshi 0.8.0 and a router that another install started:
 
 ```text
-koshi: this router has no request kind named OpenConfiguredRemotePort; it runs koshi 0.7.0 from /opt/koshi/koshi, a program file this koshi does not replace; use that koshi for it, or run: koshi restart-servers
+koshi: this router has no request kind named OpenConfiguredRemotePort. It runs koshi 0.7.0 from /opt/koshi/koshi, a program file this koshi does not replace. Use that koshi for it, or run: koshi restart-servers
 ```
 
 In the opposite case an older koshi sends a request that a newer router no longer
@@ -376,7 +378,7 @@ has. The router then names the koshi to use. Example, for `koshi share open` of
 koshi 0.7.0 and a router of koshi 0.8.0:
 
 ```text
-this router has no request kind named EnableRemote; it runs koshi 0.8.0 from /usr/local/bin/koshi, which is newer than the koshi that asked; use that koshi for it
+this router has no request kind named EnableRemote. It runs koshi 0.8.0 from /usr/local/bin/koshi, which is newer than the koshi that asked. Use that koshi for it
 ```
 
 `koshi update` and `koshi restart-servers` wait for a session as stated above,
@@ -388,23 +390,23 @@ their protocol version. A session whose program file says it runs the installed
 version, newer than the running koshi, counts as restarted. Every other one is
 named with the text from its program file, such as `koshi:
 session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40 runs a koshi version this one
-cannot talk to: <reason>; it runs a koshi older than 0.6.0 that cannot restart
-into it; end it with: koshi kill-session
-session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40`. After a session restarts, a Hello
-it refuses for its protocol version reads as the version its program file holds.
-A router whose program file names a version newer than the running koshi keeps
-running: the installed version counts as restarted, and any other newer version
-prints `koshi: the running router runs koshi 0.7.0 from /usr/local/bin/koshi,
-which is newer than this koshi 0.6.0; it keeps running; every session keeps
-running`. Every other router that refuses their protocol version is ended if
-koshi confirms its process, as `koshi kill-session` confirms the process of a
-session. Only the router's own process ends. Every session keeps running, and
-koshi starts a router of the koshi that runs the command at once, such as
-`koshi ended the running router (process 5000), which ran a koshi version this
-one cannot talk to, and started a router on koshi 0.6.0; every session keeps
-running`. If that start fails, the next koshi command starts a router. If koshi
-cannot confirm the process, it leaves that process running and prints the
-command that ends it, such as `kill 5000`.
+cannot talk to: <reason>. It runs a koshi older than 0.6.0 that cannot restart
+into it. To recover, end it with: koshi kill-session
+session-3f2a1c94-8e7b-4d15-9a02-6c5138ef7b40`. After a session restarts, a
+Hello it refuses for its protocol version reads as the version its program file
+holds. A router whose program file names a version newer than the running koshi
+keeps running: the installed version counts as restarted, and any other newer
+version prints `koshi: the running router runs koshi 0.7.0 from
+/usr/local/bin/koshi, which is newer than this koshi 0.6.0; it keeps running;
+every session keeps running`. Every other router that refuses their protocol
+version is ended if koshi confirms its process, as `koshi kill-session`
+confirms the process of a session. Only the router's own process ends. Every
+session keeps running, and koshi starts a router of the koshi that runs the
+command at once, such as `koshi ended the running router (process 5000), which
+ran a koshi version this one cannot talk to, and started a router on koshi
+0.6.0; every session keeps running`. If that start fails, the next koshi
+command starts a router. If koshi cannot confirm the process, it leaves that
+process running and prints the command that ends it, such as `kill 5000`.
 
 `--headless` prints `[SESSION ID]: session-<uuid>` and exits. Nothing is drawn.
 Attach to it later with `koshi join session-<uuid>`.
@@ -414,6 +416,76 @@ the other users of this machine for its whole life, whatever `koshi.kdl` says.
 It works on macOS and Linux only. On Windows koshi refuses it with exit code 2
 and `koshi: invalid arguments: --allow-other-users works on macOS and Linux
 only; on Windows only you reach your sessions`, and starts no session.
+`--allow-other-users` with `--remote` is refused with exit code 2.
+
+### The environment of a new session
+
+`koshi` and `koshi --headless` start the session with the environment of that
+command. What a koshi pane added is left out: the `KOSHI` identity variables,
+the stand-in viewer tools in `PATH` and `BROWSER`, and the viewer socket paths.
+Example: `AWS_PROFILE=dev koshi --headless` gives each pane of the session
+`AWS_PROFILE=dev`, whichever command started the router.
+
+A new session takes at most 3 MiB of names and values. Over that, koshi starts
+no session and says how many bytes the environment holds.
+
+### Starting a session on another machine
+
+A device whose invite reaches every session starts a session on the server, also
+when no session runs there. The server needs no terminal and no person.
+
+```text
+koshi --remote desk                      # start a session on desk and open it
+koshi --headless --remote desk           # print [SESSION ID]: session-<uuid>
+koshi --remote desk --profile web        # open desk's profile/web.kdl
+```
+
+`desk` is found as `koshi join --remote desk` finds it. `koshi --remote desk`
+needs a terminal. Without one, it sends nothing and names
+`koshi --headless --remote desk`. `--profile` reads the profile of the server,
+with the name rule and the fallback of a session started there.
+
+The session starts in the home folder of the account that runs the server. If
+that folder cannot be opened, the start is refused and names the folder.
+
+On macOS and Linux, the session has the environment of a login of that account.
+koshi runs the account's login shell once for each start and waits 5 seconds at
+most. If the shell gives no environment, the session has the environment of the
+server's router, and a notification in the session names the shell. On Windows
+the session reads the environment from the registry. No variable of your machine
+goes to the server. Example: `SSH_AUTH_SOCK` comes from the server's login shell
+alone.
+
+`koshi join --remote desk` and `koshi join --invite` start a session in two
+cases:
+
+- `desk` runs no session. The command asks `desk runs no session. Start one?
+  [Y/n]`. Enter means yes. `n` and the end of input start nothing. Without a
+  terminal, it asks nothing and names `koshi --headless --remote desk`.
+- You pick the last row, `new session on desk`, of the numbered list. The list
+  shows when `desk` runs two sessions or more. With one session, the command
+  opens it.
+
+A join that names a session starts nothing. If a session of `desk` does not
+answer, the command does not say that `desk` runs none, and does not ask. A bare
+`koshi join` that finds no session names `koshi --remote <server>` for each
+server that answered.
+
+If the connection drops before the answer, koshi connects again and sends the
+same start. The server starts one session for it. If the server stays away, the
+command exits 4, says that the session can have started, and names
+`koshi join --remote desk`. A session that started and ended before the second
+try is started again.
+
+The start continues when the connection drops. A session that is ready stays
+when the invite is revoked or ends. A revoke ends a start that is not ready. A
+device whose invite reaches one session gets `this machine can open one session
+on desk and cannot start one`.
+
+The `started_by` column of `koshi list-sessions` and `koshi inspect session`
+names the device that started a session from another machine. It is `-` for a
+session started on that machine. Devices with a one-session invite, and other
+users of the machine, see `-`.
 
 ## Configuration
 
@@ -429,9 +501,9 @@ Explain keys include their file kind: `koshi.pane.min-cols`,
 An unknown key exits 2 and suggests the nearest known key.
 
 `check` and `migrate` scan `koshi.kdl`, `keybinding.kdl`, `themes/*.kdl`, and
-`profile/*.kdl`. Current schema version is `2`. Version `1` files migrate to
-version `2`. Version `2` files stay unchanged. Migration does not repair bad
-fields: `version 1` followed by `made-up-key "x"` becomes `version 2` followed
+`profile/*.kdl`. Current schema version is `3`. Version `1` and `2` files
+migrate to version `3`. Version `3` files stay unchanged. Migration does not repair bad
+fields: `version 1` followed by `made-up-key "x"` becomes `version 3` followed
 by `made-up-key "x"`, and `check` still rejects it. A session server and a
 router run this migration before they read config; the command also lets you
 run it directly. `koshi resume-support` leaves the files as they are.
@@ -451,11 +523,10 @@ flags choose the owner. With no explicit target, exactly one running session
 may be used; zero or several sessions fail.
 
 Example: one running session + `koshi new-tab` results in a tab in that
-session. Two running sessions + the same command fails with `several sessions
-are running; name one with --session <name-or-id> or --client <client-id>`.
-The refusal names the flags of that command that choose a session: `koshi
-lock` names `--client <client-id>`, and `koshi close-pane` names `--pane
-<pane-id>`.
+session. Two running sessions + the same command fails with `Several sessions
+are running. Name one with --session <name-or-id> or --client <client-id>`. The
+refusal names the flags of that command that choose a session: `koshi lock`
+names `--client <client-id>`, and `koshi close-pane` names `--pane <pane-id>`.
 
 `--client` names one viewer of a session, and a viewer-scoped command changes
 only that viewer's screen. Example: terminals `client-1a2b…` and `client-3c4d…`
@@ -478,14 +549,14 @@ does not hold is refused with the id and the session, such as ``tab tab-3f2a…
 is not in session `work` `` or ``client client-1a2b… is not attached to session
 `work` ``. Both refusals exit 1.
 
-A session that another user of this machine started also takes the form
-`<user id>/<session id>`, as `koshi list-sessions` prints it in its `owner`
-column. Example: `koshi join 1001/session-3f2a…` looks for that session only
-in the folders of the shared directory that user `1001` owns, and reads no file
-of yours. Text with a `/` in any other form, such as `1001/quiet-lake`, is
-refused with exit code 2 and ``expected `<user id>/session-<uuid>`, such as
+A session that another user of this machine started also takes the form `<user
+id>/<session id>`, as `koshi list-sessions` prints it in its `owner` column.
+Example: `koshi join 1001/session-3f2a…` looks for that session only in the
+folders of the shared directory that user `1001` owns, and reads no file of
+yours. Text with a `/` in any other form, such as `1001/quiet-lake`, is refused
+with exit code 2 and ``expected `<user id>/session-<uuid>`, such as
 `1001/session-<uuid>` ``. Your own user id is refused with exit code 2:
-``1000/session-3f2a… names a session of yours; name it by its id alone:
+``1000/session-3f2a… names a session of yours. Name it by its id alone:
 `session-3f2a…` ``. A session that the folders of that user do not advertise
 exits 3 and names the whole form, such as `1001/session-3f2a…`. On Windows no
 folder of another user exists, and every such form exits 3.
@@ -557,7 +628,7 @@ id line.
 | `koshi detach --all [NAME_OR_ID]` | Detach every terminal of that session |
 | `koshi kill-session [NAME_OR_ID]` | End that session, or the only running one |
 | `koshi list-tabs [--session <NAME_OR_ID>]` | List tab ids, names, and owning sessions |
-| `koshi list-panes [--session <NAME_OR_ID>]` | List pane, tab, floating pane, and session ids and names, and why each pane waits |
+| `koshi list-panes [--session <NAME_OR_ID>]` | List pane, tab, floating pane, and session ids, names and folders, and why each pane waits |
 | `koshi list-clients [--session <NAME_OR_ID>]` | List client ids, numbers, labels, and owning sessions |
 | `koshi inspect session <NAME_OR_ID>` | Show one session's full record |
 | `koshi inspect tab <NAME_OR_ID>` | Show one tab's full record |
@@ -621,17 +692,19 @@ client-0192f7d0-6c1e-7a51-9d4e-000000000002  2       bob    …        work
 
 `koshi list-panes` lists the tiled panes of each session in tab order, then
 its floating panes in the order they were created, each floating pane's panes
-in layout order. The `floating_pane` column names the floating pane that holds
-the pane, as `floating-pane-<uuid>`. Every pane of one floating pane prints the
-same id. A floating pane prints `-` in the `tab` and `tab_name` columns, and a
-tiled pane prints `-` in the `floating_pane` column. `--format json` writes
+in layout order. The `name` and `folder` columns give the pane's
+[name and folder](koshi.md#pane-name-and-folder); `--format json` writes
+`"name"` and `"folder"`, and `koshi inspect pane` prints the same two. The
+`floating_pane` column names the floating pane that holds the pane, as
+`floating-pane-<uuid>`. Every pane of one floating pane prints the same id. A
+floating pane prints `-` in the `tab` and `tab_name` columns, and a tiled pane
+prints `-` in the `floating_pane` column. `--format json` writes
 `"floating_pane_id"`, with `null` for a tiled pane, and `"tab_id": null` and
 `"tab_name": null` for a floating pane. `koshi inspect pane` prints the same
 `tab` and `floating_pane` fields. A floating pane that docks into a tab and
-floats again is a new floating pane with a new id. No flag takes a floating
-pane id. A `--pane` flag finds a floating pane's session from outside koshi
-too: `koshi close-pane --pane pane-…` closes that pane inside its floating
-pane.
+floats again is a new floating pane with a new id. No flag takes a floating pane
+id. A `--pane` flag finds a floating pane's session from outside koshi too:
+`koshi close-pane --pane pane-…` closes that pane inside its floating pane.
 
 The `attention` column names the most important reason a pane waits for a
 person: `bell`, `notify`, `command-finished`, `program-blocked`,
@@ -653,11 +726,11 @@ Example: `htop` and `top` share one floating pane, `vim` and `codex` are
 tiled, `htop` rang a bell, and `codex` waits for an answer.
 
 ```text
-id      name   tab    tab_name  floating_pane       session    session_name  attention        program_status
-pane-…  vim    tab-…  editor    -                   session-…  work          -                -
-pane-…  codex  tab-…  editor    -                   session-…  work          program-blocked  blocked question codex
-pane-…  htop   -      -         floating-pane-01a…  session-…  work          bell             -
-pane-…  top    -      -         floating-pane-01a…  session-…  work          -                -
+id      name   folder      tab    tab_name  floating_pane       session    session_name  attention        program_status
+pane-…  vim    ~/code/api  tab-…  editor    -                   session-…  work          -                -
+pane-…  codex  ~/code/api  tab-…  editor    -                   session-…  work          program-blocked  blocked question codex
+pane-…  htop   ~           -      -         floating-pane-01a…  session-…  work          bell             -
+pane-…  top    ~           -      -         floating-pane-01a…  session-…  work          -                -
 ```
 
 `koshi list-sessions` names each session's machine in its `server` column:
@@ -665,7 +738,8 @@ pane-…  top    -      -         floating-pane-01a…  session-…  work       
 `owner` column names the user id of another user whose folder of the shared
 directory advertises the session, such as `1001`, and `-` for every other
 session. `--format json` carries the same value as `owner_user_id`, and `null`
-for every other session. A bare
+for every other session. Its `started_by` column names the device that started
+the session from another machine, and `-` for every other session. A bare
 `koshi list-sessions` sweeps every saved server and appends what answered;
 `koshi list-sessions --remote <server>` lists that one server's sessions alone.
 A server whose connection failed, and a server that did not answer in time,
@@ -695,9 +769,9 @@ the sessions read before the limit are listed.
 
 `kill-session` takes the session id, `<user id>/<session id>`, or its exact
 generated name; an id goes straight to that session with no lookup. With no
-argument, it works only when exactly one session is running. An unknown name
-or id exits 3, and the refusal of a name lists the sessions that run: `koshi:
-session ghost is not running; running sessions: amber-fox, blue-owl`.
+argument, it works only when exactly one session is running. An unknown name or
+id exits 3, and the refusal of a name lists the sessions that run: `koshi:
+session ghost is not running. Running sessions: amber-fox, blue-owl`.
 
 `kill-session` ends a session of yours whatever koshi version it runs:
 
@@ -759,7 +833,31 @@ A session that another user started gets the request to end alone. If that
 session does not answer, the command exits 4.
 
 `koshi join` run outside koshi opens that session in this terminal. Run inside a
-koshi pane, it moves this terminal to the named session instead. With no
+koshi pane, it moves this terminal to the named session instead. The terminal
+joins that session first, and shows it at its first frame. Until then the screen
+shows the session you are in, and your keys go to it. A move that takes more
+than half a second says so in a notification. A move to another session while
+one runs takes its place. To stay, run `koshi join` with the session that is on
+the screen, or open it in the session list: the move is cancelled. `koshi detach` ends the move too. If the
+session cannot be joined, or does not show a frame within 30 seconds, you stay
+where you are and a warning says why, such as `Could not move to session work:
+it did not answer within 30 seconds. You are still in this session. To see the
+sessions that run, press Alt+o.` The last sentence names the next step that
+fits the failure. The [session list](keybinding.md#session-list) moves the
+terminal too, and asks no question. An upload, a download or a
+question that the left session still had is named in a warning on the new screen.
+
+`koshi join --remote desk [SESSION]` run inside a koshi pane moves this terminal
+to a session of the saved server `desk`. The terminal first asks you, with
+`Allow` and `Deny`, and connects to nothing before `Allow`. The question
+names the pane, its session and the server. Answer it in the notification center
+with `y` or `n`, or click the answer. One such question waits at a time, and
+after `Deny` the terminal says once that it stays, and asks no further one until
+it detaches or moves. The
+server is looked up in the saved servers of the terminal, and the command in the
+pane answers the same for every name. If the terminal has no server of that name,
+a warning on its screen says so. With no `SESSION`, the terminal moves to the
+only session of the server. With no
 argument it lists the sessions running for this user and the sessions on every
 saved server that answered, numbers them, and reads your answer. A session that
 another user of this machine started shows as `<user id>/<session id>`, and a
@@ -816,15 +914,15 @@ move one cell is refused, and nothing changes:
 
 ```text
 koshi: below minimum size
-  pane-0192f0c1-… cannot grow left here; the pane next to it has no room to give
+  pane-0192f0c1-… cannot grow left here: the pane next to it has no room to give.
 ```
 
 The pane that gives the cells has no room to give when it is at its minimum
 size or hidden for lack of room. A shrink is refused as `<pane> cannot shrink
-from the left here; it has no room to give`. A border that the layout holds in
+from the left here: it has no room to give`. A border that the layout holds in
 place is refused as `invalid in the current state`, with `<pane> cannot grow
-left here; the layout holds this border in place`. The layout holds a border in
-two cases: the pane that takes the cells holds its minimum size with cells a
+left here: the layout holds this border in place`. The layout holds a border
+in two cases: the pane that takes the cells holds its minimum size with cells a
 third pane lends it; or the pane that takes the cells is hidden for lack of
 room. A resize moves a pane off the `preferred` size a profile gives it: in an
 80-column tab whose left pane has `preferred 20`, `resize-pane --direction
@@ -851,19 +949,19 @@ client's own key does. A positive `scroll-pane --lines` moves toward history.
 `focus-pane --pane` on a tiled pane in another tab moves the client onto that
 tab, then focuses the pane, in one command. The pane needs room in that tab at
 the size the tab takes with the client on it. If it has no room, the command
-fails with `pane is suppressed; not enough space to show it`, and the client
-stays on its tab. If the client has that tab zoomed, the zoom moves onto the
-pane. Example: terminal `client-1a2b…` views tab `main`, and pane `pane-7f…`
-runs in tab `agents`. `koshi focus-pane --pane pane-7f… --client client-1a2b…`
-moves `client-1a2b…` onto `agents` with `pane-7f…` focused. Every other
-terminal stays on its tab.
+fails with `Pane is suppressed. There is not enough space to show it.`, and the
+client stays on its tab. If the client has that tab zoomed, the zoom moves onto
+the pane. Example: terminal `client-1a2b…` views tab `main`, and pane
+`pane-7f…` runs in tab `agents`. `koshi focus-pane --pane pane-7f… --client
+client-1a2b…` moves `client-1a2b…` onto `agents` with `pane-7f…` focused. Every
+other terminal stays on its tab.
 
 `focus-pane --pane` also takes a floating pane, minimized or not. That pane
 then shows above the client's other floating panes and takes the client's keys.
 A client that cannot draw floating panes refuses it with `<pane> cannot be
 drawn on this client`. `scroll-pane --pane` and `move-pane --direction` on a
 pane inside a floating pane that the client minimized are refused with `<pane>
-is minimized; restore it first`.
+is minimized. Restore it first.`.
 
 Without `--pane`, `close-pane`, `resize-pane`, `scroll-pane` and `input` act on
 one pane. Inside a koshi pane, the command acts on that pane. Outside koshi, the
@@ -922,15 +1020,15 @@ typed outside koshi, splits the pane that `client-3c4d…` focuses in `build`.
 ### Keys and the pane your screen shows
 
 Keys, pastes and keybindings go only to the pane that takes your input on the
-screen you see. Another client can close that pane, `koshi focus-pane
---client <id>` can move your focus, and the program in the pane can exit. If
-one of these moves your input after your screen last showed it, koshi drops
-what you typed against the old screen. It shows the warning `Keys not sent:
-your view changed as you typed`, and drops that follow each other show as one
-warning with a count. A keybinding typed against the old screen does not run,
-and shows `<action>: your view changed as you typed`, such as
-`core:close-pane: your view changed as you typed`. A move that your own keys
-or clicks make drops nothing.
+screen you see. Another client can close that pane, `koshi focus-pane --client
+<id>` can move your focus, and the program in the pane can exit. If one of
+these moves your input after your screen last showed it, koshi drops what you
+typed against the old screen. It shows the warning `Keys not sent: your view
+changed as you typed. Type them again.`, and drops that follow each other show
+as one warning with a count. A keybinding typed against the old screen does not
+run, and shows `<action>: your view changed as you typed`, such as
+`core:close-pane: your view changed as you typed`. A move that your own keys or
+clicks make drops nothing.
 
 koshi judges each key and paste against the newest screen that koshi wrote to
 your terminal before it read the key. A paste that arrives in several pieces
@@ -959,14 +1057,17 @@ tab shows `Terminal too small — enlarge window` in place of every pane.
   of the pane area such as `60%`. Each needs the other. Without them the pane
   takes 60% of each axis. A percent and the cut count the smallest pane area
   of the clients that show the floating pane, and of every attached client
-  while none shows it. Each axis is cut to 90% of that pane area, rounded
-  down: `--cols 100% --rows 100%` on an `80x22` pane area gives `72x19`. A
-  client with a pane area smaller than `5x5` does not count. Example: a
-  `120x42` terminal shows a `60%` floating pane and an `80x24` terminal
-  holds it minimized: the floating pane is `72x24`. Once the `80x24`
-  terminal shows it too, it is `48x13`, and it fits inside both. The size counts the whole box: the titlebar strip on its top
-  row, then the pane with its border and its title in the top border. A
-  `40x12` box gives the program `38x9` cells.
+  while none shows it. A client that can move its view counts only while each of
+  those clients can
+  ([Pane sizes with several terminals](#pane-sizes-with-several-terminals)).
+  Each axis is cut to 90% of that pane area, rounded down:
+  `--cols 100% --rows 100%` on an `80x22` pane area gives `72x19`. A client with
+  a pane area smaller than `5x5` does not count. Example: a `120x42` terminal
+  shows a `60%` floating pane and an `80x24` terminal holds it minimized: the
+  floating pane is `72x24`. Once the `80x24` terminal shows it too, it is
+  `48x13`, and it fits inside both. The size counts the whole box: the titlebar
+  strip on its top row, then the pane with its border and its title in the top
+  border. A `40x12` box gives the program `38x9` cells.
 - `--x` and `--y` set its top-left cell, counted from the top-left corner of
   the pane area. Each needs the other.
 - `--pinned` pins it on the client that shows it.
@@ -1067,10 +1168,10 @@ tab `#1` holds `A | B` in an `80x22` pane area, and its only client views it.
 `koshi dock-pane --all` typed in `vim` of the floating pane `[vim | htop]`
 gives `A | B | vim | htop`, each pane 20 columns wide.
 
-`koshi move-pane --pane <PANE_ID> --x <COLUMN> --y <ROW>` moves a floating
-pane on one client's screen. A pinned pane is refused with `<pane> is pinned;
-unpin it to move it`. `koshi move-pane --direction` on a pane inside a
-floating pane swaps it with its neighbor there.
+`koshi move-pane --pane <PANE_ID> --x <COLUMN> --y <ROW>` moves a floating pane
+on one client's screen. A pinned pane is refused with `<pane> is pinned. Unpin
+it to move it.`. `koshi move-pane --direction` on a pane inside a floating pane
+swaps it with its neighbor there.
 
 `pin-pane`, `unpin-pane`, `minimize-pane` and `restore-pane` change one
 client's screen. Without `--pane`, they act on the pane they run in, or from
@@ -1102,8 +1203,17 @@ floating pane`.
 `--index` counts from 0. An index past the last tab is refused, and the command
 exits 1. The error names the session and the indexes it takes. Example: session
 `work` has 3 tabs. `koshi focus-tab --index 9` and `koshi move-tab --index 9`
-both print `no target matched`, then ``session `work` has 3 tabs; --index takes
-0 to 2``.
+both print `no target matched`, then ``Session `work` has 3 tabs. --index takes
+0 to 2.``.
+
+A tab on the tab bar shows its number, then the title and the folder of the pane
+that your terminal has in that tab, such as ` 2 vim ~/api `. That is the pane
+you last focused there, else the first pane of the tab. When the tabs do not
+fit, koshi leaves out the folders, then cuts the titles down to 8 cells, then
+scrolls the bar. A `●` marks a tab with a pane that waits for you, also beside
+the `◀` or `▶` of a side that hides such a tab. The generated name of a tab, such
+as `swift-otter`, shows when the pointer is on the tab and in
+`koshi list-tabs`. Commands take the generated name.
 
 `--client` on `new-tab` names the terminal that switches onto the new tab.
 Without it, the [acting client](#the-client-a-command-acts-for) switches.
@@ -1148,31 +1258,39 @@ to it runs it:
   --client client-3c4d…` detaches `client-3c4d…`, and the session keeps
   running.
 - An action that changes one client's own screen, such as
-  `core:toggle-notification-center`, runs in that client. The session sends
-  the request to the client, and the command exits 0 once the client ran the
-  action. If the client does not answer within 5 seconds, the command prints
-  `invalid in the current state`, then `client <id> did not answer within 5
-  s; the action runs if that client reads the request`, and exits 1.
-- An action that applies only in one input mode is refused in every other
-  mode, and changes nothing. In normal mode, `koshi actions run
+  `core:toggle-notification-center`, runs in that client. The session sends the
+  request to the client, and the command exits 0 once the client ran the
+  action. If the Client does not answer within 5 seconds, the command prints
+  `invalid in the current state`, then `client <id> did not answer within 5 s.
+  The action runs if that client reads the request.`, and exits 1.
+- An action that applies only in one input mode is refused in every other mode,
+  and changes nothing. In normal mode, `koshi actions run
   select-pane-target-left` prints `invalid in the current state`, then
-  `core:select-pane-target-left runs only in pane-placement mode; the client
-  is in normal mode`, and exits 1.
-  An action that closes a mode that is not open exits 0 and changes nothing.
+  `core:select-pane-target-left runs only in pane-placement mode, and the
+  client is in normal mode.`, and exits 1. An action that closes a mode that is
+  not open exits 0 and changes nothing.
+- The session list actions, such as `core:toggle-session-list`, run from
+  `actions run` only in a session of this machine and of your account.
+  Elsewhere `koshi actions run toggle-session-list` prints `command not
+  permitted`, then `core:toggle-session-list shows the servers of this
+  terminal. It runs only from this terminal's own keys in this session.`, and
+  exits 1.
+- `core:open-selected-session-list-row` and `core:start-session-from-list` move
+  the terminal. The client refuses them from `actions run` in every mode.
 - `core:upload-clipboard-image`, `core:upload-pasted-files` and
   `core:save-selected-download` read or write files on the client's machine.
   The client refuses them from `actions run` in every mode, and only its own
   keys and clicks run them: `koshi actions run upload-clipboard-image` prints
   `command not permitted`, then `core:upload-clipboard-image reads or writes
-  files on this machine; it runs only from this terminal's own keys`, and
+  files on this machine. It runs only from this terminal's own keys.`, and
   exits 1.
-- `core:accept-selected-question`, `core:decline-selected-question`,
-  `core:decline-selected-download`, `core:paste-pasted-text`,
-  `core:send-enter` and `core:cancel-enter` answer a question for the person at
-  the client. The client refuses them from `actions run` in every mode: `koshi actions run accept-selected-question`
-  prints `command not permitted`, then `core:accept-selected-question answers a
-  question for the person at this terminal; it runs only from this terminal's
-  own keys`, and exits 1.
+- `core:accept-selected-question`, `core:deny-selected-question`,
+  `core:deny-selected-download`, `core:paste-pasted-text`, `core:send-enter`
+  and `core:cancel-enter` answer a question for the person at the client. The
+  client refuses them from `actions run` in every mode: `koshi actions run
+  accept-selected-question` prints `command not permitted`, then
+  `core:accept-selected-question answers a question for the person at this
+  terminal. It runs only from this terminal's own keys.`, and exits 1.
 - An action whose command needs arguments exits 2 and names the verb that
   takes them: `koshi actions run focus-tab` prints `koshi: invalid arguments:
   core:focus-tab takes arguments; run koshi focus-tab`.
@@ -1214,7 +1332,7 @@ whole answer, then exits 0 when a client applies the file and 2 when a client
 refuses it. A client refuses a file that it cannot read, a file that does not
 parse, and a file with a `fatal` finding. It then uses the built-in shortcuts.
 
-For example, a `keybinding.kdl` that holds `version 2` on line 1 and
+For example, a `keybinding.kdl` that holds `version 3` on line 1 and
 `unlock_alternative "<A-u>"` on line 2 makes `koshi keys conflicts` print this
 answer and exit 2:
 
@@ -1230,7 +1348,7 @@ exits 0.
 
 | Command | Result |
 |---|---|
-| `koshi invite [NAME] [--session <SESSION>] [--expires <DURATION>]` | Print one code that lets one device in |
+| `koshi invite [NAME] [--session <SESSION>] [--expires <DURATION>] [--qr]` | Print one code that lets one device in |
 | `koshi invite [NAME] --tailscale <DEVICE> [--session <SESSION>] [--expires <DURATION>]` | Let one device of your tailnet in, with no code |
 | `koshi invite --cancel` | Cancel every invite that no device has used |
 | `koshi invite --list [--session <SESSION>] [--format table\|json]` | List the grants this machine has made |
@@ -1250,7 +1368,7 @@ exits 0.
 | `koshi forward list [--remote <SERVER>]` | List the forwards |
 | `koshi forward close <FORWARD_ID>\|--all [--remote <SERVER>]` | End one forward, or all of them |
 | `koshi forward ssh-agent --remote <SERVER>` | Share this terminal's ssh agent with panes on the saved server while the command runs |
-| `koshi folder <SERVER> [--close]` | Show the files of a saved server under `~/koshi/<SERVER>`, or unmount them |
+| `koshi folder <SERVER> [--close\|--keep <FOLDER>]` | Show the files of a saved server under `~/koshi/<SERVER>`, unmount them, or copy the waiting edits into `<FOLDER>` |
 | `koshi open <PATH or URL>... [--client <CLIENT_ID>]` | In a pane: open files, folders and links on the terminal that last typed there |
 | `koshi paste` | In a pane: print the clipboard text of the terminal that last typed there |
 
@@ -1268,7 +1386,7 @@ Example: `desk` holds the sessions, and `laptop` connects to it.
 
 ```text
 koshi invite
-Anyone with this code can run anything you can on desk.
+Anyone with this code can run anything you can on desk, also when no session runs there.
 koshi-invite/1:Pw3…
 On the other machine, run `koshi join --invite` and paste this code.
 It works once, for 10 minutes. Cancel it with `koshi invite --cancel`.
@@ -1278,6 +1396,33 @@ For a device of your own, add `--expires never`: its access then has no end.
 
 The code is one long word on standard output. Every other line is on standard
 error, so `koshi invite | pbcopy` copies the code alone.
+
+With `--qr`, koshi also draws the code as a QR code on standard error, below
+the other lines. The camera of a phone reads it. The QR code holds the exact
+text of the code and lets a device in as the code does. Show it to that device
+only.
+
+- On a terminal that shows pictures through the Kitty, iTerm2 or Sixel
+  protocol, the QR code is a picture: black dots on white, three position
+  marks with rounded corners and round centers, and the koshi logo in the middle. It holds the code
+  at error correction level H, so a camera reads it through the logo. Its
+  modules are 4 to 10 pixels, as large as the terminal holds with one row left
+  for the cursor. koshi asks the terminal which protocol it shows and how large
+  its cells are, and waits at most 300 ms for the answer.
+- On every other terminal, or when the picture does not fit at 4 pixels a
+  module, the QR code is text, as the points below state.
+- The text drawing is black on white by the 256-color indexes 16 and 231. The
+  theme of the terminal does not change it. koshi keeps these colors when
+  `NO_COLOR` is set. A camera needs dark modules on a light background. A
+  terminal that shows 16 colors only can draw it in other colors.
+- The text drawing needs one column for each module and one row for two modules.
+  A code for one address needs a terminal of 49x26. The longest code needs
+  121x62.
+- If the terminal is smaller, koshi draws no part of the QR code, and one line
+  names the size it needs, such as `no QR code: it needs a terminal of 49x26,
+  and this one is 80x24. The code above still works.`
+- If standard error is not a terminal, koshi draws no QR code, and one line says
+  so.
 
 The code holds the addresses of this machine, the port, the certificate
 fingerprint, this machine's host name and a one-time secret. The one-time secret
@@ -1339,7 +1484,7 @@ for one device by its name. Nobody copies a code:
 
 ```text
 koshi invite --tailscale laptop
-This invite is for laptop, a device of bob@example.com. It can run anything you can on desk.
+This invite is for laptop, a device of bob@example.com. It can run anything you can on desk, also when no session runs there.
 On laptop, run `koshi join --remote desk` within 10 minutes. Cancel the invite with `koshi invite --cancel`.
 The device then keeps access for 1d, or until `koshi invite --revoke` stops it. `koshi invite --list` names it.
 For a device of your own, add `--expires never`: its access then has no end.
@@ -1378,7 +1523,7 @@ port stays as it is and no invite is made:
 
 | What is wrong | What the command prints |
 |---|---|
-| No device has that name | `` no Tailscale device is named laptop; `tailscale status` lists the devices. To let the device in with a code instead, run `koshi invite` `` |
+| No device has that name | `` No Tailscale device is named laptop. `tailscale status` lists the devices. To let the device in with a code instead, run `koshi invite` `` |
 | The device has another owner, or a tag | `` laptop (eve@example.com) and desk do not have the same owner in Tailscale. To let it in, give its whole name: `--tailscale laptop.other-tailnet.ts.net` `` |
 | Several devices have that machine name | `` several Tailscale devices are named laptop. To let it in, give its whole name: `--tailscale laptop.example-tailnet.ts.net` or `--tailscale laptop.other-tailnet.ts.net` `` |
 | The name is this machine | `desk is this machine` |
@@ -1444,7 +1589,7 @@ Two koshi programs never change the grants at the same time. A command waits up 
 5 seconds while another koshi changes them, then stops with:
 
 ```text
-another koshi is changing the remote access tokens; try again
+Another koshi is changing the remote access tokens. Try again.
 ```
 
 ### The remote port
@@ -1549,7 +1694,7 @@ network turns off. You run no command, and the port number stays the same. While
 address is absent, `koshi invite` prints:
 
 ```text
-koshi: remote access is on, and the port did not open: 192.0.2.20 is not an address of this machine now; turn on the network that has it. Run `koshi invite` once that is fixed. No invite was made.
+koshi: remote access is on, and the port did not open: 192.0.2.20 is not an address of this machine now. Turn on the network that has it. Run `koshi invite` once that is fixed. No invite was made.
 ```
 
 Before a closed port opens by itself, the router reads `koshi.kdl` again. The port
@@ -1637,10 +1782,10 @@ Every refusal names the next step:
 
 | Case | Message |
 |---|---|
-| The code was cancelled, or was never made there | ``desk does not know this code; run `koshi invite` on desk again`` |
-| 10 minutes passed | ``this code ended; run `koshi invite` on desk again`` |
-| Another device used it | ``phone used this code; run `koshi invite` on desk again`` |
-| The access it gave was revoked or ran out | ``the access that this code gave has ended; run `koshi invite` on desk again`` |
+| The code was cancelled, or was never made there | ``desk does not know this code. Run `koshi invite` on desk again.`` |
+| 10 minutes passed | ``this code ended. Run `koshi invite` on desk again.`` |
+| Another device used it | ``phone used this code. Run `koshi invite` on desk again.`` |
+| The access it gave was revoked or ran out | ``the access that this code gave has ended. Run `koshi invite` on desk again.`` |
 | Your own machine made it | ``this code is from this machine; run `koshi join` to open its sessions`` |
 
 A refused code removes a server that this code saved. A server that was saved
@@ -1686,8 +1831,8 @@ desk` then takes the new invite. `desk` must present the certificate that
 `laptop` saved. If no invite waits, the message gives both reasons:
 
 ```text
-koshi: the server 100.101.102.103:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine. `koshi invite --list` on that machine shows when each grant expires or was revoked. to get access again, run `koshi invite` there, then `koshi join --invite` on this machine
-  desk has no invite for laptop; run `koshi invite --tailscale laptop` on desk, then `koshi join --remote desk` here
+koshi: the server 100.101.102.103:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine. `koshi invite --list` on that machine shows when each grant expires or was revoked. To get access again, run `koshi invite` there, then `koshi join --invite` on this machine
+  desk has no invite for laptop. Run `koshi invite --tailscale laptop` on desk, then `koshi join --remote desk` here.
 ```
 
 koshi asks for a new invite only when `desk` refuses the access of `laptop`. If
@@ -1709,11 +1854,11 @@ certificate.
 
 | Case | Message |
 |---|---|
-| No saved server and no device has that name | `` no saved server and no Tailscale device is named desk; run `koshi remote list` or `tailscale status` `` |
+| No saved server and no device has that name | `` No saved server and no Tailscale device is named desk. Run `koshi remote list` or `tailscale status`. `` |
 | The device has another owner, or a tag | `` desk (eve@example.com) and this machine do not have the same owner in Tailscale. To join it, give its whole name: `koshi join --remote desk.other-tailnet.ts.net` `` |
-| The name is this machine | `` laptop is this machine; run `koshi join` to open its sessions `` |
+| The name is this machine | `` laptop is this machine. Run `koshi join` to open its sessions. `` |
 | Tailscale is not connected | `` desk is not saved, and Tailscale is not running. To join with a code instead, run `koshi invite` on that machine, then `koshi join --invite` on this one `` |
-| No invite waits for this machine | `` desk has no invite for laptop; run `koshi invite --tailscale laptop` on desk, then `koshi join --remote desk` here `` |
+| No invite waits for this machine | `` desk has no invite for laptop. Run `koshi invite --tailscale laptop` on desk, then `koshi join --remote desk` here. `` |
 | This machine used the invite, and has no saved secret of it | `` laptop used its invite already. To join again, run `koshi invite --tailscale laptop` on desk. If that use was not yours, `koshi invite --list` on desk names the device, and `koshi invite --revoke` stops its access `` |
 | `desk` runs an older koshi | `the koshi on desk cannot read the request for an invite: it runs an older release than this koshi 0.8.0. update koshi on desk` |
 
@@ -1750,7 +1895,7 @@ A server that is not saved is refused, and nothing is dialled. `koshi join` firs
 looks for it [in the tailnet](#joining-a-tailscale-device):
 
 ```text
-koshi: invalid arguments: laptop.local:7654 is not saved; run `koshi invite` on that machine, then `koshi join --invite` on this one
+koshi: invalid arguments: laptop.local:7654 is not saved. Run `koshi invite` on that machine, then `koshi join --invite` on this one.
 ```
 
 Both machines speak TLS 1.3 only, and a peer that offers
@@ -1773,7 +1918,10 @@ koshi: IPC unavailable: the certificate laptop.local:7654 presented is not the e
 A serving machine closes a connection before its TLS handshake finishes when
 its koshi restarts or stops, when 64 other connections wait to present a
 secret, and when the address the connection comes from opened 10 connections
-in 60 seconds that were not admitted. When a secret is accepted, its
+in 60 seconds that were not admitted. A connection of a koshi release that
+speaks no common remote protocol version counts apart: the machine closes the
+address after more than 60 of them in 60 seconds. For such a connection, koshi
+reads no secret. When a secret is accepted, its
 connection leaves that count, and so does every connection from that address
 that sent nothing, such as the ones a server with several addresses does not
 use. The connection leaves the count too when the machine accepts the secret
@@ -1784,7 +1932,7 @@ these cases apart, nor tell them from another program on that port that closes t
 connection. The refusal names all of them:
 
 ```text
-koshi: IPC unavailable: the connection to laptop.local:7654 closed during the TLS handshake. a koshi server closes a connection this way when it restarts or stops, when 64 others wait to present a secret, and when the address it comes from opened 10 that were not admitted in 60 seconds. dial again in 60 seconds. if it keeps happening, run `koshi doctor` on that machine to check that koshi serves that port
+koshi: IPC unavailable: the connection to laptop.local:7654 closed during the TLS handshake. a koshi server closes a connection this way when it restarts or stops, when 64 others wait to present a secret, and when the address it comes from opened, in 60 seconds, 10 that were not admitted or more than 60 from another koshi release. dial again in 60 seconds. if it keeps happening, run `koshi doctor` on that machine to check that koshi serves that port
 ```
 
 The store lives on the connecting machine and is readable only by its owner.
@@ -1864,7 +2012,7 @@ of `koshi remote edit` or `forget`, is refused when no saved server answers to i
 and the refusal does not repeat it either:
 
 ```text
-koshi: invalid arguments: no saved server is named by the 64 hex characters given, the shape of a secret, and a secret is never given here; run `koshi remote list`
+koshi: invalid arguments: No saved server is named by the 64 hex characters given, the shape of a secret, and a secret is never given here. Run `koshi remote list`.
 ```
 
 A name with the shape of a secret that koshi 0.5.0 saved is dropped by the
@@ -1880,11 +2028,11 @@ the write are held against every other `koshi` by a lock on
 `remote/servers.lock` beside the store. A server another `koshi` saved while
 the questions were open is still saved, and a name or an address that another
 record took meanwhile is refused with nothing written. Every command that
-changes a saved server takes that lock, `koshi join` included, which stamps
-the record it dialled. A lock another `koshi` still holds after five seconds
-reads as `koshi: IPC unavailable: another koshi is changing the saved servers;
-try again`. The operating system releases the lock if the `koshi` holding it
-dies. The lock is never held while a question waits for an answer.
+changes a saved server takes that lock, `koshi join` included, which stamps the
+record it dialled. A lock another `koshi` still holds after five seconds reads
+as `koshi: IPC unavailable: Another koshi is changing the saved servers. Try
+again.`. The operating system releases the lock if the `koshi` holding it dies.
+The lock is never held while a question waits for an answer.
 
 An edit reads the record it changes again at that same moment. A record whose
 name, addresses, secret or fingerprint another `koshi` changed while the
@@ -1904,7 +2052,7 @@ A saved server that holds no certificate fingerprint is never dialled. The sweep
 stderr line:
 
 ```text
-koshi: desk holds no certificate fingerprint, so it is not dialled; run `koshi invite` on that machine, then `koshi join --invite` on this one
+koshi: desk holds no certificate fingerprint, so it is not dialled. Run `koshi invite` on that machine, then `koshi join --invite` on this one.
 ```
 
 `--remote desk` is refused with the same sentence. A code of a machine at one of
@@ -1916,7 +2064,7 @@ waits two seconds in total, not two seconds per server. A server not heard from
 inside that wait is left out, and one line names it:
 
 ```text
-koshi: work did not answer; its sessions are not listed
+koshi: work did not answer. Its sessions are not listed.
 ```
 
 A server whose connection fails inside that wait is left out too. Its line
@@ -1926,7 +2074,7 @@ that is not the expected one, a port where nothing listens, or a connection
 closed during the TLS handshake:
 
 ```text
-koshi: work: the server 192.0.2.10:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine. `koshi invite --list` on that machine shows when each grant expires or was revoked. to get access again, run `koshi invite` there, then `koshi join --invite` on this machine; its sessions are not listed
+koshi: work: the server 192.0.2.10:7654 did not admit the connection: the token expired, was revoked, or was never granted on that machine. `koshi invite --list` on that machine shows when each grant expires or was revoked. To get access again, run `koshi invite` there, then `koshi join --invite` on this machine. Its sessions are not listed.
 ```
 
 The serving machine sends the same refusal for each of these causes, and the
@@ -1939,8 +2087,9 @@ A machine that runs koshi 0.3.0 or 0.4.0 cannot read what this koshi answers, an
 refuses the saved secret in its own words. A new secret does not help. Update koshi
 on that machine.
 
-`--remote` never creates a session. These commands take it:
+These commands take `--remote`:
 
+- bare `koshi` and `koshi --headless`, which start a session;
 - `join`, `download`, `upload` and `forward`;
 - the listings `list-sessions`, `list-tabs`, `list-panes`, `list-clients` and
   `inspect`;
@@ -1948,11 +2097,10 @@ on that machine.
 - the action verbs: the verbs that open, close, resize, focus, and type into
   panes and tabs, and the lock verbs.
 
-Bare `koshi --remote work` names nothing to run, and every other verb, such as
-`koshi invite --remote work`, is refused:
+Every other verb, such as `koshi invite --remote work`, is refused:
 
 ```text
-koshi: invalid arguments: --remote works with `join`, the `list-*` commands, `inspect`, `detach`, `kill-session`, `server-version`, `download`, `upload`, `forward`, and the action verbs, such as `koshi join --remote <server>`
+koshi: invalid arguments: --remote works with `join`, the `list-*` commands, `inspect`, `detach`, `kill-session`, `server-version`, `download`, `upload`, `forward`, the action verbs, and alone to start a session, such as `koshi --remote <server>`
 ```
 
 `koshi doctor` checks the machine it runs on, and the refusal says so:
@@ -1980,7 +2128,7 @@ and the command exits with the code it has there:
 
 ```text
 koshi close-tab --session ghost --remote work
-koshi: work: session ghost is not running; running sessions: amber-fox, blue-owl
+koshi: work: session ghost is not running. Running sessions: amber-fox, blue-owl
 ```
 
 An invite with `--session` gives a device one session. With that access, each
@@ -1994,7 +2142,7 @@ command is not sent again. A command that changes something says that it can hav
 run, and exits 4:
 
 ```text
-koshi: IPC unavailable: work gave no answer (ipc peer disconnected); the command may have run there, so check before you run it again
+koshi: IPC unavailable: work gave no answer (ipc peer disconnected). The command may have run there, so check before you run it again.
 ```
 
 `--remote` takes a session id or name. A session named `<user id>/<session id>`
@@ -2017,7 +2165,7 @@ card warns when a tenth of that access is left. Access of 24 hours warns 2 hours
 and 24 minutes before its end, and access with no end never warns:
 
 ```text
-access to desk ends in 2h 24m. after that, a lost link does not come back. to keep access, run `koshi invite` on desk, then `koshi join --invite` here. `koshi invite --expires never` gives access with no end
+Access to desk ends in 2h 24m. After that, a lost link does not come back. To keep access, run `koshi invite` on desk, then `koshi join --invite` here. `koshi invite --expires never` gives access with no end.
 ```
 
 A terminal that is connected when its access ends keeps working until its link
@@ -2103,6 +2251,12 @@ a port, a link such as `http://localhost:5173/app`, or a pane id from
 listens on. If the pane listens on several, the command names them and forwards
 none.
 
+A link that a pane asks to open, or that you Ctrl+click, forwards the
+`localhost` port it names when nothing forwards it yet. If that port is in use
+on this machine, the forward listens on one of the 19 ports after it, and the
+link opens with that port. A port inside a query value of the link, such as a
+`redirect_uri`, keeps its number.
+
 `koshi forward list` prints one line per forward: its id, `active` or `away`, and
 its two ends. `koshi forward close 3` ends forward 3, and `koshi forward close
 --all` ends every one that you may end:
@@ -2112,11 +2266,11 @@ its two ends. `koshi forward close 3` ends forward 3, and `koshi forward close
 4  active  0.0.0.0:3000 → localhost:3000  open to other machines
 ```
 
-A port that another program holds is not forwarded. The message names the machine
-that holds it:
+`koshi forward -L` does not take a port that another program holds. The message
+names the machine that holds it:
 
 ```text
-koshi: localhost:5173 is in use on this machine; koshi forward -L 5174:5173 listens on another port
+koshi: localhost:5173 is in use on this machine. To listen on another port, run `koshi forward -L 5174:5173`.
 ```
 
 A terminal can forward each port by itself that a program in a pane listens on:
@@ -2158,13 +2312,30 @@ koshi: laptop did not start the forward: the person at that terminal denied the 
 
 `laptop` is the name of the terminal that got the request. When its port is in
 use, the message reads `laptop did not start the forward: localhost:5173 is in
-use on that machine; koshi forward -L 5174:5173 listens on another port`.
+use on that machine. To listen on another port, run `koshi forward -L
+5174:5173`.`
 
-A forward never connects to the ssh agent. To share the agent, run `koshi forward
-ssh-agent` as the next section describes. A socket path that the terminal cannot
-read is refused. A forward to a socket connects to the path that its symbolic
-links lead to when you run the command, and the question shows that path. A socket
-in a session folder is refused.
+A forward never connects to the ssh agent. The agent is the socket or pipe that
+`SSH_AUTH_SOCK` names, and every other one that answers as an ssh agent does,
+such as the ones of 1Password and Secretive. The terminal sends nothing to a
+socket or a pipe before you allow its forward:
+
+1. It asks you about the socket or the pipe.
+2. After `Allow once`, it asks the socket for its list of keys. It reads the
+   first 5 bytes of the answer and waits 1 second at most.
+3. If the socket answers as an ssh agent does, the forward is refused. If it
+   answers something else or closes the connection, the forward starts.
+4. If no answer arrives, a second question ends with
+   `koshi could not tell whether this is an ssh agent`. After `Allow once` on
+   that question, the terminal asks the socket again. The forward starts unless
+   the socket answers as an ssh agent does.
+
+`koshi forward` in the pane waits for both questions. An agent behind a TCP port
+is not checked. To share the agent, run `koshi forward ssh-agent` as the next
+section describes. A socket path that the terminal cannot read is refused. A
+forward to a socket connects to the path that its symbolic links lead to when you
+run the command, and the question shows that path. A socket in a session folder
+is refused.
 
 When `allow-remote-actions` turns off, the terminal ends every forward that panes
 started, and the open connections close.
@@ -2186,18 +2357,18 @@ The viewer config of `desk` can share the agent without the command. Put
 `share-sockets "SSH_AUTH_SOCK"` in the `remote-server "desk"` block of
 [`koshi.kdl`](koshi.md#remote-server), with `allow-remote-actions #true`. With
 neither the command nor the setting, the session asks `pane …a1b2 on desk asks
-to use your ssh agent (SSH_AUTH_SOCK)` on the receiving terminal. The first
+to use your ssh agent (SSH_AUTH_SOCK).` on the receiving terminal. The first
 connection waits for `Allow once`, `Always for desk` or `Deny`. `Always for
 desk` writes the variable into `share-sockets` for that server; a failed write
 posts `share-sockets was not saved: <detail>` and leaves the config unchanged.
-[`koshi.kdl`](koshi.md#viewer-socket-variables)
-describes the fixed path that panes see and the refusal a denied connection
-gets. No key bytes leave this terminal. Each new connection selects the agent
-of the pane's last typist; existing connections keep their selected agent.
+[`koshi.kdl`](koshi.md#viewer-socket-variables) describes the fixed path that
+panes see and the refusal a denied connection gets. No key bytes leave this
+terminal. Each new connection selects the agent of the pane's last typist;
+existing connections keep their selected agent.
 
 The command needs a saved server. With no server saved as `desk`, it is refused
-with ``koshi: invalid arguments: no saved server is named desk; run `koshi remote
-list` ``.
+with ``koshi: invalid arguments: No saved server is named desk. Run `koshi
+remote list`. ``.
 
 ### Copies made in a pane
 
@@ -2282,13 +2453,13 @@ OS ([koshi.md](koshi.md#file-transfer)).
    prints `report.pdf is already on this machine: /home/user/report.pdf`
    and exits 0.
 4. The terminal that receives asks first: `desk sends report.pdf (2.1 MB) to
-   /home/user/Downloads`, with Save and Decline
+   /home/user/Downloads`, with Save and Deny
    ([keybinding.md](keybinding.md)). While it asks, the verb prints
    `waiting for alice (laptop) to accept report.pdf` on standard error when
    standard error is a terminal.
 5. The verb prints one line per saved entry,
    `saved as report.pdf in the download folder of alice (laptop)`, and
-   exits 0. A decline prints `alice (laptop) declined report.pdf` and exits
+   exits 0. A deny prints `alice (laptop) denied report.pdf` and exits
    1.
 6. If the link of the receiving terminal drops, the verb prints
    `alice (laptop) disconnected; waiting for it to join again` on standard
@@ -2309,8 +2480,8 @@ the download mark of the OS ([koshi.md](koshi.md#file-transfer)).
 1. A relative remote path starts in the home folder of the account that runs
    the server's sessions.
 2. An entry of the same name in the destination folder is refused before the
-   first byte: `/home/user/Downloads/db.dump exists; add --replace to replace
-   it`. `--replace` replaces it. A folder is replaced whole.
+   first byte: `/home/user/Downloads/db.dump exists. Add --replace to replace
+   it.`. `--replace` replaces it. A folder is replaced whole.
 3. Each file arrives in `.<name>.koshi-partial` beside its destination, under
    the name the server lists for it: of two files named `report.pdf`, the
    second arrives as `report (2).pdf`. If a run stops, the next run of the
@@ -2321,9 +2492,9 @@ the download mark of the OS ([koshi.md](koshi.md#file-transfer)).
    saves one of those names into the same folder is refused:
    `/home/user/Downloads/.db.dump.koshi-partial is being written by another
    koshi download`.
-5. Two entries where one has the partial name of the other are refused
-   before the first byte: `.a.koshi-partial is the name koshi gives the copy
-   of a while it downloads; download them in two runs`.
+5. Two entries where one has the partial name of the other are refused before
+   the first byte: `.a.koshi-partial is the name koshi gives the copy of a
+   while it downloads. Download them in two runs.`.
 6. The verb prints the path of each saved entry, one per line.
 
 `koshi upload --remote <server> <local path>...` copies files and folders of
@@ -2337,15 +2508,14 @@ Both `--remote` verbs need a token that reaches every session of the server.
 A token for one session is refused:
 `this token reaches one session; koshi download --remote needs a token for
 the whole machine`. A server that runs no session is refused with exit code 3:
-`` desk runs no session; run `koshi` on desk to start one, then `koshi join
---remote desk` here to open it ``.
+`` desk runs no session; `koshi --remote desk` starts one ``.
 
-If the connection drops, the verb prints `koshi download: the connection to
-the session ended; dialing again` on standard error, and connects again in the
-same run to continue the copy. The first new dial goes out 1 second after the
-drop. Each dial that fails, and each connection that drops again before a new
-byte moved, doubles the pause before the next dial, up to 8 seconds: 1, 2, 4,
-8, then 8 seconds. A dial that cannot reach the server, or finds it restarting,
+If the connection drops, the verb prints `koshi download: the connection to the
+session ended. koshi dials again.` on standard error, and connects again in the same
+run to continue the copy. The first new dial goes out 1 second after the drop.
+Each dial that fails, and each connection that drops again before a new byte
+moved, doubles the pause before the next dial, up to 8 seconds: 1, 2, 4, 8,
+then 8 seconds. A dial that cannot reach the server, or finds it restarting,
 counts as a failed dial. When the next pause would end 120 seconds or more
 after the drop, the verb stops and exits 1 with the last failure. A connection
 that moved new bytes before it dropped starts the count again. A refusal ends
@@ -2360,8 +2530,8 @@ created.
 
 One copy holds at most 65,536 files and folders, and the list of their names
 takes at most 15,396,864 bytes of JSON. A larger copy is refused before the
-first byte: `the list of the files and folders takes more than 15396864 bytes,
-the most one transfer sends; send fewer files, or files with shorter names`.
+first byte: `The list of the files and folders takes more than 15396864 bytes,
+the most one transfer sends. Send fewer files, or files with shorter names.`.
 The same limits apply to a paste or a drop of files on the window.
 
 Progress goes to standard error only when standard error is a terminal:
@@ -2378,7 +2548,7 @@ laptop, `~/koshi/desk/home/user/report.md` is `/home/user/report.md` of
 `koshi folder <server>` mounts the folder and prints its path. `koshi folder
 <server> --close` unmounts it. The system refuses the unmount while an app
 holds a file of the folder open. A Ctrl+click on a file path
-([koshi.md](koshi.md#opening-a-file-with-ctrlclick)) mounts the folder by
+([koshi.md](koshi.md#opening-a-link-a-file-or-a-folder-with-ctrlclick)) mounts the folder by
 itself.
 
 - Your access must open the whole server. A token for one session gives no
@@ -2394,6 +2564,8 @@ itself.
 - The folder unmounts after `session-folder-idle-minutes`
   ([koshi.md](koshi.md#remote-server)) with no terminal of your machine attached
   to the server.
+- While the server runs a koshi release that cannot connect with yours, the
+  folder dials it again every 60 seconds.
 
 The folder shows the permissions that your account on the server has. A file that
 the account can read and not write shows no write permission, and an app that
@@ -2434,6 +2606,21 @@ a card that asks what to do:
 | the edit that your machine kept does not read | `Keep`, `Discard` |
 | you deleted the file on your machine, and koshi stopped before the server deleted it | `Keep the file`, `Send the deletion` |
 
+If 2 or more files wait with the first question, one card asks about all of
+them: `30 saved files are not on desk yet.`
+
+- `Send all`, or `y`, sends each of them. A file that changed or went on the
+  server is not overwritten, and gets its own card. An edit that was saved again
+  after the card counted it stays, and gets a new card.
+- `Look at each`, or `n`, shows one card per file.
+
+No answer discards more than one edit. A deletion always has its own card.
+If two terminals answer, the first answer counts, and the other one reads
+`Another terminal answered the question about <file>.`.
+
+A card too narrow for the full words shows `Look`, `Mine`, `Both`, `Send` or
+`Keep`.
+
 `Keep it on this machine` saves your whole version in the download folder, as a
 file that only your account can read.
 `Show` names the parts that you changed, and the card comes back. `Keep`
@@ -2447,13 +2634,22 @@ the app, then answer again. If the app saves the file again before you answer, a
 new card asks about the newer save, and an answer to the older card changes
 nothing.
 
+If the server ends your access, no card can send the waiting edits.
+`koshi folder <server> --keep <folder>` copies each of them into `<folder>` and
+prints the paths. The edits keep waiting. The notification that your access
+ended names this command, and so does the error of `koshi folder <server>`. A
+file takes its name in `<folder>` only when it is whole. A stopped command can
+leave a file whose name starts with `.koshi-partial-`. Run it while the folder of that server
+is not mounted. While it is mounted, open the files under `~/koshi/<server>`.
+
 Some apps save a new file and rename it over the old one. While the server is
 connected, the rename waits until the server has the new file.
 
 One message in each attached terminal says where your files stand, and a newer
-one takes its place: `report.pdf → desk · saved` after a save, `12 files → desk ·
-saved` after a `git commit`, and `3 edits wait for desk` while the server cannot
-be reached. Saves that follow each other within 10 seconds are counted together.
+one takes its place: `report.pdf → desk · saved` after a save, `12 files → desk
+· saved` after a `git commit`, and `3 edits wait for d.esk` while the server
+cannot be reached. Saves that follow each other within 10 seconds are counted
+together.
 
 #### While the server cannot be reached
 
@@ -2478,10 +2674,40 @@ your train enters a tunnel. `notes.md` still opens, lists and saves at once.
    shows in the folder again. A message says so: `desk kept notes.md, which you
    deleted: it changed there`.
 
+The same holds after a restart of your machine with no network. The router of
+your machine mounts, when it starts, the folder of each server that has a
+waiting edit. The router starts with the first `koshi` command that needs it,
+and at login after `koshi autostart on`. The folder then shows the names that
+your machine holds bytes or a waiting edit for, and such a list is not the whole
+folder:
+
+- On Linux, a list shows those names and then fails with `Host is down`.
+  Example: `ls` prints the names and the error, and `rsync --delete` from the
+  folder deletes nothing.
+- On macOS, a folder that your machine holds no whole list of does not open:
+  `Permission denied`. A file that your machine holds opens by its path. So
+  does a path that an editor or the terminal remembers. Browsing to it does not
+  work until the server is back.
+
+A folder that your machine holds nothing of never shows as empty.
+
+On macOS, a link that stops with no error can be found only by the first read
+that needs the server. That one read of a folder with no whole list fails with
+`Host is down`. The programs of macOS, such as `/usr/bin/rsync`, take a failed
+read for the end of the folder. Do not mirror the session folder with
+`rsync --delete` on macOS.
+
 These fail with `Host is down` until the server is back: the bytes of a file that
 your machine never read, a new folder, a new link, and the rename or the deletion
-of a folder. The first one after the link went down can wait up to 10 seconds.
-The rename of a file whose bytes your machine does not hold fails too.
+of a folder. The rename of a file whose bytes your machine does not hold fails
+too.
+
+A link can go silent: it passes nothing and closes nothing. The first save or
+read that needs the server then waits about 3 seconds, or longer on a link with
+a long round trip. After that, each one answers at once. Example: `:wq` in vim
+ends after about 3 seconds, and the server gets the file when it is back. If the
+link closes and the server does not answer, the first one can wait up to 10
+seconds.
 
 #### Many small files
 
@@ -2491,8 +2717,9 @@ of a folder, koshi fetches the other small files of that folder together, up to
 and covers the next folders too. It ends when the app reads something else. When
 an app looks into a third folder of one parent folder, each at most 2 seconds
 after the one before it, koshi lists that parent with its subfolders, up to
-10 000 entries. Example: `grep -r TODO` over 1 800 files in 100 folders asks the
-server about 10 times for file contents.
+10 000 entries. The server adds subfolders for 1 second at most, and each other
+folder is listed when an app first uses it. Example: `grep -r TODO` over 1 800
+files in 100 folders asks the server about 10 times for file contents.
 
 The first `git status` in the folder reads every file of the repository: `git`
 compares the time and the number of each file with the ones that it noted, and
@@ -2515,10 +2742,10 @@ that an app only empties or cuts goes to the server about 1 second later.
 
 The folder cannot show an entry whose name is not valid text, or, from a server
 that runs Linux or macOS, a name with a backslash. The other entries of that
-folder show. When a program lists such a folder, each attached terminal gets one
-message: `desk's /home/user/proj holds 3 names that this machine cannot show:
-a\b, c\d, e\f`. koshi names each folder once while the session folder is mounted,
-and 20 folders at most.
+folder show. When a program lists such a folder, each attached terminal gets
+one message: `desk's /home/user/proj holds 3 names that this machine cannot
+show: a\.b, c\d, e\f`. koshi names each folder once while the session folder is
+mounted, and 20 folders at most.
 
 If the server refused the last save of a file, such as for a full disk, an app
 that saves and syncs the file again gets the reason as an error, once. On macOS,
@@ -2591,6 +2818,58 @@ including a machine running nothing at all.
 session id or its exact generated name. A name must match exactly one running
 session.
 
+## Starting koshi with the machine
+
+koshi does not start with the machine until you run `koshi autostart on` on it.
+
+| Command | Result |
+|---|---|
+| `koshi autostart on [--yes]` | Say what is registered and when koshi starts, ask once, then register |
+| `koshi autostart off` | Remove the registration. Running sessions and the router keep running |
+| `koshi autostart status` | Ask the system whether koshi is registered, for which program, and when it starts |
+
+| System | What `on` registers | When koshi starts |
+|---|---|---|
+| Linux with systemd | the user unit `koshi-router.service`, and lingering for your account | with the machine, before anyone logs in |
+| macOS | the LaunchAgent `io.github.gohyuhan.koshi.router` in `~/Library/LaunchAgents` | when you log in |
+| Windows | a task of the Task Scheduler for your account | when you log in |
+| Linux with no systemd | nothing; the message names the command that your init system must run | - |
+
+On macOS and Windows, no other machine can connect after a restart until you log
+in. `on` opens no port: `koshi invite` opens it.
+
+The system starts the router of koshi. If a router runs already, the new program
+waits and takes over when that router ends. If the router fails or is killed,
+it starts again. After 3 ends in 5 minutes, it stays stopped. With no session
+and no remote port, the router ends, and it starts again at the next start of
+the system or at the next koshi command.
+
+On Linux, lingering also starts your other user units with the machine. `off`
+turns lingering off only if `on` turned it on and you are logged in on the
+machine. With lingering off again, logging out ends the sessions of the router
+that systemd started. If you are not logged in, such as in a pane that you reach
+from another machine, `off` leaves lingering on, because turning it off then ends
+the running sessions, and names `loginctl disable-linger`.
+
+On Windows, a standard account can be refused. koshi then asks for an
+administrator once.
+
+The registration names a path that stays the same after an update: the `opt`
+link of Homebrew, the `current` folder of Scoop, and your own path for any other
+install. If you move the program, run `koshi autostart on` again.
+`koshi doctor` fails when the registration names a program that is gone or is
+another koshi.
+
+`on` copies `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `XDG_CONFIG_HOME`,
+`XDG_DATA_HOME`, `XDG_STATE_HOME` and `KOSHI_RUNTIME_DIR` into the unit or the
+LaunchAgent.
+
+`koshi autostart` is refused with `--remote`, as root, and in a pane that someone
+watches from another machine. A path that holds a control character, such as a
+newline, is refused. On Windows a path that holds `%` or `$(` is refused.
+
+Run `koshi autostart off` before you uninstall koshi.
+
 ## Checking the installation
 
 | Command | Result |
@@ -2612,6 +2891,7 @@ session directory   ok       sessions are advertised in /tmp/koshi-1000 (mode 70
 remote access       ok       koshi.kdl names no remote listen address, and this machine holds 0 standing grants                                                  -
 remote listener     ok       no router runs, so nothing is listening                                                                                             -
 remote connections  ok       no router runs, so nothing from another machine is connected                                                                        -
+autostart           ok       koshi is not registered to start with this machine                                                                                  -
 uploads             ok       14 folders, 312 MB; each is deleted 30 days after it arrived; 2 unfinished (12 MB), each deleted 1 day after it started unless an upload is sending to it  -
 terminal focus      ok       no client is attached                                                                                                               -
 ```
@@ -2643,6 +2923,7 @@ The checks run in this order:
 | `remote access` | `koshi.kdl`'s remote listen address, and how many access grants still stand |
 | `remote listener` | The address of the running router's remote port, whether the port is open or why it is closed, the fingerprint of the certificate it presents, and whether `koshi.kdl` names that address now |
 | `remote connections` | How many open connections the running router holds from another machine |
+| `autostart` | The program that the `koshi autostart` registration names: it fails when that program is gone or is another koshi, and warns when the system cannot say |
 | `uploads` | How many finished and unfinished uploads the uploads folder of this machine holds, their sizes, and `koshi.kdl`'s `file-transfer.upload-cleanup-days` |
 | `session folder` | On Linux only: whether `PATH` holds the `fusermount3` program of the `fuse3` package, which `koshi folder` mounts with |
 | `terminal focus` | The terminal focus each attached client last reported, and whether a client sends no focus reports |
@@ -2750,9 +3031,9 @@ ends, so panes that started before the update keep their old `PATH` entry.
 
 ### Opening files and links
 
-Ctrl+click a file path in the focused pane of a session on another machine to
-open that file on your own machine
-([koshi.md](koshi.md#opening-a-file-with-ctrlclick)).
+Ctrl+click a link, a file path or a folder path in the focused pane of a session
+of another machine to open it on the machine of your terminal
+([koshi.md](koshi.md#opening-a-link-a-file-or-a-folder-with-ctrlclick)).
 
 `koshi open <path or url>...` in a pane opens each target on the terminal
 attached to that session, in order. It exits 0 when that terminal opened every
@@ -2776,7 +3057,11 @@ target. Otherwise it exits 1 and prints the reason of the first failure.
    forwards a loopback port, a link that can hide where it goes, and more than
    5 targets in 10 seconds ask the person at that terminal first. A link with a
    space, a control character or a host that starts with `-` is refused. The
-   question goes when `koshi open` ends.
+   question goes when `koshi open` ends. When a file or folder can run a
+   program on that terminal, a second question follows, such as `pane …a1b2 on
+   desk asks to open desk's file /home/user/run.sh. Opening it can run a
+   program.` ([koshi.md](koshi.md#opening-a-link-a-file-or-a-folder-with-ctrlclick)
+   states what counts).
 4. A refusal prints one line, such as `no attached terminal can open the
    target`, `several terminals can open the target: client-<id>, client-<id>;
    name one with --client <id>`, `the receiving terminal does not allow
@@ -2852,6 +3137,16 @@ terminal that shows the pane gives it: the per-axis minimum of those sizes. A
 bigger terminal draws the rest of the pane in the theme's letterbox color. A
 pane fullscreen on a big terminal still runs at the size a smaller terminal
 shows it tiled.
+
+A client that can move its view over a pane, such as an app on a phone, does
+not shrink a pane for the other clients. Its size counts only while every
+client that shows the pane can move its view. The same rule gives the size of a
+floating pane and of a new split. A terminal that runs `koshi` cannot move its
+view.
+
+Example: `vim` runs at `178x48` in a `180x50` pane area. A phone with a `48x40`
+pane area opens the same tab. `vim` stays at `178x48`, and the phone shows a
+part of it. When the terminal detaches, `vim` takes `46x38`.
 
 A resize moves a border by the same share of the split on every terminal. The
 share does not depend on the terminal that sends the resize.

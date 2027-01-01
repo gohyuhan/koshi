@@ -21,12 +21,15 @@ pub mod app;
 /// ending, and a broken link to a session on this machine end the client.
 pub mod attach;
 
+mod console_colors;
+mod console_glyphs;
 mod floating_pane_tray;
 
 pub mod input;
 
 mod keybinding_hint_popup;
 
+mod motion;
 pub mod mouse;
 
 mod notification_center;
@@ -34,11 +37,18 @@ mod notification_history;
 mod notification_toast;
 mod paste_classifier;
 mod prompt_card;
+
+/// The list of the sessions of this machine and of every saved server.
+pub mod session_list;
+mod session_list_popup;
+
 mod viewer_opener;
 
 /// The outer terminal an attached client owns: its viewer, its input thread,
 /// and painting frames into it.
 pub(crate) mod terminal;
+
+pub use terminal::{probe_terminal_pictures, TerminalPictures};
 
 pub mod theme;
 
@@ -60,6 +70,8 @@ use koshi_core::event::{HeldCommandRejection, RejectReason};
 use koshi_core::geometry::Direction;
 use koshi_core::key::PendingKeySequence;
 use koshi_core::lock::LockMode;
+use koshi_core::notification::end_sentence;
+use koshi_core::notification::NotificationId;
 use koshi_core::notification::{NotificationSeverity, MAX_QUEUED_NOTIFICATION_COUNT};
 use koshi_core::registry::ActionRegistry;
 use koshi_core::{
@@ -71,6 +83,7 @@ use koshi_ipc::protocol::PaintedInputView;
 use koshi_ipc::transfer::TransferId;
 use koshi_layout::placement::PlacedTabLayout;
 use koshi_observability::cleanup::TerminalCleanupGuard;
+use koshi_renderer::border_glyphs::BorderGlyphSet;
 use koshi_renderer::notification::WaitingEditChoice;
 use koshi_renderer::placement::{PlacedPreview, PlacementPreviewError};
 use koshi_renderer::prompt_card::PromptCardButton;
@@ -79,7 +92,7 @@ use koshi_renderer::snapshot::{
     ClientSnapshot, FloatingPaneTray, LinkStatus, LinkedTag, PlacementHandleHover,
     PlacementPreview, PlacementSnapshot, RenderSnapshot, SessionSnapshot,
 };
-use koshi_renderer::theme::Theme;
+use koshi_renderer::theme::{ColorDepth, Theme};
 use koshi_renderer::{ChromeButton, TooltipHover};
 
 use crate::input::InputReadClock;
@@ -89,6 +102,7 @@ use crate::notification_history::{
     NotificationCenterState, NotificationHistory, NotificationTakeError,
 };
 use crate::prompt_card::PromptCardState;
+use crate::session_list_popup::{PickedSessionListRow, SessionListChoice, SessionListPopup};
 
 #[cfg(test)]
 mod tests;
@@ -113,7 +127,7 @@ pub(crate) const RECONNECTED_TAG_DURATION: Duration = Duration::from_secs(2);
 /// paste request the session dropped: each one typed against a frame older
 /// than the last move of the viewer's input pane by others.
 pub(crate) const DROPPED_INPUT_NOTIFICATION_TEXT: &str =
-    "Keys not sent: your view changed as you typed";
+    "Keys not sent: your view changed as you typed. Type them again.";
 
 /// The viewer-owned state for one placement interaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +307,36 @@ pub(crate) struct ViewerRestorePoint {
     pointer_hover: PointerHover,
 }
 
+/// The rows of one card that were on the screen, from its top border down,
+/// in one or more frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadCardRows {
+    /// The card's entry.
+    notification_id: NotificationId,
+    /// The width of the center's body the rows were counted in.
+    body_column_count: u16,
+    /// How many rows were on the screen, counted from the top border.
+    row_count: usize,
+    /// Whether the card's bottom border is one of them.
+    is_whole: bool,
+}
+
+/// What the terminal shows of the notification center, as the last frame
+/// written to it draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaintedNotificationCenter {
+    /// It shows no center, and no key is held back.
+    Absent,
+    /// It shows the center.
+    Drawn,
+    /// It shows a center that closed when its last question ended. Every key
+    /// is held back.
+    DrawnAfterItsQuestionsEnded,
+    /// It stopped showing such a center at this instant. A key read at or
+    /// before it is held back.
+    GoneSince(Instant),
+}
+
 /// What a viewer's pointer is over at its pointer cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct PointerHover {
@@ -326,9 +370,9 @@ pub(crate) enum PlacementInputAction {
     /// Send `command` under `command_id`, issued by this viewer's key
     /// binding: the `MoveFloatingPane` that floating pane move mode recorded
     /// as sent, the `FocusPane` that focuses the floating pane that floating
-    /// pane move mode selected, or the command of the floating pane tray's
-    /// selected tile: a `ToggleFloatingPaneMinimized`, or the `NewPane` of the
-    /// `+ new` tile.
+    /// pane move mode selected, the command of the floating pane tray's
+    /// selected tile (a `ToggleFloatingPaneMinimized`, or the `NewPane` of the
+    /// `+ new` tile), or the `FocusPane` of the selected notification card.
     SubmitCommand {
         /// The id the command carries.
         command_id: CommandId,
@@ -385,8 +429,8 @@ pub(crate) enum FileUploadAction {
 pub(crate) enum DownloadAnswer {
     /// Save the offer's files to this machine's download folder.
     Save,
-    /// Decline the offer.
-    Decline,
+    /// Deny the offer.
+    Deny,
 }
 
 /// How this viewer answers an open request's question.
@@ -498,6 +542,11 @@ pub struct Client {
     /// The multi-chord binding being typed, if any. Held chords belong to
     /// koshi and never reach a pane.
     pending_key_sequence: Option<PendingKeySequence>,
+    /// What the terminal shows of the notification center, which decides the
+    /// keys held back ([`Client::is_key_for_closed_center`]).
+    painted_notification_center: PaintedNotificationCenter,
+    /// How far the selected card of the center was on the screen.
+    read_card_rows: Option<ReadCardRows>,
     /// The read times of this terminal's input events, shared with its input
     /// thread: no input timer is judged at the clock while an event the thread
     /// read is still on its way.
@@ -601,6 +650,15 @@ pub struct Client {
     /// or `None` while it is closed. It stays open over every other mode, and
     /// while the viewer is not [`LinkStatus::Linked`].
     keybinding_hint_popup: Option<KeybindingHintPopupState>,
+    /// The open session list, or `None` while it is closed.
+    session_list: Option<SessionListPopup>,
+    /// The row picked in the session list that the attachment has not taken.
+    session_list_choice: Option<SessionListChoice>,
+    /// What the list showed of that row.
+    picked_session_list_row: Option<PickedSessionListRow>,
+    /// Whether `koshi actions run` may work the session list: the session runs
+    /// on this machine, and this viewer reaches what its account reaches.
+    is_session_list_requestable: bool,
     /// The prompt card this viewer shows at the bottom of its pane area,
     /// or `None` while it shows none. The attachment sets it while a paste
     /// upload asks or runs. It stays while the link to the session drops.
@@ -626,12 +684,15 @@ pub struct Client {
     /// attach loop last took them, oldest first: the entry number of the edit
     /// and the choice.
     queued_waiting_edit_answers: Vec<(u64, WaitingEditChoice)>,
+    /// The answer to the question about every saved file that waits, given
+    /// since the last take: `Some(true)` for `Send all`.
+    queued_waiting_summary_answer: Option<bool>,
     /// The answer to the question whether the server of this attachment may
     /// act on this machine, given since the attach loop last took it.
     answered_can_server_act_on_viewer: Option<bool>,
-    /// The answer to the question whether to open the clicked file, given since
-    /// the attach loop last took it: `true` for `Open`.
-    answered_should_open_clicked_file: Option<bool>,
+    /// The answer to the question whether this terminal moves to a saved
+    /// server, until the attach loop takes it: `true` for `Allow`.
+    answered_move_request: Option<bool>,
     /// The keyboard focus the outer terminal last reported: `Some(true)` after
     /// `CSI I`, `Some(false)` after `CSI O`, and `None` before its first
     /// report.
@@ -679,6 +740,8 @@ impl Client {
             is_mouse_selection_enabled: false,
             painted_input_view: None,
             pending_key_sequence: None,
+            painted_notification_center: PaintedNotificationCenter::Absent,
+            read_card_rows: None,
             input_read_clock: Arc::default(),
             last_mouse_press: None,
             mouse_capture: None,
@@ -703,6 +766,10 @@ impl Client {
             pane_move_mode: None,
             floating_pane_tray: None,
             keybinding_hint_popup: None,
+            session_list: None,
+            session_list_choice: None,
+            picked_session_list_row: None,
+            is_session_list_requestable: false,
             prompt_card: None,
             notification_history: NotificationHistory::from_client_id(client_id),
             queued_download_answers: Vec::new(),
@@ -711,8 +778,9 @@ impl Client {
             queued_clipboard_read_answers: Vec::new(),
             queued_forward_start_answers: Vec::new(),
             queued_waiting_edit_answers: Vec::new(),
+            queued_waiting_summary_answer: None,
             answered_can_server_act_on_viewer: None,
-            answered_should_open_clicked_file: None,
+            answered_move_request: None,
             reported_is_terminal_focused: None,
             is_output_terminal: false,
             _terminal_cleanup_guard: terminal_cleanup_guard,
@@ -853,7 +921,12 @@ impl Client {
         let has_keybindings_layer_gone = config_layers.find_keybindings_config_layer().is_none()
             && self.config_layers.find_keybindings_config_layer().is_some();
         self.client_config = config_layers.resolve_effective_client_config();
-        self.theme = theme::resolve_theme(&self.client_config.theme);
+        let color_depth = self.theme.color_depth;
+        self.theme = Theme {
+            border_glyph_set: self.theme.border_glyph_set,
+            ..theme::resolve_theme(&self.client_config.theme)
+        };
+        self.theme.reduce_colors(color_depth);
         self.config_layers = config_layers;
         if let Some(keymap_layers) = applied_keymap_layers {
             self.keymap_catalog = KeymapHintCatalog::from_keymap_layers_config_and_registry(
@@ -883,6 +956,12 @@ impl Client {
     #[must_use]
     pub fn get_client_id(&self) -> ClientId {
         self.client_id
+    }
+
+    /// Whether a notification entry asks this viewer a question of its
+    /// session or its server.
+    pub(crate) fn has_waiting_question(&self) -> bool {
+        self.notification_history.has_session_question_entry()
     }
 
     /// Record `client_id`, the identifier the session minted for this viewer's
@@ -977,10 +1056,14 @@ impl Client {
     /// ([`close_notification_center`](Self::close_notification_center)): the
     /// local input modes that end with the link to the session. Pane
     /// placement mode, the move chooser, floating pane move mode, and the
-    /// keybinding hint popup stay on.
+    /// keybinding hint popup stay on. A center that opened for a question
+    /// holds back the keys pressed while the screen still draws it
+    /// ([`is_key_for_closed_center`](Self::is_key_for_closed_center)).
     pub(crate) fn close_link_bound_input_modes(&mut self) {
         self.close_floating_pane_tray();
+        self.close_notification_center_of_ended_question();
         self.close_notification_center();
+        self.close_session_list();
     }
 
     /// The client's own outer-terminal size in cells.
@@ -995,8 +1078,15 @@ impl Client {
     /// `12x30` closes it. Any other size that changes the popup's text width
     /// builds the open popup's rows again for that width.
     pub fn set_viewport_size(&mut self, viewport_size: Size) {
+        // A resized terminal no longer shows the frame drawn before.
+        if self.viewport_size != viewport_size {
+            self.record_painted_notification_center(false, Instant::now());
+        }
         self.viewport_size = viewport_size;
         self.fit_keybinding_hint_popup_to_viewport();
+        if self.session_list.is_some() {
+            self.fit_session_list_to_viewport();
+        }
     }
 
     /// Record the session that supplies the current event stream. Another
@@ -1746,13 +1836,12 @@ impl Client {
     /// `repeat_count` rises by `rejection_count`
     /// ([`post_core_notification`](Self::post_core_notification)).
     ///
-    /// Example: `core:confirm-pane-placement` with the hint `placement
-    /// preview is stale; confirm again` posts `core:confirm-pane-placement:
-    /// placement preview is stale; confirm again`, `core:resize-pane-left`
-    /// with no hint and [`RejectReason::MinimumSize`] posts
-    /// `core:resize-pane-left: below minimum size`, and a mouse command with
-    /// no hint and [`RejectReason::TargetGone`] posts `target no longer
-    /// exists`.
+    /// Example: `core:confirm-pane-placement` with the hint `Placement preview
+    /// is stale. Confirm again.` posts `core:confirm-pane-placement: Placement
+    /// preview is stale. Confirm again.`, `core:resize-pane-left` with no hint
+    /// and [`RejectReason::MinimumSize`] posts `core:resize-pane-left: below
+    /// minimum size`, and a mouse command with no hint and
+    /// [`RejectReason::TargetGone`] posts `target no longer exists`.
     pub(crate) fn post_command_rejection(
         &mut self,
         fired_action: Option<&ActionReference>,
@@ -1771,7 +1860,7 @@ impl Client {
         };
         self.post_core_notification(
             NotificationSeverity::Warning,
-            &rejection_text,
+            &end_sentence(&rejection_text),
             rejection_count,
             created_at,
         );
@@ -1823,6 +1912,11 @@ impl Client {
     #[must_use]
     pub(crate) fn get_notification_history(&self) -> &NotificationHistory {
         &self.notification_history
+    }
+
+    /// Record whether `koshi actions run` may work the session list.
+    pub(crate) fn set_session_list_requestable(&mut self, is_requestable: bool) {
+        self.is_session_list_requestable = is_requestable;
     }
 
     /// Record whether the session runs on this viewer's machine
@@ -2029,6 +2123,19 @@ impl Client {
     #[must_use]
     pub fn get_theme(&self) -> &Theme {
         &self.theme
+    }
+
+    /// Set the corners of every box in this client's frames. A config reload
+    /// keeps them.
+    pub fn set_border_glyph_set(&mut self, border_glyph_set: BorderGlyphSet) {
+        self.theme.border_glyph_set = border_glyph_set;
+    }
+
+    /// Draw this client's frames in the colors a terminal of `color_depth`
+    /// shows ([`Theme::reduce_colors`]). A config reload keeps them. Call it
+    /// once, before the first frame.
+    pub fn set_color_depth(&mut self, color_depth: ColorDepth) {
+        self.theme.reduce_colors(color_depth);
     }
 
     /// Whether this viewer grabs the mouse for text selection, as the session

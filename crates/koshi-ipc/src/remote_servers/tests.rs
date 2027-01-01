@@ -498,8 +498,7 @@ fn a_name_another_machine_holds_is_refused_rather_than_doubled() {
     );
     assert_eq!(
         save_refusal.to_string(),
-        "the name work already belongs to desk.local:7654; run `koshi remote forget work` \
-         first, or pick another name"
+        "The name work already belongs to desk.local:7654. Run `koshi remote forget work` first, or pick another name."
     );
     assert_eq!(store.saved_servers.len(), 1, "and nothing was added");
     assert_eq!(
@@ -988,8 +987,7 @@ fn a_refusal_over_an_address_held_as_a_name_says_how_to_free_it() {
 
     assert_eq!(
         save_refusal.to_string(),
-        "the name laptop.local:7654 already belongs to desk.local:7654; run \
-         `koshi remote forget laptop.local:7654` first, or pick another name"
+        "The name laptop.local:7654 already belongs to desk.local:7654. Run `koshi remote forget laptop.local:7654` first, or pick another name."
     );
     assert_eq!(
         store.forget_saved_server("laptop.local:7654"),
@@ -1156,8 +1154,7 @@ fn saving_a_server_replaces_the_records_it_covers_and_refuses_one_it_shares_an_a
         .expect_err("one address belongs to another server");
     assert_eq!(
         save_refusal.to_string(),
-        "the name desk.local:7654 already belongs to 192.0.2.20:7654, desk.local:7654; run \
-         `koshi remote forget desk.local:7654` first, or pick another name"
+        "The name desk.local:7654 already belongs to 192.0.2.20:7654, desk.local:7654. Run `koshi remote forget desk.local:7654` first, or pick another name."
     );
     assert_eq!(store.saved_servers, vec![covering_server]);
 }

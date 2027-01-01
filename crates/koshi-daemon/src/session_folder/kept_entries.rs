@@ -168,6 +168,9 @@ struct KeptListing {
     /// more than [`MAX_LISTED_ENTRY_COUNT_ON_MISS`] entries, or it cannot be
     /// listed.
     is_listing_on_miss_refused: bool,
+    /// [`KeptEntries::name_change_count`] at the last change of the names that
+    /// the folder shows. `0` before the first change.
+    names_change_number: u64,
 }
 
 impl KeptListing {
@@ -185,7 +188,23 @@ impl KeptListing {
             is_complete: false,
             has_been_complete: false,
             is_listing_on_miss_refused: false,
+            names_change_number: 0,
         }
+    }
+
+    /// Whether the folder shows the name `name`.
+    fn has_name(&self, name: &str) -> bool {
+        !matches!(
+            self.entry_state_by_name.get(name),
+            None | Some(KeptEntryState::Absent)
+        )
+    }
+
+    /// The names that the folder shows, in name order.
+    fn list_names(&self) -> impl Iterator<Item = &String> {
+        self.entry_state_by_name
+            .keys()
+            .filter(|name| self.has_name(name))
     }
 
     /// An empty folder occupies one place.
@@ -372,6 +391,8 @@ pub(crate) struct KeptEntries {
     held_records: Vec<FileServiceWatchRecord>,
     /// The target of each link, as desk answered it last.
     link_target_by_path: BTreeMap<Vec<String>, KeptLinkTarget>,
+    /// The changes of the names of the kept listings, over all folders.
+    name_change_count: u64,
 }
 
 impl KeptEntries {
@@ -844,14 +865,20 @@ impl KeptEntries {
         }
     }
 
-    /// Set the lowest bit of the modified time of the folder at `path`: 0
-    /// while the folder's own listing stands with a watch or is checked at
-    /// each use, and 1 for every other folder.
+    /// Change the modified time of the folder at `path` into the time that the
+    /// folder shows. The lowest bit is 0 while the folder's own listing stands
+    /// with a watch or is checked at each use, and 1 for every other folder.
+    /// Twice the number of the last change of the folder's names is added.
     ///
     /// The macOS NFS client keeps the names it read from a folder until the
     /// folder's modified time differs. A folder that desk stops watching
     /// shows another time than before, and shows another time again after its
-    /// next use.
+    /// next use. A folder whose names change shows another time, also when
+    /// desk reports the same modified time before and after the change.
+    ///
+    /// Example: desk creates `a` and `b`, and each watch record gives the time
+    /// after both. The folder shows one time with `a` alone and another with
+    /// `a` and `b`.
     pub(crate) fn mark_folder_time(
         &self,
         path: &[String],
@@ -860,7 +887,13 @@ impl KeptEntries {
         let is_followed = self
             .listing(path)
             .is_some_and(|listing| listing.coverage != FolderCoverage::WatchLost);
+        let names_change_number = self
+            .listing(path)
+            .map_or(0, |listing| listing.names_change_number);
         folder_attributes.modified_time_unix_ns &= !1;
+        folder_attributes.modified_time_unix_ns = folder_attributes
+            .modified_time_unix_ns
+            .saturating_add_unsigned(2 * names_change_number);
         if !is_followed {
             folder_attributes.modified_time_unix_ns |= 1;
         }
@@ -1235,6 +1268,7 @@ impl KeptEntries {
             is_complete: true,
             has_been_complete: false,
             is_listing_on_miss_refused: false,
+            names_change_number: 0,
         };
         for (name, path_change) in self.list_entry_changes_since(path, started) {
             match &path_change.reported_state {
@@ -1428,6 +1462,11 @@ impl KeptEntries {
             if !listing.is_complete && !listing.has_been_complete {
                 listing.take_last_known_state(previous_listing);
             }
+            listing.names_change_number = previous_listing.names_change_number;
+            if !listing.list_names().eq(previous_listing.list_names()) {
+                self.name_change_count += 1;
+                listing.names_change_number = self.name_change_count;
+            }
         }
         self.remove_unit(path);
         self.kept_entry_count += listing.entry_count();
@@ -1566,7 +1605,12 @@ impl KeptEntries {
         };
         let listing = &mut unit.listing;
         self.kept_entry_count -= listing.entry_count();
+        let had_name = listing.has_name(name);
         listing.set_entry_state(name, entry_state);
+        if listing.has_name(name) != had_name {
+            self.name_change_count += 1;
+            listing.names_change_number = self.name_change_count;
+        }
         self.kept_entry_count += listing.entry_count();
         self.touch_path(parent);
         self.evict_excess_entries();
@@ -1627,6 +1671,15 @@ impl KeptEntries {
             .get(path)
             .filter(|link_target| link_target.file_version == link_attributes.file_version)
             .map(|link_target| link_target.target_names.clone())
+    }
+
+    /// The last attributes that desk gave of the entry at `path`, which names
+    /// no root.
+    pub(crate) fn find_attributes(&self, path: &[String]) -> Option<FileServiceAttributes> {
+        match self.plan_last_known_attributes(path) {
+            KeptEntryPlan::Answered(attributes) => Some(attributes),
+            _ => None,
+        }
     }
 
     pub(crate) fn remove_entry(&mut self, path: &[String]) {

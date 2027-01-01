@@ -30,9 +30,9 @@ use common::{
 /// The start of the warning about the clicked file, as the first row of text of
 /// its toast shows it.
 const CLICKED_FILE_WARNING_START: &str = if cfg!(windows) {
-    "this Windows"
+    "This Windows"
 } else {
-    "could not open"
+    "Could not open"
 };
 
 /// The rows of the client's screen, from the top.
@@ -125,7 +125,7 @@ fn start_desk_viewer() -> DeskViewer {
         &["join", "--remote", "desk", &session_id.to_string()],
         &[("KOSHI_RUNTIME_DIR", clicked_file_path.as_os_str())],
     );
-    wait_for_text_on_screen(&terminal_client, "BASE");
+    wait_for_text_on_screen(&terminal_client, "[?]");
     DeskViewer {
         terminal_client,
         clicked_file_path,

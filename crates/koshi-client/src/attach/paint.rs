@@ -140,13 +140,15 @@ fn build_render_snapshot_with_images(
                     FrameFloatingPane::Minimized {
                         floating_pane_id,
                         pane_id,
-                        pane_title,
+                        pane_name,
+                        pane_folder,
                         pane_count,
                         is_waiting,
                     } => FloatingPane::Minimized {
                         floating_pane_id: *floating_pane_id,
                         pane_id: *pane_id,
-                        pane_title: pane_title.as_deref().map(sanitize_reported_text),
+                        pane_name: pane_name.as_deref().map(sanitize_reported_text),
+                        pane_folder: pane_folder.as_deref().map(sanitize_reported_text),
                         pane_count: *pane_count,
                         is_waiting: *is_waiting,
                     },
@@ -219,6 +221,7 @@ fn build_tab_snapshot(frame_tab: &FrameTab) -> TabSnapshot {
         tab_id: frame_tab.tab_id,
         tab_name: sanitize_reported_text(&frame_tab.tab_name),
         layout_area: build_layout_area_snapshot(&frame_tab.layout_area),
+        last_pane_placement: frame_tab.last_pane_placement.clone(),
     }
 }
 
@@ -258,7 +261,7 @@ fn build_placement_preview(placement_preview: &PanePlacementPreview) -> Placemen
         source_pane_id: placement_snapshot.source_pane_id,
         source: match &placement_snapshot.source {
             PanePlacementSource::Tiled(source_tab_snapshot) => {
-                PlacementSource::Tiled(build_placement_tab_snapshot(source_tab_snapshot))
+                PlacementSource::Tiled(Box::new(build_placement_tab_snapshot(source_tab_snapshot)))
             }
             PanePlacementSource::Floating => PlacementSource::Floating,
         },
@@ -772,6 +775,14 @@ impl ImageCache {
         Ok(())
     }
 
+    /// Take the newest painted update out of the cache, and keep every record.
+    /// [`ImageCache::adopt_painted_frame`] of the update that this returns
+    /// gives the same screen again. `None` when the cache holds no painted
+    /// update.
+    pub(crate) fn take_painted_frame(&mut self) -> Option<Box<ReceivedPaintedFrame>> {
+        self.painted_frame.take()
+    }
+
     /// Accept one chunk, and return the newest painted frame when this chunk
     /// completed the last record it lacked. The chunk's bytes are copied once,
     /// onto the end of the open transfer's RGBA bytes.
@@ -936,8 +947,8 @@ fn build_pane_slot(frame_slot: &FrameSlot) -> PaneSlot {
     }
 }
 
-/// One tab-bar entry, as the renderer reads it. The name is filtered by
-/// [`sanitize_reported_text`].
+/// One tab-bar entry, as the renderer reads it. The tab name, the pane name and
+/// the pane folder are filtered by [`sanitize_reported_text`].
 fn build_tab_metadata(frame_tab_metadata: &FrameTabMetadata) -> TabMetadata {
     TabMetadata {
         tab_id: frame_tab_metadata.tab_id,
@@ -945,6 +956,14 @@ fn build_tab_metadata(frame_tab_metadata: &FrameTabMetadata) -> TabMetadata {
         tab_index: frame_tab_metadata.tab_index,
         is_active: frame_tab_metadata.is_active,
         has_waiting_pane: frame_tab_metadata.has_waiting_pane,
+        pane_name: frame_tab_metadata
+            .pane_name
+            .as_deref()
+            .map(sanitize_reported_text),
+        pane_folder: frame_tab_metadata
+            .pane_folder
+            .as_deref()
+            .map(sanitize_reported_text),
     }
 }
 
@@ -1001,7 +1020,11 @@ fn build_pane_snapshot(
     PaneSnapshot {
         pane_id: frame_pane.pane_id,
         hyperlink_pane_number: Some(hyperlink_pane_number),
-        pane_title: frame_pane.pane_title.as_deref().map(sanitize_reported_text),
+        pane_name: frame_pane.pane_name.as_deref().map(sanitize_reported_text),
+        pane_folder: frame_pane
+            .pane_folder
+            .as_deref()
+            .map(sanitize_reported_text),
         cursor_snapshot: pane_view.cursor_snapshot,
         terminal_grid_view: pane_view.terminal_grid_view.clone(),
         image_placement_snapshots: frame_pane

@@ -659,8 +659,7 @@ fn a_router_that_refuses_the_request_itself_is_an_error_with_its_sentence() {
     };
     assert_eq!(
         detail,
-        "this router has no request kind named OpenConfiguredRemotePort; it runs koshi 0.7.0 \
-         from /opt/koshi; use that koshi for it"
+        "this router has no request kind named OpenConfiguredRemotePort; it runs koshi 0.7.0 from /opt/koshi; use that koshi for it"
     );
 }
 
@@ -1197,22 +1196,17 @@ fn a_mismatch_fact_says_what_the_router_listens_on_or_has() {
         (
             &unnamed_router_file,
             true,
-            "the running router does not name the koshi.kdl it reads, and listens on the remote \
-             listen address 127.0.0.1:7654; this koshi reads koshi-config/koshi.kdl, which names \
-             no remote listen address",
+            "the running router does not name the koshi.kdl it reads, and listens on the remote listen address 127.0.0.1:7654. This koshi reads koshi-config/koshi.kdl, which names no remote listen address",
         ),
         (
             &unnamed_router_file,
             false,
-            "the running router does not name the koshi.kdl it reads, and has the remote listen \
-             address 127.0.0.1:7654; this koshi reads koshi-config/koshi.kdl, \
-             which names no remote listen address",
+            "the running router does not name the koshi.kdl it reads, and has the remote listen address 127.0.0.1:7654. This koshi reads koshi-config/koshi.kdl, which names no remote listen address",
         ),
         (
             &no_file_at_all,
             true,
-            "the running router does not name the koshi.kdl it reads, and listens on the remote \
-             listen address 127.0.0.1:7654; this koshi reads no koshi.kdl",
+            "the running router does not name the koshi.kdl it reads, and listens on the remote listen address 127.0.0.1:7654. This koshi reads no koshi.kdl",
         ),
     ] {
         assert_eq!(
@@ -1262,10 +1256,12 @@ fn build_session_overview_with_clients(
                 .map(|client_record| client_record.client_id)
                 .collect(),
             pane_count: 0,
+            started_by: None,
         },
         tabs: Vec::new(),
         panes: Vec::new(),
         clients: client_records,
+        session_start: None,
     }
 }
 
@@ -1295,9 +1291,11 @@ fn a_pane_of_a_session_watched_only_from_this_machine_keeps_invite() {
         ],
     );
 
-    refuse_while_watched_from_another_machine(&build_in_session_context(session_id), |_| {
-        Ok(session_overview.clone())
-    })
+    refuse_while_watched_from_another_machine(
+        "koshi invite",
+        &build_in_session_context(session_id),
+        |_| Ok(session_overview.clone()),
+    )
     .expect("a session nobody reaches over the network keeps `koshi invite`");
 }
 
@@ -1318,6 +1316,7 @@ fn a_pane_of_a_remotely_watched_session_refuses_invite() {
     );
 
     let invite_error = refuse_while_watched_from_another_machine(
+        "koshi invite",
         &build_in_session_context(session_id),
         |asked_session_id| {
             assert_eq!(
@@ -1340,13 +1339,16 @@ fn a_pane_of_a_remotely_watched_session_refuses_invite() {
 fn a_session_answer_that_does_not_decode_refuses_invite() {
     let session_id = SessionId::new();
 
-    let invite_error =
-        refuse_while_watched_from_another_machine(&build_in_session_context(session_id), |_| {
+    let invite_error = refuse_while_watched_from_another_machine(
+        "koshi invite",
+        &build_in_session_context(session_id),
+        |_| {
             Err(CliError::IpcUnavailable {
                 detail: "missing field `origin`".to_string(),
             })
-        })
-        .expect_err("an answer that does not decode refuses the verb");
+        },
+    )
+    .expect_err("an answer that does not decode refuses the verb");
 
     let CliError::CommandRejected { reason, help } = invite_error else {
         panic!("expected a rejection, got {invite_error:?}");
@@ -1367,9 +1369,11 @@ fn a_session_answer_that_does_not_decode_refuses_invite() {
 fn a_pane_of_a_session_nobody_is_attached_to_keeps_invite() {
     let session_id = SessionId::new();
 
-    refuse_while_watched_from_another_machine(&build_in_session_context(session_id), |_| {
-        Ok(build_session_overview_with_clients(session_id, Vec::new()))
-    })
+    refuse_while_watched_from_another_machine(
+        "koshi invite",
+        &build_in_session_context(session_id),
+        |_| Ok(build_session_overview_with_clients(session_id, Vec::new())),
+    )
     .expect("a session with no attached client keeps `koshi invite`");
 }
 
@@ -1377,13 +1381,16 @@ fn a_pane_of_a_session_nobody_is_attached_to_keeps_invite() {
 fn a_session_that_cannot_be_asked_refuses_invite() {
     let session_id = SessionId::new();
 
-    let invite_error =
-        refuse_while_watched_from_another_machine(&build_in_session_context(session_id), |_| {
+    let invite_error = refuse_while_watched_from_another_machine(
+        "koshi invite",
+        &build_in_session_context(session_id),
+        |_| {
             Err(CliError::SessionNotFound {
                 session_name: session_id.to_string(),
             })
-        })
-        .expect_err("a session that cannot be asked refuses the verb");
+        },
+    )
+    .expect_err("a session that cannot be asked refuses the verb");
 
     let CliError::CommandRejected { reason, help } = invite_error else {
         panic!("expected a rejection, got {invite_error:?}");
@@ -1801,8 +1808,7 @@ fn a_session_scope_reads_no_session_of_another_user() {
         assert_eq!(
             detail,
             format!(
-                "{own_user_id}/{session_id} names a session of yours; name it by its id alone: \
-                 `{session_id}`"
+                "{own_user_id}/{session_id} names a session of yours. Name it by its id alone: `{session_id}`"
             )
         );
     }

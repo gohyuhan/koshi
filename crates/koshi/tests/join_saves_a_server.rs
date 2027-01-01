@@ -16,6 +16,7 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
 use koshi_core::command::CliExitCode;
+use koshi_core::notification::end_sentence;
 use koshi_ipc::invite_code::{parse_invite_code, InviteAddress, InviteCode};
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_invites::InviteRefusal;
@@ -32,10 +33,11 @@ use common::terminal_client::{start_terminal_koshi_command, TerminalKoshiCommand
 use common::{
     build_koshi_command_under_home, build_saved_server, build_short_test_directory,
     connect_to_router, create_session, resolve_data_directory_under_home,
-    resolve_runtime_directory_under_home, run_koshi_under_home, spawn_scripted_remote_server,
-    wait_for_client_count, write_saved_server_store, write_test_config, KoshiRunOutput,
-    RouterStartedByClient, RunningSessions,
+    resolve_runtime_directory_under_home, run_koshi_under_home, wait_for_client_count,
+    write_saved_server_store, write_test_config, KoshiRunOutput, RouterStartedByClient,
+    RunningSessions,
 };
+use koshi_test_support::stand_in_remote_server::spawn_scripted_remote_server;
 
 /// How many free ports a scene tries before it gives up.
 const MAX_ADDRESS_ATTEMPT_COUNT: usize = 8;
@@ -167,7 +169,7 @@ fn build_joined_output(server_name: &str) -> KoshiRunOutput {
     KoshiRunOutput {
         standard_output: format!(
             "Saved {server_name}. Run `koshi join --remote {server_name}` to open its \
-             sessions.\n"
+             sessions, or `koshi --headless --remote {server_name}` to start one.\n"
         ),
         standard_error: String::new(),
         exit_code: Some(0),
@@ -178,7 +180,7 @@ fn build_joined_output(server_name: &str) -> KoshiRunOutput {
 fn build_failed_output(error_text: &str, cli_exit_code: CliExitCode) -> KoshiRunOutput {
     KoshiRunOutput {
         standard_output: String::new(),
-        standard_error: format!("koshi: {error_text}\n"),
+        standard_error: format!("koshi: {}\n", end_sentence(error_text)),
         exit_code: Some(cli_exit_code.get_exit_code()),
     }
 }
@@ -268,7 +270,7 @@ fn a_code_saves_the_server_and_the_same_code_works_again_until_a_revoke() {
     assert_eq!(
         run_piped_join(joining_home.path(), &code_text),
         build_failed_output(
-            "the access that this code gave has ended; run `koshi invite` on desk again",
+            "the access that this code gave has ended. Run `koshi invite` on desk again.",
             CliExitCode::RuntimeAction
         )
     );
@@ -307,7 +309,7 @@ fn a_code_with_line_breaks_and_spaces_joins() {
 fn a_text_that_is_no_code_of_this_build_saves_nothing() {
     let joining_home = build_short_test_directory();
     let code_text = format_code(&build_stand_in_code("127.0.0.1:1", &"ab".repeat(32)));
-    let not_whole_text = "this is not a whole koshi invite code; copy it again";
+    let not_whole_text = "This is not a whole koshi invite code. Copy it again.";
 
     for (input_text, expected_text) in [
         ("", not_whole_text),
@@ -315,8 +317,7 @@ fn a_text_that_is_no_code_of_this_build_saves_nothing() {
         (&code_text[..code_text.len() - 4], not_whole_text),
         (
             "koshi-invite/2:AAAA",
-            "this code has format 2, and this koshi reads format 1; install the same koshi \
-             version on both machines",
+            "This code has format 2, and this koshi reads format 1. Install the same koshi version on both machines.",
         ),
     ] {
         assert_eq!(
@@ -336,9 +337,7 @@ fn a_code_on_the_command_line_is_refused_and_not_repeated() {
     assert_eq!(
         run_koshi_under_home(joining_home.path(), &["join", "--invite", &code_text]),
         build_failed_output(
-            "invalid arguments: a code is not given on the command line, where the other \
-             accounts of this machine can read it; run `koshi join --invite` alone and paste the code \
-             when it asks",
+            "invalid arguments: a code is not given on the command line, where the other accounts of this machine can read it. Run `koshi join --invite` alone and paste the code when it asks",
             CliExitCode::UsageOrConfig
         )
     );
@@ -360,11 +359,11 @@ fn a_code_another_device_used_and_a_cancelled_code_save_nothing() {
     for (invite_code, expected_text) in [
         (
             used_code,
-            "phone used this code; run `koshi invite` on desk again",
+            "phone used this code. Run `koshi invite` on desk again.",
         ),
         (
             cancelled_code,
-            "desk does not know this code; run `koshi invite` on desk again",
+            "desk does not know this code. Run `koshi invite` on desk again.",
         ),
     ] {
         assert_eq!(
@@ -448,7 +447,7 @@ fn a_link_cut_before_the_answer_keeps_the_code_and_the_same_code_finishes_the_jo
     assert!(
         cut_output.standard_error.ends_with(
             "\n  this machine keeps the code: `koshi join --remote desk` finishes the join \
-             once desk answers. A code works for 10 minutes\n"
+             once desk answers. A code works for 10 minutes.\n"
         ),
         "{cut_output:?}"
     );
@@ -535,7 +534,7 @@ fn an_ended_code_saves_nothing_and_a_grant_the_server_could_not_save_keeps_the_c
     for (invite_refusal, expected_text, is_server_kept) in [
         (
             InviteRefusal::CodeEnded,
-            "this code ended; run `koshi invite` on desk again",
+            "this code ended. Run `koshi invite` on desk again.",
             false,
         ),
         (
@@ -596,7 +595,7 @@ fn a_refused_new_code_leaves_the_saved_server_with_the_secret_it_had() {
             ))
         ),
         build_failed_output(
-            "this code ended; run `koshi invite` on work again",
+            "this code ended. Run `koshi invite` on work again.",
             CliExitCode::RuntimeAction
         )
     );
@@ -749,7 +748,7 @@ fn a_join_whose_every_code_is_refused_names_the_new_code_and_leaves_the_server_a
     assert_eq!(
         run_piped_join(joining_home.path(), &format_code(&second_code)),
         build_failed_output(
-            "this code ended; run `koshi invite` on work again",
+            "this code ended. Run `koshi invite` on work again.",
             CliExitCode::RuntimeAction
         )
     );
@@ -805,7 +804,8 @@ fn a_second_machine_of_one_name_gets_a_number_and_a_line_says_so() {
     assert_eq!(
         join_output.standard_output,
         "Another saved server is named desk, so this one is desk-2.\n\
-         Saved desk-2. Run `koshi join --remote desk-2` to open its sessions.\n"
+         Saved desk-2. Run `koshi join --remote desk-2` to open its sessions, or `koshi \
+         --headless --remote desk-2` to start one.\n"
     );
     let saved_servers = load_saved_servers(joining_home.path());
     assert_eq!(saved_servers.len(), 2);
@@ -871,7 +871,7 @@ fn records_of_one_machine_become_one_and_a_line_names_each_of_them() {
         join_output.standard_output,
         format!(
             "{MERGING_LINES}Saved desk-tailnet. Run `koshi join --remote desk-tailnet` to open \
-             its sessions.\n"
+             its sessions, or `koshi --headless --remote desk-tailnet` to start one.\n"
         )
     );
     assert_eq!(
@@ -948,7 +948,7 @@ fn a_code_of_this_machine_saves_nothing_and_names_the_local_attach() {
             &format_code(&invite_code)
         ),
         build_failed_output(
-            "this code is from this machine; run `koshi join` to open its sessions",
+            "this code is from this machine. Run `koshi join` to open its sessions",
             CliExitCode::RuntimeAction
         )
     );
@@ -1004,16 +1004,23 @@ fn a_code_pasted_in_a_terminal_in_two_parts_is_not_shown_and_opens_the_session()
 }
 
 #[test]
-fn a_join_in_a_terminal_of_a_machine_with_no_session_ends_well_and_says_what_to_run() {
-    let (_serving_machine, invite_code) = ServingMachine::start_with_invite();
+fn a_join_of_a_machine_with_no_session_asks_to_start_one_and_no_starts_none() {
+    let (serving_machine, invite_code) = ServingMachine::start_with_invite();
     let joining_home = build_short_test_directory();
 
     let mut terminal_join = start_terminal_join(joining_home.path());
     terminal_join.type_text(&format!("{}\r", format_code(&invite_code)));
     terminal_join.wait_for_terminal_text("Saved desk. Opening its sessions.");
-    terminal_join.wait_for_terminal_text("desk runs no session; run `koshi` on desk to start one,");
+    terminal_join.wait_for_terminal_text("desk runs no session. Start one? [Y/n] ");
+    terminal_join.type_text("n\r");
 
     assert_eq!(terminal_join.wait_for_exit().code(), Some(0));
+    let runtime_directory =
+        resolve_runtime_directory_under_home(serving_machine.home_directory.path());
+    assert_eq!(
+        koshi_link::ipc_client::list_advertised_sessions(&runtime_directory),
+        Ok(Vec::new())
+    );
     assert_eq!(
         load_saved_server(joining_home.path())
             .server_name
@@ -1029,7 +1036,7 @@ fn an_interrupt_at_the_question_saves_nothing() {
     let mut terminal_join = start_terminal_join(joining_home.path());
     terminal_join.type_text("\u{3}");
 
-    terminal_join.wait_for_terminal_text("koshi: stopped; nothing was saved");
+    terminal_join.wait_for_terminal_text("koshi: Stopped. Nothing was saved.");
     assert_eq!(
         terminal_join.wait_for_exit().code(),
         Some(CliExitCode::RuntimeAction.get_exit_code())
@@ -1119,8 +1126,7 @@ fn the_command_a_terminal_of_koshi_0_7_runs_after_a_restart_joins_its_session() 
     assert_eq!(
         run_koshi_under_home(home_directory.path(), &["attach"]),
         build_failed_output(
-            "invalid arguments: `koshi attach` is now `koshi join`; it takes the same session \
-             and the same `--remote`",
+            "invalid arguments: `koshi attach` is now `koshi join`. It takes the same session and the same `--remote`",
             CliExitCode::UsageOrConfig
         )
     );

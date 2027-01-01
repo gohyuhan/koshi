@@ -7,7 +7,6 @@
 use std::num::NonZeroU32;
 
 use koshi_core::attention::{AttentionReason, HeldPane};
-use koshi_core::command::{PanePlacementAnchor, PanePlacementTarget, TiledPlacementTarget};
 use koshi_core::geometry::Direction;
 use koshi_core::ids::{ClientId, CommandId, PaneId, SessionId, TabId};
 use koshi_core::mouse::MouseAnswer;
@@ -55,17 +54,6 @@ fn list_test_events() -> Vec<SessionEvent> {
         SessionEvent::ImageCacheReset,
         SessionEvent::ImageContentReleased {
             image_content_ids: vec![3, 1, 4],
-        },
-        SessionEvent::PanePlacementCommitted {
-            command_id,
-            source_pane_ids: vec![pane_id],
-            source_tab_id: Some(tab_id),
-            destination_tab_id: Some(tab_id),
-            placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Split {
-                destination_tab_id: tab_id,
-                anchor: PanePlacementAnchor::Pane(pane_id),
-                direction: Direction::Right,
-            }),
         },
         SessionEvent::PaneAttentionRaised {
             pane_id,
@@ -121,8 +109,12 @@ fn list_test_events() -> Vec<SessionEvent> {
             posted_entry: build_fixed_notification_entry(),
         },
         SessionEvent::SwitchTo {
-            session_id: SessionId::from_uuid(build_fixed_test_uuid()),
-            owner_user_id: Some(1001),
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: SessionId::from_uuid(build_fixed_test_uuid()),
+                owner_user_id: Some(1001),
+                session_name: None,
+            },
+            pane_id: None,
         },
         SessionEvent::CommandRejected {
             command_id,
@@ -385,8 +377,12 @@ fn a_host_write_survives_a_round_trip() {
 fn an_absent_optional_field_round_trips_as_absent() {
     let sent_events = [
         SessionEvent::SwitchTo {
-            session_id: SessionId::from_uuid(build_fixed_test_uuid()),
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: SessionId::from_uuid(build_fixed_test_uuid()),
+                owner_user_id: None,
+                session_name: None,
+            },
+            pane_id: None,
         },
         SessionEvent::CommandRejected {
             command_id: CommandId::from_uuid(build_fixed_test_uuid()),
@@ -419,21 +415,6 @@ fn the_event_wire_shape_belongs_to_this_protocol_version() {
         vec![
             json!("ImageCacheReset"),
             json!({ "ImageContentReleased": { "image_content_ids": [3, 1, 4] } }),
-            json!({ "PanePlacementCommitted": {
-                "command_id": wire_identifier,
-                "source_pane_ids": [wire_identifier],
-                "source_tab_id": wire_identifier,
-                "destination_tab_id": wire_identifier,
-                "placement_target": {
-                    "Tiled": {
-                        "Split": {
-                            "destination_tab_id": wire_identifier,
-                            "anchor": { "Pane": wire_identifier },
-                            "direction": "Right"
-                        }
-                    }
-                }
-            } }),
             json!({ "PaneAttentionRaised": {
                 "pane_id": wire_identifier,
                 "tab_id": wire_identifier,
@@ -484,7 +465,14 @@ fn the_event_wire_shape_belongs_to_this_protocol_version() {
                 "revision": 1,
                 "posted_entry": build_fixed_notification_entry_json()
             } }),
-            json!({ "SwitchTo": { "session_id": wire_identifier, "owner_user_id": 1001 } }),
+            json!({ "SwitchTo": {
+                "target": { "Session": {
+                    "session_id": wire_identifier,
+                    "owner_user_id": 1001,
+                    "session_name": null
+                } },
+                "pane_id": null
+            } }),
             json!({ "CommandRejected": {
                 "command_id": wire_identifier,
                 "fired_action": "core:resize-pane-left",
@@ -581,14 +569,14 @@ fn an_event_this_build_has_no_name_for_reads_as_unknown() {
 #[test]
 fn a_switch_without_its_user_id_is_refused() {
     let decoded_event_result: Result<SessionEvent, _> = serde_json::from_str(
-        r#"{"SwitchTo":{"session_id":"00000000-0000-0000-0000-000000000001"}}"#,
+        r#"{"SwitchTo":{"target":{"Session":{"session_id":"00000000-0000-0000-0000-000000000001","session_name":null}},"pane_id":null}}"#,
     );
 
     let decode_error =
         decoded_event_result.expect_err("a switch without its user id decoded instead of failing");
     assert_eq!(
         decode_error.to_string(),
-        "missing field `owner_user_id` at line 1 column 65"
+        "missing field `owner_user_id` at line 1 column 106"
     );
 }
 
@@ -855,14 +843,15 @@ fn a_held_rejection_that_repeats_zero_times_or_names_no_fired_action_is_refused(
 
 #[test]
 fn an_event_whose_id_is_not_a_uuid_is_refused() {
-    let decoded_event: Result<SessionEvent, _> =
-        serde_json::from_str(r#"{"SwitchTo":{"session_id":"not-a-uuid","owner_user_id":null}}"#);
+    let decoded_event: Result<SessionEvent, _> = serde_json::from_str(
+        r#"{"SwitchTo":{"target":{"Session":{"session_id":"not-a-uuid","owner_user_id":null,"session_name":null}},"pane_id":null}}"#,
+    );
 
     assert_eq!(
         decoded_event
             .expect_err("a session id that is not a UUID decoded instead of failing")
             .to_string(),
-        "UUID parsing failed: invalid character: found `n` at 0 at line 1 column 38"
+        "UUID parsing failed: invalid character: found `n` at 0 at line 1 column 59"
     );
 }
 
@@ -927,80 +916,6 @@ fn a_command_rejection_without_its_fired_action_or_help_is_refused() {
             .to_string(),
         "missing field `help` at line 1 column 122"
     );
-}
-
-#[test]
-fn a_placement_of_a_floating_pane_writes_a_null_source_tab_id_and_reads_it_back() {
-    let wire_identifier = "00000000-0000-0000-0000-000000000001";
-    let placement_event = SessionEvent::PanePlacementCommitted {
-        command_id: CommandId::from_uuid(build_fixed_test_uuid()),
-        source_pane_ids: vec![PaneId::from_uuid(build_fixed_test_uuid())],
-        source_tab_id: None,
-        destination_tab_id: Some(TabId::from_uuid(build_fixed_test_uuid())),
-        placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Split {
-            destination_tab_id: TabId::from_uuid(build_fixed_test_uuid()),
-            anchor: PanePlacementAnchor::Tab,
-            direction: Direction::Right,
-        }),
-    };
-    let expected_json = json!({ "PanePlacementCommitted": {
-        "command_id": wire_identifier,
-        "source_pane_ids": [wire_identifier],
-        "source_tab_id": null,
-        "destination_tab_id": wire_identifier,
-        "placement_target": {
-            "Tiled": {
-                "Split": {
-                    "destination_tab_id": wire_identifier,
-                    "anchor": "Tab",
-                    "direction": "Right"
-                }
-            }
-        }
-    } });
-
-    assert_eq!(
-        serde_json::to_value(&placement_event).expect("event encodes"),
-        expected_json
-    );
-    assert_eq!(
-        serde_json::from_value::<SessionEvent>(expected_json).expect("event decodes"),
-        placement_event
-    );
-}
-
-#[test]
-fn an_event_missing_a_tab_id_field_is_refused() {
-    let wire_identifier = "00000000-0000-0000-0000-000000000001";
-    let incomplete_events = [
-        (
-            json!({ "PanePlacementCommitted": {
-                "command_id": wire_identifier,
-                "source_pane_ids": [wire_identifier],
-                "destination_tab_id": null,
-                "placement_target": { "Tiled": { "Swap": { "target_pane_id": wire_identifier } } }
-            } }),
-            "source_tab_id",
-        ),
-        (
-            json!({ "PanePlacementCommitted": {
-                "command_id": wire_identifier,
-                "source_pane_ids": [wire_identifier],
-                "source_tab_id": null,
-                "placement_target": { "Tiled": { "Swap": { "target_pane_id": wire_identifier } } }
-            } }),
-            "destination_tab_id",
-        ),
-    ];
-
-    for (incomplete_event_json, missing_field_name) in incomplete_events {
-        assert_eq!(
-            serde_json::from_value::<SessionEvent>(incomplete_event_json)
-                .expect_err("an event without the field is refused")
-                .to_string(),
-            format!("missing field `{missing_field_name}`")
-        );
-    }
 }
 
 /// Encode `session_event` as one frame into a new buffer.

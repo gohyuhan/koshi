@@ -378,10 +378,20 @@ impl TokenStore {
         connection_token: &ConnectionToken,
         current_time: SystemTime,
     ) -> Option<AdmittedGrant> {
-        let presented_token_hash = hash_connection_token(connection_token);
+        self.find_token_grant_by_hash(&hash_connection_token(connection_token), current_time)
+    }
+
+    /// The grant of the secret whose hash is `token_hash`, as
+    /// [`Self::find_token_grant`] gives it.
+    #[must_use]
+    pub fn find_token_grant_by_hash(
+        &self,
+        token_hash: &str,
+        current_time: SystemTime,
+    ) -> Option<AdmittedGrant> {
         let mut matching_token_record = None;
         for token_record in &self.token_records {
-            if is_token_hash_matching(&token_record.token_hash, &presented_token_hash)
+            if is_token_hash_matching(&token_record.token_hash, token_hash)
                 && token_record.is_active_at(current_time)
             {
                 matching_token_record = Some(token_record);

@@ -32,6 +32,8 @@ pub struct NewPaneSpec {
     /// The spawn specification the pane launched with. `None` when the caller
     /// named no command and the default shell ran.
     pub spawn_spec: Option<SpawnSpec>,
+    /// The default shell program that ran when `spawn_spec` is `None`.
+    pub shell_program: Option<PathBuf>,
 }
 
 /// Register `pane_id`, whose child is already spawned, in the session's pane
@@ -45,6 +47,7 @@ pub(crate) fn register_spawned_pane(
     let mut pane_record = PaneRecord::from_terminal_pane(pane_id);
     pane_record.working_directory = new_pane_spec.working_directory;
     pane_record.spawn_spec = new_pane_spec.spawn_spec;
+    pane_record.shell_program = new_pane_spec.shell_program;
     let _ = session.panes.register_pane_record(pane_record);
 }
 

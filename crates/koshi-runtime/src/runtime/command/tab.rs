@@ -122,6 +122,7 @@ impl Server {
 
         // Launch the child BEFORE committing any state. A failure returns
         // here with nothing registered and no view moved.
+        let shell_program = spawn_spec.program.clone();
         Self::spawn_child(
             pty_backend.as_ref(),
             new_pane_id,
@@ -136,6 +137,7 @@ impl Server {
         let new_pane_spec = NewPaneSpec {
             working_directory: launch_working_directory,
             spawn_spec: None,
+            shell_program: Some(shell_program),
         };
         let (previous_tab_id, mut emitted_events) = tab_ops::commit_new_tab(
             session,

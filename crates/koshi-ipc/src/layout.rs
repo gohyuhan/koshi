@@ -104,7 +104,8 @@ pub struct FloatingPaneLayout {
     /// The size the floating pane asks for, per axis: a number of cells, or a
     /// percent of the floating viewport of the clients that show it: the
     /// smallest pane area among them, or among every attached client while
-    /// none shows it.
+    /// none shows it. A client that can pan counts only while each of them
+    /// can.
     /// `60%` by `60%` for a floating pane that `koshi new-pane --floating`
     /// opened with no `--cols` and no `--rows`.
     pub desired_size: FloatingPaneSize,

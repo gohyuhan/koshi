@@ -36,25 +36,25 @@ fn each_refusal_of_a_join_names_the_cause_and_the_next_step() {
     for (invite_refusal, expected_text) in [
         (
             InviteRefusal::UnknownCode,
-            "desk does not know this code; run `koshi invite` on desk again",
+            "desk does not know this code. Run `koshi invite` on desk again.",
         ),
         (
             InviteRefusal::CodeEnded,
-            "this code ended; run `koshi invite` on desk again",
+            "this code ended. Run `koshi invite` on desk again.",
         ),
         (
             InviteRefusal::UsedByOtherDevice {
                 device_name: "pho\u{1b}ne".to_string(),
             },
-            "phone used this code; run `koshi invite` on desk again",
+            "phone used this code. Run `koshi invite` on desk again.",
         ),
         (
             InviteRefusal::GrantEnded,
-            "the access that this code gave has ended; run `koshi invite` on desk again",
+            "the access that this code gave has ended. Run `koshi invite` on desk again.",
         ),
         (
             InviteRefusal::EarlierGrantStands,
-            "the access that this code gave has ended; run `koshi invite` on desk again",
+            "the access that this code gave has ended. Run `koshi invite` on desk again.",
         ),
         (
             InviteRefusal::JoinNotSaved,
@@ -104,8 +104,7 @@ fn a_waiting_join_of_a_server_with_no_fingerprint_is_not_dialled() {
 
     assert_eq!(
         detail,
-        "desk holds no certificate fingerprint, so it is not dialled; run `koshi invite` on \
-         that machine, then `koshi join --invite` on this one"
+        "desk holds no certificate fingerprint, so it is not dialled. Run `koshi invite` on that machine, then `koshi join --invite` on this one."
     );
 }
 

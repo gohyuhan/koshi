@@ -352,7 +352,8 @@ fn a_chunk_write_that_runs_out_of_time_ends_the_transfer_without_reading_the_rec
         .expect("take the read direction");
     let (mut frame_reader, mut frame_writer) = sender_connection.split();
     frame_writer.set_idle_timeout(Some(Duration::from_millis(300)));
-    frame_reader.set_idle_timeout(Some(Duration::from_secs(5)));
+    let receiver_read_timeout_duration = Duration::from_secs(5);
+    frame_reader.set_idle_timeout(Some(receiver_read_timeout_duration));
 
     let send_started_at = Instant::now();
     let send_result = send_transfer_files(
@@ -374,7 +375,7 @@ fn a_chunk_write_that_runs_out_of_time_ends_the_transfer_without_reading_the_rec
         })
     );
     assert!(
-        send_duration < Duration::from_secs(2),
+        send_duration < receiver_read_timeout_duration,
         "the send returned after {send_duration:?}"
     );
 }

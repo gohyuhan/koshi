@@ -170,11 +170,56 @@ fn a_held_port_counts_only_on_an_address_that_localhost_reaches() {
         }
 
         assert_eq!(
-            listeners.is_localhost_port_held(5173),
-            is_held,
+            listeners.find_localhost_port(5173),
+            is_held.then_some(5173),
             "{bind_address:?}"
         );
-        assert!(!listeners.is_localhost_port_held(8000), "{bind_address:?}");
-        assert!(!listeners.is_localhost_port_held(5174), "{bind_address:?}");
+        assert_eq!(
+            listeners.find_localhost_port(8000),
+            None,
+            "{bind_address:?}"
+        );
+        assert_eq!(
+            listeners.find_localhost_port(5174),
+            None,
+            "{bind_address:?}"
+        );
     }
+}
+
+#[test]
+fn a_localhost_route_names_the_session_port_a_localhost_port_reaches() {
+    let mut listeners = ActiveForwardListeners::new(Arc::new(ForwardConnectionHolder::new()));
+    for (forward_id, port, connect_host, connect_port) in [
+        (1, 5174, "localhost", 5173),
+        (2, 3000, "db", 5432),
+        (3, 6000, "192.0.2.7", 6000),
+        (4, 5173, "127.0.0.1", 8000),
+    ] {
+        listeners.insert_started_forward(
+            &RegisteredForward {
+                forward_id,
+                bound_listen_end: ForwardListenEnd::Tcp {
+                    bind_address: None,
+                    port,
+                },
+            },
+            ForwardDirection::ViewerListen,
+            ForwardConnectEnd::Tcp {
+                host: connect_host.to_string(),
+                port: connect_port,
+            },
+            None,
+            None,
+        );
+    }
+
+    assert_eq!(
+        listeners.list_localhost_routes(),
+        vec![(5174, 5173), (6000, 6000), (5173, 8000)]
+    );
+    assert_eq!(listeners.find_localhost_port(5173), Some(5174));
+    assert_eq!(listeners.find_localhost_port(8000), Some(5173));
+    assert_eq!(listeners.find_localhost_port(5432), None);
+    assert_eq!(listeners.find_localhost_port(3000), Some(3000));
 }

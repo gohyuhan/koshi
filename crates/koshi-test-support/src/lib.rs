@@ -56,6 +56,12 @@ pub mod signal_disposition;
 /// binary under the file name of koshi, with two children of its own.
 pub mod stand_in_session;
 
+/// A TLS server on a loopback port that stands in for a koshi server.
+///
+/// [`stand_in_remote_server::spawn_stand_in_remote_server`] answers each client
+/// frame of every connection with the next frame of a script.
+pub mod stand_in_remote_server;
+
 /// Framed link halves over one end of a TCP stream.
 ///
 /// [`tcp_link::build_tcp_link_halves`] wraps clones of one stream end, so a

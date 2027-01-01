@@ -185,7 +185,7 @@ fn an_offer_with_ask_before_download_posts_its_question_entry() {
 
     assert_eq!(
         list_notice_texts(&client),
-        vec!["desk sends report.pdf (2.4 MB) to /home/user/Downloads".to_string()]
+        vec!["desk sends report.pdf (2.4 MB) to /home/user/Downloads.".to_string()]
     );
     assert_eq!(
         list_test_download_offer_ids(&client),
@@ -207,7 +207,7 @@ fn an_offer_of_three_entries_names_the_first_and_counts_the_rest() {
 
     assert_eq!(
         list_notice_texts(&client),
-        vec!["desk sends report.pdf and 2 more (2.4 MB) to /home/user/Downloads".to_string()]
+        vec!["desk sends report.pdf and 2 more (2.4 MB) to /home/user/Downloads.".to_string()]
     );
 }
 
@@ -261,7 +261,7 @@ fn a_decline_answer_sends_a_decline_with_no_failure_and_ends_the_offer() {
     );
     select_offer_entry(&mut client);
 
-    client.answer_selected_download(DownloadAnswer::Decline, None);
+    client.answer_selected_download(DownloadAnswer::Deny, None);
     test_pane_download
         .uplink
         .apply_download_answers(&mut client);
@@ -285,7 +285,8 @@ fn a_save_answer_with_no_transfer_ticket_fails_and_declines_with_the_reason() {
     );
     select_offer_entry(&mut client);
 
-    client.answer_selected_download(DownloadAnswer::Save, None);
+    let mouse_frame = crate::notification_center::tests::paint_center_frame(&mut client);
+    client.answer_selected_download(DownloadAnswer::Save, Some(&mouse_frame));
     test_pane_download
         .uplink
         .apply_download_answers(&mut client);
@@ -293,8 +294,7 @@ fn a_save_answer_with_no_transfer_ticket_fails_and_declines_with_the_reason() {
     assert_eq!(
         list_notice_texts(&client),
         vec![
-            "report.pdf was not saved: the receiving terminal stopped: the server handed this \
-             attach no transfer ticket"
+            "report.pdf was not saved: the receiving terminal stopped: the server handed this attach no transfer ticket."
                 .to_string()
         ]
     );
@@ -312,7 +312,7 @@ fn an_answer_to_an_offer_that_does_not_ask_changes_nothing() {
     test_pane_download.hold_receiving_offer();
     client
         .queued_download_answers
-        .push((test_download_id(), DownloadAnswer::Decline));
+        .push((test_download_id(), DownloadAnswer::Deny));
 
     test_pane_download
         .uplink
@@ -336,8 +336,7 @@ fn ask_before_download_false_starts_the_save_with_no_question() {
     assert_eq!(
         list_notice_texts(&client),
         vec![
-            "report.pdf was not saved: the receiving terminal stopped: the server handed this \
-             attach no transfer ticket"
+            "report.pdf was not saved: the receiving terminal stopped: the server handed this attach no transfer ticket."
                 .to_string()
         ]
     );
@@ -363,7 +362,7 @@ fn a_withdrawn_asking_offer_loses_its_entry_and_says_the_sender_stopped() {
 
     assert_eq!(
         list_notice_texts(&client),
-        vec!["desk stopped sending report.pdf".to_string()]
+        vec!["desk stopped sending report.pdf.".to_string()]
     );
     assert!(!test_pane_download.is_offer_held());
     assert_eq!(test_pane_download.take_sent_request_kinds(), Vec::new());
@@ -395,8 +394,8 @@ fn a_resync_ends_offers_it_does_not_name_and_takes_offers_it_names() {
     assert_eq!(
         list_notice_texts(&client),
         vec![
-            "desk stopped sending report.pdf".to_string(),
-            "desk sends photos (1.5 kB) to /home/user/Downloads".to_string(),
+            "desk stopped sending report.pdf.".to_string(),
+            "desk sends photos (1.5 kB) to /home/user/Downloads.".to_string(),
         ]
     );
     assert_eq!(
@@ -432,7 +431,7 @@ fn a_saved_attempt_posts_the_saved_names_and_the_download_folder() {
 
     assert_eq!(
         list_notice_texts(&client),
-        vec!["Saved report (1).pdf (2.4 MB) to /home/user/Downloads".to_string()]
+        vec!["Saved report (1).pdf (2.4 MB) to `/home/user/Downloads`.".to_string()]
     );
     assert!(!test_pane_download.is_offer_held());
     assert_eq!(test_pane_download.take_sent_request_kinds(), Vec::new());
@@ -453,7 +452,7 @@ fn a_failed_attempt_posts_the_failure_and_declines_with_it() {
 
     assert_eq!(
         list_notice_texts(&client),
-        vec!["report.pdf was not saved: entry 0 arrived damaged twice".to_string()]
+        vec!["report.pdf was not saved: entry 0 arrived damaged twice.".to_string()]
     );
     assert_eq!(
         test_pane_download.take_sent_request_kinds(),
@@ -472,7 +471,7 @@ fn a_lost_connection_that_moved_bytes_starts_the_next_attempt_at_once() {
     test_pane_download.uplink.handle_ended_download_attempt(
         &mut client,
         build_ended_attempt(Err(DownloadAttemptError::ConnectionLost {
-            error_detail: "the connection to the session ended".to_string(),
+            error_detail: "the connection to The session ended.".to_string(),
             has_moved_bytes: true,
         })),
     );
@@ -497,7 +496,7 @@ fn a_lost_connection_of_an_attempt_from_before_a_rejoin_starts_the_next_attempt_
     test_pane_download.uplink.handle_ended_download_attempt(
         &mut client,
         build_ended_attempt(Err(DownloadAttemptError::ConnectionLost {
-            error_detail: "the connection to the session ended".to_string(),
+            error_detail: "the connection to The session ended.".to_string(),
             has_moved_bytes: false,
         })),
     );
@@ -518,7 +517,7 @@ fn a_lost_connection_that_moved_no_bytes_fails_once_the_link_timeout_passes() {
     test_pane_download.uplink.handle_ended_download_attempt(
         &mut client,
         build_ended_attempt(Err(DownloadAttemptError::ConnectionLost {
-            error_detail: "the connection to the session ended".to_string(),
+            error_detail: "the connection to The session ended.".to_string(),
             has_moved_bytes: false,
         })),
     );
@@ -541,8 +540,7 @@ fn a_lost_connection_that_moved_no_bytes_fails_once_the_link_timeout_passes() {
     assert_eq!(
         list_notice_texts(&client),
         vec![
-            "report.pdf was not saved: the receiving terminal stopped: the connection to the \
-             session ended"
+            "report.pdf was not saved: the receiving terminal stopped: the connection to The session ended.."
                 .to_string()
         ]
     );
@@ -550,7 +548,7 @@ fn a_lost_connection_that_moved_no_bytes_fails_once_the_link_timeout_passes() {
         test_pane_download.take_sent_request_kinds(),
         vec![build_decline_request_kind(Some(
             TransferFailure::ReceiverStopped {
-                error_detail: "the connection to the session ended".to_string(),
+                error_detail: "the connection to The session ended.".to_string(),
             }
         ))]
     );
@@ -564,7 +562,7 @@ fn a_lost_link_clears_the_give_up_moment() {
     test_pane_download.uplink.handle_ended_download_attempt(
         &mut client,
         build_ended_attempt(Err(DownloadAttemptError::ConnectionLost {
-            error_detail: "the connection to the session ended".to_string(),
+            error_detail: "the connection to The session ended.".to_string(),
             has_moved_bytes: false,
         })),
     );
@@ -691,12 +689,11 @@ fn the_download_question_names_the_folder_in_full_or_the_setting_when_none_is_kn
             1500,
             Some(Path::new("/home/user/Downloads"))
         ),
-        "desk sends report.pdf (1.5 kB) to /home/user/Downloads"
+        "desk sends report.pdf (1.5 kB) to /home/user/Downloads."
     );
     assert_eq!(
         format_download_question_text("desk", "report.pdf", 1500, None),
-        "desk sends report.pdf (1.5 kB), and no download folder is known: set download-folder \
-         in koshi.kdl"
+        "desk sends report.pdf (1.5 kB). No download folder is known. Set download-folder in koshi.kdl."
     );
 }
 

@@ -17,10 +17,12 @@ use std::time::{Duration, Instant};
 use koshi_core::ids::SessionId;
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::file_service::{
-    read_file_service_record, CreatedLinkTarget, EntryChangeKind, FileEntryKind, FileServiceEntry,
-    FileServiceRefusal, FileServiceWatchRecord, WrittenRange,
+    read_file_service_record, CreatedLinkTarget, EntryChangeKind, EntryTimes, FileEntryKind,
+    FileServiceCall, FileServiceEntry, FileServiceRefusal, FileServiceWatchRecord, WrittenRange,
 };
-use koshi_ipc::forward_stream::{split_stream_socket, StreamOpenRefusal, StreamSocket};
+use koshi_ipc::forward_stream::{
+    split_stream_socket, StreamOpenRefusal, StreamSocket, StreamUrgency,
+};
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_tokens::TokenScope;
 use koshi_ipc::remote_wire::{
@@ -30,7 +32,8 @@ use koshi_ipc::router::{resolve_router_endpoint_path, RouterRequestKind, RouterR
 use koshi_ipc::transport::{is_io_timeout, Connection};
 use koshi_link::error::CliError;
 use koshi_link::file_service_client::{
-    dial_file_service_connection, FileServiceCallError, FileServiceConnection, FileServiceDialError,
+    dial_file_service_connection, CallNotSentReason, FileServiceCallError, FileServiceConnection,
+    FileServiceDialError,
 };
 use koshi_test_support::timed_stream_socket::TimedStreamSocket;
 
@@ -80,23 +83,32 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
     }
 }
 
-/// Open one call stream on `connection` and write no record on it:
-/// the call waits. Test-only: built on the connection's public
-/// engine.
+/// Open one call stream on `connection` for `call` and write none of its
+/// range bytes: a `WriteSessionFile` call waits for them. Built on the
+/// connection's public engine.
 fn open_idle_call_stream(
     connection: &FileServiceConnection,
+    call: FileServiceCall,
 ) -> Result<TimedStreamSocket, FileServiceCallError> {
+    let build_connection_ended =
+        |_| FileServiceCallError::NotSent(CallNotSentReason::ConnectionEnded);
     let (engine_end_socket, client_end_socket) =
-        create_client_socket_pair().map_err(|_| FileServiceCallError::ConnectionEnded)?;
-    let split_socket = split_stream_socket(engine_end_socket)
-        .map_err(|_| FileServiceCallError::ConnectionEnded)?;
-    match connection.get_engine().open_call_stream(split_socket) {
+        create_client_socket_pair().map_err(build_connection_ended)?;
+    let split_socket = split_stream_socket(engine_end_socket).map_err(build_connection_ended)?;
+    match connection
+        .get_engine()
+        .open_call_stream(split_socket, StreamUrgency::Foreground, call)
+    {
         Ok(_) => {}
         Err(StreamOpenRefusal::StreamLimitReached) => {
-            return Err(FileServiceCallError::StreamLimitReached);
+            return Err(FileServiceCallError::NotSent(
+                CallNotSentReason::StreamLimitReached,
+            ));
         }
         Err(StreamOpenRefusal::NotReady { .. } | StreamOpenRefusal::EngineClosed { .. }) => {
-            return Err(FileServiceCallError::ConnectionEnded);
+            return Err(FileServiceCallError::NotSent(
+                CallNotSentReason::ConnectionEnded,
+            ));
         }
     }
     Ok(TimedStreamSocket::from_stream_socket(
@@ -181,7 +193,10 @@ fn wait_until_call_ends(connection: &FileServiceConnection, file_names: &[String
     let deadline = Instant::now() + WAIT_DURATION;
     loop {
         match connection.read_entry_attributes(file_names) {
-            Err(FileServiceCallError::ConnectionEnded) => return,
+            Err(
+                FileServiceCallError::ConnectionEnded
+                | FileServiceCallError::NotSent(CallNotSentReason::ConnectionEnded),
+            ) => return,
             Err(call_timed_out @ FileServiceCallError::CallTimedOut) => {
                 panic!("the call timed out: {call_timed_out:?}")
             }
@@ -936,7 +951,23 @@ fn a_revoked_grant_ends_the_watch_stream_and_every_call() {
         .expect("the watch stream opens");
     let mut watch_client =
         TimedStreamSocket::from_stream_socket(watch_client, Duration::from_secs(15));
-    let mut waiting_call = open_idle_call_stream(&connection).expect("the waiting call opens");
+    let file_version = connection
+        .read_entry_attributes(&path_names_of(&file_path))
+        .expect("the attributes read")
+        .attributes
+        .file_version;
+    let waiting_write = FileServiceCall::WriteSessionFile {
+        path_names: path_names_of(&file_path),
+        base_version: file_version,
+        file_length_bytes: 5,
+        written_ranges: vec![WrittenRange {
+            start_offset_byte_count: 0,
+            byte_count: 4,
+        }],
+        entry_times: EntryTimes::default(),
+    };
+    let mut waiting_call =
+        open_idle_call_stream(&connection, waiting_write).expect("the waiting call opens");
     let revoke_answer = send_router_request(
         &mut test_session.router_connection,
         RouterRequestKind::RevokeToken {
@@ -961,7 +992,9 @@ fn a_revoked_grant_ends_the_watch_stream_and_every_call() {
     );
     assert_eq!(
         connection.open_watch_stream().err(),
-        Some(FileServiceCallError::ConnectionEnded)
+        Some(FileServiceCallError::NotSent(
+            CallNotSentReason::ConnectionEnded
+        ))
     );
     connection.close();
 }

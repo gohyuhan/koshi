@@ -11,6 +11,7 @@
 
 mod common;
 
+use koshi_core::command::TogglePaneFullscreenArgs;
 use std::time::{Duration, Instant};
 
 use common::{
@@ -26,8 +27,8 @@ use common::{
 use koshi_core::action::ActionReference;
 use koshi_core::command::{
     CloseTabArgs, Command, CommandEnvelope, CommandSource, DetachArgs, FocusPaneArgs, FocusTabArgs,
-    FocusTarget, LockModeArgs, MoveFloatingPaneArgs, NewTabArgs, PanePlacementAnchor,
-    PanePlacementTarget, TabTarget, TiledPlacementTarget,
+    FocusTarget, LockModeArgs, MoveFloatingPaneArgs, NewTabArgs, PanePlacementAnchor, TabTarget,
+    TiledPlacementTarget,
 };
 use koshi_core::command_target::TabReference;
 use koshi_core::event::{Event, QuitCause, RejectReason};
@@ -263,7 +264,7 @@ fn nothing_in_the_request_can_raise_the_clients_authority() {
                                 "viewport_size": { "column_count": 80, "row_count": 24 },
                                 "max_frames_per_second": 60,
                                 "painted_input_view": null,
-                                "is_viewer_local_input_mode_on": false,
+                                "is_viewer_local_input_mode_on": false, "can_pan_panes": false,
                                 "viewer_consent": {"can_server_act_on_viewer": false, "should_auto_forward_ports": false, "can_server_write_clipboard": true, "should_show_system_notifications": false},
                                 "tier": "admin"
                             }
@@ -1119,6 +1120,7 @@ fn an_attached_client_types_into_its_pane_and_resizes_the_tab_it_views() {
                     request_kind: IpcRequestKind::Resize {
                         viewport_size: RESIZED_VIEWPORT_SIZE,
                         pane_area: None,
+                        can_pan_panes: false,
                         cell_size: None,
                     },
                 })
@@ -1282,20 +1284,20 @@ fn an_accepted_pane_swap_delivers_its_frame_without_a_resize() {
             let committed_frame = &get_last_painted_frame(&committed_session_frames).painted_frame;
             // Each read above ends at its committed frame and returns every
             // frame that arrived before it.
-            let expected_commit_frame = SessionFrame::Event(SessionEvent::PanePlacementCommitted {
-                command_id: placement_command_id,
-                source_pane_ids: vec![source_pane_id],
-                source_tab_id: Some(active_tab_id),
-                destination_tab_id: Some(active_tab_id),
-                placement_target: PanePlacementTarget::Tiled(placement_target),
-            });
             for committed_client_frames in [
                 &committed_session_frames,
                 &observer_committed_session_frames,
             ] {
-                assert!(
-                    committed_client_frames.contains(&expected_commit_frame),
-                    "each viewer receives the exact placement commit before the committed frame"
+                assert_eq!(
+                    get_last_painted_frame(committed_client_frames)
+                        .painted_frame
+                        .session_snapshot
+                        .active_tab_snapshot
+                        .last_pane_placement
+                        .as_ref()
+                        .map(|last_pane_placement| last_pane_placement.command_id),
+                    Some(placement_command_id),
+                    "each viewer's committed tab names the placement"
                 );
             }
             assert_eq!(
@@ -1440,7 +1442,7 @@ fn a_pane_swap_confirmed_before_another_viewers_new_pane_is_rejected_to_its_view
                 command_id: placement_command_id,
                 fired_action: Some(confirm_action),
                 reject_reason: RejectReason::InvalidState,
-                help: Some("placement preview is stale; confirm again".to_string()),
+                help: Some("Placement preview is stale. Confirm again.".to_string()),
             };
             let (viewer_connection, answer_events) =
                 read_session_frames_until(viewer_connection, move |session_frame| {
@@ -1449,8 +1451,15 @@ fn a_pane_swap_confirmed_before_another_viewers_new_pane_is_rejected_to_its_view
             assert!(
                 !answer_events.iter().any(|session_frame| matches!(
                     session_frame,
-                    SessionFrame::Event(SessionEvent::PanePlacementCommitted { command_id, .. })
-                        if *command_id == placement_command_id
+                    SessionFrame::Painted(received_painted_frame)
+                        if received_painted_frame
+                            .painted_frame
+                            .session_snapshot
+                            .active_tab_snapshot
+                            .last_pane_placement
+                            .as_ref()
+                            .map(|last_pane_placement| last_pane_placement.command_id)
+                            == Some(placement_command_id)
                 )),
                 "the session commits nothing for the stale swap"
             );
@@ -1500,7 +1509,7 @@ fn a_refused_floating_pane_move_from_a_key_binding_is_rejected_to_its_viewer() {
                 fired_action: None,
                 reject_reason: RejectReason::InvalidState,
                 help: Some(format!(
-                    "{tiled_pane_id} is tiled; only a floating pane moves this way"
+                    "{tiled_pane_id} is tiled. Only a floating pane moves this way."
                 )),
             };
             let (viewer_connection, _) =
@@ -2239,7 +2248,7 @@ fn attaching_again_with_the_token_brings_back_the_tab_focus_zoom_and_scroll() {
                 &mut caller_connection,
                 session_id,
                 Some(detached_client_id),
-                Command::TogglePaneFullscreen,
+                Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
                 5,
             );
             // Adding a tab moves the client that asked for it onto that tab.

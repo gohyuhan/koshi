@@ -611,7 +611,7 @@ fn an_offered_download_into_a_missing_folder_fails_with_the_folder_named() {
     assert_eq!(
         transfer_failure.to_string(),
         format!(
-            "download-folder {} does not exist; create it or change download-folder",
+            "download-folder {} does not exist. Create it or change download-folder.",
             missing_directory.display()
         )
     );
@@ -674,7 +674,7 @@ fn a_requested_download_refuses_a_taken_name_before_writing_anything() {
     assert_eq!(
         refusal.to_string(),
         format!(
-            "{} exists; add --replace to replace it",
+            "{} exists. Add --replace to replace it.",
             taken_path.display()
         )
     );
@@ -959,7 +959,7 @@ fn a_requested_download_refuses_an_entry_named_like_the_partial_copy_of_another(
     assert_eq!(receive_result, Err(refusal.clone()));
     assert_eq!(
         refusal.to_string(),
-        ".a.koshi-partial is the name koshi gives the copy of a while it downloads; download them in two runs"
+        ".a.koshi-partial is the name koshi gives the copy of a while it downloads. Download them in two runs."
     );
     assert_eq!(
         std::fs::read_dir(download_directory.path())

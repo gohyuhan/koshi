@@ -201,10 +201,7 @@ fn list_core_changed_screen_rows(
 /// default theme.
 fn get_client_colors(color_index: u32) -> (Color, Color) {
     let client_color = Theme::default().compute_client_color(color_index);
-    (
-        Color::from(client_color.text_color),
-        Color::from(client_color.fill_color),
-    )
+    (client_color.text_color, client_color.fill_color)
 }
 
 /// The text and fill colors of each cell of `render_buffer` on the row
@@ -262,11 +259,13 @@ fn show_blank_grid_with_cursor(render_snapshot: &mut RenderSnapshot, pane_id: Pa
     pane_snapshot.cursor_snapshot.is_visible = true;
 }
 
-/// Bob's marker at buffer cell (13, 7) on the active tab's tiled layout.
-fn build_bob_left_marker() -> PeerCursorMarker {
+/// Bob's marker at buffer cell (13, 7) over the pane `left_pane_id` of the
+/// tiled layout.
+fn build_bob_left_marker(left_pane_id: PaneId) -> PeerCursorMarker {
     PeerCursorMarker {
         frame_layer: FrameLayer::ActiveTab,
         position: Position { x: 13, y: 7 },
+        pane_id: left_pane_id,
         color_index: BOB_COLOR_INDEX,
         client_color: Theme::default().compute_client_color(BOB_COLOR_INDEX),
     }
@@ -304,7 +303,7 @@ fn build_stack_frame(header_column_count: u16) -> (RenderSnapshot, PaneId, PaneI
         member_index: 1,
         member_count: 2,
     }];
-    get_pane_snapshot_mut(&mut render_snapshot, watch_pane_id).pane_title =
+    get_pane_snapshot_mut(&mut render_snapshot, watch_pane_id).pane_name =
         Some("cargo watch".to_string());
     render_snapshot.session_snapshot.peers =
         vec![build_peer_snapshot(BOB_COLOR_INDEX, Some(watch_pane_id))];
@@ -316,7 +315,7 @@ fn build_stack_frame(header_column_count: u16) -> (RenderSnapshot, PaneId, PaneI
 #[test]
 fn one_peer_on_a_tiled_pane_draws_its_number_one_border_cell_from_the_top_right_corner() {
     let (mut render_snapshot, left_pane_id, _) = build_two_pane_frame();
-    get_pane_snapshot_mut(&mut render_snapshot, left_pane_id).pane_title =
+    get_pane_snapshot_mut(&mut render_snapshot, left_pane_id).pane_name =
         Some("vim src/main.rs".to_string());
 
     assert_eq!(
@@ -326,7 +325,7 @@ fn one_peer_on_a_tiled_pane_draws_its_number_one_border_cell_from_the_top_right_
     let render_buffer = render_core_frame(&render_snapshot, ViewerChrome::default());
     assert_eq!(
         format_rendered_cells(&render_buffer, 1, 0..30),
-        "┌─── vim src/main.rs ──── 2 ─┐"
+        "╭─── vim src/main.rs ──── 2 ─╮"
     );
     assert_eq!(
         list_cell_colors(&render_buffer, 1, 25..28),
@@ -335,7 +334,7 @@ fn one_peer_on_a_tiled_pane_draws_its_number_one_border_cell_from_the_top_right_
     assert_eq!(render_buffer[(26, 1)].modifier, Modifier::empty());
     assert_eq!(
         format_rendered_cells(&render_buffer, 1, 30..60),
-        format!("┌{}┐", "─".repeat(28))
+        format!("╭{}╮", "─".repeat(28))
     );
 }
 
@@ -351,7 +350,7 @@ fn two_peers_on_one_pane_draw_in_color_index_order_one_border_cell_apart() {
 
     assert_eq!(
         format_rendered_cells(&render_buffer, 1, 0..30),
-        format!("┌{} 2 ─ 4 ─┐", "─".repeat(20))
+        format!("╭{} 2 ─ 4 ─╮", "─".repeat(20))
     );
     assert_eq!(
         list_cell_colors(&render_buffer, 1, 21..24),
@@ -400,7 +399,7 @@ fn a_pane_whose_half_row_has_no_room_for_two_chips_counts_them_into_the_mark() {
     let render_buffer = render_core_frame(&render_snapshot, ViewerChrome::default());
     assert_eq!(
         format_rendered_cells(&render_buffer, 1, 0..10),
-        "┌─────+2─┐"
+        "╭─────+2─╮"
     );
     assert_eq!(
         list_cell_colors(&render_buffer, 1, 6..8),
@@ -417,7 +416,7 @@ fn a_five_column_pane_draws_the_mark_and_a_four_column_pane_draws_no_chip() {
             1,
             0..5
         ),
-        "┌+1─┐"
+        "╭+1─╮"
     );
 
     let (four_column_render_snapshot, _, _) = build_side_by_side_frame(4);
@@ -436,7 +435,7 @@ fn a_five_column_pane_draws_the_mark_and_a_four_column_pane_draws_no_chip() {
 #[test]
 fn the_title_ends_one_cell_before_the_chips() {
     let (mut render_snapshot, left_pane_id, _) = build_two_pane_frame();
-    get_pane_snapshot_mut(&mut render_snapshot, left_pane_id).pane_title =
+    get_pane_snapshot_mut(&mut render_snapshot, left_pane_id).pane_name =
         Some("cargo build --release --all-targets".to_string());
     let mut idle_render_snapshot = render_snapshot.clone();
     idle_render_snapshot.session_snapshot.peers[0].typed_pane_id = None;
@@ -447,7 +446,7 @@ fn the_title_ends_one_cell_before_the_chips() {
             1,
             0..30
         ),
-        "┌─── cargo build --relea─ 2 ─┐"
+        "╭─── cargo build --rele…─ 2 ─╮"
     );
     assert_eq!(
         format_rendered_cells(
@@ -455,7 +454,7 @@ fn the_title_ends_one_cell_before_the_chips() {
             1,
             0..30
         ),
-        "┌─── cargo build --release -─┐"
+        "╭─── cargo build --release …─╮"
     );
 }
 
@@ -470,7 +469,7 @@ fn a_two_digit_client_number_takes_four_cells() {
             1,
             0..30
         ),
-        format!("┌{} 12 ─┐", "─".repeat(23))
+        format!("╭{} 12 ─╮", "─".repeat(23))
     );
 }
 
@@ -485,7 +484,7 @@ fn the_largest_client_index_takes_a_twelve_cell_chip_and_a_narrow_pane_counts_it
             1,
             0..30
         ),
-        format!("┌{} 4294967296 ─┐", "─".repeat(15))
+        format!("╭{} 4294967296 ─╮", "─".repeat(15))
     );
 
     let (mut narrow_render_snapshot, narrow_left_pane_id, _) = build_side_by_side_frame(20);
@@ -497,15 +496,15 @@ fn the_largest_client_index_takes_a_twelve_cell_chip_and_a_narrow_pane_counts_it
             1,
             0..20
         ),
-        format!("┌{}+1─┐", "─".repeat(15))
+        format!("╭{}+1─╮", "─".repeat(15))
     );
 }
 
 #[test]
 fn a_zoomed_pane_truncates_its_title_first_and_keeps_its_fullscreen_tag_until_it_does_not_fit() {
     for (column_count, expected_top_border) in [
-        (30, "┌─── vim s [fullscreen] ─ 2 ─┐"),
-        (22, "┌─── vim src/mai─ 2 ─┐"),
+        (30, "╭─── vim … [fullscreen] ─ 2 ─╮"),
+        (22, "╭─── vim src/ma…─ 2 ─╮"),
     ] {
         let viewport_size = Size {
             column_count,
@@ -531,7 +530,7 @@ fn a_zoomed_pane_truncates_its_title_first_and_keeps_its_fullscreen_tag_until_it
         layout_area.layout_mode = LayoutMode::Fullscreen {
             focused_pane_id: vim_pane_id,
         };
-        get_pane_snapshot_mut(&mut render_snapshot, vim_pane_id).pane_title =
+        get_pane_snapshot_mut(&mut render_snapshot, vim_pane_id).pane_name =
             Some("vim src/main.rs".to_string());
         render_snapshot.session_snapshot.peers =
             vec![build_peer_snapshot(BOB_COLOR_INDEX, Some(vim_pane_id))];
@@ -584,7 +583,7 @@ fn state_6_a_peer_in_a_member_collapsed_in_this_viewers_stack_puts_the_chip_left
 #[test]
 fn a_stack_header_title_longer_than_its_room_ends_one_cell_before_the_chip() {
     let (mut render_snapshot, _, watch_pane_id) = build_stack_frame(30);
-    get_pane_snapshot_mut(&mut render_snapshot, watch_pane_id).pane_title =
+    get_pane_snapshot_mut(&mut render_snapshot, watch_pane_id).pane_name =
         Some("cargo watch --exec test".to_string());
 
     assert_eq!(
@@ -593,7 +592,7 @@ fn a_stack_header_title_longer_than_its_room_ends_one_cell_before_the_chip() {
             26,
             0..30
         ),
-        "▸ cargo watch --exec  2  [2/2]"
+        "▸ cargo watch --ex…   2  [2/2]"
     );
 }
 
@@ -605,7 +604,7 @@ fn a_pane_with_a_visible_box_and_a_stack_header_draws_its_chip_on_the_header_onl
         watch_pane_id,
         build_cell_rect(0, 20, 30, 5),
     );
-    get_pane_snapshot_mut(&mut render_snapshot, watch_pane_id).pane_title =
+    get_pane_snapshot_mut(&mut render_snapshot, watch_pane_id).pane_name =
         Some("cargo watch --exec test".to_string());
 
     assert_eq!(
@@ -618,11 +617,11 @@ fn a_pane_with_a_visible_box_and_a_stack_header_draws_its_chip_on_the_header_onl
     let render_buffer = render_core_frame(&render_snapshot, ViewerChrome::default());
     assert_eq!(
         format_rendered_cells(&render_buffer, 21, 0..30),
-        "┌─── cargo watch --exec test─┐"
+        "╭─── cargo watch --exec test─╮"
     );
     assert_eq!(
         format_rendered_cells(&render_buffer, 26, 0..30),
-        "▸ cargo watch --exec  2  [2/2]"
+        "▸ cargo watch --ex…   2  [2/2]"
     );
 }
 
@@ -912,7 +911,8 @@ fn state_4_and_5_a_peer_in_a_floating_pane_this_viewer_does_not_draw_draws_no_ch
         .push(FloatingPane::Minimized {
             floating_pane_id: build_floating_pane_id(float_pane_id),
             pane_id: float_pane_id,
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: std::num::NonZeroUsize::MIN,
             is_waiting: false,
         });
@@ -997,7 +997,7 @@ fn state_8_a_peer_in_a_pane_with_a_hidden_cursor_draws_the_chip_and_no_marker() 
     show_blank_grid_with_cursor(&mut render_snapshot, left_pane_id);
     assert_eq!(
         list_core_active_tab_markers(&render_snapshot),
-        vec![build_bob_left_marker()]
+        vec![build_bob_left_marker(left_pane_id)]
     );
 
     get_pane_snapshot_mut(&mut render_snapshot, left_pane_id)
@@ -1043,7 +1043,7 @@ fn state_10_a_peer_in_this_viewers_own_input_pane_draws_the_chip_and_no_marker()
     let render_buffer = render_core_frame(&render_snapshot, ViewerChrome::default());
     assert_eq!(
         format_rendered_cells(&render_buffer, 1, 30..60),
-        format!("┌{} 2 ─┐", "─".repeat(24))
+        format!("╭{} 2 ─╮", "─".repeat(24))
     );
     assert_eq!(render_buffer[(54, 1)].modifier, Modifier::BOLD);
     for column_index in 55..58 {
@@ -1136,7 +1136,7 @@ fn a_chip_paints_over_the_handle_of_a_narrow_pane_and_the_press_still_hits_the_h
             1,
             0..7
         ),
-        "┌⠿⠿+1─┐"
+        "╭⠿⠿+1─╮"
     );
     assert_eq!(
         format_rendered_cells(
@@ -1144,7 +1144,7 @@ fn a_chip_paints_over_the_handle_of_a_narrow_pane_and_the_press_still_hits_the_h
             1,
             0..7
         ),
-        "┌⠿⠿⠿──┐"
+        "╭⠿⠿⠿──╮"
     );
     let handle_cell = Point { column: 3, row: 1 };
     assert_eq!(
@@ -1230,7 +1230,6 @@ fn a_placement_preview_keeps_the_number_of_the_moving_panes_chip_in_its_outline_
         Some(&placement_presentation),
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
-        None,
         None,
         DrawnRows::Every,
         &mut render_buffer,

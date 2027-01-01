@@ -195,8 +195,7 @@ fn a_code_of_another_format_names_both_format_numbers() {
     }
     assert_eq!(
         InviteCodeError::OtherFormat { found_format: 2 }.to_string(),
-        "this code has format 2, and this koshi reads format 1; install the same koshi version on \
-         both machines"
+        "This code has format 2, and this koshi reads format 1. Install the same koshi version on both machines."
     );
 }
 
@@ -229,7 +228,7 @@ fn a_text_that_is_no_code_is_not_whole() {
     }
     assert_eq!(
         InviteCodeError::NotWhole.to_string(),
-        "this is not a whole koshi invite code; copy it again"
+        "This is not a whole koshi invite code. Copy it again."
     );
 }
 

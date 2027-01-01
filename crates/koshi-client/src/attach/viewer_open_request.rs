@@ -15,10 +15,11 @@
 //!    answers [`ViewerOpenRefusal::ForwardUnavailable`].
 //! 5. One of [`VIEWER_OPEN_WORKER_THREAD_COUNT`] workers opens the targets.
 //!
-//! The same workers open a session file that the person clicked
-//! ([`ViewerOpenRequests::open_clicked_file`]). A clicked file needs no
-//! permission. It asks a question only when the text that this terminal showed
-//! at the click does not name the file.
+//! A link, a file or a folder that the person clicked takes the same steps 2
+//! to 5 ([`ViewerOpenRequests::open_clicked_target`]). It needs no permission,
+//! and the session hears nothing about it: why it did not open posts on this
+//! terminal. One question about a clicked target waits at a time, and a new
+//! click takes its place.
 //!
 //! A request whose program ends while it waits goes with its question, and
 //! nothing opens.
@@ -43,6 +44,7 @@ use std::time::{Instant, SystemTime};
 use koshi_core::ids::PaneId;
 use koshi_core::notification::NotificationSeverity;
 use koshi_ipc::event::ViewerRequest;
+use koshi_ipc::forward_stream::{find_loopback_url_port, replace_loopback_url_port};
 use koshi_ipc::protocol::{
     IpcRequestKind, ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
 };
@@ -50,21 +52,25 @@ use koshi_ipc::protocol::{
 use koshi_link::remote_client::SavedServerHandle;
 
 use super::forward_worker::ForwardWorkerJob;
-use super::pane_link_click::{
-    format_clicked_file_failure, format_clicked_file_question, format_unasked_clicked_file,
-    post_clicked_file_failure, ClickedFile,
-};
+use super::pane_link_click::{format_clicked_failure_text, post_clicked_failure, ClickedTarget};
 use super::{Home, Incoming, Uplink};
 use crate::viewer_opener::{
-    build_viewer_open_plan, ViewerOpenPlan, ViewerOpenSituation, UNASKED_OPEN_LIMIT,
+    build_viewer_open_plan, format_program_question_text, ProgramTarget, ViewerOpenAttempt,
+    ViewerOpenPlan, ViewerOpenQuestion, ViewerOpenSituation, UNASKED_OPEN_LIMIT,
     UNASKED_OPEN_WINDOW_DURATION,
 };
 use crate::{Client, ViewerOpenAnswer};
 
-/// Opens the targets of one request on this terminal and returns the outcome:
-/// `targets`, `options`, and the saved server the terminal is attached to.
-pub(super) type ViewerOpenTargetOpener =
-    fn(&[ViewerOpenTarget], &ViewerOpenOptions, Option<&SavedServerHandle>) -> ViewerOpenOutcome;
+/// Opens the targets of one request on this terminal and returns what that
+/// ended with: `targets`, `options`, the saved server the terminal is attached
+/// to, and the approved program paths
+/// ([`crate::viewer_opener::open_on_viewer`]).
+pub(super) type ViewerOpenTargetOpener = fn(
+    &[ViewerOpenTarget],
+    &ViewerOpenOptions,
+    Option<&SavedServerHandle>,
+    &[PathBuf],
+) -> ViewerOpenAttempt;
 
 /// The opener worker threads of one attachment.
 const VIEWER_OPEN_WORKER_THREAD_COUNT: usize = 4;
@@ -78,28 +84,21 @@ const VIEWER_OPEN_QUEUED_REQUEST_LIMIT: usize = 16;
 /// [`ViewerOpenRefusal::OpenFailed`].
 const VIEWER_OPEN_REQUEST_LIMIT: usize = 20;
 
-/// One job of an opener worker.
-#[derive(Debug)]
-enum OpenerWorkerJob {
-    /// The targets of an open request of a pane.
-    OpenRequest(ViewerOpenJob),
-    /// A session file that the person clicked.
-    ClickedFile {
-        /// The file.
-        clicked_file: ClickedFile,
-        /// The saved server this terminal is attached to.
-        saved_server_handle: SavedServerHandle,
-    },
-}
+/// The first request number of a clicked target. A session numbers its open
+/// requests below it.
+const CLICKED_OPEN_REQUEST_ID_START: u64 = 1 << 63;
 
 /// One request an opener worker opens.
 #[derive(Debug)]
-struct ViewerOpenJob {
-    /// The number the session gave the request.
+pub(super) struct ViewerOpenJob {
+    /// The number the session gave the request, or for a clicked target one
+    /// from [`CLICKED_OPEN_REQUEST_ID_START`] up.
     open_on_viewer_request_id: u64,
     /// The connection the request arrived on, as [`Incoming::Frame`] numbers
     /// it.
     connection_index: u64,
+    /// The pane whose program asks, or the clicked pane.
+    pane_id: PaneId,
     /// The targets, in order.
     targets: Vec<ViewerOpenTarget>,
     /// How the targets open.
@@ -110,10 +109,15 @@ struct ViewerOpenJob {
     /// The URL scheme the worker adds to `open-url-schemes` before it opens,
     /// after an `Always` answer.
     url_scheme_to_trust: Option<String>,
+    /// The real paths the person approved to open although they can run a
+    /// program.
+    approved_program_paths: Vec<PathBuf>,
     /// The access state and connection the request was accepted under.
     access_ticket: ViewerOpenAccessTicket,
-    /// The shared open request slot this request holds.
-    active_open_slot: ViewerOpenActiveSlot,
+    /// The shared open request slot a request of a pane's program holds.
+    active_open_slot: Option<ViewerOpenActiveSlot>,
+    /// What the person clicked, or `None` for a request of a pane's program.
+    clicked_target: Option<ClickedTarget>,
 }
 
 /// The access state and connection a viewer open request was accepted under.
@@ -125,6 +129,9 @@ pub(super) struct ViewerOpenAccessTicket {
     connection_index: u64,
     /// The access state revision at acceptance.
     revision: u64,
+    /// Whether the request needs the session's permission to act on this
+    /// terminal. A clicked target needs none.
+    needs_permission: bool,
 }
 
 impl ViewerOpenAccessTicket {
@@ -135,8 +142,8 @@ impl ViewerOpenAccessTicket {
             Err(poisoned) => poisoned.into_inner(),
         };
         access.connection_index == self.connection_index
-            && access.can_server_act_on_viewer
-            && access.revision == self.revision
+            && (!self.needs_permission
+                || (access.can_server_act_on_viewer && access.revision == self.revision))
     }
 }
 
@@ -202,6 +209,10 @@ enum ViewerOpenWaitingStep {
     /// scheme that `Always` trusts, or `None` when the question offers no
     /// `Always`.
     Asking { trusted_url_scheme: Option<String> },
+    /// The person's answer to the question that says the targets at
+    /// `program_paths` can run a program. A worker saw them; no forward and
+    /// no count of recent opens follows `Open`.
+    AskingProgram { program_paths: Vec<PathBuf> },
     /// The forward worker's word on its loopback forwards.
     Forwarding,
 }
@@ -218,12 +229,11 @@ pub(super) struct ViewerOpenRequests {
     /// its scheme, or `None` when this machine has none.
     config_directory: Option<PathBuf>,
     /// The queue of the opener workers, or `None` before the first job.
-    opener_worker_job_sender: Option<mpsc::SyncSender<OpenerWorkerJob>>,
+    opener_worker_job_sender: Option<mpsc::SyncSender<ViewerOpenJob>>,
     /// The requests that wait, by request number.
     waiting_open_by_request_id: BTreeMap<u64, WaitingViewerOpen>,
-    /// The clicked file whose question waits for an answer, and the saved
-    /// server it is on.
-    asking_clicked_file: Option<(ClickedFile, SavedServerHandle)>,
+    /// The number the next clicked target takes.
+    next_clicked_request_id: u64,
     /// The access state shared by pending requests and workers.
     shared_access: Arc<Mutex<ViewerOpenAccessState>>,
     /// The number of accepted open requests, including those that ask, wait
@@ -250,7 +260,7 @@ impl ViewerOpenRequests {
             config_directory,
             opener_worker_job_sender: None,
             waiting_open_by_request_id: BTreeMap::new(),
-            asking_clicked_file: None,
+            next_clicked_request_id: CLICKED_OPEN_REQUEST_ID_START,
             shared_access: Arc::new(Mutex::new(ViewerOpenAccessState {
                 connection_index: u64::MAX,
                 can_server_act_on_viewer: false,
@@ -320,10 +330,13 @@ impl ViewerOpenRequests {
 
     /// Send `Denied` for every waiting request and remove its question.
     fn deny_waiting_opens(&mut self, uplink: &mut Uplink, client: &mut Client) {
+        let clicked_opens = self
+            .waiting_open_by_request_id
+            .split_off(&CLICKED_OPEN_REQUEST_ID_START);
         for (open_on_viewer_request_id, waiting_open) in
-            std::mem::take(&mut self.waiting_open_by_request_id)
+            std::mem::replace(&mut self.waiting_open_by_request_id, clicked_opens)
         {
-            if let ViewerOpenWaitingStep::Asking { .. } = waiting_open.waiting_step {
+            if waiting_open.waiting_step != ViewerOpenWaitingStep::Forwarding {
                 client.remove_open_request_notification(open_on_viewer_request_id);
             }
             send_viewer_open_refusal(
@@ -358,6 +371,15 @@ impl ViewerOpenRequests {
         };
         let can_server_act_on_viewer = uplink.sent_viewer_consent.can_server_act_on_viewer;
         self.update_viewer_access(uplink, client, connection_index, can_server_act_on_viewer);
+        if open_on_viewer_request_id >= CLICKED_OPEN_REQUEST_ID_START {
+            send_viewer_open_refusal(
+                uplink,
+                open_on_viewer_request_id,
+                first_target,
+                ViewerOpenRefusal::OpenFailed,
+            );
+            return;
+        }
         if !can_server_act_on_viewer {
             send_viewer_open_refusal(
                 uplink,
@@ -380,8 +402,9 @@ impl ViewerOpenRequests {
             pane_id,
             server_reference: server_reference.as_deref(),
             open_url_schemes: &client.get_client_config().open_url_schemes,
-            is_port_forwarded: &|port| uplink.is_port_forwarded(port),
+            is_port_forwarded: &|port| uplink.find_localhost_port(port).is_some(),
             recent_open_count: self.count_recent_opens(Instant::now()),
+            clicked_target: None,
         };
         let viewer_open_plan = match build_viewer_open_plan(&open_situation, &targets, &options) {
             Ok(viewer_open_plan) => viewer_open_plan,
@@ -407,44 +430,173 @@ impl ViewerOpenRequests {
             );
             return;
         };
-        let access_ticket = {
-            let access = match self.shared_access.lock() {
-                Ok(access) => access,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            ViewerOpenAccessTicket {
-                shared_access: Arc::clone(&self.shared_access),
-                connection_index: access.connection_index,
-                revision: access.revision,
-            }
-        };
+        let access_ticket = self.build_access_ticket(true);
         let viewer_open_job = ViewerOpenJob {
             open_on_viewer_request_id,
             connection_index,
+            pane_id,
             targets,
             options,
             saved_server_handle,
             url_scheme_to_trust: None,
+            approved_program_paths: Vec::new(),
             access_ticket,
-            active_open_slot,
+            active_open_slot: Some(active_open_slot),
+            clicked_target: None,
         };
+        self.ask_or_continue(
+            uplink,
+            client,
+            viewer_open_job,
+            open_question,
+            unforwarded_ports,
+        );
+    }
+
+    /// An access ticket of the connection and the access state as they stand.
+    fn build_access_ticket(&self, needs_permission: bool) -> ViewerOpenAccessTicket {
+        let access = match self.shared_access.lock() {
+            Ok(access) => access,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        ViewerOpenAccessTicket {
+            shared_access: Arc::clone(&self.shared_access),
+            connection_index: access.connection_index,
+            revision: access.revision,
+            needs_permission,
+        }
+    }
+
+    /// Open `clicked_target`, which the person clicked on the connection
+    /// `connection_index` of the attachment to the saved server
+    /// `saved_server_handle` follows, as the module's steps 2 to 5 state. It
+    /// takes the place of the clicked target that waits.
+    pub(super) fn open_clicked_target(
+        &mut self,
+        uplink: &mut Uplink,
+        client: &mut Client,
+        saved_server_handle: &SavedServerHandle,
+        connection_index: u64,
+        clicked_target: ClickedTarget,
+    ) {
+        let can_server_act_on_viewer = uplink.sent_viewer_consent.can_server_act_on_viewer;
+        self.update_viewer_access(uplink, client, connection_index, can_server_act_on_viewer);
+        for (waiting_request_id, _) in self
+            .waiting_open_by_request_id
+            .split_off(&CLICKED_OPEN_REQUEST_ID_START)
+        {
+            client.remove_open_request_notification(waiting_request_id);
+        }
+        let open_situation = ViewerOpenSituation {
+            pane_id: clicked_target.pane_id,
+            server_reference: Some(&clicked_target.facts.server_reference),
+            open_url_schemes: &client.get_client_config().open_url_schemes,
+            is_port_forwarded: &|port| uplink.find_localhost_port(port).is_some(),
+            recent_open_count: self.count_recent_opens(Instant::now()),
+            clicked_target: Some(&clicked_target.facts),
+        };
+        let targets = vec![clicked_target.open_target.clone()];
+        let options = ViewerOpenOptions::default();
+        let ViewerOpenPlan {
+            open_question,
+            unforwarded_ports,
+        } = match build_viewer_open_plan(&open_situation, &targets, &options) {
+            Ok(viewer_open_plan) => viewer_open_plan,
+            Err(ViewerOpenOutcome::Refused { refusal, .. }) => {
+                post_clicked_failure(
+                    client,
+                    &format_clicked_failure_text(&clicked_target, &refusal),
+                );
+                return;
+            }
+            Err(ViewerOpenOutcome::Opened) => return,
+        };
+        let open_on_viewer_request_id = self.next_clicked_request_id;
+        self.next_clicked_request_id += 1;
+        let viewer_open_job = ViewerOpenJob {
+            open_on_viewer_request_id,
+            connection_index,
+            pane_id: clicked_target.pane_id,
+            targets,
+            options,
+            saved_server_handle: Some(saved_server_handle.clone()),
+            url_scheme_to_trust: None,
+            approved_program_paths: Vec::new(),
+            access_ticket: self.build_access_ticket(false),
+            active_open_slot: None,
+            clicked_target: Some(clicked_target),
+        };
+        self.ask_or_continue(
+            uplink,
+            client,
+            viewer_open_job,
+            open_question,
+            unforwarded_ports,
+        );
+    }
+
+    /// Post `open_question` for `viewer_open_job` and hold it for the answer, or
+    /// with no question let it go on.
+    fn ask_or_continue(
+        &mut self,
+        uplink: &mut Uplink,
+        client: &mut Client,
+        viewer_open_job: ViewerOpenJob,
+        open_question: Option<ViewerOpenQuestion>,
+        unforwarded_ports: Vec<u16>,
+    ) {
         let Some(open_question) = open_question else {
-            self.continue_open(uplink, viewer_open_job, unforwarded_ports);
+            self.continue_open(uplink, client, viewer_open_job, unforwarded_ports);
             return;
         };
-        let is_question_posted = client.post_open_request_notification(
+        self.post_open_question(
+            uplink,
+            client,
+            viewer_open_job,
             &open_question.question_text,
+            unforwarded_ports,
+            ViewerOpenWaitingStep::Asking {
+                trusted_url_scheme: open_question.trusted_url_scheme,
+            },
+        );
+    }
+
+    /// Post `question_text` and hold `viewer_open_job` in `waiting_step`. Only
+    /// an `Asking` step with a trusted scheme offers `Always`. With no room
+    /// for the question, a request of a pane's program is refused with
+    /// [`ViewerOpenRefusal::QuestionLimitReached`].
+    fn post_open_question(
+        &mut self,
+        uplink: &mut Uplink,
+        client: &mut Client,
+        viewer_open_job: ViewerOpenJob,
+        question_text: &str,
+        unforwarded_ports: Vec<u16>,
+        waiting_step: ViewerOpenWaitingStep,
+    ) {
+        let open_on_viewer_request_id = viewer_open_job.open_on_viewer_request_id;
+        let has_always = matches!(
+            waiting_step,
+            ViewerOpenWaitingStep::Asking {
+                trusted_url_scheme: Some(_)
+            }
+        );
+        let is_question_posted = client.post_open_request_notification(
+            question_text,
             open_on_viewer_request_id,
-            open_question.trusted_url_scheme.is_some(),
+            has_always,
             SystemTime::now(),
         );
         if !is_question_posted {
-            send_viewer_open_refusal(
-                uplink,
-                open_on_viewer_request_id,
-                first_target,
-                ViewerOpenRefusal::QuestionLimitReached,
-            );
+            // A click's notice that koshi could not ask already stands.
+            if viewer_open_job.clicked_target.is_none() {
+                refuse_viewer_open_job(
+                    uplink,
+                    client,
+                    &viewer_open_job,
+                    ViewerOpenRefusal::QuestionLimitReached,
+                );
+            }
             return;
         }
         self.waiting_open_by_request_id.insert(
@@ -452,9 +604,7 @@ impl ViewerOpenRequests {
             WaitingViewerOpen {
                 viewer_open_job,
                 unforwarded_ports,
-                waiting_step: ViewerOpenWaitingStep::Asking {
-                    trusted_url_scheme: open_question.trusted_url_scheme,
-                },
+                waiting_step,
             },
         );
     }
@@ -464,29 +614,18 @@ impl ViewerOpenRequests {
     /// `AlwaysOpen` also has the worker add the trusted scheme to
     /// `open-url-schemes`, and `Deny` answers
     /// [`ViewerOpenRefusal::DeclinedByViewer`]. An answer to a request that
-    /// does not ask changes nothing. An `Open` for a clicked file opens it.
+    /// does not ask changes nothing.
     pub(super) fn apply_viewer_open_answers(&mut self, uplink: &mut Uplink, client: &mut Client) {
-        if let Some(should_open) = client.take_clicked_file_answer() {
-            if let Some((clicked_file, saved_server_handle)) = self.asking_clicked_file.take() {
-                if should_open {
-                    self.start_clicked_file_open(client, clicked_file, &saved_server_handle);
-                }
-            }
-        }
         for (open_on_viewer_request_id, viewer_open_answer) in client.take_viewer_open_answers() {
-            let Some(WaitingViewerOpen {
-                waiting_step: ViewerOpenWaitingStep::Asking { trusted_url_scheme },
-                ..
-            }) = self
+            let is_asking = self
                 .waiting_open_by_request_id
                 .get(&open_on_viewer_request_id)
-            else {
+                .is_some_and(|waiting_open| {
+                    waiting_open.waiting_step != ViewerOpenWaitingStep::Forwarding
+                });
+            if !is_asking {
                 continue;
-            };
-            let url_scheme_to_trust = match viewer_open_answer {
-                ViewerOpenAnswer::AlwaysOpen => trusted_url_scheme.clone(),
-                ViewerOpenAnswer::Open | ViewerOpenAnswer::Deny => None,
-            };
+            }
             let Some(mut waiting_open) = self
                 .waiting_open_by_request_id
                 .remove(&open_on_viewer_request_id)
@@ -494,30 +633,85 @@ impl ViewerOpenRequests {
                 continue;
             };
             if viewer_open_answer == ViewerOpenAnswer::Deny {
-                send_viewer_open_refusal(
+                refuse_viewer_open_job(
                     uplink,
-                    open_on_viewer_request_id,
-                    get_first_viewer_open_target(&waiting_open.viewer_open_job),
+                    client,
+                    &waiting_open.viewer_open_job,
                     ViewerOpenRefusal::DeclinedByViewer,
                 );
                 continue;
             }
-            if !waiting_open.viewer_open_job.access_ticket.is_valid() {
-                send_viewer_open_refusal(
-                    uplink,
-                    open_on_viewer_request_id,
-                    get_first_viewer_open_target(&waiting_open.viewer_open_job),
-                    ViewerOpenRefusal::Denied,
-                );
-                continue;
+            match waiting_open.waiting_step {
+                ViewerOpenWaitingStep::AskingProgram { program_paths } => {
+                    waiting_open.viewer_open_job.approved_program_paths = program_paths;
+                    self.send_to_opener_worker(uplink, client, waiting_open.viewer_open_job);
+                }
+                ViewerOpenWaitingStep::Asking { trusted_url_scheme } => {
+                    if viewer_open_answer == ViewerOpenAnswer::AlwaysOpen {
+                        waiting_open.viewer_open_job.url_scheme_to_trust = trusted_url_scheme;
+                    }
+                    self.continue_open(
+                        uplink,
+                        client,
+                        waiting_open.viewer_open_job,
+                        waiting_open.unforwarded_ports,
+                    );
+                }
+                ViewerOpenWaitingStep::Forwarding => {}
             }
-            waiting_open.viewer_open_job.url_scheme_to_trust = url_scheme_to_trust;
-            self.continue_open(
-                uplink,
-                waiting_open.viewer_open_job,
-                waiting_open.unforwarded_ports,
-            );
         }
+    }
+
+    /// Ask the person about `programs`, which an opener worker found in
+    /// `viewer_open_job` and did not open. A request of another connection, and
+    /// a clicked target that a newer click replaced, are dropped. A request
+    /// whose access ticket is no longer valid is refused with
+    /// [`ViewerOpenRefusal::Denied`].
+    pub(super) fn ask_about_programs(
+        &mut self,
+        uplink: &mut Uplink,
+        client: &mut Client,
+        current_connection_index: u64,
+        mut viewer_open_job: ViewerOpenJob,
+        programs: Vec<ProgramTarget>,
+    ) {
+        let open_on_viewer_request_id = viewer_open_job.open_on_viewer_request_id;
+        let is_replaced_click = viewer_open_job.clicked_target.is_some()
+            && open_on_viewer_request_id + 1 != self.next_clicked_request_id;
+        if viewer_open_job.connection_index != current_connection_index || is_replaced_click {
+            return;
+        }
+        if !viewer_open_job.access_ticket.is_valid() {
+            refuse_viewer_open_job(uplink, client, &viewer_open_job, ViewerOpenRefusal::Denied);
+            return;
+        }
+        let server_reference = viewer_open_job
+            .saved_server_handle
+            .as_ref()
+            .map(SavedServerHandle::refresh_server_reference);
+        let question_text = format_program_question_text(
+            viewer_open_job.pane_id,
+            server_reference.as_deref(),
+            viewer_open_job
+                .clicked_target
+                .as_ref()
+                .map(|clicked_target| &clicked_target.facts),
+            &programs,
+        );
+        // The worker that ran added the scheme.
+        viewer_open_job.url_scheme_to_trust = None;
+        let program_paths = programs
+            .into_iter()
+            .map(|program| program.real_path)
+            .collect();
+        self.post_open_question(
+            uplink,
+            client,
+            viewer_open_job,
+            &question_text,
+            Vec::new(),
+            ViewerOpenWaitingStep::AskingProgram { program_paths },
+        );
     }
 
     /// Take the forward worker's word on the loopback forwards of the request
@@ -553,10 +747,10 @@ impl ViewerOpenRequests {
             return;
         };
         if is_access_denied || !waiting_open.viewer_open_job.access_ticket.is_valid() {
-            send_viewer_open_refusal(
+            refuse_viewer_open_job(
                 uplink,
-                open_on_viewer_request_id,
-                get_first_viewer_open_target(&waiting_open.viewer_open_job),
+                client,
+                &waiting_open.viewer_open_job,
                 ViewerOpenRefusal::Denied,
             );
             return;
@@ -568,15 +762,18 @@ impl ViewerOpenRequests {
                 NonZeroU32::MIN,
                 SystemTime::now(),
             );
-            send_viewer_open_refusal(
-                uplink,
-                open_on_viewer_request_id,
-                get_first_viewer_open_target(&waiting_open.viewer_open_job),
-                ViewerOpenRefusal::ForwardUnavailable,
-            );
+            // A click's line that says why is the one just posted.
+            if waiting_open.viewer_open_job.clicked_target.is_none() {
+                refuse_viewer_open_job(
+                    uplink,
+                    client,
+                    &waiting_open.viewer_open_job,
+                    ViewerOpenRefusal::ForwardUnavailable,
+                );
+            }
             return;
         }
-        self.queue_viewer_open_job(uplink, waiting_open.viewer_open_job);
+        self.queue_viewer_open_job(uplink, client, waiting_open.viewer_open_job);
     }
 
     /// Drop the waiting request `open_on_viewer_request_id` and its question,
@@ -603,7 +800,11 @@ impl ViewerOpenRequests {
         client: &mut Client,
         waiting_viewer_requests: &[ViewerRequest],
     ) {
-        let held_request_ids: Vec<u64> = self.waiting_open_by_request_id.keys().copied().collect();
+        let held_request_ids: Vec<u64> = self
+            .waiting_open_by_request_id
+            .range(..CLICKED_OPEN_REQUEST_ID_START)
+            .map(|(request_id, _)| *request_id)
+            .collect();
         for open_on_viewer_request_id in held_request_ids {
             let viewer_request = ViewerRequest::OpenOnViewer {
                 open_on_viewer_request_id,
@@ -615,7 +816,7 @@ impl ViewerOpenRequests {
     }
 
     /// Drop every waiting request, the question entry of each one that asks,
-    /// the question about a clicked file, and every pending access ticket:
+    /// and every pending access ticket:
     /// their connection ended.
     pub(super) fn drop_waiting_opens(&mut self, client: &mut Client) {
         {
@@ -625,12 +826,10 @@ impl ViewerOpenRequests {
             };
             access.revision = access.revision.wrapping_add(1);
         }
-        self.asking_clicked_file = None;
-        client.remove_clicked_file_notification();
         for (open_on_viewer_request_id, waiting_open) in
             std::mem::take(&mut self.waiting_open_by_request_id)
         {
-            if let ViewerOpenWaitingStep::Asking { .. } = waiting_open.waiting_step {
+            if waiting_open.waiting_step != ViewerOpenWaitingStep::Forwarding {
                 client.remove_open_request_notification(open_on_viewer_request_id);
             }
         }
@@ -645,21 +844,17 @@ impl ViewerOpenRequests {
     fn continue_open(
         &mut self,
         uplink: &mut Uplink,
+        client: &mut Client,
         viewer_open_job: ViewerOpenJob,
         unforwarded_ports: Vec<u16>,
     ) {
         if !viewer_open_job.access_ticket.is_valid() {
-            send_viewer_open_refusal(
-                uplink,
-                viewer_open_job.open_on_viewer_request_id,
-                get_first_viewer_open_target(&viewer_open_job),
-                ViewerOpenRefusal::Denied,
-            );
+            refuse_viewer_open_job(uplink, client, &viewer_open_job, ViewerOpenRefusal::Denied);
             return;
         }
         self.note_recent_opens(viewer_open_job.targets.len(), Instant::now());
         if unforwarded_ports.is_empty() {
-            self.queue_viewer_open_job(uplink, viewer_open_job);
+            self.queue_viewer_open_job(uplink, client, viewer_open_job);
             return;
         }
         let open_on_viewer_request_id = viewer_open_job.open_on_viewer_request_id;
@@ -671,10 +866,10 @@ impl ViewerOpenRequests {
                     uplink.ensure_forward_worker(saved_server_handle).is_ok()
                 });
         if !can_forward {
-            send_viewer_open_refusal(
+            refuse_viewer_open_job(
                 uplink,
-                open_on_viewer_request_id,
-                get_first_viewer_open_target(&viewer_open_job),
+                client,
+                &viewer_open_job,
                 ViewerOpenRefusal::ForwardUnavailable,
             );
             return;
@@ -695,115 +890,87 @@ impl ViewerOpenRequests {
         );
     }
 
-    /// Hand `viewer_open_job` to an opener worker. A full queue refuses the request with
+    /// Give each loopback URL of `viewer_open_job` the port this terminal
+    /// forwards it on, and hand the job to an opener worker
+    /// ([`Self::send_to_opener_worker`]).
+    fn queue_viewer_open_job(
+        &mut self,
+        uplink: &mut Uplink,
+        client: &mut Client,
+        mut viewer_open_job: ViewerOpenJob,
+    ) {
+        if viewer_open_job.saved_server_handle.is_some() {
+            for target in &mut viewer_open_job.targets {
+                move_loopback_url_port(target, |port| uplink.find_localhost_port(port));
+            }
+        }
+        self.send_to_opener_worker(uplink, client, viewer_open_job);
+    }
+
+    /// Hand `viewer_open_job` to an opener worker, starting the workers at the
+    /// first job. A full queue refuses the request with
     /// [`ViewerOpenRefusal::OpenFailed`]. A request whose access ticket is no
     /// longer valid is refused with [`ViewerOpenRefusal::Denied`].
-    fn queue_viewer_open_job(&mut self, uplink: &mut Uplink, viewer_open_job: ViewerOpenJob) {
-        let open_on_viewer_request_id = viewer_open_job.open_on_viewer_request_id;
-        let first_target = get_first_viewer_open_target(&viewer_open_job);
+    fn send_to_opener_worker(
+        &mut self,
+        uplink: &mut Uplink,
+        client: &mut Client,
+        viewer_open_job: ViewerOpenJob,
+    ) {
         if !viewer_open_job.access_ticket.is_valid() {
-            send_viewer_open_refusal(
-                uplink,
-                open_on_viewer_request_id,
-                first_target,
-                ViewerOpenRefusal::Denied,
-            );
+            refuse_viewer_open_job(uplink, client, &viewer_open_job, ViewerOpenRefusal::Denied);
             return;
         }
-        if !self.queue_opener_worker_job(OpenerWorkerJob::OpenRequest(viewer_open_job)) {
-            send_viewer_open_refusal(
-                uplink,
-                open_on_viewer_request_id,
-                first_target,
-                ViewerOpenRefusal::OpenFailed,
-            );
-        }
-    }
-
-    /// Open `clicked_file`, a file of `home`'s server that the person clicked
-    /// ([`start_clicked_file_open`](Self::start_clicked_file_open)). A file
-    /// that the clicked text does not name first posts a question on `client`,
-    /// in the place of the question about an earlier clicked file. A question
-    /// that finds no place posts why the file does not open. A Windows viewer
-    /// opens no file and asks nothing. A local home opens nothing.
-    pub(super) fn open_clicked_file(
-        &mut self,
-        client: &mut Client,
-        home: &Home,
-        clicked_file: ClickedFile,
-    ) {
-        let Home::Remote {
-            saved_server_handle,
-        } = home
-        else {
-            return;
-        };
-        if cfg!(windows) || clicked_file.is_name_shown {
-            self.start_clicked_file_open(client, clicked_file, saved_server_handle);
-            return;
-        }
-        let is_question_posted = client.post_clicked_file_notification(
-            &format_clicked_file_question(&clicked_file, saved_server_handle),
-            SystemTime::now(),
-        );
-        if !is_question_posted {
-            self.asking_clicked_file = None;
-            post_clicked_file_failure(client, &format_unasked_clicked_file(&clicked_file));
-            return;
-        }
-        self.asking_clicked_file = Some((clicked_file, saved_server_handle.clone()));
-    }
-
-    /// Open `clicked_file` of the server `saved_server_handle` follows on an
-    /// opener worker. A Windows viewer, which shows no session folder, and a
-    /// full queue post why the file does not open on `client`.
-    fn start_clicked_file_open(
-        &mut self,
-        client: &mut Client,
-        clicked_file: ClickedFile,
-        saved_server_handle: &SavedServerHandle,
-    ) {
-        let refusal = if cfg!(windows) {
-            ViewerOpenRefusal::WrongTargetKind
-        } else if self.queue_opener_worker_job(OpenerWorkerJob::ClickedFile {
-            clicked_file: clicked_file.clone(),
-            saved_server_handle: saved_server_handle.clone(),
-        }) {
-            return;
-        } else {
-            ViewerOpenRefusal::OpenFailed
-        };
-        post_clicked_file_failure(
-            client,
-            &format_clicked_file_failure(&clicked_file, saved_server_handle, &refusal),
-        );
-    }
-
-    /// Hand `opener_worker_job` to an opener worker, starting the workers at the
-    /// first job. Returns whether the queue had room for it.
-    fn queue_opener_worker_job(&mut self, opener_worker_job: OpenerWorkerJob) -> bool {
         let open_viewer_targets = self.open_viewer_targets;
         let incoming_sender = &self.incoming_sender;
         let config_directory = &self.config_directory;
         let opener_worker_job_sender = self.opener_worker_job_sender.get_or_insert_with(|| {
             start_viewer_open_workers(open_viewer_targets, incoming_sender, config_directory)
         });
-        let is_queued = opener_worker_job_sender.try_send(opener_worker_job).is_ok();
-        if !is_queued {
+        if let Err(
+            mpsc::TrySendError::Full(viewer_open_job)
+            | mpsc::TrySendError::Disconnected(viewer_open_job),
+        ) = opener_worker_job_sender.try_send(viewer_open_job)
+        {
             tracing::warn!("the viewer opener queue refused a job");
+            refuse_viewer_open_job(
+                uplink,
+                client,
+                &viewer_open_job,
+                ViewerOpenRefusal::OpenFailed,
+            );
         }
-        is_queued
     }
 }
 
-/// Post `trust_failure_detail` on `client` as a `Warning`
-/// `open-url-schemes was not saved: <detail>`, when the worker could not add
-/// a trusted scheme.
+/// Give a loopback URL `target` the `localhost` port that
+/// `find_localhost_port` names for its port, when that is another number.
+/// Every other target, and a URL whose port is not forwarded, stays.
+fn move_loopback_url_port(
+    target: &mut ViewerOpenTarget,
+    find_localhost_port: impl Fn(u16) -> Option<u16>,
+) {
+    let ViewerOpenTarget::Url { url } = target else {
+        return;
+    };
+    let Some(port) = find_loopback_url_port(url) else {
+        return;
+    };
+    let moved_url = find_localhost_port(port)
+        .filter(|&localhost_port| localhost_port != port)
+        .and_then(|localhost_port| replace_loopback_url_port(url, localhost_port));
+    if let Some(moved_url) = moved_url {
+        *url = moved_url;
+    }
+}
+
+/// Post `trust_failure_detail` on `client` as a `Warning` `open-url-schemes was
+/// not saved: <detail>`, when the worker could not add a trusted scheme.
 pub(super) fn post_trust_failure(client: &mut Client, trust_failure_detail: Option<&str>) {
     if let Some(trust_failure_detail) = trust_failure_detail {
         client.post_core_notification(
             NotificationSeverity::Warning,
-            &format!("open-url-schemes was not saved: {trust_failure_detail}"),
+            &format!("open-url-schemes was not saved: {trust_failure_detail}."),
             NonZeroU32::MIN,
             SystemTime::now(),
         );
@@ -811,22 +978,23 @@ pub(super) fn post_trust_failure(client: &mut Client, trust_failure_detail: Opti
 }
 
 /// Start [`VIEWER_OPEN_WORKER_THREAD_COUNT`] opener workers over one queue
-/// of [`VIEWER_OPEN_QUEUED_REQUEST_LIMIT`] jobs, and return the queue. For an
-/// open request, a worker adds the job's trusted scheme to `open-url-schemes` in the
+/// of [`VIEWER_OPEN_QUEUED_REQUEST_LIMIT`] jobs, and return the queue. For each
+/// job, a worker adds its trusted scheme to `open-url-schemes` in the
 /// `koshi.kdl` of `config_directory` first
 /// ([`koshi_link::config::add_open_url_scheme_to_config`]), then opens the
-/// targets with `open_viewer_targets`, and sends
-/// [`Incoming::ViewerOpenFinished`] on `incoming_sender`. A trusted scheme
-/// that cannot be added does not stop the open. For a clicked file, a worker
-/// opens the file, and sends [`Incoming::ClickedFileOpenFailed`] when it did
-/// not open.
+/// targets with `open_viewer_targets`. A trusted scheme that cannot be added
+/// does not stop the open. Targets that need the person's approval as programs
+/// go back in [`Incoming::ViewerOpenNeedsProgramConsent`] with the job.
+/// Otherwise it sends [`Incoming::ViewerOpenFinished`] on
+/// `incoming_sender` for a request of a pane's program, and
+/// [`Incoming::ClickedOpenFinished`] for a clicked target.
 fn start_viewer_open_workers(
     open_viewer_targets: ViewerOpenTargetOpener,
     incoming_sender: &mpsc::SyncSender<Incoming>,
     config_directory: &Option<PathBuf>,
-) -> mpsc::SyncSender<OpenerWorkerJob> {
+) -> mpsc::SyncSender<ViewerOpenJob> {
     let (opener_worker_job_sender, opener_worker_job_receiver) =
-        mpsc::sync_channel::<OpenerWorkerJob>(VIEWER_OPEN_QUEUED_REQUEST_LIMIT);
+        mpsc::sync_channel::<ViewerOpenJob>(VIEWER_OPEN_QUEUED_REQUEST_LIMIT);
     let shared_job_receiver = Arc::new(Mutex::new(opener_worker_job_receiver));
     for worker_index in 0..VIEWER_OPEN_WORKER_THREAD_COUNT {
         let job_receiver = Arc::clone(&shared_job_receiver);
@@ -842,27 +1010,12 @@ fn start_viewer_open_workers(
                     };
                     job_receiver.recv()
                 };
-                let viewer_open_job = match received_job {
-                    Ok(OpenerWorkerJob::OpenRequest(viewer_open_job)) => viewer_open_job,
-                    Ok(OpenerWorkerJob::ClickedFile {
-                        clicked_file,
-                        saved_server_handle,
-                    }) => {
-                        if let Some(failure_text) = open_clicked_file_target(
-                            open_viewer_targets,
-                            &clicked_file,
-                            &saved_server_handle,
-                        ) {
-                            let _ = incoming_sender
-                                .send(Incoming::ClickedFileOpenFailed { failure_text });
-                        }
-                        continue;
-                    }
-                    Err(_) => break,
+                let Ok(viewer_open_job) = received_job else {
+                    break;
                 };
                 let mut trust_failure_detail = None;
-                let outcome = if !viewer_open_job.access_ticket.is_valid() {
-                    denied_viewer_open_outcome(&viewer_open_job)
+                let attempt = if !viewer_open_job.access_ticket.is_valid() {
+                    ViewerOpenAttempt::Finished(denied_viewer_open_outcome(&viewer_open_job))
                 } else {
                     trust_failure_detail =
                         viewer_open_job
@@ -876,16 +1029,39 @@ fn start_viewer_open_workers(
                             &viewer_open_job.targets,
                             &viewer_open_job.options,
                             viewer_open_job.saved_server_handle.as_ref(),
+                            &viewer_open_job.approved_program_paths,
                         )
                     } else {
-                        denied_viewer_open_outcome(&viewer_open_job)
+                        ViewerOpenAttempt::Finished(denied_viewer_open_outcome(&viewer_open_job))
                     }
                 };
-                let _ = incoming_sender.send(Incoming::ViewerOpenFinished {
-                    connection_index: viewer_open_job.connection_index,
-                    open_on_viewer_request_id: viewer_open_job.open_on_viewer_request_id,
-                    outcome,
-                    trust_failure_detail,
+                let outcome = match attempt {
+                    ViewerOpenAttempt::Finished(outcome) => outcome,
+                    ViewerOpenAttempt::NeedsProgramConsent(programs) => {
+                        let _ = incoming_sender.send(Incoming::ViewerOpenNeedsProgramConsent {
+                            viewer_open_job: Box::new(viewer_open_job),
+                            programs,
+                            trust_failure_detail,
+                        });
+                        continue;
+                    }
+                };
+                let _ = incoming_sender.send(match &viewer_open_job.clicked_target {
+                    None => Incoming::ViewerOpenFinished {
+                        connection_index: viewer_open_job.connection_index,
+                        open_on_viewer_request_id: viewer_open_job.open_on_viewer_request_id,
+                        outcome,
+                        trust_failure_detail,
+                    },
+                    Some(clicked_target) => Incoming::ClickedOpenFinished {
+                        failure_text: match outcome {
+                            ViewerOpenOutcome::Opened => None,
+                            ViewerOpenOutcome::Refused { refusal, .. } => {
+                                Some(format_clicked_failure_text(clicked_target, &refusal))
+                            }
+                        },
+                        trust_failure_detail,
+                    },
                 });
                 drop(viewer_open_job.active_open_slot);
             });
@@ -894,31 +1070,6 @@ fn start_viewer_open_workers(
         }
     }
     opener_worker_job_sender
-}
-
-/// Open `clicked_file` of the server `saved_server_handle` follows with
-/// `open_viewer_targets`, and return why it did not open, or `None` once it
-/// opened.
-fn open_clicked_file_target(
-    open_viewer_targets: ViewerOpenTargetOpener,
-    clicked_file: &ClickedFile,
-    saved_server_handle: &SavedServerHandle,
-) -> Option<String> {
-    let file_target = ViewerOpenTarget::File {
-        path_names: clicked_file.path_names.clone(),
-    };
-    match open_viewer_targets(
-        &[file_target],
-        &ViewerOpenOptions::default(),
-        Some(saved_server_handle),
-    ) {
-        ViewerOpenOutcome::Opened => None,
-        ViewerOpenOutcome::Refused { refusal, .. } => Some(format_clicked_file_failure(
-            clicked_file,
-            saved_server_handle,
-            &refusal,
-        )),
-    }
 }
 
 /// Add `url_scheme` to `open-url-schemes` in the `koshi.kdl` of
@@ -944,6 +1095,33 @@ fn denied_viewer_open_outcome(viewer_open_job: &ViewerOpenJob) -> ViewerOpenOutc
         failed_target: get_first_viewer_open_target(viewer_open_job),
         refusal: ViewerOpenRefusal::Denied,
     }
+}
+
+/// Refuse `viewer_open_job` with `refusal`: the session hears it for a request
+/// of a pane's program. For a clicked target, why it did not open posts on
+/// `client`, and nothing posts for [`ViewerOpenRefusal::DeclinedByViewer`].
+fn refuse_viewer_open_job(
+    uplink: &mut Uplink,
+    client: &mut Client,
+    viewer_open_job: &ViewerOpenJob,
+    refusal: ViewerOpenRefusal,
+) {
+    let Some(clicked_target) = &viewer_open_job.clicked_target else {
+        send_viewer_open_refusal(
+            uplink,
+            viewer_open_job.open_on_viewer_request_id,
+            get_first_viewer_open_target(viewer_open_job),
+            refusal,
+        );
+        return;
+    };
+    if refusal == ViewerOpenRefusal::DeclinedByViewer {
+        return;
+    }
+    post_clicked_failure(
+        client,
+        &format_clicked_failure_text(clicked_target, &refusal),
+    );
 }
 
 /// Answer the request `open_on_viewer_request_id` with `refusal` for
@@ -976,6 +1154,7 @@ impl ViewerOpenAccessTicket {
             })),
             connection_index,
             revision,
+            needs_permission: true,
         }
     }
 }

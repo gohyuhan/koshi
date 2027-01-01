@@ -148,6 +148,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::IO::{CancelIo, CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::error::IpcError;
+use crate::tls::SendQueueWatch;
 #[cfg(unix)]
 use crate::tls::{read_socket_bytes_before, PolledSocketReader};
 use crate::wire::{has_exactly_json_fields, Answer};
@@ -1340,6 +1341,32 @@ impl Connection {
         )
     }
 
+    /// Write `request_bytes`, then read until `answer_bytes` is full, with no
+    /// frame shape, and close the connection. Both end by `deadline`.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::TimedOut`] once `deadline` passes,
+    /// [`io::ErrorKind::UnexpectedEof`] when the peer closes before
+    /// `answer_bytes` is full, and every other failure of the write or the read.
+    pub fn exchange_bytes_before(
+        self,
+        request_bytes: &[u8],
+        answer_bytes: &mut [u8],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let (reader_half, writer_half) = self.socket_stream.split();
+        let mut reader = LocalSocketReader::from_socket_stream(
+            reader_half,
+            #[cfg(windows)]
+            self.pipe_read_watch,
+        );
+        let mut writer = LocalSocketWriter::from_socket_stream(writer_half);
+        reader.set_deadline(Some(deadline));
+        writer.set_deadline(Some(deadline));
+        writer.write_all(request_bytes)?;
+        reader.read_exact(answer_bytes)
+    }
+
     /// Split the connection into its reading and its writing half, with no
     /// framing: each half carries the bytes as they arrive and as they are
     /// written.
@@ -1505,6 +1532,12 @@ pub trait Deadlined: Send {
     /// Each socket call ends by the instant [`compute_step_deadline`] gives
     /// when it starts.
     fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>);
+
+    /// A second handle on the TCP send queue of a half that writes to a TCP
+    /// socket through TLS. `None` for every other half.
+    fn watch_send_queue(&self) -> Option<SendQueueWatch> {
+        None
+    }
 }
 
 /// The least time left a step under a deadline starts with: 1 ms. Less time
@@ -3023,6 +3056,13 @@ impl FrameWriter {
                 shared_frame_sink,
             },
         })
+    }
+
+    /// A second handle on the TCP send queue of this half
+    /// ([`Deadlined::watch_send_queue`]).
+    #[must_use]
+    pub fn watch_send_queue(&self) -> Option<SendQueueWatch> {
+        self.read_frame_sink(|frame_sink| frame_sink.writer_half.watch_send_queue())
     }
 
     /// Give this half a deadline, or `None` to take its deadline away. The

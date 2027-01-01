@@ -54,7 +54,7 @@ use koshi_test_support::fixtures::{
 };
 
 use crate::executable_watch::RESTART_RETRY_INTERVAL_DURATION;
-use crate::runtime::bus::tests::{build_test_pane_placement_committed, build_test_placement_event};
+use crate::runtime::bus::tests::{build_test_pane_removed, build_test_removal_event};
 use crate::runtime::bus::SUBSCRIBER_QUEUE_CAPACITY;
 use crate::runtime::delivery_queue::{create_delivery_queue, DeliverySender};
 use crate::runtime::event::{AttachAccepted, EndingNotice, SessionEnding};
@@ -159,16 +159,11 @@ fn spawn_answering_dispatcher(
     })
 }
 
-/// The wire frame the writing thread writes for the placement
-/// [`build_test_pane_placement_committed`] builds into `tab_id`.
-fn build_test_placement_frame(tab_id: TabId) -> SessionEvent {
-    let pane_placement_committed = build_test_pane_placement_committed(tab_id);
-    SessionEvent::PanePlacementCommitted {
-        command_id: pane_placement_committed.command_id,
-        source_pane_ids: pane_placement_committed.source_pane_ids,
-        source_tab_id: pane_placement_committed.source_tab_id,
-        destination_tab_id: pane_placement_committed.destination_tab_id,
-        placement_target: pane_placement_committed.placement_target,
+/// The wire frame the writing thread writes for the removal
+/// [`build_test_pane_removed`] builds from `tab_id`.
+fn build_test_removal_frame(tab_id: TabId) -> SessionEvent {
+    SessionEvent::PaneRemoved {
+        pane_id: build_test_pane_removed(tab_id).pane_id,
     }
 }
 
@@ -254,6 +249,7 @@ fn build_image_snapshot(client_id: ClientId, image_record: Arc<ImageRecord>) -> 
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tabs_metadata: Vec::new(),
             floating_pane_slots: Vec::new(),
@@ -265,7 +261,8 @@ fn build_image_snapshot(client_id: ClientId, image_record: Arc<ImageRecord>) -> 
             pane_id,
             hyperlink_pane_number: None,
             hyperlinks: Vec::new(),
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             cursor_snapshot: CursorSnapshot {
                 row_index: 0,
                 column_index: 0,
@@ -824,7 +821,7 @@ fn a_client_whose_queue_is_full_is_still_told_the_session_is_ending() {
         event_bus.release_attach_answer_hold(subscriber_id);
         let tab_id = TabId::new();
         for _ in 0..SUBSCRIBER_QUEUE_CAPACITY {
-            event_bus.publish(&build_test_placement_event(tab_id));
+            event_bus.publish(&build_test_removal_event(tab_id));
         }
         let ending_notice = Arc::clone(event_bus.get_ending_notice());
         event_bus.publish(&ending_event);
@@ -856,7 +853,7 @@ fn a_client_the_server_detached_reads_its_own_goodbye_when_the_session_ends() {
     let mut event_bus = EventBus::new();
     let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
     event_bus.release_attach_answer_hold(subscriber_id);
-    event_bus.publish(&build_test_placement_event(TabId::new()));
+    event_bus.publish(&build_test_removal_event(TabId::new()));
     event_bus.unsubscribe(subscriber_id);
     let ending_notice = Arc::clone(event_bus.get_ending_notice());
     event_bus.publish(&Event::Quit(QuitCause::Requested));
@@ -888,7 +885,7 @@ fn a_client_reads_the_quit_frame_alone_when_the_events_that_ended_the_session_ar
     let mut event_bus = EventBus::new();
     let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
     event_bus.release_attach_answer_hold(subscriber_id);
-    event_bus.publish(&build_test_placement_event(TabId::new()));
+    event_bus.publish(&build_test_removal_event(TabId::new()));
     let ending_notice = Arc::clone(event_bus.get_ending_notice());
     event_bus.publish(&Event::Quit(QuitCause::Requested));
     assert_eq!(
@@ -933,7 +930,7 @@ fn host_writes_queued_before_the_session_ends_reach_the_client_ahead_of_its_last
         let mut event_bus = EventBus::new();
         let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
         event_bus.release_attach_answer_hold(subscriber_id);
-        event_bus.publish(&build_test_placement_event(TabId::new()));
+        event_bus.publish(&build_test_removal_event(TabId::new()));
         assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("c", b"one")));
         assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("p", b"two")));
         let ending_notice = Arc::clone(event_bus.get_ending_notice());
@@ -983,13 +980,13 @@ fn viewer_action_requests_queued_before_the_session_ends_reach_the_client_ahead_
         let mut event_bus = EventBus::new();
         let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
         event_bus.release_attach_answer_hold(subscriber_id);
-        event_bus.publish(&build_test_placement_event(TabId::new()));
+        event_bus.publish(&build_test_removal_event(TabId::new()));
         assert!(event_bus.try_send_client_action_request(
             subscriber_id,
             7,
             action_reference.clone()
         ));
-        event_bus.publish(&build_test_placement_event(TabId::new()));
+        event_bus.publish(&build_test_removal_event(TabId::new()));
         let ending_notice = Arc::clone(event_bus.get_ending_notice());
         event_bus.publish(&ending_event);
 
@@ -1025,7 +1022,15 @@ fn host_writes_that_wait_reach_the_client_ahead_of_the_deliveries_queued_after_t
     event_bus.release_attach_answer_hold(subscriber_id);
     assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("c", b"one")));
     assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("p", b"two")));
-    assert!(event_bus.try_send_switch(subscriber_id, next_session_id, None));
+    assert!(event_bus.try_send_switch(
+        subscriber_id,
+        koshi_core::command::SwitchTarget::Session {
+            session_id: next_session_id,
+            owner_user_id: None,
+            session_name: None
+        },
+        None,
+    ));
     event_bus.unsubscribe(subscriber_id);
     let ending_notice = Arc::clone(event_bus.get_ending_notice());
 
@@ -1041,8 +1046,12 @@ fn host_writes_that_wait_reach_the_client_ahead_of_the_deliveries_queued_after_t
             build_test_copy_event("c", b"one"),
             build_test_copy_event("p", b"two"),
             SessionEvent::SwitchTo {
-                session_id: next_session_id,
-                owner_user_id: None,
+                target: koshi_core::command::SwitchTarget::Session {
+                    session_id: next_session_id,
+                    owner_user_id: None,
+                    session_name: None,
+                },
+                pane_id: None,
             },
             SessionEvent::Detached,
         ]
@@ -1062,7 +1071,7 @@ fn a_host_write_whose_wake_found_the_queue_full_still_reaches_the_client() {
     let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
     event_bus.release_attach_answer_hold(subscriber_id);
     for _ in 0..SUBSCRIBER_QUEUE_CAPACITY {
-        event_bus.publish(&build_test_placement_event(tab_id));
+        event_bus.publish(&build_test_removal_event(tab_id));
     }
     assert!(event_bus.queue_host_write(subscriber_id, build_test_copy("c", b"one")));
     event_bus.unsubscribe(subscriber_id);
@@ -1078,7 +1087,7 @@ fn a_host_write_whose_wake_found_the_queue_full_still_reaches_the_client() {
 
     let mut expected_frames = vec![build_test_copy_event("c", b"one")];
     expected_frames.extend(vec![
-        build_test_placement_frame(tab_id);
+        build_test_removal_frame(tab_id);
         SUBSCRIBER_QUEUE_CAPACITY
     ]);
     expected_frames.push(SessionEvent::Detached);
@@ -1099,7 +1108,7 @@ fn a_dropped_frame_wakes_the_dispatcher_for_its_client_after_the_next_read() {
     let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
     event_bus.release_attach_answer_hold(subscriber_id);
     for _ in 0..SUBSCRIBER_QUEUE_CAPACITY {
-        event_bus.publish(&build_test_placement_event(tab_id));
+        event_bus.publish(&build_test_removal_event(tab_id));
     }
     assert_eq!(
         event_bus.try_send_frame(
@@ -1150,7 +1159,7 @@ fn a_dropped_frame_wakes_the_dispatcher_for_its_client_after_the_next_read() {
 
     assert_eq!(
         connection.recv::<SessionEvent>().expect("the first event"),
-        build_test_placement_frame(tab_id)
+        build_test_removal_frame(tab_id)
     );
     assert!(
         matches!(
@@ -1164,7 +1173,7 @@ fn a_dropped_frame_wakes_the_dispatcher_for_its_client_after_the_next_read() {
     for _ in 1..SUBSCRIBER_QUEUE_CAPACITY {
         assert_eq!(
             connection.recv::<SessionEvent>().expect("the next event"),
-            build_test_placement_frame(tab_id)
+            build_test_removal_frame(tab_id)
         );
     }
     event_bus.unsubscribe(subscriber_id);
@@ -1456,6 +1465,7 @@ fn build_attach_request(
             resume_client_id,
             resume_token: None,
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms,
@@ -1536,6 +1546,7 @@ fn attach_test_client_with_graphics(
                 resume_client_id: None,
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities,
                 cell_size: None,
                 link_timeout_ms: None,
@@ -1602,6 +1613,7 @@ fn an_attach_forwards_its_initial_cell_measurement_and_painted_input_view_before
                 resume_client_id: None,
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: GraphicsCapabilities::default(),
                 cell_size: Some(measured_cell_size),
                 link_timeout_ms: None,
@@ -1656,6 +1668,7 @@ fn an_attach_forwards_its_initial_cell_measurement_and_painted_input_view_before
             request_kind: IpcRequestKind::Resize {
                 viewport_size: CLIENT_VIEWPORT_SIZE,
                 pane_area: None,
+                can_pan_panes: false,
                 cell_size: Some(measured_cell_size),
             },
         })
@@ -1747,6 +1760,7 @@ fn a_resize_over_the_viewport_cell_limit_is_dropped_and_the_next_resize_crosses(
                 request_kind: IpcRequestKind::Resize {
                     viewport_size,
                     pane_area: None,
+                    can_pan_panes: false,
                     cell_size: None,
                 },
             })
@@ -3307,10 +3321,12 @@ fn build_overview_named(session_name: &str) -> SessionOverview {
             created_at: SystemTime::UNIX_EPOCH,
             attached_client_ids: Vec::new(),
             pane_count: 0,
+            started_by: None,
         },
         tabs: Vec::new(),
         panes: Vec::new(),
         clients: Vec::new(),
+        session_start: None,
     }
 }
 
@@ -4048,6 +4064,7 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
             request_kind: IpcRequestKind::Resize {
                 viewport_size: resized_viewport_size,
                 pane_area: None,
+                can_pan_panes: false,
                 cell_size: None,
             },
         })
@@ -4056,11 +4073,13 @@ fn an_attached_connection_forwards_input_unanswered_and_detaches_on_any_other_re
         client_id: resize_client_id,
         viewport_size,
         pane_area,
+        can_pan_panes,
         cell_size,
     } = received_runtime_events.recv().expect("resize event")
     else {
         panic!("expected Resize");
     };
+    assert!(!can_pan_panes);
     assert_eq!(resize_client_id, client_id);
     assert_eq!(viewport_size, resized_viewport_size);
     assert_eq!(pane_area, None);
@@ -8317,6 +8336,7 @@ fn an_attach_with_a_link_timeout_below_the_minimum_is_refused_and_the_connection
                 resume_client_id: None,
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: GraphicsCapabilities::default(),
                 cell_size: None,
                 link_timeout_ms: Some(link_timeout_ms),
@@ -8377,6 +8397,7 @@ fn an_attach_with_a_viewport_over_the_cell_limit_is_refused_and_the_connection_k
             resume_client_id: None,
             resume_token: None,
             pane_area: None,
+            can_pan_panes: false,
             graphics_capabilities: GraphicsCapabilities::default(),
             cell_size: None,
             link_timeout_ms: None,
@@ -8463,6 +8484,7 @@ fn an_attach_with_a_frame_rate_outside_30_to_120_is_refused_and_the_connection_k
                 resume_client_id: None,
                 resume_token: None,
                 pane_area: None,
+                can_pan_panes: false,
                 graphics_capabilities: GraphicsCapabilities::default(),
                 cell_size: None,
                 link_timeout_ms: None,
@@ -8620,6 +8642,7 @@ fn a_local_attach_that_names_a_client_to_come_back_as_reports_it_returning_until
                     request_kind: IpcRequestKind::Resize {
                         viewport_size: CLIENT_VIEWPORT_SIZE,
                         pane_area: None,
+                        can_pan_panes: false,
                         cell_size: None,
                     },
                 })
@@ -8846,7 +8869,7 @@ fn a_resynced_client_reads_the_resync_then_the_frame_it_resumes_from() {
     let (subscriber_id, delivery_receiver, writer_handoff) = event_bus.subscribe();
     event_bus.release_attach_answer_hold(subscriber_id);
     for _ in 0..=SUBSCRIBER_QUEUE_CAPACITY {
-        event_bus.publish(&build_test_placement_event(tab_id));
+        event_bus.publish(&build_test_removal_event(tab_id));
     }
     assert_eq!(
         delivery_receiver.try_iter().count(),
@@ -10167,4 +10190,83 @@ fn a_caller_that_closes_its_connection_before_the_answer_is_reported_as_left() {
     drop(caller);
     ipc_server.shutdown();
     delete_test_directory(&runtime_directory);
+}
+
+#[test]
+fn what_a_caller_sees_of_a_session_start_follows_where_it_calls_from() {
+    let mut session_overview = build_overview_named("quiet-lake");
+    session_overview.session.started_by = Some("ada".to_string());
+    session_overview.session_start = Some(koshi_core::session_start::SessionStartRecord {
+        session_start_id: koshi_ipc::remote_wire::generate_session_start_id(),
+        granted_identity: "ada".to_string(),
+        grant_token_hash: "a".repeat(64),
+    });
+
+    for (client_origin, keeps_started_by, keeps_session_start) in [
+        (ClientOrigin::Local { is_same_user: true }, true, true),
+        (
+            ClientOrigin::Local {
+                is_same_user: false,
+            },
+            false,
+            false,
+        ),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: true,
+            },
+            true,
+            false,
+        ),
+        (
+            ClientOrigin::Remote {
+                has_whole_machine_grant: false,
+            },
+            false,
+            false,
+        ),
+    ] {
+        let mut seen_overview = session_overview.clone();
+        clear_session_start_unseen_by(&mut seen_overview, client_origin);
+
+        let mut expected_overview = session_overview.clone();
+        if !keeps_started_by {
+            expected_overview.session.started_by = None;
+        }
+        if !keeps_session_start {
+            expected_overview.session_start = None;
+        }
+        assert_eq!(seen_overview, expected_overview, "{client_origin:?}");
+    }
+}
+
+#[test]
+fn a_first_join_that_ends_before_its_attach_answer_receipt_reports_no_returning_client() {
+    for is_remote in [false, true] {
+        let client_id = ClientId::new();
+        let (ipc_server, session_id, runtime_directory, dispatcher_thread, received_runtime_events) =
+            start_attachable_test_server("end-before-receipt", client_id);
+        let connection = open_attached_connection_over_link(
+            &runtime_directory,
+            session_id,
+            client_id,
+            is_remote,
+            None,
+            None,
+        );
+
+        drop(connection);
+        let RuntimeEvent::ClientDetached {
+            client_id: detached_client_id,
+            is_returning,
+            ..
+        } = receive_forwarded_event(&received_runtime_events)
+        else {
+            panic!("the closed connection detaches its client");
+        };
+        assert_eq!(detached_client_id, client_id);
+        assert!(!is_returning, "is_remote {is_remote}");
+
+        stop_test_server(ipc_server, dispatcher_thread, &runtime_directory);
+    }
 }

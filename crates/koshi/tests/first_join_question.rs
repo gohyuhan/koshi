@@ -10,7 +10,9 @@ mod common;
 
 use koshi_ipc::remote_tokens::TokenScope;
 
-use common::saved_desk::{wait_for_screen, SavedDesk, CLEAR_ALL_LABEL, OPEN_CENTER_KEY};
+use common::saved_desk::{
+    is_center_in_place, wait_for_screen, SavedDesk, CLEAR_ALL_LABEL, OPEN_CENTER_KEY,
+};
 use common::terminal_client::TerminalKoshiCommand;
 
 /// The start of the question on the client's screen, as the first row of text
@@ -42,7 +44,7 @@ fn is_center_without_question(screen_text: &str) -> bool {
 /// question.
 fn open_center_without_question(terminal_client: &mut TerminalKoshiCommand) {
     wait_for_screen(terminal_client, "showed the session", |screen_text| {
-        screen_text.contains("BASE")
+        screen_text.contains("[?]")
     });
     terminal_client.type_text(OPEN_CENTER_KEY);
     wait_for_screen(
@@ -67,7 +69,7 @@ fn answer_first_join(answer_key: &str, expected_block_text: &str) {
     wait_for_screen(
         &first_client,
         "showed the question in the center",
-        |screen_text| screen_text.contains(CLEAR_ALL_LABEL) && is_question_on_screen(screen_text),
+        |screen_text| is_center_in_place(screen_text) && is_question_on_screen(screen_text),
     );
     first_client.type_text(answer_key);
 

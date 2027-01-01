@@ -240,8 +240,7 @@ fn a_client_that_the_remote_listing_names_is_detached_by_its_id() {
         desk.run_remote(&["detach"]),
         KoshiRunOutput {
             standard_output: String::new(),
-            standard_error: "koshi: invalid arguments: koshi detach --remote needs an id; `koshi \
-                             list-clients --remote desk` prints them\n"
+            standard_error: "koshi: invalid arguments: `koshi detach --remote` needs an id. `koshi list-clients --remote desk` prints them.\n"
                 .to_string(),
             exit_code: Some(CliExitCode::UsageOrConfig.get_exit_code()),
         }
@@ -276,7 +275,7 @@ fn a_secret_of_one_session_ends_and_lists_that_session_alone() {
         desk.run_remote(&["kill-session", &other_session_id.to_string()]),
         KoshiRunOutput {
             standard_output: String::new(),
-            standard_error: format!("koshi: desk: session {other_session_id} is not running\n"),
+            standard_error: format!("koshi: desk: session {other_session_id} is not running.\n"),
             exit_code: Some(CliExitCode::SessionNotFound.get_exit_code()),
         }
     );
@@ -316,7 +315,7 @@ fn an_unknown_session_name_is_refused_with_the_names_of_the_sessions_that_run() 
             KoshiRunOutput {
                 standard_output: String::new(),
                 standard_error: format!(
-                    "koshi: desk: session ghost is not running; running sessions: {}\n",
+                    "koshi: desk: session ghost is not running. Running sessions: {}.\n",
                     session_names.join(", ")
                 ),
                 exit_code: Some(CliExitCode::SessionNotFound.get_exit_code()),
@@ -336,7 +335,7 @@ fn a_join_of_a_session_that_does_not_run_names_the_sessions_that_do() {
 
     let mut terminal_join = desk.join("ghost");
     terminal_join.wait_for_terminal_text(&format!(
-        "koshi: desk runs no session ghost; running sessions: {}",
+        "koshi: desk runs no session ghost. Running sessions: {}. `koshi --remote desk` starts a new one.",
         session_names.join(", ")
     ));
     assert_eq!(
@@ -349,8 +348,8 @@ fn a_join_of_a_session_that_does_not_run_names_the_sessions_that_do() {
     desk.end_session(1);
     let mut terminal_join = desk.join(&ended_session_id.to_string());
     terminal_join.wait_for_terminal_text(&format!(
-        "koshi: desk runs no session {ended_session_id}, and no other session; run `koshi` on \
-         desk to start one, then `koshi join --remote desk` here to open it"
+        "koshi: desk runs no session {ended_session_id}, and no other session. `koshi \
+         --remote desk` starts one"
     ));
     assert_eq!(
         terminal_join.wait_for_exit().code(),
@@ -367,15 +366,13 @@ fn a_join_with_a_secret_of_one_session_names_that_session_alone() {
 
     let terminal_join = desk.join(&other_session_id.to_string());
     terminal_join.wait_for_terminal_text(&format!(
-        "koshi: desk runs no session {other_session_id}; running sessions: {granted_session_name}\r\n"
+        "koshi: desk runs no session {other_session_id}. Running sessions: {granted_session_name}.\r\n"
     ));
 
     desk.end_session(0);
     let terminal_join = desk.join(&granted_session_name);
     terminal_join.wait_for_terminal_text(&format!(
-        "koshi: desk runs no session {granted_session_name}; this machine can open one session \
-         there, and it ended; for new access, run `koshi invite` on desk, then `koshi join \
-         --invite` here"
+        "koshi: desk runs no session {granted_session_name}. This machine can open one session there, and it ended. For new access, run `koshi invite` on desk, then `koshi join --invite` here."
     ));
 }
 
@@ -385,7 +382,7 @@ fn a_terminal_whose_session_ends_while_the_link_is_down_says_so_and_exits_well()
     let session_id = desk.get_session_id(0);
     let mut terminal_join = desk.join(&session_id.to_string());
     wait_for_screen(&terminal_join, "showed the session", |screen_text| {
-        screen_text.contains("BASE")
+        screen_text.contains("[?]")
     });
 
     desk.link_relay.take_link_down();
@@ -393,8 +390,7 @@ fn a_terminal_whose_session_ends_while_the_link_is_down_says_so_and_exits_well()
     desk.link_relay.bring_link_up();
 
     terminal_join.wait_for_terminal_text(&format!(
-        "the session ended while the link was down\r\n  desk runs no session {session_id}, and no \
-         other session; run `koshi` on desk to start one"
+        "The session ended while the link was down.\r\n  desk runs no session {session_id}, and no other session. `koshi --remote desk` starts one"
     ));
     assert_eq!(terminal_join.wait_for_exit().code(), Some(0));
 }
@@ -406,8 +402,7 @@ fn doctor_with_remote_says_that_it_checks_the_machine_it_runs_on() {
         run_koshi_under_home(home_directory.path(), &["doctor", "--remote", "desk"]),
         KoshiRunOutput {
             standard_output: String::new(),
-            standard_error: "koshi: invalid arguments: `koshi doctor` checks the machine it runs \
-                             on; to check another machine, run it there\n"
+            standard_error: "koshi: invalid arguments: `koshi doctor` checks the machine it runs on. To check another machine, run it there.\n"
                 .to_string(),
             exit_code: Some(CliExitCode::UsageOrConfig.get_exit_code()),
         }

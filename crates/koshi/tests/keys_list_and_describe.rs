@@ -21,7 +21,7 @@ fn keys_list_refuses_a_mode_that_is_not_built_in_and_names_the_built_in_ones() {
             standard_output: String::new(),
             standard_error: "\
 error: invalid value 'bogus' for '--mode <MODE>'
-  [possible values: normal, locked, pane-placement, pane-move-choice, floating-pane-move, floating-pane-tray, notification-center, file-upload-question, file-upload-progress, send-enter-question, keybinding-hint-popup]
+  [possible values: normal, locked, pane-placement, pane-move-choice, floating-pane-move, floating-pane-tray, notification-center, session-list, file-upload-question, file-upload-progress, send-enter-question, keybinding-hint-popup]
 
 For more information, try '--help'.
 "
@@ -128,7 +128,7 @@ locked  <C-q>  core:quit                          defaults
             .to_string(),
             standard_error: format!(
                 "koshi: keybinding file {} ignored: line 2, column 15: No closing '}}' for child \
-                 block\n",
+                 block.\n",
                 keybinding_file_path.display()
             ),
             exit_code: Some(0),
@@ -282,7 +282,7 @@ fn keys_describe_refuses_a_sequence_that_is_no_binding_and_starts_none() {
         run_koshi_under_home(home_directory.path(), &["keys", "describe", "<C-z>"]),
         KoshiRunOutput {
             standard_output: String::new(),
-            standard_error: "koshi: nothing is bound on `<C-z>` in any mode\n".to_string(),
+            standard_error: "koshi: nothing is bound on `<C-z>` in any mode.\n".to_string(),
             exit_code: Some(2),
         }
     );

@@ -75,24 +75,50 @@ pub enum LockMode {
     /// open.
     ///
     /// - The viewer overlays the mode on Normal or Locked without changing the
-    ///   stored base mode. The center's actions send no command.
+    ///   stored base mode. The center's actions send no command, except
+    ///   `core:open-selected-notification`, which closes the center and
+    ///   focuses the selected card's pane. On a card about no pane the session
+    ///   holds, it does nothing.
     /// - `core:select-newer-notification` and
     ///   `core:select-older-notification` select the card above or below the
     ///   selected one. `core:dismiss-selected-notification` removes the
     ///   selected card's entry, and does nothing on a card that asks a
     ///   question. `core:accept-selected-question` gives the first answer of
     ///   the question the selected card asks, and
-    ///   `core:decline-selected-question` its last answer.
-    ///   `core:save-selected-download` and `core:decline-selected-download`
+    ///   `core:deny-selected-question` its last answer.
+    ///   `core:save-selected-download` and `core:deny-selected-download`
     ///   answer the download offer the selected card asks about. Each answer
     ///   removes the card's entry; on a card that does not ask, these four
     ///   do nothing. `core:clear-notifications` removes every entry but the
-    ///   entries that ask a question from this viewer's center, and closes
-    ///   it.
+    ///   entries that ask a question from this viewer's center.
+    ///   `core:undo-notification-clear` puts back what the last clear removed.
     /// - `core:close-notification-center` and
     ///   `core:toggle-notification-center` close the center and end the mode.
     /// - A press outside the center closes it and ends the mode.
     NotificationCenter,
+    /// The list of the sessions of every machine, opened by
+    /// `core:toggle-session-list` or a click on the tabline's session name,
+    /// while it is open.
+    ///
+    /// - The viewer overlays the mode on Normal or Locked without changing the
+    ///   stored base mode. Opening the list and reading it send the session
+    ///   nothing.
+    /// - `core:select-previous-session-list-row` and
+    ///   `core:select-next-session-list-row` move the selection.
+    ///   `core:open-selected-session-list-row` moves this terminal to the
+    ///   selected session or tab, or starts a session on the machine of a
+    ///   selected `+ new session` row.
+    ///   `core:start-session-from-list` starts a session on the machine of the
+    ///   selected row. `core:reload-session-list` reads every machine again.
+    /// - `core:find-in-session-list` starts the find: each character typed
+    ///   after it filters the rows, `Backspace` removes one, and `Esc` clears
+    ///   the text and ends the find.
+    /// - `core:close-session-list` and `core:toggle-session-list` close the
+    ///   list and end the mode.
+    /// - A key that no binding of this mode starts does nothing, and no pane
+    ///   gets it. A press outside the list closes it, then acts as it does
+    ///   with no list.
+    SessionList,
     /// The file upload question card, shown when a drop of files is pasted
     /// with `ask-before-upload #true`, or when the paste cannot be classified
     /// in time.
@@ -146,7 +172,7 @@ impl LockMode {
     /// Whether input that binds nothing reaches the pane in this mode.
     /// `Normal` and `Locked` pass what they do not bind; the modal layers
     /// (`PanePlacement`, `PaneMoveChoice`, `FloatingPaneMove`,
-    /// `FloatingPaneTray`, `NotificationCenter`, `FileUploadQuestion`,
+    /// `FloatingPaneTray`, `NotificationCenter`, `SessionList`, `FileUploadQuestion`,
     /// `FileUploadProgress`, `SendEnterQuestion`,
     /// `KeybindingHintPopup`) own the keyboard while they are held and pass it
     /// to no pane.
@@ -156,7 +182,7 @@ impl LockMode {
     }
 
     /// Every built-in mode, in declaration order.
-    pub const ALL: [LockMode; 11] = [
+    pub const ALL: [LockMode; 12] = [
         LockMode::Normal,
         LockMode::Locked,
         LockMode::PanePlacement,
@@ -164,6 +190,7 @@ impl LockMode {
         LockMode::FloatingPaneMove,
         LockMode::FloatingPaneTray,
         LockMode::NotificationCenter,
+        LockMode::SessionList,
         LockMode::FileUploadQuestion,
         LockMode::FileUploadProgress,
         LockMode::SendEnterQuestion,
@@ -182,6 +209,7 @@ impl LockMode {
             LockMode::FloatingPaneMove => "floating-pane-move",
             LockMode::FloatingPaneTray => "floating-pane-tray",
             LockMode::NotificationCenter => "notification-center",
+            LockMode::SessionList => "session-list",
             LockMode::FileUploadQuestion => "file-upload-question",
             LockMode::FileUploadProgress => "file-upload-progress",
             LockMode::SendEnterQuestion => "send-enter-question",

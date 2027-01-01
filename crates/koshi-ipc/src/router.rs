@@ -25,12 +25,14 @@
 //! A session server is a router client too, so a command issued inside one
 //! session that targets another travels the same way.
 
+use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use koshi_core::compat::CONTROL_PROTOCOL;
 use koshi_core::ids::SessionId;
+use koshi_core::session_start::SessionStartRecord;
 use koshi_host::program_path::resolve_program_path;
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +40,7 @@ use crate::handshake::{GateWords, VersionGate};
 use crate::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, ProcessImageId};
 use crate::remote_tokens::{TokenEntry, TokenScope};
 use crate::session_folder::{
-    SessionFolderChange, WaitingEdit, WaitingEditAnswer, WaitingEditOutcome,
+    SentWaitingEdit, SessionFolderChange, WaitingEdit, WaitingEditAnswer, WaitingEditOutcome,
 };
 use crate::wire::{Answer, Envelope, MaybeKnown, WireName, WireVariants};
 
@@ -205,6 +207,18 @@ pub enum SessionSelector {
 /// does not have arrives as [`MaybeKnown::Unknown`].
 pub type RouterRequest<RequestKind = RouterRequestKind> = Envelope<RequestKind>;
 
+/// The environment variables of the command that asks for a session, names
+/// and values as the system holds them. `Debug` prints their count and no name
+/// or value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionVariables(pub Vec<(OsString, OsString)>);
+
+impl std::fmt::Debug for SessionVariables {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "SessionVariables({} variables)", self.0.len())
+    }
+}
+
 /// What a control-plane request asks for.
 ///
 /// A field this build does not know is ignored.
@@ -241,6 +255,23 @@ pub enum RouterRequestKind {
         /// session, whatever that session's `koshi.kdl` says. Any other value
         /// leaves the answer to the file.
         is_other_user_access_allowed: Option<bool>,
+        /// The environment the new session starts with: the variables of the
+        /// command that asks, without the ones a koshi pane adds. `None`, as
+        /// a caller of koshi 0.7.0 sends, starts the session with the
+        /// environment of the router.
+        environment: Option<SessionVariables>,
+        /// `Some(true)`: the router ends the new session when this connection
+        /// closes before a [`RouterRequestKind::ClaimSession`] for it, also when
+        /// the `Created` answer cannot be written. Until then, a due restart of
+        /// the router waits. Any other value leaves the session running,
+        /// whatever the connection does.
+        is_claim_required: Option<bool>,
+    },
+    /// Keep running the session that a `CreateSession` with
+    /// `is_claim_required` `Some(true)` started on this connection.
+    ClaimSession {
+        /// The id the `Created` answer named.
+        session_id: SessionId,
     },
     /// Look up a running session's control-socket address, so the caller can
     /// connect to that session directly.
@@ -375,17 +406,32 @@ pub enum RouterRequestKind {
         /// The answer.
         waiting_edit_answer: WaitingEditAnswer,
     },
+    /// Send each listed edit of the session folder of one saved server that
+    /// still asks whether to send a saved file.
+    SendWaitingEdits {
+        /// The saved server, by name or address.
+        server_reference: String,
+        /// The edits that the person saw.
+        sent_edits: Vec<SentWaitingEdit>,
+    },
 }
 
 impl RouterRequestKind {
     /// The Hello this build opens a router connection with: the control-plane
-    /// versions it speaks, [`MIN_ROUTER_PROTOCOL_VERSION`] then
-    /// [`ROUTER_PROTOCOL_VERSION`], and `connection_token` read from the router's
-    /// endpoint file.
+    /// versions from `minimum_protocol_version` to [`ROUTER_PROTOCOL_VERSION`],
+    /// and `connection_token` read from the router's endpoint file. A request
+    /// that every router this build speaks to can answer passes
+    /// [`MIN_ROUTER_PROTOCOL_VERSION`].
+    ///
+    /// Example: `4` makes a router that speaks only 3 refuse the Hello with
+    /// `UnsupportedVersion`.
     #[must_use]
-    pub fn build_hello_request(connection_token: ConnectionToken) -> RouterRequestKind {
+    pub fn build_hello_request(
+        minimum_protocol_version: u32,
+        connection_token: ConnectionToken,
+    ) -> RouterRequestKind {
         RouterRequestKind::Hello {
-            minimum_protocol_version: MIN_ROUTER_PROTOCOL_VERSION,
+            minimum_protocol_version,
             maximum_protocol_version: ROUTER_PROTOCOL_VERSION,
             connection_token,
         }
@@ -398,6 +444,7 @@ impl RouterRequestKind {
         match self {
             RouterRequestKind::Hello { .. } => "Hello",
             RouterRequestKind::CreateSession { .. } => "CreateSession",
+            RouterRequestKind::ClaimSession { .. } => "ClaimSession",
             RouterRequestKind::AttachLookup { .. } => "AttachLookup",
             RouterRequestKind::Restart => "Restart",
             RouterRequestKind::RevokeToken { .. } => "RevokeToken",
@@ -413,6 +460,7 @@ impl RouterRequestKind {
             RouterRequestKind::CloseSessionFolder { .. } => "CloseSessionFolder",
             RouterRequestKind::FollowSessionFolder { .. } => "FollowSessionFolder",
             RouterRequestKind::AnswerWaitingEdit { .. } => "AnswerWaitingEdit",
+            RouterRequestKind::SendWaitingEdits { .. } => "SendWaitingEdits",
         }
     }
 }
@@ -493,6 +541,9 @@ pub enum RouterResult {
     /// Answers [`RouterRequestKind::CreateSession`]: where the new session
     /// listens.
     Created(SessionAddress),
+    /// Answers [`RouterRequestKind::ClaimSession`]: the session keeps running
+    /// when this connection closes.
+    SessionClaimed,
     /// Answers [`RouterRequestKind::AttachLookup`]: where the named session
     /// listens.
     Found(SessionAddress),
@@ -633,6 +684,18 @@ pub struct SessionServerReady {
     pub socket_address: String,
 }
 
+/// The one JSON line the router writes to the standard input of a session
+/// server it starts for a command from another machine, or whose login shell
+/// gave no environment. The session server reads it once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionServerStartDetails {
+    /// The start from another machine, or `None` for a start on this machine.
+    pub session_start: Option<SessionStartRecord>,
+    /// The login shell that gave no environment, when the session runs on the
+    /// router's own environment for that reason.
+    pub unread_login_shell: Option<String>,
+}
+
 /// What the control-plane protocol's gate calls itself, and the versions it
 /// speaks.
 const ROUTER_WORDS: GateWords = GateWords {
@@ -685,10 +748,10 @@ impl RouterHandshake {
     /// A caller whose highest version is below [`ROUTER_PROTOCOL_VERSION`] runs
     /// an older koshi. An open gate answers it
     /// [`RequestFailed`](crate::protocol::IpcErrorCode::RequestFailed), and the
-    /// sentence also names the koshi this router runs. Example: `this router has
-    /// no request kind named EnableRemote; it runs koshi 0.8.0 from
-    /// /usr/local/bin/koshi, which is newer than the koshi that asked; use that
-    /// koshi for it`.
+    /// sentence also names the koshi this router runs. Example: `this router
+    /// has no request kind named EnableRemote. It runs koshi 0.8.0 from
+    /// /usr/local/bin/koshi, which is newer than the koshi that asked. Use that
+    /// koshi for it.`.
     #[must_use]
     pub fn build_unknown_request_kind_error(&self, request_kind_name: &str) -> IpcErrorPayload {
         let unknown_kind_refusal = self.0.build_unknown_request_kind_error(request_kind_name);
@@ -705,8 +768,7 @@ impl RouterHandshake {
         IpcErrorPayload {
             code: IpcErrorCode::RequestFailed,
             message: format!(
-                "{}; it runs koshi {}{program_location}, which is newer than the koshi that \
-                 asked; use that koshi for it",
+                "{}. It runs koshi {}{program_location}, which is newer than the koshi that asked. Use that koshi for it.",
                 unknown_kind_refusal.message,
                 env!("CARGO_PKG_VERSION")
             ),
@@ -828,6 +890,7 @@ impl WireVariants for RouterRequestKind {
     const VARIANTS: &'static [&'static str] = &[
         "Hello",
         "CreateSession",
+        "ClaimSession",
         "AttachLookup",
         "Restart",
         "RevokeToken",
@@ -843,6 +906,7 @@ impl WireVariants for RouterRequestKind {
         "CloseSessionFolder",
         "FollowSessionFolder",
         "AnswerWaitingEdit",
+        "SendWaitingEdits",
     ];
 }
 
@@ -858,6 +922,7 @@ impl WireVariants for RouterResult {
     const VARIANTS: &'static [&'static str] = &[
         "Hello",
         "Created",
+        "SessionClaimed",
         "Found",
         "Restarting",
         "Revoked",
@@ -885,6 +950,7 @@ impl WireName for RouterResult {
         match self {
             RouterResult::Hello { .. } => "Hello",
             RouterResult::Created(_) => "Created",
+            RouterResult::SessionClaimed => "SessionClaimed",
             RouterResult::Found(_) => "Found",
             RouterResult::Restarting => "Restarting",
             RouterResult::Revoked(_) => "Revoked",

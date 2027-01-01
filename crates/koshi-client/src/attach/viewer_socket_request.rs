@@ -12,9 +12,9 @@
 //!    viewer checks the command every 250 ms.
 //! 3. Otherwise the terminal asks `Allow once`, `Always for desk` or `Deny`.
 //!    `Always` adds the variable to this attachment's shared list, queues a
-//!    write to `share-sockets` of the server, and allows the request. A
-//!    failed write posts `share-sockets was not saved: <detail>` and leaves
-//!    the config file unchanged.
+//!    write to `share-sockets` of the server, and allows the request. A failed
+//!    write posts `share-sockets was not saved: <detail>` and leaves the
+//!    config file unchanged.
 //! 4. A local socket is opened before the allow answer leaves. A missing,
 //!    failed or unreadable local socket answers refuse.
 //! 5. Bytes cross between the request's session socket and the local socket

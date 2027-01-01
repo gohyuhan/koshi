@@ -1,5 +1,5 @@
 //! What an attached client is told after the attach reply: the picture to
-//! draw, a pane placement the session committed, a pane that began or stopped
+//! draw, a pane that began or stopped
 //! waiting for a person, a pane that closed, the end of the stream, and the
 //! session's notifications. [`SessionEvent`](crate::event::SessionEvent)
 //! is every JSON frame after the reply.
@@ -70,10 +70,9 @@ use std::time::SystemTime;
 
 use koshi_core::action::ActionReference;
 use koshi_core::attention::{AttentionReason, HeldPane};
-use koshi_core::command::PanePlacementTarget;
 use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::event::{HeldCommandRejection, RejectReason};
-use koshi_core::ids::{ClientId, CommandId, PaneId, SessionId, TabId};
+use koshi_core::ids::{ClientId, CommandId, PaneId, TabId};
 use koshi_core::notification::{NotificationEntry, NotificationQueue};
 use serde::{Deserialize, Serialize};
 
@@ -115,26 +114,6 @@ pub enum SessionEvent {
     ImageContentReleased {
         /// The identities of the records the client drops.
         image_content_ids: Vec<u64>,
-    },
-    /// A checked pane placement committed in the session.
-    PanePlacementCommitted {
-        /// The command whose transaction committed this placement.
-        command_id: CommandId,
-        /// The panes the placement takes from their source: the source pane
-        /// alone, or every pane of a floating pane that docks whole, in
-        /// layout order. A swap names its source pane and not the pane it
-        /// exchanges with.
-        source_pane_ids: Vec<PaneId>,
-        /// The tab that owned the panes before the placement; `None` when they
-        /// floated. A message without `source_tab_id` is refused.
-        #[serde(deserialize_with = "Option::deserialize")]
-        source_tab_id: Option<TabId>,
-        /// The tab that owns the panes after the placement; `None` when they
-        /// float. A message without `destination_tab_id` is refused.
-        #[serde(deserialize_with = "Option::deserialize")]
-        destination_tab_id: Option<TabId>,
-        /// The checked swap or insertion target used by the transaction.
-        placement_target: PanePlacementTarget,
     },
     /// A pane of the session began to wait for a person, or the reason it
     /// waits changed. Sent once to every attached client.
@@ -291,16 +270,18 @@ pub enum SessionEvent {
     },
     /// The client drops this session and attaches to the named one.
     SwitchTo {
-        /// The session to attach to. With no `owner_user_id`, the client reads
-        /// that session's socket and connection token from the endpoint file
-        /// keyed by this id, and looks in the shared directory when this user's
-        /// runtime directory holds none.
-        session_id: SessionId,
-        /// The user id whose folder of the shared directory advertises
-        /// `session_id`. The client reads the socket in that one folder. A
-        /// message without `owner_user_id` is refused.
+        /// Where the client goes. A
+        /// [`SwitchTarget::Session`](koshi_core::command::SwitchTarget::Session)
+        /// with no `owner_user_id` names a session whose socket and connection
+        /// token the client reads from the endpoint file keyed by its id,
+        /// looking in the shared directory when this user's runtime directory
+        /// holds none. With an `owner_user_id`, the client reads the socket in
+        /// that one folder.
+        target: koshi_core::command::SwitchTarget,
+        /// The pane whose program asked for the move, or `None` for a move
+        /// that no pane asked for.
         #[serde(deserialize_with = "Option::deserialize")]
-        owner_user_id: Option<u32>,
+        pane_id: Option<PaneId>,
     },
     /// The session rejected a command this client's key binding sent, a pane
     /// placement this client confirmed
@@ -475,7 +456,7 @@ pub struct HeldDownloadOffer {
 }
 
 impl SessionEvent {
-    /// The frame's name, e.g. `"PanePlacementCommitted"`, with none of its payload.
+    /// The frame's name, e.g. `"PaneRemoved"`, with none of its payload.
     /// Written on log lines.
     #[must_use]
     pub fn get_event_name(&self) -> &'static str {
@@ -483,7 +464,6 @@ impl SessionEvent {
             SessionEvent::ImageCacheReset => "ImageCacheReset",
             SessionEvent::ImageContentStart { .. } => "ImageContentStart",
             SessionEvent::ImageContentReleased { .. } => "ImageContentReleased",
-            SessionEvent::PanePlacementCommitted { .. } => "PanePlacementCommitted",
             SessionEvent::PaneAttentionRaised { .. } => "PaneAttentionRaised",
             SessionEvent::PaneAttentionCleared { .. } => "PaneAttentionCleared",
             SessionEvent::PaneRemoved { .. } => "PaneRemoved",
@@ -521,7 +501,6 @@ impl WireVariants for SessionEvent {
         "ImageCacheReset",
         "ImageContentStart",
         "ImageContentReleased",
-        "PanePlacementCommitted",
         "PaneAttentionRaised",
         "PaneAttentionCleared",
         "PaneRemoved",

@@ -274,8 +274,18 @@ impl Server {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ =
-                std::fs::set_permissions(&socket_address, std::fs::Permissions::from_mode(0o600));
+            if let Err(permission_error) =
+                std::fs::set_permissions(&socket_address, std::fs::Permissions::from_mode(0o600))
+            {
+                tracing::warn!(
+                    variable_name = %variable_name,
+                    socket_address = %socket_address,
+                    error = %permission_error,
+                    "the viewer socket could not be made private and is not served"
+                );
+                delete_socket_file(&socket_address);
+                return;
+            }
         }
         self.viewer_sockets
             .bound_socket_addresses

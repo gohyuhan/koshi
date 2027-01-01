@@ -185,8 +185,8 @@ fn tls_handshake_closed_display_names_the_address_every_cause_and_the_next_step(
         ipc_error.to_string(),
         "the connection to laptop.local:7654 closed during the TLS handshake. a koshi server \
          closes a connection this way when it restarts or stops, when 64 others wait to \
-         present a secret, and when the address it comes from opened 10 that were not \
-         admitted in 60 seconds. dial again in 60 seconds. if it keeps happening, run `koshi \
+         present a secret, and when the address it comes from opened, in 60 seconds, 10 that \
+         were not admitted or more than 60 from another koshi release. dial again in 60 seconds. if it keeps happening, run `koshi \
          doctor` on that machine to check that koshi serves that port"
     );
 }
@@ -275,8 +275,7 @@ fn a_remote_file_from_a_newer_koshi_names_both_formats_and_the_koshi_to_use() {
             readable_format: 3,
         }
         .render_sanitized_message(),
-        "the saved servers file at /home/user/.local/share/koshi/remote/servers is from a newer \
-         koshi: it is in format 4, and this koshi reads format 3; use the newer koshi"
+        "the saved servers file at /home/user/.local/share/koshi/remote/servers is from a newer koshi: it is in format 4, and this koshi reads format 3. Use the newer koshi."
     );
 }
 

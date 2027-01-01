@@ -22,7 +22,7 @@ fn build_ignored_file_answer(
     KoshiRunOutput {
         standard_output: format!("file: ignored ({file_error_message})\nverdict: reject\n"),
         standard_error: format!(
-            "koshi: keybinding file {} failed validation\n",
+            "koshi: keybinding file {} failed validation.\n",
             keybinding_file_path.display()
         ),
         exit_code: Some(2),
@@ -155,7 +155,7 @@ fn keys_conflicts_json_rejects_an_ignored_file() {
 "#
             .to_string(),
             standard_error: format!(
-                "koshi: keybinding file {} failed validation\n",
+                "koshi: keybinding file {} failed validation.\n",
                 keybinding_file_path.display()
             ),
             exit_code: Some(2),
@@ -181,7 +181,7 @@ fatal     locked mode has no binding from `<C-l>` to `core:unlock`; the unlock e
 "
             .to_string(),
             standard_error: format!(
-                "koshi: keybinding file {} failed validation\n",
+                "koshi: keybinding file {} failed validation.\n",
                 keybinding_file_path.display()
             ),
             exit_code: Some(2),
@@ -270,7 +270,7 @@ fatal     locked mode has no binding from `<C-l>` to `core:unlock`; the unlock e
 "
             .to_string(),
             standard_error: format!(
-                "koshi: keybinding file {} failed validation\n",
+                "koshi: keybinding file {} failed validation.\n",
                 refused_file_path.display()
             ),
             exit_code: Some(2),

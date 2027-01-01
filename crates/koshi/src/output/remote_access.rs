@@ -3,6 +3,7 @@
 //! revoke stopped, the warning before a revoke that also reaches a host-wide
 //! grant, and the listing of every grant this machine has made.
 
+use koshi_core::notification::end_sentence;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -137,12 +138,12 @@ pub(crate) fn render_missing_listen_address(router_config_file_path: Option<&Pat
 }
 
 /// The line for a port that did not open while no port is open, without a last
-/// newline. `open_refusal` says why, with no closing period.
+/// newline. `open_refusal` says why. A missing closing period is added.
 ///
 /// Example: remote access off and the refusal `the remote listener could not
 /// open 192.0.2.20:7654: Address already in use` give `remote access stays off,
 /// and the port did not open: the remote listener could not open
-/// 192.0.2.20:7654: Address already in use. Run \`koshi invite\` once that is
+/// 192.0.2.20:7654: Address already in use. Run `koshi invite` once that is
 /// fixed.`
 pub(crate) fn render_port_refusal(is_remote_access_enabled: bool, open_refusal: &str) -> String {
     let remote_access_state = if is_remote_access_enabled {
@@ -151,9 +152,9 @@ pub(crate) fn render_port_refusal(is_remote_access_enabled: bool, open_refusal: 
         "remote access stays off"
     };
     format!(
-        "{remote_access_state}, and the port did not open: {}. Run `koshi invite` once that is \
+        "{remote_access_state}, and the port did not open: {} Run `koshi invite` once that is \
          fixed.",
-        sanitize_reported_text(open_refusal)
+        end_sentence(&sanitize_reported_text(open_refusal))
     )
 }
 
@@ -368,8 +369,7 @@ pub fn render_config_mismatch_fact(
                 None => "no koshi.kdl".to_string(),
             };
             format!(
-                "the running router does not name the koshi.kdl it reads, and {router_fact}; \
-                 this koshi reads {config_file_description}"
+                "the running router does not name the koshi.kdl it reads, and {router_fact}. This koshi reads {config_file_description}"
             )
         }
     }

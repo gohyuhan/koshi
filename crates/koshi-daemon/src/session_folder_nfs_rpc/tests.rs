@@ -3,6 +3,7 @@
 use super::*;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::session_folder::OutboxEntryState;
+use koshi_ipc::file_service::NotWritableReason;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -828,9 +829,9 @@ fn a_refused_save_gives_the_status_of_its_reason() {
         (SaveRefusalReason::PermissionDenied, NFS3ERR_ACCES),
         (SaveRefusalReason::ReadOnlyFileSystem, NFS3ERR_ROFS),
         (SaveRefusalReason::NoSpace, NFS3ERR_NOSPC),
-        (SaveRefusalReason::HeldOpenByAnotherProgram, NFS3ERR_IO),
-        (SaveRefusalReason::RestorePending, NFS3ERR_IO),
-        (SaveRefusalReason::TooLargeForOneRequest, NFS3ERR_IO),
+        (SaveRefusalReason::HeldOpenByAnotherProgram, NFS3ERR_PERM),
+        (SaveRefusalReason::RestorePending, NFS3ERR_PERM),
+        (SaveRefusalReason::TooLargeForOneRequest, NFS3ERR_FBIG),
         (SaveRefusalReason::OtherRefusal, NFS3ERR_IO),
     ] {
         assert_eq!(
@@ -839,4 +840,126 @@ fn a_refused_save_gives_the_status_of_its_reason() {
             "{refusal_reason:?}"
         );
     }
+}
+
+fn list_every_folder_error() -> Vec<SessionFolderError> {
+    vec![
+        SessionFolderError::NoCertificateFingerprint,
+        SessionFolderError::UnknownStateFormat {
+            found_text: "2\n".to_string(),
+        },
+        SessionFolderError::StateFolder(std::io::Error::other("disk")),
+        SessionFolderError::StaleEntryId,
+        SessionFolderError::Unreachable,
+        SessionFolderError::GrantRefused {
+            message: "no grant".to_string(),
+        },
+        SessionFolderError::MalformedAnswer {
+            error_detail: "bytes".to_string(),
+        },
+        SessionFolderError::NoSpaceOnViewerDisk,
+        SessionFolderError::OutboxEntryNotFound,
+        SessionFolderError::OutboxEntrySending,
+        SessionFolderError::AnswerNotOffered,
+        SessionFolderError::EditChanged,
+        SessionFolderError::EditInUse,
+        SessionFolderError::EditIncomplete,
+        SessionFolderError::LocalFileNotFound,
+    ]
+}
+
+#[test]
+fn each_folder_error_gives_one_status() {
+    let statuses: Vec<u32> = list_every_folder_error()
+        .iter()
+        .map(session_folder_error_status)
+        .collect();
+
+    assert_eq!(
+        statuses,
+        [
+            NFS3ERR_IO,
+            NFS3ERR_IO,
+            NFS3ERR_IO,
+            NFS3ERR_STALE,
+            MACOS_EHOSTDOWN,
+            NFS3ERR_ACCES,
+            NFS3ERR_IO,
+            NFS3ERR_NOSPC,
+            NFS3ERR_STALE,
+            NFS3ERR_JUKEBOX,
+            NFS3ERR_PERM,
+            NFS3ERR_PERM,
+            NFS3ERR_PERM,
+            NFS3ERR_PERM,
+            NFS3ERR_NOENT,
+        ]
+    );
+}
+
+#[test]
+fn each_refusal_of_desk_gives_one_status() {
+    let statuses: Vec<u32> = [
+        FileServiceRefusal::InvalidName,
+        FileServiceRefusal::NotFound,
+        FileServiceRefusal::NotFolder,
+        FileServiceRefusal::TooManyEntries,
+        FileServiceRefusal::NotRegularFile,
+        FileServiceRefusal::NotLink,
+        FileServiceRefusal::Changed,
+        FileServiceRefusal::Exists,
+        FileServiceRefusal::NotEmpty,
+        FileServiceRefusal::CrossDevice,
+        FileServiceRefusal::RenameUnsupportedByFileSystem,
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::NoWriteAccess,
+        },
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::ReadOnlyFileSystem,
+        },
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::NoSpace,
+        },
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::HeldOpenByAnotherProgram,
+        },
+        FileServiceRefusal::NotWritable {
+            reason: NotWritableReason::RestorePending,
+        },
+        FileServiceRefusal::InvalidWrittenRanges,
+        FileServiceRefusal::LinkTargetNotContained,
+        FileServiceRefusal::PermissionDenied,
+        FileServiceRefusal::IoError {
+            error_detail: "disk".to_string(),
+        },
+    ]
+    .iter()
+    .map(refusal_status)
+    .collect();
+
+    assert_eq!(
+        statuses,
+        [
+            NFS3ERR_INVAL,
+            NFS3ERR_NOENT,
+            NFS3ERR_NOTDIR,
+            NFS3ERR_FBIG,
+            NFS3ERR_INVAL,
+            NFS3ERR_INVAL,
+            NFS3ERR_STALE,
+            NFS3ERR_EXIST,
+            NFS3ERR_NOTEMPTY,
+            NFS3ERR_XDEV,
+            MACOS_ENOTSUP,
+            NFS3ERR_ACCES,
+            NFS3ERR_ROFS,
+            NFS3ERR_NOSPC,
+            NFS3ERR_PERM,
+            NFS3ERR_PERM,
+            NFS3ERR_INVAL,
+            NFS3ERR_INVAL,
+            NFS3ERR_PERM,
+            NFS3ERR_IO,
+        ]
+    );
 }

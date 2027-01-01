@@ -53,7 +53,7 @@
 //! has passed.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -80,7 +80,7 @@ use koshi_ipc::endpoint::{
 };
 use koshi_ipc::error::IpcError;
 use koshi_ipc::protocol::ConnectionToken;
-use koshi_ipc::router::{SessionServerReady, ROUTER_PROTOCOL_VERSION};
+use koshi_ipc::router::{SessionServerReady, SessionServerStartDetails, ROUTER_PROTOCOL_VERSION};
 use koshi_observability::logging::recent_events::RecentEventRing;
 use koshi_observability::logging::{
     delete_stale_session_log_files, initialize_tracing, LogFileOwner,
@@ -110,6 +110,7 @@ use koshi_link::router_client::RUNTIME_DIRECTORY_FLAG;
 
 #[cfg(unix)]
 use crate::process::{list_child_process_ids, wait_for_child_exit};
+use crate::router::LOGIN_ENVIRONMENT_TIME_LIMIT_DURATION;
 use crate::router_watch::start_router_watch;
 #[cfg(unix)]
 use crate::runtime_file_keeper::RuntimeFileKeeper;
@@ -149,6 +150,10 @@ pub const SESSION_SERVER_SUBCOMMAND: &str = "serve-session";
 /// reach the session, whatever its `koshi.kdl` says. A session server
 /// replacing its own image passes it on to the new image.
 pub(crate) const ALLOW_OTHER_USERS_FLAG: &str = "--allow-other-users";
+
+/// The flag telling a session server to read one
+/// [`SessionServerStartDetails`] line from its standard input before it starts.
+pub const START_DETAILS_STDIN_FLAG: &str = "--start-details-stdin";
 
 /// The subcommand a session server runs the newly installed binary under to
 /// read which resume-file formats it can take back. It prints one JSON line and
@@ -363,6 +368,11 @@ enum ServeOutcome {
 /// Windows, naming the secret the link to the process holding the panes
 /// presents and the process id its address is derived from.
 ///
+/// `start_details` is what the router said about a start from another machine.
+/// The session keeps its start record, and a login shell that gave no
+/// environment is named in a `Warning` notification. `None` is every other
+/// start.
+///
 /// `config_migration_error` is the failure of the config migration that ran
 /// before this call, or `None` when it did not fail. A failure is written to the
 /// session log at warn level, after the `logging started` line.
@@ -396,6 +406,7 @@ pub fn run_session_server(
     supervisor_token: Option<&ConnectionToken>,
     supervisor_process_id: Option<u32>,
     config_migration_error: Option<&CliError>,
+    start_details: Option<SessionServerStartDetails>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (app_config_reading, _, config_warnings) = loaded_app_config.into_app_config_reading();
     let app_config_layer = app_config_reading.clone().resolve_running_layer(None);
@@ -539,6 +550,9 @@ pub fn run_session_server(
         runtime_event_sender.clone(),
     );
     post_config_warnings(&mut session_server, session_id, &config_warnings);
+    if let Some(start_details) = start_details {
+        apply_start_details(&mut session_server, session_id, start_details);
+    }
     let _config_file_watch = match start_session_config_watch(
         &session_start,
         app_config_reading,
@@ -750,8 +764,8 @@ impl WatchedConfigFiles for SessionConfigFiles {
 /// directory.
 ///
 /// # Errors
-/// The text `could not start the config watch: <error>; config changes apply
-/// at the next session start` when the watch thread cannot start.
+/// The text `Could not start the config watch: <error>. Config changes apply at
+/// the next session start.` when the watch thread cannot start.
 fn start_session_config_watch(
     session_start: &SessionStart,
     startup_app_config_reading: ConfigFileReading<PartialKoshiConfig>,
@@ -780,8 +794,7 @@ fn start_session_config_watch(
     .map(Some)
     .map_err(|watch_start_error| {
         format!(
-            "could not start the config watch: {watch_start_error}; config changes apply at the \
-             next session start"
+            "Could not start the config watch: {watch_start_error}. Config changes apply at the next session start."
         )
     })
 }
@@ -2635,6 +2648,42 @@ fn post_config_warnings(
             session_id,
             NotificationSeverity::Warning,
             config_warning,
+            None,
+            None,
+        );
+    }
+}
+
+/// The line of [`SessionServerStartDetails`] the router wrote to this process's
+/// standard input.
+///
+/// # Errors
+/// The failure to read the line, and a line that is not the details.
+pub fn read_start_details() -> std::io::Result<SessionServerStartDetails> {
+    let mut details_line = String::new();
+    std::io::stdin().lock().read_line(&mut details_line)?;
+    serde_json::from_str(&details_line).map_err(std::io::Error::from)
+}
+
+/// Record on the session what `start_details` says about its start. For a
+/// login shell that gave no environment, post a warning that the session runs
+/// on the router's environment.
+fn apply_start_details(
+    session_server: &mut Server,
+    session_id: SessionId,
+    start_details: SessionServerStartDetails,
+) {
+    if let Some(session_start) = start_details.session_start {
+        session_server.set_session_start(session_id, session_start);
+    }
+    if let Some(login_shell) = start_details.unread_login_shell {
+        session_server.post_session_notification(
+            session_id,
+            NotificationSeverity::Warning,
+            &format!(
+                "The login shell {login_shell} gave no environment within {} seconds. This session has the environment of the router.",
+                LOGIN_ENVIRONMENT_TIME_LIMIT_DURATION.as_secs()
+            ),
             None,
             None,
         );

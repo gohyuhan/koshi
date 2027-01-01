@@ -133,8 +133,8 @@ impl Uplink {
     ///   without `m=1` ends the data, which [`apply_dropped_data`] hands on.
     ///   Data past [`MAX_DROP_BASE64_BYTE_COUNT`] ends the drop with `t=r:o=0`
     ///   and a `Warning`.
-    /// - `t=R` for the type asked for posts the `Warning`
-    ///   `Your terminal could not hand over the drop: <error>`.
+    /// - `t=R` for the type asked for posts the `Warning` `Your terminal could
+    ///   not hand over the drop: <error>`.
     ///
     /// Every other message, and a `t=r` or `t=R` for another request, changes
     /// nothing. `mouse_frame` names the session the card names.
@@ -208,7 +208,7 @@ impl Uplink {
                 client.post_core_notification(
                     NotificationSeverity::Warning,
                     &format!(
-                        "Your terminal could not hand over the drop: {}",
+                        "Your terminal could not hand over the drop: {}.",
                         sanitize_reported_text(&String::from_utf8_lossy(
                             &drag_and_drop_message.payload
                         ))
@@ -259,7 +259,7 @@ impl Uplink {
             self.paste_upload.queue_drop_end(DropOperation::Cancelled);
             client.post_core_notification(
                 NotificationSeverity::Warning,
-                "The drop holds more than 1 MiB of names or text; nothing was pasted",
+                "Nothing was pasted. The drop holds more than 1 MiB of names or text. Drop fewer files.",
                 NonZeroU32::MIN,
                 SystemTime::now(),
             );
@@ -285,7 +285,7 @@ impl Uplink {
             self.paste_upload.queue_drop_end(DropOperation::Cancelled);
             client.post_core_notification(
                 NotificationSeverity::Warning,
-                "Your terminal handed over a drop that is not base64; nothing was pasted",
+                "Nothing was pasted. Your terminal handed over a drop that is not base64. Paste the path instead.",
                 NonZeroU32::MIN,
                 SystemTime::now(),
             );

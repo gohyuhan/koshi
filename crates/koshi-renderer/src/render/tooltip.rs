@@ -1,12 +1,14 @@
-//! The tooltip: the box that opens at the client chip, `+N` mark or chrome
-//! button under the pointer and says what it stands for.
+//! The tooltip: the box that opens at the client chip, `+N` mark, chrome
+//! button or pane button under the pointer and says what it stands for.
 //!
 //! A client chip or a `+N` mark opens the box that
-//! [`solve_client_chip_tooltip`] builds. The tabline's tray button ` ⧉ `, its
+//! [`solve_client_chip_tooltip`] builds. A tab opens a box with the tab's
+//! generated name. The tabline's tray button ` ⧉ `, its
 //! notification button ` ● ` and the statusline's button `[?]` open a box
 //! with one text row: the button's name, then the keys of the current mode
-//! that run the button's toggle action. The button `[?]` with `<A-/>` bound
-//! to `core:toggle-keybinding-hint-popup` reads `Keybindings  Alt+/`.
+//! that run the button's action. A pane button opens the same box. The button
+//! `[?]` with `<A-/>` bound to `core:toggle-keybinding-hint-popup` reads
+//! `Keybindings  Alt+/`.
 //!
 //! The box draws last, over every other surface, the keybinding hint popup
 //! included. It is not a hit region: a cell under it classifies as the cell
@@ -20,11 +22,14 @@ use ratatui::text::{Line, Span};
 
 use koshi_core::action::ActionReference;
 use koshi_core::display_width::compute_text_display_width;
-use koshi_core::geometry::Point;
+use koshi_core::geometry::{Direction, Point};
+use koshi_core::ids::{PaneId, TabId};
 
-use crate::hit_test::{find_statusline_area, HitRegion};
+use crate::hit_test::{find_statusline_area, find_tabline_area, HitRegion};
 use crate::keybinding_hint_popup::{format_chord_sequence_text, KEYBINDING_HINT_POPUP_TITLE_TEXT};
 use crate::notification::NOTIFICATION_CENTER_TITLE_TEXT;
+use crate::pane_buttons::{find_pane_button, PaneButton};
+use crate::session_list::SESSION_LIST_TITLE_TEXT;
 use crate::snapshot::{FrameLayout, KeymapHints, RenderSnapshot};
 use crate::statusline_hints::find_keybinding_hint_popup_button_column;
 use crate::theme::Theme;
@@ -77,14 +82,16 @@ impl Tooltip {
 pub enum TooltipHover {
     /// A client chip or a `+N` mark.
     ClientChip(ClientChipHover),
-    /// A button of the tabline or of the statusline.
+    /// A button of the tabline, of the statusline or of a pane's top border.
     ChromeButton(ChromeButtonHover),
 }
 
-/// A button of koshi's own rows that opens or closes one of the viewer's
-/// surfaces.
+/// A button koshi draws: one on its own rows that opens or closes one of the
+/// viewer's surfaces, or one on a pane's top border.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromeButton {
+    /// The session name on the tabline: `core:toggle-session-list`.
+    SessionList,
     /// The tabline's tray button ` ⧉ `: `core:toggle-floating-pane-tray`.
     FloatingPaneTray,
     /// The tabline's notification button ` ● `:
@@ -92,6 +99,18 @@ pub enum ChromeButton {
     NotificationCenter,
     /// The statusline's button `[?]`: `core:toggle-keybinding-hint-popup`.
     KeybindingHintPopup,
+    /// A tab of the tabline: a click on it shows that tab.
+    Tab {
+        /// The tab.
+        tab_id: TabId,
+    },
+    /// A button on the top border of a tiled pane ([`find_pane_button`]).
+    Pane {
+        /// The pane whose border holds the button.
+        pane_id: PaneId,
+        /// The button.
+        pane_button: PaneButton,
+    },
 }
 
 /// The chrome button under the viewer's pointer.
@@ -109,11 +128,13 @@ pub struct ChromeButtonHover {
 /// no tooltip there.
 ///
 /// `hit_region` is the region [`resolve_hit_region`](crate::resolve_hit_region)
-/// gives the pointer cell. The tray button, the notification button and the
+/// gives the pointer cell. A tab gives its hover at its first column. The tray
+/// button, the notification button and the
 /// button `[?]` give their [`ChromeButtonHover`], at the first column the
 /// frame draws the button at: the tabline layout of `client_chip_groups` for
 /// the tabline's buttons, and the statusline row of `frame_layout`, three
-/// columns from its right end, for `[?]`. Every other
+/// columns from its right end, for `[?]`. A button on a pane's top border
+/// ([`find_pane_button`]) gives its hover at its mark's column. Every other
 /// region gives the [`ClientChipHover`] of the chip or mark under the
 /// pointer, or `None` over no chip.
 pub fn find_tooltip_hover(
@@ -123,20 +144,47 @@ pub fn find_tooltip_hover(
     pointer_position: Point,
 ) -> Option<TooltipHover> {
     let chrome_button = match hit_region {
+        HitRegion::SessionListButton => ChromeButton::SessionList,
         HitRegion::FloatingPaneTrayButton => ChromeButton::FloatingPaneTray,
         HitRegion::NotificationButton => ChromeButton::NotificationCenter,
         HitRegion::KeybindingHintPopupButton => ChromeButton::KeybindingHintPopup,
+        HitRegion::Tab { tab_id } => ChromeButton::Tab { tab_id },
         _ => {
+            let is_on_top_border = matches!(
+                hit_region,
+                HitRegion::PaneBorder {
+                    side: Direction::Up,
+                    ..
+                }
+            );
+            let pane_button_hit = is_on_top_border
+                .then(|| {
+                    find_pane_button(frame_layout.clone(), client_chip_groups, pointer_position)
+                })
+                .flatten();
+            if let Some(pane_button_hit) = pane_button_hit {
+                return Some(TooltipHover::ChromeButton(ChromeButtonHover {
+                    chrome_button: ChromeButton::Pane {
+                        pane_id: pane_button_hit.pane_id,
+                        pane_button: pane_button_hit.pane_button,
+                    },
+                    row_index: pointer_position.row,
+                    start_column: pane_button_hit.start_column,
+                }));
+            }
             return find_client_chip_hover(
                 frame_layout,
                 client_chip_groups,
                 hit_region,
                 pointer_position,
             )
-            .map(TooltipHover::ClientChip)
+            .map(TooltipHover::ClientChip);
         }
     };
     let start_column = match chrome_button {
+        // `find_pane_button` above returns a pane button's hover.
+        ChromeButton::Pane { .. } => return None,
+        ChromeButton::SessionList => find_tabline_area(frame_layout).x,
         ChromeButton::FloatingPaneTray => {
             client_chip_groups
                 .tabline_layout
@@ -153,6 +201,18 @@ pub fn find_tooltip_hover(
         }
         ChromeButton::KeybindingHintPopup => {
             find_keybinding_hint_popup_button_column(find_statusline_area(frame_layout)?)?
+        }
+        ChromeButton::Tab { tab_id } => {
+            let tabs_metadata = &frame_layout.session_snapshot.tabs_metadata;
+            client_chip_groups
+                .tabline_layout
+                .as_ref()?
+                .visible_tab_spans
+                .iter()
+                .find(|visible_tab_span| {
+                    tabs_metadata[visible_tab_span.tab_metadata_index].tab_id == tab_id
+                })?
+                .start_column
         }
     };
     Some(TooltipHover::ChromeButton(ChromeButtonHover {
@@ -184,24 +244,32 @@ pub(crate) fn solve_tooltip(
             client_chip_hover,
         ),
         TooltipHover::ChromeButton(chrome_button_hover) => {
-            solve_chrome_button_tooltip(keymap_hints, viewport_area, chrome_button_hover)
+            let text_row = match chrome_button_hover.chrome_button {
+                ChromeButton::Tab { tab_id } => Line::from(
+                    render_snapshot
+                        .session_snapshot
+                        .tabs_metadata
+                        .iter()
+                        .find(|tab_metadata| tab_metadata.tab_id == tab_id)?
+                        .tab_name
+                        .clone(),
+                ),
+                chrome_button => build_chrome_button_text_row(keymap_hints, chrome_button)?,
+            };
+            solve_chrome_button_tooltip(text_row, viewport_area, chrome_button_hover)
         }
     }
 }
 
-/// The tooltip of the chrome button `chrome_button_hover`: no title, and one
-/// text row ([`build_chrome_button_text_row`]), placed at the button. `None`
-/// when neither the row under the button nor the row over it has room for
-/// the box.
+/// The tooltip of the chrome button `chrome_button_hover`: no title, and the
+/// one text row `text_row`, placed at the button. `None` when neither the row
+/// under the button nor the row over it has room for the box.
 fn solve_chrome_button_tooltip(
-    keymap_hints: &KeymapHints,
+    text_row: Line<'static>,
     viewport_area: RatatuiRect,
     chrome_button_hover: ChromeButtonHover,
 ) -> Option<Tooltip> {
-    let text_rows = vec![build_chrome_button_text_row(
-        keymap_hints,
-        chrome_button_hover.chrome_button,
-    )];
+    let text_rows = vec![text_row];
     let (side, text_row_count) = choose_tooltip_side(
         chrome_button_hover.row_index,
         text_rows.len(),
@@ -232,12 +300,14 @@ fn solve_chrome_button_tooltip(
 /// The names read `Floating panes`, `Notifications` and `Keybindings`.
 /// Example: `<A-/>` bound to `core:toggle-keybinding-hint-popup` gives
 /// `Keybindings  Alt+/`, and `<C-p> w` bound to
-/// `core:toggle-floating-pane-tray` gives `Floating panes  Ctrl+p w`.
+/// `core:toggle-floating-pane-tray` gives `Floating panes  Ctrl+p w`. `None`
+/// for a tab, which has no action of its own.
 fn build_chrome_button_text_row(
     keymap_hints: &KeymapHints,
     chrome_button: ChromeButton,
-) -> Line<'static> {
+) -> Option<Line<'static>> {
     let (button_name, toggle_action_name) = match chrome_button {
+        ChromeButton::SessionList => (SESSION_LIST_TITLE_TEXT, "toggle-session-list"),
         ChromeButton::FloatingPaneTray => ("Floating panes", "toggle-floating-pane-tray"),
         ChromeButton::NotificationCenter => {
             (NOTIFICATION_CENTER_TITLE_TEXT, "toggle-notification-center")
@@ -246,6 +316,15 @@ fn build_chrome_button_text_row(
             KEYBINDING_HINT_POPUP_TITLE_TEXT,
             "toggle-keybinding-hint-popup",
         ),
+        ChromeButton::Pane { pane_button, .. } => match pane_button {
+            PaneButton::SplitRight => ("Split right", "new-pane-right"),
+            PaneButton::SplitDown => ("Split down", "new-pane-down"),
+            PaneButton::Float => ("Float", "toggle-pane-floating"),
+            PaneButton::Zoom => ("Zoom", "toggle-pane-fullscreen"),
+            PaneButton::Unzoom => ("Unzoom", "toggle-pane-fullscreen"),
+            PaneButton::Close => ("Close", "close-pane"),
+        },
+        ChromeButton::Tab { .. } => return None,
     };
     let toggle_action_reference = ActionReference::from_core_action_name(toggle_action_name)
         .expect("a built-in action name is valid");
@@ -263,7 +342,7 @@ fn build_chrome_button_text_row(
             Style::default().add_modifier(Modifier::BOLD),
         ));
     }
-    Line::from(text_spans)
+    Some(Line::from(text_spans))
 }
 
 /// The side of the hovered row the box opens on.
@@ -289,6 +368,7 @@ pub(super) fn draw_tooltip(
     draw_pane_border(
         tooltip.rect,
         compute_focused_border_style(theme),
+        theme.border_glyph_set,
         drawn_rows,
         screen_buffer,
     );

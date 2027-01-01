@@ -100,6 +100,16 @@ impl SessionFolderTestSession {
             .expect("the session folder opens")
     }
 
+    /// Open the state folder of this test's saved server to keep copies of its
+    /// waiting files.
+    pub fn open_to_keep_copies(&self) -> SessionFolder {
+        SessionFolder::open_to_keep_copies(
+            self.viewer_state_directory.path(),
+            &self.build_saved_desk(),
+        )
+        .expect("the session folder opens")
+    }
+
     /// Give or take the write access that desk needs for a save: to its folder
     /// of running saves.
     pub fn set_desk_refusing_saves(&self, is_refusing: bool) {

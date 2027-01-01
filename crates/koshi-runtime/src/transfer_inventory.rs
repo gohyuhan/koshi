@@ -118,8 +118,7 @@ pub enum TransferInventoryError {
     /// The entry list takes more than [`MAX_TRANSFER_LIST_BYTE_COUNT`] bytes
     /// on the wire.
     #[error(
-        "the list of the files and folders takes more than {MAX_TRANSFER_LIST_BYTE_COUNT} bytes, \
-         the most one transfer sends; send fewer files, or files with shorter names"
+        "The list of the files and folders takes more than {MAX_TRANSFER_LIST_BYTE_COUNT} bytes, the most one transfer sends. Send fewer files, or files with shorter names."
     )]
     ListTooLarge,
     /// The stop flag was set before the walk ended.

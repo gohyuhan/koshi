@@ -19,7 +19,7 @@ use koshi_ipc::remote_tokens::TokenScope;
 use koshi_test_support::tcp_port::find_unassigned_port;
 
 use common::saved_desk::{
-    format_screen, wait_for_screen, SavedDesk, CLEAR_ALL_LABEL, OPEN_CENTER_KEY,
+    format_screen, is_center_in_place, wait_for_screen, SavedDesk, CLEAR_ALL_LABEL, OPEN_CENTER_KEY,
 };
 use common::terminal_client::TerminalKoshiCommand;
 use common::{start_echo_server, write_test_config, POLL_INTERVAL_DURATION, WAIT_DURATION};
@@ -55,7 +55,7 @@ fn join_desk_that_may_act(
     );
     let mut terminal_client = saved_desk.join_with_environment(environment_variables);
     wait_for_screen(&terminal_client, "showed the session", |screen_text| {
-        screen_text.contains("BASE")
+        screen_text.contains("[?]")
     });
     type_until_shown(&mut terminal_client, "echo PANE-READY\r", "PANE-READY");
     (saved_desk, terminal_client)
@@ -101,9 +101,7 @@ fn ask_for_forward(terminal_client: &mut TerminalKoshiCommand, router_port: u16,
     wait_for_screen(
         terminal_client,
         "showed the question in the center",
-        |screen_text| {
-            screen_text.contains(CLEAR_ALL_LABEL) && screen_text.contains(QUESTION_ANSWERS)
-        },
+        |screen_text| is_center_in_place(screen_text) && screen_text.contains(QUESTION_ANSWERS),
     );
 }
 
@@ -172,7 +170,7 @@ fn y_starts_the_forward_and_a_permission_that_ends_closes_its_connections() {
     wait_for_screen(
         &terminal_client,
         "said that the forward ended",
-        |screen_text| screen_text.contains("the forwards of"),
+        |screen_text| screen_text.contains("The forwards of"),
     );
     let close_deadline = Instant::now() + WAIT_DURATION;
     while TcpStream::connect((Ipv4Addr::LOCALHOST, router_port)).is_ok() {
@@ -272,6 +270,97 @@ fn write_link_opener(tool_directory: &std::path::Path) -> std::path::PathBuf {
     opened_links_path
 }
 
+/// Wait until the stand-in wrote `link_count` links, and return them.
+#[cfg(unix)]
+fn wait_for_opened_links(
+    terminal_client: &TerminalKoshiCommand,
+    opened_links_path: &std::path::Path,
+    link_count: usize,
+) -> String {
+    let open_deadline = Instant::now() + WAIT_DURATION;
+    loop {
+        let opened_links = std::fs::read_to_string(opened_links_path).unwrap_or_default();
+        if opened_links.matches('\n').count() >= link_count {
+            return opened_links;
+        }
+        assert!(
+            Instant::now() < open_deadline,
+            "the link never opened; the screen shows:\n{}",
+            format_screen(terminal_client)
+        );
+        thread::sleep(POLL_INTERVAL_DURATION);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_port_in_use_on_this_machine_forwards_from_a_next_port_that_the_link_opens_with() {
+    let tool_directory = tempfile::tempdir().expect("a folder for the stand-in");
+    let opened_links_path = write_link_opener(tool_directory.path());
+    let mut viewer_path = tool_directory.path().as_os_str().to_owned();
+    viewer_path.push(":/usr/bin:/bin");
+    let (_saved_desk, mut terminal_client) =
+        join_desk_that_may_act(&[("PATH", viewer_path.as_os_str())]);
+    // The server stands on both machines of the test, so the port is in use
+    // on the viewer machine.
+    let desk_port = start_echo_server();
+    terminal_client.type_text(&format!(
+        "\"{}\" open http://localhost:{desk_port}/page\r",
+        env!("CARGO_BIN_EXE_koshi")
+    ));
+    wait_for_screen(&terminal_client, "asked about the port", |screen_text| {
+        screen_text.contains("Open Deny")
+    });
+    terminal_client.type_text(OPEN_CENTER_KEY);
+    wait_for_screen(
+        &terminal_client,
+        "showed the question in the center",
+        is_center_in_place,
+    );
+    terminal_client.type_text("y");
+
+    let opened_links = wait_for_opened_links(&terminal_client, &opened_links_path, 1);
+
+    let opened_port: u16 = opened_links
+        .strip_prefix("http://localhost:")
+        .and_then(|rest| rest.strip_suffix("/page\n"))
+        .and_then(|port_text| port_text.parse().ok())
+        .unwrap_or_else(|| panic!("the opened link names a port: {opened_links:?}"));
+    assert!(
+        (desk_port + 1..desk_port + 20).contains(&opened_port),
+        "{opened_port} is one of the ports after {desk_port}"
+    );
+    drop(connect_through_forward(opened_port));
+}
+
+#[test]
+fn a_printed_port_of_a_server_outside_the_panes_forwards_by_itself() {
+    let saved_desk = SavedDesk::start(|_| TokenScope::HostWide);
+    write_test_config(
+        saved_desk.home_directory.path(),
+        &format!(
+            "{}\nremote-server \"desk\" {{\n    allow-remote-actions #true\n    auto-forward-ports #true\n}}\n",
+            saved_desk.read_config_text()
+        ),
+    );
+    let mut terminal_client = saved_desk.join_with_environment(&[]);
+    wait_for_screen(&terminal_client, "showed the session", |screen_text| {
+        screen_text.contains("[?]")
+    });
+    // The test process listens, so no process under a pane owns the port.
+    let desk_port = start_echo_server();
+
+    type_until_shown(
+        &mut terminal_client,
+        &format!("echo http://localhost:{desk_port}/\r"),
+        &format!("http://localhost:{desk_port}/"),
+    );
+    terminal_client.type_text(OPEN_CENTER_KEY);
+    wait_for_screen(&terminal_client, "listed the forward", |screen_text| {
+        screen_text.contains(&format!("desk port {desk_port}"))
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_to_a_forwarded_port_opens_with_no_question_and_another_port_asks() {
@@ -302,6 +391,17 @@ fn a_link_to_a_forwarded_port_opens_with_no_question_and_another_port_asks() {
         thread::sleep(POLL_INTERVAL_DURATION);
     }
 
+    // The session machine's port of the forward opens the forward's own port.
+    terminal_client.type_text(&format!(
+        "\"{koshi_path}\" open http://localhost:{desk_port}/moved\r"
+    ));
+    assert_eq!(
+        wait_for_opened_links(&terminal_client, &opened_links_path, 2),
+        format!(
+            "http://localhost:{forwarded_port}/page\nhttp://localhost:{forwarded_port}/moved\n"
+        )
+    );
+
     let unforwarded_port = find_unassigned_port(&[Ipv4Addr::LOCALHOST.into()]);
     terminal_client.type_text(&format!(
         "\"{koshi_path}\" open http://localhost:{unforwarded_port}/page\r"
@@ -313,7 +413,9 @@ fn a_link_to_a_forwarded_port_opens_with_no_question_and_another_port_asks() {
     );
     assert_eq!(
         std::fs::read_to_string(&opened_links_path).expect("the stand-in wrote the link"),
-        format!("http://localhost:{forwarded_port}/page\n"),
+        format!(
+            "http://localhost:{forwarded_port}/page\nhttp://localhost:{forwarded_port}/moved\n"
+        ),
         "the link to the other port waits for its answer"
     );
 }

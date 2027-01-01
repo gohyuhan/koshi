@@ -5,9 +5,11 @@
 //! the [`ListeningPortScanner`] and posts every finished scan; the loop
 //! alone compares it with the set it holds. This process serves one session (genesis
 //! seeds exactly one), and every send filters the set to the panes of
-//! the receiving client's session.
+//! the receiving client's session. Pane output is read for printed ports only
+//! while an eligible client reads the session.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -17,9 +19,11 @@ use koshi_core::ids::{ClientId, PaneId};
 use koshi_host::process_tree::{list_process_records, ProcessTreeIndex};
 use koshi_host::socket_table::ListeningPortScanner;
 
+use crate::runtime::command::port_detection::port_hint::PortHints;
 use crate::runtime::event::RuntimeEvent;
 use crate::server::Server;
 
+pub(crate) mod port_hint;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +36,19 @@ pub(crate) const PORT_SCAN_INTERVAL_DURATION: Duration = Duration::from_secs(1);
 pub struct PaneListeningPortScanRequest {
     /// Each live pane root: pane id and root process id.
     pub(crate) pane_roots: Vec<(PaneId, u32)>,
+    /// The ports the panes printed with a loopback address.
+    pub(crate) hinted_ports: BTreeSet<u16>,
+}
+
+/// What one scan of a session server found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PaneListeningPortScanResult {
+    /// The ports the processes under the panes listen on, in port order.
+    pub pane_listening_ports: Vec<PaneListeningPort>,
+    /// The printed ports the scan looked for.
+    pub hinted_ports: BTreeSet<u16>,
+    /// The listen address of each of those ports that this user listens on.
+    pub hinted_address_by_port: BTreeMap<u16, IpAddr>,
 }
 
 /// The owner one indexed process gives a listening socket: its pane
@@ -68,34 +85,55 @@ fn run_listening_port_scan_thread(
 ) {
     let mut scanner = ListeningPortScanner::new();
     while let Ok(scan_request) = request_receiver.recv() {
-        let pane_roots = scan_request.pane_roots;
+        let PaneListeningPortScanRequest {
+            pane_roots,
+            hinted_ports,
+        } = scan_request;
         let root_process_ids: HashSet<u32> = pane_roots
             .iter()
             .map(|(_, root_process_id)| *root_process_id)
             .collect();
         let scan_result = scanner
-            .scan_listening_ports(&root_process_ids, &mut || {
+            .scan_listening_ports(&root_process_ids, &hinted_ports, &mut || {
                 load_pane_listening_port_owners(&pane_roots)
             })
-            .map(|listening_port_owners| {
-                listening_port_owners
+            .map(|listening_port_scan| PaneListeningPortScanResult {
+                pane_listening_ports: listening_port_scan
+                    .pane_ports
                     .into_iter()
-                    .map(|(listening_port, owner)| PaneListeningPort {
-                        pane_id: owner.pane_id,
-                        port: listening_port.port,
-                        connect_host:
-                            koshi_host::socket_table::compute_listening_port_connect_host(
-                                listening_port.listen_address,
-                            )
-                            .to_string(),
-                        program_name: owner.program_name,
+                    .map(|(listening_port, owner)| {
+                        build_pane_listening_port(
+                            owner.pane_id,
+                            listening_port.port,
+                            listening_port.listen_address,
+                            owner.program_name,
+                        )
                     })
-                    .collect::<Vec<PaneListeningPort>>()
+                    .collect(),
+                hinted_ports,
+                hinted_address_by_port: listening_port_scan.hinted_address_by_port,
             });
         let finished_event = RuntimeEvent::ListeningPortScanFinished { scan_result };
         if inbox_sender.send(finished_event).is_err() {
             break;
         }
+    }
+}
+
+/// The entry for a listener of `pane_id` on `port`, with the address a
+/// connection to `listen_address` dials.
+fn build_pane_listening_port(
+    pane_id: PaneId,
+    port: u16,
+    listen_address: IpAddr,
+    program_name: String,
+) -> PaneListeningPort {
+    PaneListeningPort {
+        pane_id,
+        port,
+        connect_host: koshi_host::socket_table::compute_listening_port_connect_host(listen_address)
+            .to_string(),
+        program_name,
     }
 }
 
@@ -285,9 +323,17 @@ impl Server {
     pub(crate) fn note_port_detection_eligible_client_lost(&mut self) {
         if self.list_port_detection_eligible_client_ids().is_empty() {
             self.pane_listening_ports = None;
-            self.next_port_scan_deadline = None;
-            self.port_scan_sender = None;
+            self.stop_port_detection();
         }
+    }
+
+    /// Stop the scans: no due time, no scan thread, and no printed port
+    /// looked for. Pane output is not read for printed ports until a client
+    /// becomes eligible again.
+    fn stop_port_detection(&mut self) {
+        self.next_port_scan_deadline = None;
+        self.port_scan_sender = None;
+        self.port_hints = PortHints::default();
     }
 
     /// Send one scan order at its due time. A missing or future due
@@ -302,13 +348,12 @@ impl Server {
             return;
         }
         if self.list_port_detection_eligible_client_ids().is_empty() {
-            self.next_port_scan_deadline = None;
-            self.port_scan_sender = None;
+            self.stop_port_detection();
             return;
         }
         self.ensure_port_scan_thread();
         let Some(scan_sender) = &self.port_scan_sender else {
-            self.next_port_scan_deadline = None;
+            self.stop_port_detection();
             return;
         };
         let pane_roots: Vec<(PaneId, u32)> = self
@@ -316,7 +361,10 @@ impl Server {
             .into_iter()
             .map(|carried_pane| (carried_pane.pane_id, carried_pane.process_id))
             .collect();
-        let scan_request = PaneListeningPortScanRequest { pane_roots };
+        let scan_request = PaneListeningPortScanRequest {
+            pane_roots,
+            hinted_ports: self.port_hints.list_ports(),
+        };
         if scan_sender.send(scan_request).is_ok() {
             self.is_port_scan_in_flight = true;
         } else {
@@ -355,24 +403,57 @@ impl Server {
     pub(crate) fn handle_port_scan_finished(
         &mut self,
         scan_result: Result<
-            Vec<PaneListeningPort>,
+            PaneListeningPortScanResult,
             koshi_host::socket_table::ListeningPortScanError,
         >,
     ) {
         self.is_port_scan_in_flight = false;
         if self.list_port_detection_eligible_client_ids().is_empty() {
-            self.next_port_scan_deadline = None;
-            self.port_scan_sender = None;
+            self.stop_port_detection();
             return;
         }
         self.next_port_scan_deadline = Some(Instant::now() + PORT_SCAN_INTERVAL_DURATION);
-        let scanned_pane_listening_ports = match scan_result {
-            Ok(scanned_pane_listening_ports) => scanned_pane_listening_ports,
-            Err(_) => return,
+        let Ok(scan_result) = scan_result else {
+            return;
         };
+        let scanned_pane_listening_ports = self.merge_hinted_ports(scan_result);
         if self.pane_listening_ports.as_ref() != Some(&scanned_pane_listening_ports) {
             self.pane_listening_ports = Some(scanned_pane_listening_ports.clone());
             self.send_pane_listening_ports_to_eligible_clients(&scanned_pane_listening_ports);
         }
+    }
+
+    /// The ports of `scan_result` in port order: those of the processes under
+    /// the panes, and each hinted port that this user listens on, as a port of
+    /// the pane that printed it, with no program name. Counts the scan against
+    /// the hints.
+    fn merge_hinted_ports(
+        &mut self,
+        scan_result: PaneListeningPortScanResult,
+    ) -> Vec<PaneListeningPort> {
+        let answered_ports = scan_result.hinted_address_by_port.keys().copied().collect();
+        self.port_hints
+            .note_scan(&scan_result.hinted_ports, &answered_ports);
+        let mut pane_listening_ports = scan_result.pane_listening_ports;
+        let process_ports: HashSet<u16> = pane_listening_ports
+            .iter()
+            .map(|pane_listening_port| pane_listening_port.port)
+            .collect();
+        for (port, listen_address) in scan_result.hinted_address_by_port {
+            if process_ports.contains(&port) {
+                continue;
+            }
+            let Some(pane_id) = self.port_hints.find_pane_id(port) else {
+                continue;
+            };
+            pane_listening_ports.push(build_pane_listening_port(
+                pane_id,
+                port,
+                listen_address,
+                String::new(),
+            ));
+        }
+        pane_listening_ports.sort_by_key(|pane_listening_port| pane_listening_port.port);
+        pane_listening_ports
     }
 }

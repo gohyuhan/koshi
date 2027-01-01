@@ -905,6 +905,12 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             parse_default_key_sequence("<A-f>"),
             build_bound_action("toggle-pane-fullscreen"),
         ),
+        // The session list: an explicit chord that does not move with the
+        // leader.
+        (
+            parse_default_key_sequence("<A-o>"),
+            build_bound_action("toggle-session-list"),
+        ),
         // The notification center: an explicit chord that does not move with
         // the leader.
         (
@@ -1159,6 +1165,18 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
 
     let floating_pane_tray_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
         (
+            parse_default_key_sequence("j"),
+            build_bound_action("select-tray-tile-down"),
+        ),
+        (
+            parse_default_key_sequence("k"),
+            build_bound_action("select-tray-tile-up"),
+        ),
+        (
+            parse_default_key_sequence("?"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+        (
             parse_default_key_sequence("<Left>"),
             build_bound_action("select-tray-tile-left"),
         ),
@@ -1201,6 +1219,18 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
 
     let notification_center_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
         (
+            parse_default_key_sequence("k"),
+            build_bound_action("select-newer-notification"),
+        ),
+        (
+            parse_default_key_sequence("j"),
+            build_bound_action("select-older-notification"),
+        ),
+        (
+            parse_default_key_sequence("?"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+        (
             parse_default_key_sequence("<Up>"),
             build_bound_action("select-newer-notification"),
         ),
@@ -1214,11 +1244,11 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
         ),
         (
             parse_default_key_sequence("<CR>"),
-            build_bound_action("save-selected-download"),
+            build_bound_action("open-selected-notification"),
         ),
         (
             parse_default_key_sequence("<Del>"),
-            build_bound_action("decline-selected-download"),
+            build_bound_action("deny-selected-download"),
         ),
         (
             parse_default_key_sequence("y"),
@@ -1226,11 +1256,15 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
         ),
         (
             parse_default_key_sequence("n"),
-            build_bound_action("decline-selected-question"),
+            build_bound_action("deny-selected-question"),
         ),
         (
             parse_default_key_sequence("c"),
             build_bound_action("clear-notifications"),
+        ),
+        (
+            parse_default_key_sequence("u"),
+            build_bound_action("undo-notification-clear"),
         ),
         (
             parse_default_key_sequence("<Esc>"),
@@ -1239,6 +1273,61 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
         (
             parse_default_key_sequence("<A-n>"),
             build_bound_action("toggle-notification-center"),
+        ),
+        // `Alt+/` opens the keybinding hint popup over this mode, and closes it.
+        (
+            parse_default_key_sequence("<A-/>"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    // The session list: the arrows and `j` `k` move, Enter opens, `/` finds.
+    let session_list_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
+        (
+            parse_default_key_sequence("<Up>"),
+            build_bound_action("select-previous-session-list-row"),
+        ),
+        (
+            parse_default_key_sequence("<Down>"),
+            build_bound_action("select-next-session-list-row"),
+        ),
+        (
+            parse_default_key_sequence("k"),
+            build_bound_action("select-previous-session-list-row"),
+        ),
+        (
+            parse_default_key_sequence("j"),
+            build_bound_action("select-next-session-list-row"),
+        ),
+        (
+            parse_default_key_sequence("<CR>"),
+            build_bound_action("open-selected-session-list-row"),
+        ),
+        (
+            parse_default_key_sequence("/"),
+            build_bound_action("find-in-session-list"),
+        ),
+        (
+            parse_default_key_sequence("n"),
+            build_bound_action("start-session-from-list"),
+        ),
+        (
+            parse_default_key_sequence("r"),
+            build_bound_action("reload-session-list"),
+        ),
+        (
+            parse_default_key_sequence("?"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
+        (
+            parse_default_key_sequence("<Esc>"),
+            build_bound_action("close-session-list"),
+        ),
+        (
+            parse_default_key_sequence("<A-o>"),
+            build_bound_action("toggle-session-list"),
         ),
         // `Alt+/` opens the keybinding hint popup over this mode, and closes it.
         (
@@ -1305,6 +1394,18 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
     // The keybinding hint popup holds the keys that scroll and close it. Every
     // other key only closes the popup, and no pane gets it.
     let keybinding_hint_popup_mode_bindings: BTreeMap<KeySequence, BoundAction> = [
+        (
+            parse_default_key_sequence("k"),
+            build_bound_action("scroll-keybinding-hint-popup-up"),
+        ),
+        (
+            parse_default_key_sequence("j"),
+            build_bound_action("scroll-keybinding-hint-popup-down"),
+        ),
+        (
+            parse_default_key_sequence("?"),
+            build_bound_action("toggle-keybinding-hint-popup"),
+        ),
         (
             parse_default_key_sequence("<Up>"),
             build_bound_action("scroll-keybinding-hint-popup-up"),
@@ -1380,6 +1481,13 @@ pub fn build_default_mode_bindings(leader: Leader) -> BTreeMap<ModeName, ModeBin
             ModeName::from_text(LockMode::NotificationCenter.get_keymap_name()),
             ModeBindings {
                 bound_action_by_key_sequence: notification_center_mode_bindings,
+                removed_key_sequences: BTreeSet::new(),
+            },
+        ),
+        (
+            ModeName::from_text(LockMode::SessionList.get_keymap_name()),
+            ModeBindings {
+                bound_action_by_key_sequence: session_list_mode_bindings,
                 removed_key_sequences: BTreeSet::new(),
             },
         ),
@@ -1570,25 +1678,17 @@ impl Default for ThemeConfig {
 /// The set of colors the renderer draws chrome with. Each field names one
 /// role; the renderer maps its chrome styles onto these when themed.
 ///
-/// Chrome elements that come in runs — the tab ribbon, the hint bar's
-/// modifier groups — are colored as a gradient between [`ramp_start`] and
-/// [`ramp_end`], each element taking one interpolated stop by its position.
-/// For example, `ramp_start "#ff0000"` with `ramp_end "#0000ff"` turns a
-/// five-tab ribbon into five stops fading red → blue.
-///
-/// [`ramp_start`]: ColorPalette::ramp_start
-/// [`ramp_end`]: ColorPalette::ramp_end
+/// For example, `ramp_start "#ff0000"` turns the active tab red.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorPalette {
-    /// First endpoint of the chrome gradient, taken whole by the first
-    /// element of a run.
+    /// The first chrome color: the fill of the active tab and of a key cap,
+    /// and the mode headings of the keybinding hint popup.
     pub ramp_start: RgbColor,
-    /// Second endpoint of the chrome gradient, taken whole by the last
-    /// element of a run.
+    /// The second chrome color: the keys, the buttons and the mode tag.
     pub ramp_end: RgbColor,
-    /// Text drawn over a ramp-colored block.
+    /// Text drawn over a block filled with a ramp color.
     pub on_ramp: RgbColor,
-    /// Text drawn over a dimmed ramp block.
+    /// Plain text on the two bars.
     pub on_ramp_dim: RgbColor,
     /// The in-progress accent: marks the chords already pressed in a pending
     /// key sequence.
@@ -1601,8 +1701,8 @@ pub struct ColorPalette {
     pub border_unfocused: RgbColor,
     /// Border of the pane the pointer is over: the pane the wheel scrolls.
     pub border_hover: RgbColor,
-    /// The marker of a pane that waits for a person: its border, the dot
-    /// before its tab's name, the statusline count and its floating pane's
+    /// The marker of a pane that waits for a person: its border, the dot of
+    /// its tab, the statusline count and its floating pane's
     /// tray tile.
     pub border_attention: RgbColor,
     /// Text of a collapsed stack member's header strip.
@@ -1617,8 +1717,8 @@ pub struct ColorPalette {
 }
 
 impl Default for ColorPalette {
-    /// The stock koshi chrome — a light-purple → light-blue ramp with a pink
-    /// accent over black bars — applied when no theme is configured.
+    /// The stock koshi chrome: light purple and light blue over black, with a
+    /// pink mark for pressed keys. It applies when no theme is configured.
     fn default() -> Self {
         Self {
             ramp_start: RgbColor::from_channels(0xd0, 0xa5, 0xff),
@@ -1633,7 +1733,7 @@ impl Default for ColorPalette {
             border_attention: RgbColor::from_channels(0xff, 0xaf, 0x00),
             stack_header_fg: RgbColor::from_channels(0xf4, 0xf1, 0xfa),
             stack_header_bg: RgbColor::from_channels(0x30, 0x0f, 0x4a),
-            letterbox: RgbColor::from_channels(0x58, 0x58, 0x58),
+            letterbox: RgbColor::from_channels(0x00, 0x00, 0x00),
             bar_bg: RgbColor::from_channels(0x00, 0x00, 0x00),
         }
     }

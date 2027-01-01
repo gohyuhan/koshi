@@ -153,7 +153,7 @@ fn the_shown_card_measures_its_text_in_screen_columns() {
         client.find_shown_prompt_card(),
         Some(PromptCard {
             card_kind: PromptCardKind::FileUploadQuestion,
-            text_column_count: 6,
+            card_text: "漢字 a".into(),
             hovered_button: None,
         })
     );

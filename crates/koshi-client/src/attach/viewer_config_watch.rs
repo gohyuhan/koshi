@@ -95,8 +95,8 @@ impl WatchedConfigFiles for ViewerConfigFiles {
 /// reading that differs goes to `incoming_sender`.
 ///
 /// # Errors
-/// The text `could not start the config watch: <error>; config changes apply
-/// at the next attach` when the watch thread cannot start.
+/// The text `Could not start the config watch: <error>. Config changes apply at
+/// the next attach.` when the watch thread cannot start.
 pub(super) fn start_viewer_config_watch(
     config_directory: &Path,
     startup_reading: ViewerConfigReading,
@@ -109,8 +109,7 @@ pub(super) fn start_viewer_config_watch(
     })
     .map_err(|watch_start_error| {
         format!(
-            "could not start the config watch: {watch_start_error}; config changes apply at the \
-             next attach"
+            "Could not start the config watch: {watch_start_error}. Config changes apply at the next attach."
         )
     })
 }

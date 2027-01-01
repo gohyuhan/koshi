@@ -1481,8 +1481,7 @@ fn a_session_refusing_this_builds_protocol_version_is_reported_incompatible_with
         vec![(
             session_id,
             SessionOutcome::Incompatible(format!(
-                "{VERSION_REFUSAL_SENTENCE}; it runs a koshi older than {APP_VERSION} that cannot \
-                 restart into it; end it with: koshi kill-session {session_id}"
+                "{VERSION_REFUSAL_SENTENCE}. It runs a koshi older than {APP_VERSION} that cannot restart into it. To recover, end it with: koshi kill-session {session_id}"
             ))
         )]
     );
@@ -1814,9 +1813,7 @@ fn a_session_refusing_this_builds_protocol_version_on_an_older_installed_version
         vec![(
             session_id,
             SessionOutcome::Incompatible(format!(
-                "{VERSION_REFUSAL_SENTENCE}; it runs koshi 0.0.1 from {}, a program file this \
-                 koshi does not replace; use that koshi for it, or end it with: koshi \
-                 kill-session {session_id}",
+                "{VERSION_REFUSAL_SENTENCE}. It runs koshi 0.0.1 from {}, a program file this koshi does not replace. Use that koshi for it, or end it with: koshi kill-session {session_id}",
                 other_program_path.display()
             ))
         )]
@@ -2507,6 +2504,8 @@ fn the_install_lock_of_koshi_exe_is_koshi_lock_beside_it_and_is_held_until_its_f
         .expect("the install lock is taken");
     let other_lock_file = open_lock_file(&test_directory.path().join("koshi.lock"))
         .expect("open koshi.lock beside koshi.exe");
+    // A program that starts while the lock is held takes such a copy.
+    let _copied_lock_file = install_lock_file.0.try_clone().expect("copy the open file");
 
     assert!(matches!(
         other_lock_file.try_lock(),
@@ -3478,8 +3477,7 @@ fn a_pinned_homebrew_formula_is_not_upgraded_and_names_the_formula_to_move_to() 
             &AppConfigOutcome::Absent
         ),
         Err(
-            "this koshi comes from the Homebrew formula koshi@0.5.0, which stays on its version; \
-             move to the newest koshi with: brew install gohyuhan/koshi/koshi"
+            "this koshi comes from the Homebrew formula koshi@0.5.0, which stays on its version. Run `brew install gohyuhan/koshi/koshi` to move to the newest koshi"
                 .to_string()
         )
     );
@@ -3496,7 +3494,7 @@ fn a_brew_that_cannot_be_started_names_its_path_and_the_upgrade_command() {
     assert_eq!(
         upgrade_through_homebrew(&missing_brew_path, HOMEBREW_FORMULA_NAME),
         Err(format!(
-            "{} could not be run: {spawn_error}; upgrade with: brew upgrade gohyuhan/koshi/koshi",
+            "{} could not be run: {spawn_error}. Run `brew upgrade gohyuhan/koshi/koshi` to upgrade",
             missing_brew_path.display()
         ))
     );
@@ -4647,8 +4645,7 @@ fn one_session_running_from_a_runtime_directory_of_koshi_0_2_0_is_named_with_res
     assert_eq!(
         format_previous_release_session_note(Path::new("/home/user/.local/share/koshi/run"), 1),
         Some(
-            "1 session that an older koshi started runs from /home/user/.local/share/koshi/run, \
-             which this koshi does not list; run koshi restart-servers to move it or end it"
+            "1 session that an older koshi started runs from /home/user/.local/share/koshi/run, which this koshi does not list. Run `koshi restart-servers` to move it or end it"
                 .to_string()
         )
     );
@@ -4659,8 +4656,7 @@ fn several_sessions_running_from_a_runtime_directory_of_koshi_0_2_0_are_counted_
     assert_eq!(
         format_previous_release_session_note(Path::new("/home/user/.local/share/koshi/run"), 2),
         Some(
-            "2 sessions that an older koshi started run from /home/user/.local/share/koshi/run, \
-             which this koshi does not list; run koshi restart-servers to move them or end them"
+            "2 sessions that an older koshi started run from /home/user/.local/share/koshi/run, which this koshi does not list. Run `koshi restart-servers` to move them or end them"
                 .to_string()
         )
     );
@@ -4679,8 +4675,7 @@ fn one_koshi_0_1_0_window_running_from_a_runtime_directory_is_named_with_how_it_
     assert_eq!(
         format_koshi_0_1_0_window_note(Path::new("/home/user/.local/share/koshi/run"), 1),
         Some(
-            "1 koshi 0.1.0 window runs from /home/user/.local/share/koshi/run; this koshi cannot \
-             talk to it, and it ends when its terminal closes"
+            "1 koshi 0.1.0 window runs from /home/user/.local/share/koshi/run. This koshi cannot talk to it, and it ends when its terminal closes"
                 .to_string()
         )
     );
@@ -4691,8 +4686,7 @@ fn several_koshi_0_1_0_windows_running_from_a_runtime_directory_are_counted_in_o
     assert_eq!(
         format_koshi_0_1_0_window_note(Path::new("/home/user/.local/share/koshi/run"), 2),
         Some(
-            "2 koshi 0.1.0 windows run from /home/user/.local/share/koshi/run; this koshi cannot \
-             talk to them, and each one ends when its terminal closes"
+            "2 koshi 0.1.0 windows run from /home/user/.local/share/koshi/run. This koshi cannot talk to them, and each one ends when its terminal closes"
                 .to_string()
         )
     );

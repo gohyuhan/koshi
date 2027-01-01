@@ -3,6 +3,7 @@
 //! The macOS mount code in `session_folder_nfs` serves these replies on a Unix
 //! socket.
 
+use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -17,7 +18,8 @@ use koshi_ipc::file_service::{
 use crate::session_folder::running_changes::run_without_change_wait;
 use crate::session_folder::write_log::compute_unix_nanoseconds;
 use crate::session_folder::{
-    FoundEntry, SaveRefusalReason, SessionFolder, SessionFolderError, ROOT_ENTRY_ID,
+    log_input_output_error, FoundEntry, SaveRefusalReason, SessionFolder, SessionFolderError,
+    ROOT_ENTRY_ID,
 };
 use crate::session_folder_change_threads::ChangeThreads;
 
@@ -46,6 +48,38 @@ const NFS3_OK: u32 = 0;
 const NFS3ERR_PERM: u32 = 1;
 const NFS3ERR_NOENT: u32 = 2;
 const NFS3ERR_IO: u32 = 5;
+const NFS3ERR_FBIG: u32 = 27;
+
+/// The name of each NFSv3 procedure, at its number.
+const NFS_PROCEDURE_NAMES: [&str; 22] = [
+    "null",
+    "getattr",
+    "setattr",
+    "lookup",
+    "access",
+    "readlink",
+    "read",
+    "write",
+    "create",
+    "mkdir",
+    "symlink",
+    "mknod",
+    "remove",
+    "rmdir",
+    "rename",
+    "link",
+    "readdir",
+    "readdirplus",
+    "fsstat",
+    "fsinfo",
+    "pathconf",
+    "commit",
+];
+
+thread_local! {
+    /// The name of the NFS procedure that this thread answers.
+    static CURRENT_NFS_PROCEDURE: Cell<&'static str> = const { Cell::new("unknown") };
+}
 const NFS3ERR_ACCES: u32 = 13;
 const NFS3ERR_EXIST: u32 = 17;
 const NFS3ERR_XDEV: u32 = 18;
@@ -510,6 +544,10 @@ fn handle_nfs_call(
     send_wait_limit: Option<Duration>,
 ) -> Option<Vec<u8>> {
     let folder = &shared.folder;
+    let procedure_name = usize::try_from(procedure)
+        .ok()
+        .and_then(|procedure_index| NFS_PROCEDURE_NAMES.get(procedure_index));
+    CURRENT_NFS_PROCEDURE.set(procedure_name.copied().unwrap_or("unknown"));
     match procedure {
         0 => Some(Vec::new()),
         1 => {
@@ -839,11 +877,16 @@ fn handle_nfs_call(
                 None => {
                     let create_result = folder.create_file(parent_entry_id, &entry_name, unix_mode);
                     if let (Ok(found), Some(verifier)) = (&create_result, exclusive_verifier) {
-                        if folder
-                            .store_exclusive_create_verifier(found.entry_id, verifier)
-                            .is_err()
+                        if let Err(store_error) =
+                            folder.store_exclusive_create_verifier(found.entry_id, verifier)
                         {
-                            write_create_failure(&mut writer, NFS3ERR_IO, parent_before.as_ref());
+                            write_create_failure(
+                                &mut writer,
+                                session_folder_error_status(&SessionFolderError::StateFolder(
+                                    store_error,
+                                )),
+                                parent_before.as_ref(),
+                            );
                             return Some(writer.into_bytes());
                         }
                     }
@@ -1032,7 +1075,13 @@ fn handle_nfs_call(
                     return Some(writer.into_bytes());
                 }
             };
+            // A partial listing is answered as the error alone.
             let listing = match folder.list_folder(folder_entry_id) {
+                Ok(listing) if listing.is_partial => {
+                    writer.write_u32(MACOS_EHOSTDOWN);
+                    writer.write_post_op_attr(folder_entry_id, Some(&folder_attributes));
+                    return Some(writer.into_bytes());
+                }
                 Ok(listing) => listing,
                 Err(folder_error) => {
                     writer.write_u32(session_folder_error_status(&folder_error));
@@ -1326,31 +1375,40 @@ fn lookup_child(
         .map_err(|folder_error| session_folder_error_status(&folder_error))
 }
 
+/// The status that a reply gives for `folder_error`. An `NFS3ERR_IO` goes to
+/// the log with the procedure of the call that runs on this thread.
 fn session_folder_error_status(folder_error: &SessionFolderError) -> u32 {
-    match folder_error {
+    let status = match folder_error {
         SessionFolderError::Refused(refusal) => refusal_status(refusal),
-        SessionFolderError::StaleEntryId => NFS3ERR_STALE,
-        SessionFolderError::NoCertificateFingerprint
-        | SessionFolderError::UnknownStateFormat { .. }
-        | SessionFolderError::StateFolder(_)
-        | SessionFolderError::MalformedAnswer { .. }
-        | SessionFolderError::OutboxEntryNotFound
-        | SessionFolderError::AnswerNotOffered
+        SessionFolderError::StaleEntryId | SessionFolderError::OutboxEntryNotFound => NFS3ERR_STALE,
+        SessionFolderError::Unreachable => MACOS_EHOSTDOWN,
+        SessionFolderError::GrantRefused { .. } => NFS3ERR_ACCES,
+        SessionFolderError::NoSpaceOnViewerDisk => NFS3ERR_NOSPC,
+        SessionFolderError::LocalFileNotFound => NFS3ERR_NOENT,
+        SessionFolderError::OutboxEntrySending => NFS3ERR_JUKEBOX,
+        SessionFolderError::AnswerNotOffered
         | SessionFolderError::EditChanged
         | SessionFolderError::EditInUse
-        | SessionFolderError::EditIncomplete
-        | SessionFolderError::LocalFileNotFound => NFS3ERR_IO,
+        | SessionFolderError::EditIncomplete => NFS3ERR_PERM,
         SessionFolderError::SaveRefused { refusal_reason } => match refusal_reason {
             SaveRefusalReason::NoWriteAccess | SaveRefusalReason::PermissionDenied => NFS3ERR_ACCES,
             SaveRefusalReason::ReadOnlyFileSystem => NFS3ERR_ROFS,
             SaveRefusalReason::NoSpace => NFS3ERR_NOSPC,
-            _ => NFS3ERR_IO,
+            SaveRefusalReason::HeldOpenByAnotherProgram | SaveRefusalReason::RestorePending => {
+                NFS3ERR_PERM
+            }
+            SaveRefusalReason::TooLargeForOneRequest => NFS3ERR_FBIG,
+            SaveRefusalReason::OtherRefusal => NFS3ERR_IO,
         },
-        SessionFolderError::OutboxEntrySending => NFS3ERR_JUKEBOX,
-        SessionFolderError::Unreachable => MACOS_EHOSTDOWN,
-        SessionFolderError::GrantRefused { .. } => NFS3ERR_ACCES,
-        SessionFolderError::NoSpaceOnViewerDisk => NFS3ERR_NOSPC,
+        SessionFolderError::NoCertificateFingerprint
+        | SessionFolderError::UnknownStateFormat { .. }
+        | SessionFolderError::StateFolder(_)
+        | SessionFolderError::MalformedAnswer { .. } => NFS3ERR_IO,
+    };
+    if status == NFS3ERR_IO {
+        log_input_output_error(CURRENT_NFS_PROCEDURE.get(), folder_error);
     }
+    status
 }
 
 fn refusal_status(refusal: &FileServiceRefusal) -> u32 {
@@ -1375,7 +1433,8 @@ fn refusal_status(refusal: &FileServiceRefusal) -> u32 {
         FileServiceRefusal::InvalidWrittenRanges => NFS3ERR_INVAL,
         FileServiceRefusal::LinkTargetNotContained => NFS3ERR_INVAL,
         FileServiceRefusal::PermissionDenied => NFS3ERR_PERM,
-        FileServiceRefusal::TooManyEntries | FileServiceRefusal::IoError { .. } => NFS3ERR_IO,
+        FileServiceRefusal::TooManyEntries => NFS3ERR_FBIG,
+        FileServiceRefusal::IoError { .. } => NFS3ERR_IO,
     }
 }
 

@@ -456,7 +456,7 @@ fn a_stand_in_with_no_real_tool_on_path_exits_with_127() {
     assert_eq!(stand_in_output.status.code(), Some(127));
     assert_eq!(
         String::from_utf8_lossy(&stand_in_output.stderr),
-        "koshi: no xclip found on PATH outside koshi's stand-in folder\n"
+        "koshi: no xclip found on PATH outside koshi's stand-in folder.\n"
     );
 }
 
@@ -708,7 +708,7 @@ fn a_copy_with_no_operator_and_two_attached_clients_and_no_real_tool_exits_one_w
     assert_eq!(stand_in_output.status.code(), Some(1));
     assert_eq!(
         stand_in_output.stderr,
-        b"koshi: xclip: several terminals are attached and no operator is recorded\n"
+        b"koshi: xclip: several terminals are attached and no operator is recorded.\n"
     );
 }
 
@@ -753,8 +753,7 @@ fn a_copy_of_standard_input_whose_commit_gets_no_answer_exits_with_1_and_runs_no
     assert_eq!(stand_in_output.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&stand_in_output.stderr),
-        "koshi: xclip: IPC unavailable: the session took the request and gave no answer \
-         (ipc peer disconnected); it may still run, so check before you run it again\n"
+        "koshi: xclip: IPC unavailable: the session took the request and gave no answer (ipc peer disconnected). It may still run, so check before you run it again.\n"
     );
     assert_eq!(stand_in_fixture.read_recorded_file("arguments.txt"), None);
     assert_eq!(stand_in_fixture.read_recorded_file("input.bin"), None);
@@ -801,8 +800,7 @@ fn a_copy_of_argument_text_whose_commit_gets_no_answer_exits_with_1_and_runs_no_
     assert_eq!(stand_in_output.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&stand_in_output.stderr),
-        "koshi: wl-copy: IPC unavailable: the session took the request and gave no answer \
-         (ipc peer disconnected); it may still run, so check before you run it again\n"
+        "koshi: wl-copy: IPC unavailable: the session took the request and gave no answer (ipc peer disconnected). It may still run, so check before you run it again.\n"
     );
     assert_eq!(stand_in_fixture.read_recorded_file("arguments.txt"), None);
     assert_eq!(stand_in_fixture.read_recorded_file("input.bin"), None);
@@ -1134,7 +1132,7 @@ fn an_xdg_open_with_no_pane_and_no_real_tool_prints_the_refusal_and_exits_one() 
     assert_eq!(output.status.code(), Some(127));
     assert_eq!(
         String::from_utf8_lossy(&output.stderr).trim(),
-        "koshi: no xdg-open found on PATH outside koshi's stand-in folder"
+        "koshi: no xdg-open found on PATH outside koshi's stand-in folder."
     );
 }
 

@@ -229,49 +229,54 @@ fn idle_shows_leaf_hints_and_labeled_default_group() {
     let keymap_hints = build_pane_keymap_hints(false);
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  l  Lock  p  PANE"
+        " Ctrl +  l Lock  p PANE"
     );
 }
 
 #[test]
-fn modifier_key_and_action_ribbons_use_the_group_ramp_stop() {
+fn a_key_is_bright_and_bold_between_a_quiet_header_and_a_quiet_label() {
     let keymap_hints = build_pane_keymap_hints(false);
     let render_buffer = render_statusline(&keymap_hints, 80);
-    // One modifier group → the ramp's purple end everywhere in it: the
-    // header as text color, the key block as background, the label block as
-    // the dimmed background.
-    let ramp_start_color = Color::Rgb(0xd0, 0xa5, 0xff);
-    let dimmed_ramp_start_color = Color::Rgb(0x72, 0x5a, 0x8c);
-    assert_eq!(render_buffer[(1, 0)].fg, ramp_start_color);
-    assert!(render_buffer[(1, 0)].modifier.contains(Modifier::BOLD));
-    assert_eq!(render_buffer[(9, 0)].bg, ramp_start_color);
-    assert_eq!(render_buffer[(9, 0)].fg, Color::Rgb(0x12, 0x09, 0x1f));
-    assert_eq!(render_buffer[(12, 0)].bg, dimmed_ramp_start_color);
-    assert_eq!(render_buffer[(12, 0)].fg, Color::Rgb(0xf0, 0xec, 0xfa));
+    let get_text_style = |column_index: u16| {
+        let cell = &render_buffer[(column_index, 0)];
+        (cell.fg, cell.bg, cell.modifier)
+    };
+    let quiet_text_style = (
+        Color::Rgb(0x76, 0x76, 0x76),
+        Color::Rgb(0x00, 0x00, 0x00),
+        Modifier::empty(),
+    );
+    // ` Ctrl +  l Lock `: the `C`, the `l` and the `L`.
+    assert_eq!(get_text_style(1), quiet_text_style);
+    assert_eq!(
+        get_text_style(9),
+        (
+            Color::Rgb(0x7d, 0xbc, 0xff),
+            Color::Rgb(0x00, 0x00, 0x00),
+            Modifier::BOLD,
+        )
+    );
+    assert_eq!(get_text_style(11), quiet_text_style);
 }
 
 #[test]
 fn every_cell_of_the_hint_row_is_painted_the_same_way() {
     let render_buffer = render_statusline(&build_pane_keymap_hints(false), 30);
-    let header_style = Style::default()
-        .fg(Color::Rgb(0xd0, 0xa5, 0xff))
+    let quiet_style = Style::default()
+        .fg(Color::Rgb(0x76, 0x76, 0x76))
+        .bg(Color::Rgb(0x00, 0x00, 0x00));
+    let key_style = Style::default()
+        .fg(Color::Rgb(0x7d, 0xbc, 0xff))
         .bg(Color::Rgb(0x00, 0x00, 0x00))
         .add_modifier(Modifier::BOLD);
-    let key_style = Style::default()
-        .fg(Color::Rgb(0x12, 0x09, 0x1f))
-        .bg(Color::Rgb(0xd0, 0xa5, 0xff))
-        .add_modifier(Modifier::BOLD);
-    let label_style = Style::default()
-        .fg(Color::Rgb(0xf0, 0xec, 0xfa))
-        .bg(Color::Rgb(0x72, 0x5a, 0x8c));
     let fill_style = Style::default().bg(Color::Rgb(0x00, 0x00, 0x00));
     let expected_hint_cells: Vec<Cell> = [
-        build_painted_cells(" Ctrl + ", header_style),
-        build_painted_cells(" l ", key_style),
-        build_painted_cells(" Lock ", label_style),
-        build_painted_cells(" p ", key_style),
-        build_painted_cells(" PANE ", label_style),
-        build_painted_cells("    ", fill_style),
+        build_painted_cells(" Ctrl + ", quiet_style),
+        build_painted_cells(" l", key_style),
+        build_painted_cells(" Lock ", quiet_style),
+        build_painted_cells(" p", key_style),
+        build_painted_cells(" PANE ", quiet_style),
+        build_painted_cells("      ", fill_style),
     ]
     .concat();
     assert_eq!(expected_hint_cells.len(), 30);
@@ -330,12 +335,12 @@ fn human_modifier_groups_fold_same_action_keys() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  ←|↓  Focus Pane  Alt +  h|j  Focus Pane"
+        " Ctrl +  ←|↓ Focus Pane  Alt +  h|j Focus Pane"
     );
 }
 
 #[test]
-fn bare_key_wears_the_header_style_not_a_key_block() {
+fn a_bare_key_wears_the_same_style_as_a_modified_one() {
     let shift_tab = KeyChord::from_parts(BindingModifierFlags::SHIFT, Key::Named(NamedKey::Tab));
     let bare_tab = KeyChord::from_parts(BindingModifierFlags::NONE, Key::Named(NamedKey::Tab));
     let keymap_hints = build_keymap_hints(
@@ -360,19 +365,29 @@ fn bare_key_wears_the_header_style_not_a_key_block() {
     let render_buffer = render_statusline(&keymap_hints, 80);
     assert_eq!(
         format_rendered_row(&render_buffer),
-        " Tab  Next Tab  Ctrl +  l  Lock  Shift +  Tab  Previous Tab"
+        " Tab Next Tab  Ctrl +  l Lock  Shift +  Tab Previous Tab"
     );
-    // The bare Tab is its own opener: header-styled text on the bar itself —
-    // the first ramp stop as foreground over the bar background, no block
-    // behind it.
-    assert_eq!(render_buffer[(1, 0)].fg, Color::Rgb(0xd0, 0xa5, 0xff));
-    assert_eq!(render_buffer[(1, 0)].bg, Color::Rgb(0x00, 0x00, 0x00));
-    assert!(render_buffer[(1, 0)].modifier.contains(Modifier::BOLD));
-    // Its action label keeps the dimmed block, same as any other ribbon.
-    assert_eq!(render_buffer[(7, 0)].bg, Color::Rgb(0x72, 0x5a, 0x8c));
-    // The Shift group's key is a block: dark text on the blue ramp end.
-    assert_eq!(render_buffer[(42, 0)].bg, Color::Rgb(0x7d, 0xbc, 0xff));
-    assert_eq!(render_buffer[(42, 0)].fg, Color::Rgb(0x12, 0x09, 0x1f));
+    // The bare Tab at column 1 and the Shift group's Tab at column 42 are both
+    // bright bold keys on the bar. The label at column 7 is quiet.
+    let get_text_style = |column_index: u16| {
+        let cell = &render_buffer[(column_index, 0)];
+        (cell.fg, cell.bg, cell.modifier)
+    };
+    let key_style = (
+        Color::Rgb(0x7d, 0xbc, 0xff),
+        Color::Rgb(0x00, 0x00, 0x00),
+        Modifier::BOLD,
+    );
+    assert_eq!(get_text_style(1), key_style);
+    assert_eq!(get_text_style(42), key_style);
+    assert_eq!(
+        get_text_style(7),
+        (
+            Color::Rgb(0x76, 0x76, 0x76),
+            Color::Rgb(0x00, 0x00, 0x00),
+            Modifier::empty(),
+        )
+    );
 }
 
 #[test]
@@ -408,7 +423,7 @@ fn arrow_keys_sort_left_down_up_right_ahead_of_other_keys() {
     // screen order, then every other key.
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  ←|↓|↑|→|z  Focus Pane"
+        " Ctrl +  ←|↓|↑|→|z Focus Pane"
     );
 }
 
@@ -441,7 +456,7 @@ fn keys_in_one_group_read_pinned_then_essential_then_navigation_then_other() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  z  Pinned  c  Cat  d  Dog  b  Navigation  a  Other"
+        " Ctrl +  z Pinned  c Cat  d Dog  b Navigation  a Other"
     );
 }
 
@@ -478,7 +493,7 @@ fn a_prefix_key_takes_the_first_tier_among_the_bindings_under_it() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  t  +2  a  Alpha"
+        " Ctrl +  t +2  a Alpha"
     );
 }
 
@@ -507,7 +522,7 @@ fn named_keys_read_as_their_own_names() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Backspace  Undo  Enter  Accept  Esc  Cancel  Space  Pick"
+        " Backspace Undo  Enter Accept  Esc Cancel  Space Pick"
     );
 }
 
@@ -519,11 +534,11 @@ fn the_pane_move_choosers_80_column_row_separates_enter_from_the_key_it_folds_wi
     for (is_focused_pane_floating, expected_row) in [
         (
             true,
-            " Enter|f  Move Floating Pane  Esc  Cancel Move  t  Move Tiled Pane",
+            " Enter|f Move Floating Pane  Esc Cancel Move  t Move Tiled Pane",
         ),
         (
             false,
-            " Enter|t  Move Tiled Pane  Esc  Cancel Move  f  Move Floating Pane",
+            " Enter|t Move Tiled Pane  Esc Cancel Move  f Move Floating Pane",
         ),
     ] {
         let keymap_hints = hint_catalog.build_frame_hints(
@@ -561,7 +576,7 @@ fn modified_keys_folded_with_a_longer_key_name_are_separated_by_a_bar() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  F1|F2  Help  Tab|n  Next Tab"
+        " Ctrl +  F1|F2 Help  Tab|n Next Tab"
     );
 }
 
@@ -590,7 +605,7 @@ fn a_bar_key_folded_with_a_longer_key_name_follows_its_separator() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Tab||  Split"
+        " Tab|| Split"
     );
 }
 
@@ -624,7 +639,7 @@ fn pending_continuations_folded_with_a_longer_key_name_are_separated_by_a_bar() 
             &pending_key_sequence,
             80,
         )),
-        " Ctrl +  p  PANE  ▶  Tab|n  Next Floating Pane"
+        " Ctrl +  p  PANE  ▶  Tab|n Next Floating Pane"
     );
 }
 
@@ -633,7 +648,7 @@ fn a_user_entry_under_a_prefix_adds_a_count_to_its_label() {
     let keymap_hints = build_pane_keymap_hints(true);
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  l  Lock  p  PANE +2"
+        " Ctrl +  l Lock  p PANE +2"
     );
 }
 
@@ -654,7 +669,7 @@ fn a_removal_under_a_prefix_adds_a_count_to_its_label() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  p  PANE +1"
+        " Ctrl +  p PANE +1"
     );
 }
 
@@ -680,7 +695,7 @@ fn unlabeled_group_shows_count() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  t  +2"
+        " Ctrl +  t +2"
     );
 }
 
@@ -694,7 +709,7 @@ fn pending_prefix_shows_breadcrumb_and_continuations() {
             &pending_key_sequence,
             80,
         )),
-        " Ctrl +  p  PANE  ▶  n  New Pane  x  Close Pane"
+        " Ctrl +  p  PANE  ▶  n New Pane  x Close Pane"
     );
 }
 
@@ -724,7 +739,7 @@ fn a_customized_pending_prefix_shows_its_shipped_label_and_a_count() {
             &pending_key_sequence,
             80,
         )),
-        " Ctrl +  p  PANE +2  ▶  n  New Pane  x  Close Pane"
+        " Ctrl +  p  PANE +2  ▶  n New Pane  x Close Pane"
     );
 }
 
@@ -747,7 +762,7 @@ fn pending_prefix_without_label_shows_derived_count() {
             &pending_key_sequence,
             80,
         )),
-        " Ctrl +  t  +1  ▶  n  New Tab"
+        " Ctrl +  t  +1  ▶  n New Tab"
     );
 }
 
@@ -786,7 +801,7 @@ fn nested_group_inside_pending_shows_count() {
             &pending_key_sequence,
             80
         )),
-        " Ctrl +  p  PANE  ▶  n  +2"
+        " Ctrl +  p  PANE  ▶  n +2"
     );
 }
 
@@ -812,7 +827,7 @@ fn chord_bound_and_extended_shows_action_with_count() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  p  Pane Menu +1"
+        " Ctrl +  p Pane Menu +1"
     );
 }
 
@@ -839,12 +854,12 @@ fn pinned_hint_sorts_first_and_survives_truncation() {
     // Wide: pinned first, ahead of `<C-a>`.
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  g  Unlock  a  Aardvark"
+        " Ctrl +  g Unlock  a Aardvark"
     );
     // Narrow: only the pinned hint fits; the dropped one leaves a `…`.
     assert_eq!(
-        format_rendered_row(&render_statusline(&keymap_hints, 19)),
-        " Ctrl +  g  Unlock…"
+        format_rendered_row(&render_statusline(&keymap_hints, 18)),
+        " Ctrl +  g Unlock…"
     );
 }
 
@@ -874,7 +889,7 @@ fn a_pinned_hint_pulls_its_modifier_group_ahead() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Alt +  u  Unlock  Ctrl +  l  Lock"
+        " Alt +  u Unlock  Ctrl +  l Lock"
     );
 }
 
@@ -902,22 +917,22 @@ fn a_pinned_and_an_unpinned_hint_with_one_label_stay_two_ribbons() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Ctrl +  s  Save  w  Save"
+        " Ctrl +  s Save  w Save"
     );
 }
 
 #[test]
 fn truncation_drops_whole_trailing_hints() {
     let keymap_hints = build_pane_keymap_hints(false);
-    // Shared `Ctrl +` header plus the first ribbon is 17 cells; the second
-    // ribbon needs 9 more, so below 26 it is dropped whole behind a `…`.
+    // Shared `Ctrl +` header plus the first ribbon is 16 cells; the second
+    // ribbon needs 8 more, so below 24 it is dropped whole behind a `…`.
     assert_eq!(
-        format_rendered_row(&render_statusline(&keymap_hints, 25)),
-        " Ctrl +  l  Lock …"
+        format_rendered_row(&render_statusline(&keymap_hints, 23)),
+        " Ctrl +  l Lock …"
     );
     assert_eq!(
-        format_rendered_row(&render_statusline(&keymap_hints, 26)),
-        " Ctrl +  l  Lock  p  PANE"
+        format_rendered_row(&render_statusline(&keymap_hints, 24)),
+        " Ctrl +  l Lock  p PANE"
     );
 }
 
@@ -944,16 +959,16 @@ fn a_group_header_is_never_painted_without_its_first_ribbon() {
         &[],
         Vec::new(),
     );
-    // The `Ctrl` group is 17 cells, the `Alt` group's ` Alt + ` header plus its
-    // first ribbon is 18 more. One cell short of both, the header is skipped
+    // The `Ctrl` group is 16 cells, the `Alt` group's ` Alt + ` header plus its
+    // first ribbon is 17 more. One cell short of both, the header is skipped
     // whole and the `…` takes its place.
     assert_eq!(
-        format_rendered_row(&render_statusline(&keymap_hints, 34)),
-        " Ctrl +  l  Lock …"
+        format_rendered_row(&render_statusline(&keymap_hints, 32)),
+        " Ctrl +  l Lock …"
     );
     assert_eq!(
-        format_rendered_row(&render_statusline(&keymap_hints, 35)),
-        " Ctrl +  l  Lock  Alt +  u  Unlock"
+        format_rendered_row(&render_statusline(&keymap_hints, 33)),
+        " Ctrl +  l Lock  Alt +  u Unlock"
     );
 }
 
@@ -985,24 +1000,24 @@ fn a_breadcrumb_with_no_room_for_the_arrow_ends_in_the_overflow_marker() {
 #[test]
 fn an_overflow_marker_with_no_cell_left_takes_the_last_one() {
     let keymap_hints = build_pane_keymap_hints(false);
-    // The `Ctrl +` header plus the first ribbon fill all 17 cells exactly, so
+    // The `Ctrl +` header plus the first ribbon fill all 16 cells exactly, so
     // the `…` standing for the dropped second ribbon has no cell of its own and
     // overwrites the last cell of the ribbon before it.
     assert_eq!(
-        format_rendered_row(&render_statusline(&keymap_hints, 17)),
-        " Ctrl +  l  Lock…"
+        format_rendered_row(&render_statusline(&keymap_hints, 16)),
+        " Ctrl +  l Lock…"
     );
 }
 
 #[test]
-fn the_overflow_marker_is_bold_dim_ramp_text_on_the_bar_background() {
-    let render_buffer = render_statusline(&build_pane_keymap_hints(false), 25);
-    // Column 17 is the first cell past the ` Ctrl +  l  Lock ` group: the `…`
+fn the_overflow_marker_is_bold_quiet_text_on_the_bar_background() {
+    let render_buffer = render_statusline(&build_pane_keymap_hints(false), 23);
+    // Column 16 is the first cell past the ` Ctrl +  l Lock ` group: the `…`
     // there sits on the bar background.
-    assert_eq!(render_buffer[(17, 0)].symbol(), "…");
-    assert_eq!(render_buffer[(17, 0)].fg, Color::Rgb(0xf0, 0xec, 0xfa));
-    assert_eq!(render_buffer[(17, 0)].bg, Color::Rgb(0x00, 0x00, 0x00));
-    assert!(render_buffer[(17, 0)].modifier.contains(Modifier::BOLD));
+    assert_eq!(render_buffer[(16, 0)].symbol(), "…");
+    assert_eq!(render_buffer[(16, 0)].fg, Color::Rgb(0x76, 0x76, 0x76));
+    assert_eq!(render_buffer[(16, 0)].bg, Color::Rgb(0x00, 0x00, 0x00));
+    assert_eq!(render_buffer[(16, 0)].modifier, Modifier::BOLD);
 }
 
 #[test]
@@ -1031,7 +1046,7 @@ fn a_named_key_with_no_symbol_reads_as_its_chord_spelling() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Del  Delete  End  Bottom  F1  Help  Home  Top  PageUp  Page Up"
+        " Del Delete  End Bottom  F1 Help  Home Top  PageUp Page Up"
     );
 }
 
@@ -1081,7 +1096,7 @@ fn the_bar_paints_only_the_cells_of_the_area_it_is_given() {
             .collect()
     };
     assert_eq!(format_row_text(0), "X".repeat(20));
-    assert_eq!(format_row_text(1), "XXX q  Go   [?]XXXXX");
+    assert_eq!(format_row_text(1), "XXX q Go    [?]XXXXX");
     assert_eq!(format_row_text(2), "X".repeat(20));
 }
 
@@ -1113,7 +1128,7 @@ fn a_removal_under_a_pending_prefix_adds_a_count_to_every_label_it_touches() {
             &pending_key_sequence,
             80
         )),
-        " Ctrl +  p  PANE  ▶  n  NESTED"
+        " Ctrl +  p  PANE  ▶  n NESTED"
     );
 
     // `<C-p> n b` was removed. The removal sits under `<C-p>` and under
@@ -1133,7 +1148,7 @@ fn a_removal_under_a_pending_prefix_adds_a_count_to_every_label_it_touches() {
             &pending_key_sequence,
             80
         )),
-        " Ctrl +  p  PANE +1  ▶  n  NESTED +1"
+        " Ctrl +  p  PANE +1  ▶  n NESTED +1"
     );
 }
 
@@ -1175,8 +1190,8 @@ fn modifier_groups_read_no_modifier_ctrl_alt_ctrl_shift_shift_super_then_the_res
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 200)),
         concat!(
-            " g  Bare  Ctrl +  e  Ctrl  Alt +  d  Alt  Ctrl+Shift +  c  CtrlShift ",
-            " Shift +  b  Shift  Super +  a  Super  Ctrl+Alt +  f  CtrlAlt"
+            " g Bare  Ctrl +  e Ctrl  Alt +  d Alt  Ctrl+Shift +  c CtrlShift ",
+            " Shift +  b Shift  Super +  a Super  Ctrl+Alt +  f CtrlAlt"
         )
     );
 }
@@ -1229,7 +1244,7 @@ fn the_group_of_keys_with_no_modifier_reads_before_every_modifier_group() {
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 200)),
-        " Tab  Action  Ctrl +  p  Action  Alt +  n  Action"
+        " Tab Action  Ctrl +  p Action  Alt +  n Action"
     );
 }
 
@@ -1270,7 +1285,7 @@ fn only_the_opening_chord_of_a_pending_sequence_shows_a_prefix_label() {
             &pending_key_sequence,
             80
         )),
-        " Ctrl +  p  PANE  n  ▶  a  Deep A"
+        " Ctrl +  p  PANE  n  ▶  a Deep A"
     );
 }
 
@@ -1303,7 +1318,7 @@ fn a_pending_sequence_that_is_itself_bound_lists_only_its_continuations() {
             &pending_key_sequence,
             80
         )),
-        " Ctrl +  p  PANE  ▶  n  New Pane"
+        " Ctrl +  p  PANE  ▶  n New Pane"
     );
 }
 
@@ -1420,7 +1435,7 @@ fn a_custom_theme_recolors_the_bar() {
     let keymap_hints = build_pane_keymap_hints(false);
     let custom_theme = Theme {
         ramp_start: (0xff, 0x00, 0x00),
-        ramp_end: (0x00, 0x00, 0xff),
+        ramp_end: (0x00, 0x88, 0xff),
         accent_color: Color::Rgb(0x00, 0xff, 0x00),
         accent_block_text_color: Color::Rgb(0x01, 0x02, 0x03),
         ..Theme::default()
@@ -1431,20 +1446,19 @@ fn a_custom_theme_recolors_the_bar() {
         Some(&pending_key_sequence),
         80,
     );
-    // Row: " Ctrl +  p  PANE  ▶  n  New Pane  x  Close Pane". The
+    // Row: " Ctrl +  p  PANE  ▶  n New Pane  x Close Pane". The
     // breadcrumb's `Ctrl +` is accent text; its key block is on-accent text on
     // the accent.
     assert_eq!(render_buffer[(1, 0)].fg, Color::Rgb(0x00, 0xff, 0x00));
     assert_eq!(render_buffer[(9, 0)].fg, Color::Rgb(0x01, 0x02, 0x03));
     assert_eq!(render_buffer[(9, 0)].bg, Color::Rgb(0x00, 0xff, 0x00));
-    // The modifier-less continuation key wears the group's header style: the
-    // custom ramp's start stop as its text color.
+    // A continuation key takes the custom ramp's end color.
     let continuation_column = (0..80)
         .find(|&column_index| render_buffer[(column_index, 0)].symbol() == "n")
         .expect("continuation key drawn");
     assert_eq!(
         render_buffer[(continuation_column, 0)].fg,
-        Color::Rgb(0xff, 0x00, 0x00)
+        Color::Rgb(0x00, 0x88, 0xff)
     );
 }
 
@@ -1568,16 +1582,16 @@ fn the_shipped_pane_prefix_row_shows_new_and_close_first_at_40_80_and_120_column
     let keymap_hints = build_shipped_keymap_hints(LockMode::Normal);
     let pending_key_sequence = build_key_sequence(&[build_ctrl_chord('p')]);
     for (column_count, expected_row) in [
-        (40, " Ctrl +  p  PANE  ▶  n  New Pane …"),
+        (40, " Ctrl +  p  PANE  ▶  n New Pane …"),
         (
             80,
-            " Ctrl +  p  PANE  ▶  n  New Pane  x  Close Pane Tree  ←|↓|↑|→  Focus Pane …",
+            " Ctrl +  p  PANE  ▶  n New Pane  x Close Pane Tree  ←|↓|↑|→ Focus Pane …",
         ),
         (
             120,
             concat!(
-                " Ctrl +  p  PANE  ▶  n  New Pane  x  Close Pane Tree  ←|↓|↑|→  Focus Pane ",
-                " Tab  Focus Next Floating Pane …"
+                " Ctrl +  p  PANE  ▶  n New Pane  x Close Pane Tree  ←|↓|↑|→ Focus Pane ",
+                " Tab Focus Next Floating Pane …"
             ),
         ),
     ] {
@@ -1595,20 +1609,20 @@ fn the_shipped_pane_prefix_row_shows_new_and_close_first_at_40_80_and_120_column
 
 #[test]
 fn the_shipped_pane_prefix_rows_overflow_marker_takes_the_first_dropped_hints_column() {
-    // At 80 columns the row ends after ` ←|↓|↑|→  Focus Pane ` at column 74. The
-    // next hint, ` Tab  Focus Next Floating Pane `, does not fit, so the `…`
-    // takes column 74 and every cell after it stays blank.
+    // At 80 columns the row ends after ` ←|↓|↑|→ Focus Pane ` at column 71.
+    // The next hint, ` Tab Focus Next Floating Pane `, does not fit, so the `…`
+    // takes column 71 and every cell after it stays blank.
     let render_buffer = render_pending_statusline(
         &build_shipped_keymap_hints(LockMode::Normal),
         &build_key_sequence(&[build_ctrl_chord('p')]),
         80,
     );
-    assert_eq!(render_buffer[(73, 0)].symbol(), " ");
-    assert_eq!(render_buffer[(74, 0)].symbol(), "…");
-    assert_eq!(render_buffer[(74, 0)].fg, Color::Rgb(0xf0, 0xec, 0xfa));
-    assert_eq!(render_buffer[(74, 0)].bg, Color::Rgb(0x00, 0x00, 0x00));
-    assert!(render_buffer[(74, 0)].modifier.contains(Modifier::BOLD));
-    for column_index in 75..80 {
+    assert_eq!(render_buffer[(70, 0)].symbol(), " ");
+    assert_eq!(render_buffer[(71, 0)].symbol(), "…");
+    assert_eq!(render_buffer[(71, 0)].fg, Color::Rgb(0x76, 0x76, 0x76));
+    assert_eq!(render_buffer[(71, 0)].bg, Color::Rgb(0x00, 0x00, 0x00));
+    assert!(render_buffer[(71, 0)].modifier.contains(Modifier::BOLD));
+    for column_index in 72..80 {
         assert_eq!(
             render_buffer[(column_index, 0)].symbol(),
             " ",
@@ -1624,7 +1638,7 @@ fn the_shipped_normal_row_at_80_columns_leads_with_the_bare_tab() {
             &build_shipped_keymap_hints(LockMode::Normal),
             80
         )),
-        " Tab  Next Tab  Ctrl +  l  Lock  p  PANE  t  TAB  s  RESIZE  g  Mouse Select …"
+        " Tab Next Tab  Ctrl +  l Lock  p PANE  t TAB  s RESIZE  g Mouse Select  q Quit …"
     );
 }
 
@@ -1636,9 +1650,9 @@ fn the_shipped_normal_row_at_178_columns_puts_the_bare_tab_ahead_of_shift_tab() 
             178
         )),
         concat!(
-            " Tab  Next Tab  Ctrl +  l  Lock  p  PANE  t  TAB  s  RESIZE  g  Mouse Select ",
-            " q  Quit  Alt +  f  Toggle Pane Fullscreen  n  Toggle Notification Center ",
-            " v  Upload Clipboard Image…"
+            " Tab Next Tab  Ctrl +  l Lock  p PANE  t TAB  s RESIZE  g Mouse Select ",
+            " q Quit  Alt +  f Toggle Pane Fullscreen  n Toggle Notification Center ",
+            " o Toggle Session List …"
         )
     );
 }
@@ -1650,7 +1664,7 @@ fn the_shipped_locked_row_at_80_columns_leads_with_the_pinned_unlock() {
             &build_shipped_keymap_hints(LockMode::Locked),
             80
         )),
-        " Ctrl +  l  Unlock  g  Mouse Select  q  Quit  Alt +  v  Upload Clipboard Image"
+        " Ctrl +  l Unlock  g Mouse Select  q Quit  Alt +  v Upload Clipboard Image"
     );
 }
 
@@ -1661,7 +1675,7 @@ fn the_shipped_pane_placement_row_at_80_columns_leads_with_confirm_and_cancel() 
             &build_shipped_keymap_hints(LockMode::PanePlacement),
             80
         )),
-        " Enter  Confirm Pane Placement  Esc  Cancel Pane Placement …"
+        " Enter Confirm Pane Placement  Esc Cancel Pane Placement …"
     );
 }
 
@@ -1672,7 +1686,7 @@ fn the_shipped_floating_pane_move_row_at_80_columns_leads_with_confirm_and_cance
             &build_shipped_keymap_hints(LockMode::FloatingPaneMove),
             80
         )),
-        " Enter  Confirm Floating Pane Move  Esc  Cancel Floating Pane Move …"
+        " Enter Confirm Floating Pane Move  Esc Cancel Floating Pane Move …"
     );
 }
 
@@ -1683,7 +1697,7 @@ fn the_shipped_floating_pane_move_row_at_40_columns_shows_confirm() {
             &build_shipped_keymap_hints(LockMode::FloatingPaneMove),
             40
         )),
-        " Enter  Confirm Floating Pane Move …"
+        " Enter Confirm Floating Pane Move …"
     );
 }
 
@@ -1728,11 +1742,11 @@ fn an_alt_unlock_alternative_keeps_the_pinned_unlock_first_at_40_and_80_columns(
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 40)),
-        " Alt +  u  Unlock …"
+        " Alt +  u Unlock …"
     );
     assert_eq!(
         format_rendered_row(&render_statusline(&keymap_hints, 80)),
-        " Alt +  u  Unlock  v  Upload Clipboard Image  Ctrl +  g  Mouse Select  q  Quit"
+        " Alt +  u Unlock  v Upload Clipboard Image  Ctrl +  g Mouse Select  q Quit"
     );
 }
 
@@ -1760,8 +1774,8 @@ fn a_partly_rebound_direction_family_folds_only_the_keys_that_keep_its_label() {
             120,
         )),
         concat!(
-            " Ctrl +  p  PANE +20  ▶  n  New Pane  x  Close Pane Tree  ←  Resize Pane ",
-            " ↓|↑|→  Focus Pane …"
+            " Ctrl +  p  PANE +20  ▶  n New Pane  x Close Pane Tree  ← Resize Pane ",
+            " ↓|↑|→ Focus Pane  Tab Focus Next Floating Pane …"
         )
     );
 }
@@ -1901,7 +1915,7 @@ fn a_binding_kept_off_the_hint_bar_draws_nothing_and_counts_in_no_prefix() {
 
     assert_eq!(
         format_rendered_row(&render_statusline(&every_keymap_hints, 80)),
-        " Ctrl +  p  +1  q  Quit"
+        " Ctrl +  p +1  q Quit"
     );
     for column_count in [40, 80] {
         assert_eq!(

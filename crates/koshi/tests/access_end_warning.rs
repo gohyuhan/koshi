@@ -44,7 +44,7 @@ fn a_terminal_warns_before_its_access_ends_and_works_on_after_the_end() {
     });
     let listed_access_end = read_listed_access_end(&saved_desk);
     wait_for_screen(&terminal_client, "showed the warning", |screen_text| {
-        screen_text.contains("access to desk ends")
+        screen_text.contains("Access to desk ends")
     });
     while SystemTime::now() < grant_made_before + GRANT_LIFETIME_DURATION {
         std::thread::sleep(common::POLL_INTERVAL_DURATION);

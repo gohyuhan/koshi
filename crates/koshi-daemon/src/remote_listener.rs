@@ -109,6 +109,7 @@ use serde::Deserialize;
 
 use koshi_core::constant::MIN_LINK_TIMEOUT_MS;
 use koshi_core::ids::SessionId;
+use koshi_core::session_start::SessionStartId;
 use koshi_host::tailscale_status::read_tailscale_status;
 use koshi_ipc::endpoint::{is_replacing_its_image, EndpointFile};
 use koshi_ipc::forward_listen::{StoppableTcpListener, TcpAcceptStop};
@@ -125,11 +126,11 @@ use koshi_ipc::remote_state::CertificateFile;
 use koshi_ipc::remote_tokens::{is_token_hash_text, TokenScope};
 use koshi_ipc::remote_wire::{
     format_version_refusal, AccessTerm, ForwardCredential, ForwardReturn, RemoteClientFrame,
-    RemoteServerFrame, RemoteSessionListing, CONNECTION_LIMIT_MESSAGE,
-    CONNECTION_NOT_SERVED_MESSAGE, MAX_ADMISSION_COUNT, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
-    MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION,
-    REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
-    SESSION_NOT_ANSWERING_MESSAGE,
+    RemoteRequest, RemoteRequestAnswer, RemoteServerFrame, RemoteSessionListing,
+    CONNECTION_LIMIT_MESSAGE, CONNECTION_NOT_SERVED_MESSAGE, MAX_ADMISSION_COUNT,
+    MAX_LIVE_TRANSFER_CONNECTION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT, MAX_VERSION_REFUSAL_COUNT,
+    MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION, REMOTE_HELLO_MAX_BYTE_COUNT,
+    REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED, SESSION_NOT_ANSWERING_MESSAGE,
 };
 use koshi_ipc::router::{RemotePort, SessionSelector, ROUTER_RESTARTING_MESSAGE};
 use koshi_ipc::tls::{self, TlsReader, TlsWriter};
@@ -143,7 +144,7 @@ use koshi_runtime::executable_watch::ExecutableWatch;
 
 use crate::file_service::write::CommitPermit;
 use crate::remote_request::{run_remote_request, RemoteRequestCaller};
-use crate::router::{check_router_executable_file, RouterEvent};
+use crate::router::{check_router_executable_file, RouterEvent, StartWaiter};
 use crate::tailscale_invite::{build_collected_invite_code, find_calling_node_id};
 
 /// How long the connection's thread spends on the TLS handshake, on reading
@@ -214,6 +215,21 @@ pub(crate) enum AdmissionAsk {
         /// Where the answer goes: how to open the session, or why the frame
         /// is refused.
         response_sender: Sender<Result<RemoteSessionOpening, LocateRefusal>>,
+    },
+    /// Start a session for one [`RemoteRequest::StartSession`] of an admitted
+    /// connection.
+    StartSession {
+        /// The number this connection is registered under.
+        remote_connection_id: u64,
+        /// The id the viewer made for this start.
+        session_start_id: SessionStartId,
+        /// The `--profile` name the session opens.
+        profile: Option<String>,
+        /// Whether the request is sent again.
+        is_sent_again: bool,
+        /// Where the answer goes: the session, why none started, or why the
+        /// frame is refused.
+        start_waiter: StartWaiter,
     },
     /// Start one [`RemoteClientFrame::Request`] of an admitted connection.
     StartRequest {
@@ -474,6 +490,9 @@ impl AdmissionRefusal {
 pub(crate) enum LocateRefusal {
     /// A revoke dropped the connection. The caller gets [`REMOTE_REFUSED`].
     ConnectionDropped,
+    /// The token store could not be read, so the grant of the caller could not
+    /// be checked. The caller gets [`CONNECTION_NOT_SERVED_MESSAGE`].
+    GrantNotChecked,
     /// The selector names no session of this user's, or the scope does not
     /// cover that session. The caller gets a
     /// [`RemoteServerFrame::SessionNotReached`] with the sessions its scope
@@ -696,7 +715,8 @@ fn build_remote_server_tls_config(certificate_file: &CertificateFile) -> io::Res
 
 /// Accept connections until the listener's stop runs, and give each its own
 /// thread, dropping the ones from an address that already counts
-/// [`MAX_UNADMITTED_ATTEMPT_COUNT`] connections with no verified caller inside
+/// [`MAX_UNADMITTED_ATTEMPT_COUNT`] connections with no verified caller, or
+/// more than [`MAX_VERSION_REFUSAL_COUNT`] version refusals, inside
 /// [`RATE_WINDOW_DURATION`], and the ones that arrive
 /// while [`MAX_ADMISSION_COUNT`] connections are already waiting to present a
 /// secret. A connection dropped for a full admission window does not count
@@ -773,9 +793,10 @@ fn run_remote_accept_loop(
             PeerAddressAttemptDecision::DropAndSay => {
                 tracing::warn!(
                     %peer_ip_address,
-                    "{MAX_UNADMITTED_ATTEMPT_COUNT} remote connections from {peer_ip_address} were \
-                     not admitted within {RATE_WINDOW_DURATION:?}; dropping the rest until the window \
-                     passes"
+                    "within {RATE_WINDOW_DURATION:?}, {MAX_UNADMITTED_ATTEMPT_COUNT} remote \
+                     connections from {peer_ip_address} were not admitted, or more than \
+                     {MAX_VERSION_REFUSAL_COUNT} spoke no common remote protocol version; dropping the \
+                     rest until the window passes"
                 );
                 drop(tcp_stream);
                 continue;
@@ -835,6 +856,16 @@ impl CountedAttempt {
                 self.window_started_at,
                 self.verified_connection_count,
             );
+    }
+
+    /// Count this connection, which [`mark_failed`](Self::mark_failed) counted,
+    /// as a version refusal, as
+    /// [`PeerAddressRateTable::mark_version_refused`] states.
+    fn mark_version_refused(self) {
+        self.peer_address_rate_table
+            .lock()
+            .expect("peer address rate table")
+            .mark_version_refused(self.peer_ip_address, self.window_started_at);
     }
 
     /// Take this connection, which [`mark_failed`](Self::mark_failed) counted,
@@ -916,6 +947,10 @@ struct PeerAddressRateWindow {
     /// for a reason that says nothing against the caller
     /// ([`AdmissionRefusal::is_caller_verified`]).
     verified_connection_count: u32,
+    /// How many connections from that address were refused since
+    /// `window_started_at` for speaking no common remote protocol version.
+    /// No secret of such a connection is checked.
+    version_refusal_count: u32,
     /// Whether a dropped attempt from that address was logged inside this
     /// window.
     is_limit_reported: bool,
@@ -947,7 +982,8 @@ impl PeerAddressRateTable {
     ///
     /// A connection is served while its address counts fewer than
     /// [`MAX_UNADMITTED_ATTEMPT_COUNT`] connections, silent and failed ones
-    /// together. It is counted as silent. A dropped connection is not counted.
+    /// together, and at most [`MAX_VERSION_REFUSAL_COUNT`] version refusals.
+    /// It is counted as silent. A dropped connection is not counted.
     /// An address is logged once per window, on the first
     /// connection dropped in it; every other one dropped in that window is
     /// dropped in silence.
@@ -992,12 +1028,15 @@ impl PeerAddressRateTable {
                 silent_attempt_count: 0,
                 failed_attempt_count: 0,
                 verified_connection_count: 0,
+                version_refusal_count: 0,
                 is_limit_reported: false,
                 window_started_at: current_time,
             });
         let unadmitted_attempt_count = peer_address_rate_window.silent_attempt_count
             + peer_address_rate_window.failed_attempt_count;
-        if unadmitted_attempt_count < MAX_UNADMITTED_ATTEMPT_COUNT {
+        if unadmitted_attempt_count < MAX_UNADMITTED_ATTEMPT_COUNT
+            && peer_address_rate_window.version_refusal_count <= MAX_VERSION_REFUSAL_COUNT
+        {
             peer_address_rate_window.silent_attempt_count += 1;
             return PeerAddressAttemptDecision::Serve {
                 window_started_at: peer_address_rate_window.window_started_at,
@@ -1031,6 +1070,20 @@ impl PeerAddressRateTable {
             peer_address_rate_window.silent_attempt_count -= 1;
         }
         peer_address_rate_window.failed_attempt_count += 1;
+    }
+
+    /// Count one connection from `peer_ip_address`, which
+    /// [`mark_attempt_failed`](Self::mark_attempt_failed) counted, as a version
+    /// refusal instead of a failed attempt. Nothing changes when the window
+    /// opened at `window_started_at` has passed.
+    fn mark_version_refused(&mut self, peer_ip_address: IpAddr, window_started_at: Instant) {
+        let Some(peer_address_rate_window) =
+            self.find_window_mut(peer_ip_address, window_started_at)
+        else {
+            return;
+        };
+        peer_address_rate_window.failed_attempt_count -= 1;
+        peer_address_rate_window.version_refusal_count += 1;
     }
 
     /// Take one connection of a verified caller from `peer_ip_address` out of the
@@ -1127,7 +1180,10 @@ enum PreviousReleaseRemoteClientFrame {
 /// connection against its address. A caller that hangs up before it sends a
 /// byte stays silent in that count. Every other caller is marked failed before
 /// it is answered, and leaves the count the moment it is verified, admitted or
-/// not ([`PeerAddressRateTable::record_verified_caller`]).
+/// not ([`PeerAddressRateTable::record_verified_caller`]). A caller refused for
+/// its remote protocol version leaves that count for the count of version
+/// refusals ([`PeerAddressRateTable::mark_version_refused`]); no secret of it
+/// is checked.
 ///
 /// On Unix the thread blocks SIGPIPE on its own signal mask; a write to a peer
 /// that hung up returns an error whatever the process-wide disposition is.
@@ -1299,6 +1355,7 @@ fn serve_remote_connection(
         } => {
             send_version_refusal(
                 &mut writer,
+                counted_attempt,
                 minimum_remote_version,
                 maximum_remote_version,
                 admission_deadline,
@@ -1322,6 +1379,7 @@ fn serve_remote_connection(
     ) else {
         send_version_refusal(
             &mut writer,
+            counted_attempt,
             minimum_remote_version,
             maximum_remote_version,
             admission_deadline,
@@ -1442,6 +1500,7 @@ fn serve_transfer_hello(
     ) else {
         send_version_refusal(
             &mut writer,
+            counted_attempt,
             minimum_remote_version,
             maximum_remote_version,
             admission_deadline,
@@ -1627,6 +1686,7 @@ fn serve_forward_hello(
     ) else {
         send_version_refusal(
             &mut writer,
+            counted_attempt,
             minimum_remote_version,
             maximum_remote_version,
             admission_deadline,
@@ -1801,6 +1861,7 @@ fn serve_file_service_hello(
     ) else {
         send_version_refusal(
             &mut writer,
+            counted_attempt,
             minimum_remote_version,
             maximum_remote_version,
             admission_deadline,
@@ -1919,6 +1980,7 @@ fn serve_redeem_invite(
     ) else {
         send_version_refusal(
             &mut writer,
+            counted_attempt,
             minimum_remote_version,
             maximum_remote_version,
             admission_deadline,
@@ -2018,6 +2080,7 @@ fn serve_collect_invite(
     ) else {
         send_version_refusal(
             &mut writer,
+            counted_attempt,
             minimum_remote_version,
             maximum_remote_version,
             admission_deadline,
@@ -2363,6 +2426,48 @@ fn process_admitted_remote_frames(
                 }
                 continue;
             }
+            RemoteClientFrame::Request(remote_request)
+                if matches!(*remote_request, RemoteRequest::StartSession { .. }) =>
+            {
+                let RemoteRequest::StartSession {
+                    session_start_id,
+                    profile,
+                    is_sent_again,
+                } = *remote_request
+                else {
+                    unreachable!("the arm guard matched a StartSession");
+                };
+                let remote_connection_id = admitted_connection.remote_connection_id;
+                let Some(start_answer) =
+                    ask_router_dispatcher(dispatcher_events_sender, |start_waiter| {
+                        AdmissionAsk::StartSession {
+                            remote_connection_id,
+                            session_start_id,
+                            profile,
+                            is_sent_again,
+                            start_waiter,
+                        }
+                    })
+                else {
+                    return AdmittedFramesEnd::Ended;
+                };
+                let request_answer = match start_answer {
+                    Ok(Ok(started_session)) => RemoteRequestAnswer::SessionStarted(started_session),
+                    Ok(Err(start_refusal)) => RemoteRequestAnswer::SessionNotStarted(start_refusal),
+                    Err(locate_refusal) => {
+                        send_locate_refusal(writer, locate_refusal);
+                        return AdmittedFramesEnd::Refused;
+                    }
+                };
+                let answer_frame = RemoteServerFrame::RequestAnswer {
+                    gap_notes: Vec::new(),
+                    request_result: Ok(Box::new(request_answer)),
+                };
+                if send_remote_frame(writer, &answer_frame).is_err() {
+                    return AdmittedFramesEnd::Ended;
+                }
+                continue;
+            }
             RemoteClientFrame::Request(remote_request) => {
                 let remote_connection_id = admitted_connection.remote_connection_id;
                 let Some(request_admission) =
@@ -2458,6 +2563,12 @@ fn process_admitted_remote_frames(
 fn send_locate_refusal(writer: &mut (impl Write + Deadlined), locate_refusal: LocateRefusal) {
     match locate_refusal {
         LocateRefusal::ConnectionDropped => send_refusal(writer),
+        LocateRefusal::GrantNotChecked => send_refusal_message(
+            writer,
+            CONNECTION_NOT_SERVED_MESSAGE,
+            None,
+            Instant::now() + REFUSAL_WINDOW_DURATION,
+        ),
         LocateRefusal::SessionNotReached(remote_session_listing) => {
             writer.set_deadline(Some(Instant::now() + REFUSAL_WINDOW_DURATION));
             let _ = send_remote_frame(
@@ -2844,13 +2955,17 @@ fn send_refusal_message(
 /// Write one [`RemoteServerFrame::Refused`] frame carrying
 /// [`format_version_refusal`] for the caller's range and this build's range
 /// as `server_remote_protocol_versions`, giving the write until
-/// `refusal_deadline`.
+/// `refusal_deadline`. `counted_attempt`, which
+/// [`CountedAttempt::mark_failed`] counted, is counted as a version refusal
+/// before the write.
 fn send_version_refusal(
     writer: &mut (impl Write + Deadlined),
+    counted_attempt: CountedAttempt,
     caller_minimum_remote_version: u32,
     caller_maximum_remote_version: u32,
     refusal_deadline: Instant,
 ) {
+    counted_attempt.mark_version_refused();
     writer.set_deadline(Some(refusal_deadline));
     let _ = send_remote_frame(
         writer,

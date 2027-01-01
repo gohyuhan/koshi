@@ -31,6 +31,7 @@ use crate::attach::{
     build_incoming_channel, run_attachment_with_host_tools, terminal, AttachmentEnding,
 };
 use crate::tests::build_test_client;
+use crate::viewer_opener::ViewerOpenAttempt;
 
 /// The longest a test waits for a request.
 const REQUEST_WAIT_LIMIT: Duration = Duration::from_secs(60);
@@ -44,12 +45,12 @@ const WHOLE_MACHINE_ORIGIN: ClientOrigin = ClientOrigin::Remote {
 };
 
 /// What `Allow` writes into a missing `koshi.kdl`.
-const ALLOWED_CONFIG_TEXT: &str = "version 2\n\nremote-server \"desk\" {\n    \
+const ALLOWED_CONFIG_TEXT: &str = "version 3\n\nremote-server \"desk\" {\n    \
                                    allow-remote-actions #true\n    auto-forward-ports #true\n}\n";
 
 /// What `Deny` writes into a missing `koshi.kdl`.
 const DENIED_CONFIG_TEXT: &str =
-    "version 2\n\nremote-server \"desk\" {\n    allow-remote-actions #false\n}\n";
+    "version 3\n\nremote-server \"desk\" {\n    allow-remote-actions #false\n}\n";
 
 /// The text of each question `client` holds about the server, oldest first.
 fn list_question_texts(client: &Client) -> Vec<String> {
@@ -119,8 +120,7 @@ fn a_question_about_the_server_that_finds_no_place_posts_a_warning() {
     assert_eq!(
         list_warning_texts(&client),
         vec![
-            "could not ask whether desk may act on this machine: 255 questions wait in this \
-             terminal; koshi asks again at the next join"
+            "koshi could not ask whether desk may act on this machine, because 255 questions wait in this terminal. koshi asks again at the next join."
         ]
     );
 }
@@ -129,13 +129,14 @@ fn a_question_about_the_server_that_finds_no_place_posts_a_warning() {
 /// `is_accepting` and `Deny` otherwise.
 fn answer_newest_question(client: &mut Client, is_accepting: bool) {
     client.notification_history.open_notification_center(true);
+    let mouse_frame = crate::notification_center::tests::paint_center_frame(client);
     client.apply_client_action(
         if is_accepting {
             ClientActionKind::AcceptSelectedQuestion
         } else {
-            ClientActionKind::DeclineSelectedQuestion
+            ClientActionKind::DenySelectedQuestion
         },
-        None,
+        Some(&mouse_frame),
     );
 }
 
@@ -206,7 +207,7 @@ fn run_desk_attachment(
         incoming_sender,
         incoming_receiver,
         Some(config_directory.path()),
-        |_, _, _| ViewerOpenOutcome::Opened,
+        |_, _, _, _| ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened),
         None,
         refuse_every_host_read,
     );
@@ -411,7 +412,7 @@ fn an_answer_about_a_server_that_is_saved_no_more_posts_why_it_was_not_saved() {
     assert_eq!(
         list_warning_texts(&client),
         vec![format!(
-            "allow-remote-actions was not saved: {lookup_error}; koshi asks again at the next join"
+            "allow-remote-actions was not saved: {lookup_error}. koshi asks again at the next join."
         )]
     );
 }
@@ -445,7 +446,7 @@ fn an_answer_that_koshi_kdl_does_not_take_reaches_the_loop_with_the_reason() {
         remote_action_save_failure_detail,
         koshi_link::error::CliError::Config {
             detail: format!(
-                "{} is not KDL; add allow-remote-actions by hand",
+                "{} is not KDL. Add allow-remote-actions by hand.",
                 config_path.display()
             )
         }
@@ -476,7 +477,7 @@ fn a_failed_save_that_reaches_the_loop_posts_a_warning() {
     assert_eq!(
         list_warning_texts(&client),
         vec![
-            "allow-remote-actions was not saved: no space; koshi asks again at the next join"
+            "allow-remote-actions was not saved: no space. koshi asks again at the next join."
                 .to_string()
         ]
     );

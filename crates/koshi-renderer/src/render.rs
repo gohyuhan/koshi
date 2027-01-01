@@ -36,6 +36,7 @@
 //! measures at another width gets that width as its forced width: a cell that
 //! holds `U+17D8` takes 1 column, not the 3 that ratatui measures.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroU16;
 use std::sync::Arc;
@@ -55,6 +56,7 @@ use koshi_layout::solver::StackHeader;
 use koshi_terminal::style::{Color as CellColor, HyperlinkId, Style as CellStyle, UnderlineStyle};
 
 use self::hyperlink::{format_hyperlink_symbol_prefix, split_linked_cell_symbol};
+use crate::border_glyphs::BorderGlyphSet;
 use crate::floating_pane_tray::{find_drawn_floating_pane_tray_layout, FloatingPaneTrayLayout};
 use crate::hit_test::{compute_tabline_area, compute_tiled_pane_top_border};
 use crate::images::{
@@ -68,8 +70,11 @@ use crate::notification::{
     find_drawn_notification_center_layout, find_drawn_notification_toast_layout,
     NotificationCenterLayout, NotificationToastLayout, NotificationView,
 };
+use crate::pane_buttons::{compute_pane_button_strip, list_pane_buttons};
+use crate::pane_label::fit_pane_label;
 use crate::prompt_card::{find_prompt_card_layout, PromptCardLayout};
 use crate::region::{LinkTag, StatuslineInputs};
+use crate::session_list::find_session_list_layout;
 use crate::snapshot::{
     CommittedRegions, CursorStyle, GridView, KeymapHints, LayoutAreaSnapshot, LinkedTag,
     PaneHyperlink, PanePlacementPresentation, PaneSnapshot, PlacementHandleHover, Reconnecting,
@@ -84,7 +89,10 @@ pub(crate) const PLACEMENT_HOVER_TINT_COLOR: (u8, u8, u8) = (0x3a, 0x3a, 0x3a);
 
 /// The tag a pane that the viewing client zooms writes after its title in
 /// its top border, with one blank cell on each side.
-const FULLSCREEN_TAG_TEXT: &str = " [fullscreen] ";
+pub(crate) const FULLSCREEN_TAG_TEXT: &str = " [fullscreen] ";
+
+/// The mark before the name of a pane that waits for a person.
+const WAITING_MARK_TEXT: &str = "●";
 
 mod client_chip;
 mod client_chip_tooltip;
@@ -97,6 +105,7 @@ mod pane_chip;
 mod peer_cursor_marker;
 mod placement;
 mod prompt_card;
+mod session_list;
 mod tooltip;
 
 use client_chip::draw_client_chip_group;
@@ -113,6 +122,7 @@ pub(crate) use peer_cursor_marker::PeerCursorMarker;
 use peer_cursor_marker::{draw_peer_cursor_markers, list_frame_peer_cursor_markers};
 use placement::draw_pane_placement_presentation;
 use prompt_card::draw_prompt_card;
+use session_list::draw_session_list;
 use tooltip::{draw_tooltip, solve_tooltip};
 pub use tooltip::{find_tooltip_hover, ChromeButton, ChromeButtonHover, Tooltip, TooltipHover};
 
@@ -235,6 +245,16 @@ pub struct PaintedClientChipGroups {
     pub(crate) pane_chip_groups: FramePaneChipGroups,
 }
 
+impl PaintedClientChipGroups {
+    /// The first column of the client chips on the top border of the tiled
+    /// pane `pane_id`, or `None` when that border holds none.
+    pub(crate) fn find_tiled_chip_start_column(&self, pane_id: PaneId) -> Option<u16> {
+        self.pane_chip_groups
+            .find_pane_chip_group(pane_id, false)
+            .map(|pane_chip_group| pane_chip_group.client_chip_group.start_column)
+    }
+}
+
 /// One layer of panes in a frame. Layers sort back to front: the active
 /// tab's tiled layout, then each floating pane this viewer draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -308,6 +328,35 @@ impl<'a> FrameGeometry<'a> {
             }
             _ => &[],
         }
+    }
+
+    /// The buffer cells of the box of each visible tiled pane that
+    /// [`ViewerChrome::raised_pane_ids`] names, in pane slot order.
+    pub(crate) fn list_raised_pane_areas(&self) -> impl Iterator<Item = RatatuiRect> + '_ {
+        let layout_origin = self.get_layout_origin();
+        self.render_snapshot
+            .session_snapshot
+            .active_tab_snapshot
+            .layout_area
+            .pane_slots
+            .iter()
+            .filter(|pane_slot| {
+                pane_slot.is_visible
+                    && self
+                        .viewer_chrome
+                        .raised_pane_ids
+                        .contains(&pane_slot.pane_id)
+            })
+            .map(move |pane_slot| place_cell_rect(pane_slot.outer_rect, layout_origin))
+    }
+
+    /// Whether a raised tiled pane covers a cell of `area`, which the tiled
+    /// pane `pane_id` draws in. `false` for a raised pane.
+    pub(crate) fn is_under_raised_pane(&self, pane_id: PaneId, area: RatatuiRect) -> bool {
+        !self.viewer_chrome.raised_pane_ids.contains(&pane_id)
+            && self
+                .list_raised_pane_areas()
+                .any(|raised_area| raised_area.intersects(area))
     }
 
     /// The buffer cell where the tiled layout's `(0, 0)` cell lands: the
@@ -455,7 +504,7 @@ pub fn build_frame_geometry_with_client_chip_groups<'a>(
         notification_toast_layout: find_drawn_notification_toast_layout(
             painted_frame_layout.clone(),
         ),
-        prompt_card_layout: viewer_chrome.prompt_card.and_then(|prompt_card| {
+        prompt_card_layout: viewer_chrome.prompt_card.as_ref().and_then(|prompt_card| {
             find_prompt_card_layout(
                 prompt_card,
                 compute_pane_area(committed_regions, viewport_area),
@@ -661,8 +710,7 @@ fn find_placement_hover_tint(
 ///     cell.
 /// 11. Draws the viewer's prompt card over every cell drawn before it,
 ///     at `frame_geometry`'s `prompt_card_layout`, while
-///     `viewer_chrome.prompt_card` is `Some`, the card fits, and
-///     `prompt_card_text` is `Some`. It shows `prompt_card_text`.
+///     `viewer_chrome.prompt_card` is `Some` and the card fits.
 /// 12. Draws the tabline in the first committed region, over that margin, with
 ///     the tray button ` ⧉ ` and the notification button ` ● ` while the row
 ///     has room for them, and the client chips left of them while another
@@ -728,7 +776,6 @@ pub fn render_frame(
     placement_target: Option<&TiledPlacementTarget>,
     notification_view: NotificationView<'_>,
     keybinding_hint_popup_content: Option<&KeybindingHintPopupContent>,
-    prompt_card_text: Option<&str>,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
 ) {
@@ -779,8 +826,30 @@ pub fn render_frame(
     let effective_layout_rect = frame_geometry.effective_layout_rect;
     let layout_origin = frame_geometry.get_layout_origin();
     let placed_floating_panes = &frame_geometry.placed_floating_panes;
+    // With a raised pane, the other panes draw first and the raised ones over
+    // them.
+    let is_raised = |pane_id: &PaneId| viewer_chrome.raised_pane_ids.contains(pane_id);
+    let (lower_layout_area, raised_layout_area) = if active_layout_area
+        .pane_slots
+        .iter()
+        .any(|pane_slot| is_raised(&pane_slot.pane_id))
+    {
+        let build_part = |is_raised_part: bool| {
+            let mut layout_area = active_layout_area.clone();
+            layout_area
+                .pane_slots
+                .retain(|pane_slot| is_raised(&pane_slot.pane_id) == is_raised_part);
+            layout_area
+                .stack_headers
+                .retain(|stack_header| is_raised(&stack_header.pane_id) == is_raised_part);
+            layout_area
+        };
+        (Cow::Owned(build_part(false)), Some(build_part(true)))
+    } else {
+        (Cow::Borrowed(active_layout_area), None)
+    };
     let placed_active_layout_area = PlacedLayoutArea {
-        layout_area: active_layout_area,
+        layout_area: &lower_layout_area,
         layout_area_surface: LayoutAreaSurface::ActiveTab,
         layout_origin,
         content_clip_area: screen_buffer.area,
@@ -817,13 +886,6 @@ pub fn render_frame(
         drawn_rows,
         screen_buffer,
     );
-    let placeholder_rects = compute_image_placeholder_rects(
-        frame_geometry,
-        image_render_mode,
-        unavailable_image_keys,
-        placement_presentation,
-    );
-    draw_image_placeholders(&placeholder_rects, screen_buffer);
     draw_stack_headers(
         render_snapshot,
         placed_active_layout_area,
@@ -833,6 +895,65 @@ pub fn render_frame(
         drawn_rows,
         screen_buffer,
     );
+    if let Some(raised_layout_area) = &raised_layout_area {
+        for raised_area in frame_geometry.list_raised_pane_areas() {
+            clear_overlay_area(raised_area, drawn_rows, screen_buffer);
+        }
+        let placed_raised_layout_area = PlacedLayoutArea {
+            layout_area: raised_layout_area,
+            ..placed_active_layout_area
+        };
+        draw_panes(
+            render_snapshot,
+            placed_raised_layout_area,
+            viewer_chrome,
+            placement_target,
+            theme,
+            drawn_rows,
+            screen_buffer,
+        );
+        draw_pane_contents(
+            render_snapshot,
+            placed_raised_layout_area,
+            theme,
+            drawn_rows,
+            screen_buffer,
+        );
+        for (_, content_area) in
+            list_visible_layout_area_panes(render_snapshot, raised_layout_area, layout_origin)
+        {
+            if frame_geometry
+                .list_placement_hover_tint_areas(FrameLayer::ActiveTab)
+                .contains(&content_area)
+            {
+                draw_placement_hover_tint(content_area, drawn_rows, screen_buffer);
+            }
+        }
+        let raised_markers: Vec<PeerCursorMarker> = frame_geometry
+            .peer_cursor_markers
+            .list_layer_markers(FrameLayer::ActiveTab)
+            .iter()
+            .filter(|peer_cursor_marker| is_raised(&peer_cursor_marker.pane_id))
+            .copied()
+            .collect();
+        draw_peer_cursor_markers(&raised_markers, drawn_rows, screen_buffer);
+        draw_stack_headers(
+            render_snapshot,
+            placed_raised_layout_area,
+            viewer_chrome,
+            placement_target,
+            theme,
+            drawn_rows,
+            screen_buffer,
+        );
+    }
+    let placeholder_rects = compute_image_placeholder_rects(
+        frame_geometry,
+        image_render_mode,
+        unavailable_image_keys,
+        placement_presentation,
+    );
+    draw_image_placeholders(&placeholder_rects, screen_buffer);
     if let Some(placement_presentation) = placement_presentation {
         draw_pane_placement_presentation(
             render_snapshot,
@@ -883,6 +1004,7 @@ pub fn render_frame(
             center_layout,
             notification_center,
             notification_view,
+            keymap_hints,
             theme,
             drawn_rows,
             screen_buffer,
@@ -899,6 +1021,7 @@ pub fn render_frame(
             render_snapshot,
             tray_layout,
             floating_pane_tray,
+            frame_geometry.keymap_hints,
             theme,
             drawn_rows,
             screen_buffer,
@@ -925,15 +1048,14 @@ pub fn render_frame(
     }
 
     // The prompt card draws over the toast and every pane.
-    if let (Some(prompt_card), Some(card_layout), Some(card_text)) = (
-        viewer_chrome.prompt_card,
+    if let (Some(prompt_card), Some(card_layout)) = (
+        viewer_chrome.prompt_card.as_ref(),
         &frame_geometry.prompt_card_layout,
-        prompt_card_text,
     ) {
         draw_prompt_card(
             card_layout,
             prompt_card,
-            card_text,
+            keymap_hints,
             theme,
             drawn_rows,
             screen_buffer,
@@ -979,6 +1101,23 @@ pub fn render_frame(
         );
     }
 
+    // The session list draws over every surface but the popup.
+    if let Some(session_list) = &viewer_chrome.session_list {
+        if let Some(list_layout) = find_session_list_layout(Size {
+            column_count: viewport_area.width,
+            row_count: viewport_area.height,
+        }) {
+            draw_session_list(
+                &list_layout,
+                session_list,
+                keymap_hints,
+                theme,
+                drawn_rows,
+                screen_buffer,
+            );
+        }
+    }
+
     draw_open_keybinding_hint_popup(
         frame_geometry,
         keybinding_hint_popup_content,
@@ -1014,6 +1153,7 @@ fn draw_open_keybinding_hint_popup(
             popup_layout,
             popup_content,
             keybinding_hint_popup,
+            frame_geometry.keymap_hints,
             frame_geometry.theme,
             drawn_rows,
             screen_buffer,
@@ -1192,7 +1332,8 @@ fn is_pane_drawn_alike_except_rows(
     let PaneSnapshot {
         pane_id,
         hyperlink_pane_number,
-        pane_title,
+        pane_name,
+        pane_folder,
         cursor_snapshot: _,
         terminal_grid_view,
         image_placement_snapshots,
@@ -1228,7 +1369,8 @@ fn is_pane_drawn_alike_except_rows(
     is_grid_shape_alike
         && previous_pane_snapshot.pane_id == *pane_id
         && previous_pane_snapshot.hyperlink_pane_number == *hyperlink_pane_number
-        && previous_pane_snapshot.pane_title == *pane_title
+        && previous_pane_snapshot.pane_name == *pane_name
+        && previous_pane_snapshot.pane_folder == *pane_folder
         && previous_pane_snapshot.image_placement_snapshots == *image_placement_snapshots
         && previous_pane_snapshot.hyperlinks == *hyperlinks
         && previous_pane_snapshot.is_reverse_video == *is_reverse_video
@@ -1327,6 +1469,11 @@ pub fn get_cursor_position(frame_geometry: &FrameGeometry<'_>) -> Option<Positio
         || covering_floating_panes
             .iter()
             .any(|placed_floating_pane| placed_floating_pane.outer_area.contains(cursor_position))
+        || (focused_floating_pane.is_none()
+            && frame_geometry.is_under_raised_pane(
+                focused_pane_id,
+                RatatuiRect::new(cursor_position.x, cursor_position.y, 1, 1),
+            ))
         || frame_geometry
             .list_overlay_areas()
             .any(|overlay_area| overlay_area.contains(cursor_position))
@@ -1481,8 +1628,8 @@ pub(super) struct PlacedLayoutArea<'a> {
 
 /// Draw a bordered box for every visible pane of `placed_layout_area`,
 /// coloring the focused pane's border (and an unfocused hovered pane's),
-/// writing its label into the top border ([`draw_pane_label`]), and drawing
-/// its scroll position when it is scrolled back.
+/// writing its name and folder into the top border ([`draw_pane_label`]), and
+/// drawing its scroll position when it is scrolled back.
 ///
 /// Each border takes [`compute_pane_border_style`], with the placement hover
 /// style for every pane that is a placement candidate
@@ -1492,10 +1639,12 @@ pub(super) struct PlacedLayoutArea<'a> {
 /// gives. On the active tab, the top border of the pane that shows its
 /// placement handle ([`is_placement_handle_shown`]) draws the handle `⠿⠿⠿` on
 /// the handle cells that function gives, so `user@host` reads
-/// `┌⠿⠿⠿ user@host ─┐`. A pane with a pane chip group on its top border in
+/// `╭⠿⠿⠿ user@host ─╮`. That pane also draws the buttons of
+/// [`compute_pane_button_strip`] ([`draw_pane_buttons`]), and its label ends
+/// before them. A pane with a pane chip group on its top border in
 /// `placed_layout_area` draws the group's chips in their peers' colors and its
 /// `+N` mark in the border style, after the label and the handle, and its
-/// label ends one cell before the group: `┌─── vim ──── 2 ─┐`. While
+/// label ends one cell before the group: `╭─── vim ──── 2 ─╮`. While
 /// `viewer_chrome.is_pane_placement_visible` is `true`, the pointer hover
 /// color is not drawn: hovering `pane-123` does not change its border color. `layout_origin` shifts each pane into the frame. A
 /// box that covers no row `drawn_rows` draws is not drawn. The label, the
@@ -1515,7 +1664,7 @@ fn draw_panes(
         layout_area,
         layout_area_surface,
         layout_origin,
-        content_clip_area: _,
+        content_clip_area,
         pane_chip_groups,
     } = placed_layout_area;
     for pane_slot in &layout_area.pane_slots {
@@ -1530,26 +1679,43 @@ fn draw_panes(
         ) || layout_area_surface
             .is_placement_handle_hovered(pane_slot.pane_id, viewer_chrome);
         let pane_snapshot = render_snapshot.find_pane_snapshot(pane_slot.pane_id);
+        let is_waiting = pane_snapshot.is_some_and(|pane_snapshot| pane_snapshot.is_waiting);
         let border_style = compute_pane_border_style(
             render_snapshot,
             pane_slot.pane_id,
-            pane_snapshot.is_some_and(|pane_snapshot| pane_snapshot.is_waiting),
+            is_waiting,
             is_placement_hovered,
             viewer_chrome,
             theme,
         );
-        draw_pane_border(pane_rect, border_style, drawn_rows, screen_buffer);
+        draw_pane_border(
+            pane_rect,
+            border_style,
+            theme.border_glyph_set,
+            drawn_rows,
+            screen_buffer,
+        );
 
         let pane_chip_group = find_layer_pane_chip_group(pane_chip_groups, pane_slot.pane_id)
             .filter(|pane_chip_group| !pane_chip_group.is_on_stack_header);
 
         let top_border = compute_tiled_pane_top_border(pane_slot.outer_rect);
         let is_top_border_drawn = drawn_rows.is_row_drawn(pane_rect.y);
+        let is_zoomed = layout_area.is_pane_zoomed(pane_slot.pane_id);
+        let button_strip = (layout_area_surface == LayoutAreaSurface::ActiveTab
+            && is_placement_handle_shown(pane_slot.pane_id, viewer_chrome))
+        .then(|| {
+            compute_pane_button_strip(
+                pane_rect,
+                pane_chip_group
+                    .map(|pane_chip_group| pane_chip_group.client_chip_group.start_column),
+                is_zoomed,
+                content_clip_area,
+            )
+        })
+        .flatten();
         if is_top_border_drawn {
             if let Some(title_rect) = top_border.title_rect {
-                let pane_title = pane_snapshot
-                    .and_then(|pane_snapshot| pane_snapshot.pane_title.as_deref())
-                    .unwrap_or("");
                 let mut label_area = place_cell_rect(title_rect, layout_origin);
                 if let Some(pane_chip_group) = pane_chip_group {
                     let label_end_column = pane_chip_group
@@ -1560,11 +1726,24 @@ fn draw_panes(
                         .width
                         .min(label_end_column.saturating_sub(label_area.x));
                 }
+                if let Some(button_strip) = button_strip {
+                    label_area.width = label_area
+                        .width
+                        .min(button_strip.x.saturating_sub(label_area.x));
+                }
+                let is_focused =
+                    Some(pane_slot.pane_id) == find_focused_pane_id(render_snapshot, viewer_chrome);
                 draw_pane_label(
                     label_area,
-                    pane_title,
-                    layout_area.is_pane_zoomed(pane_slot.pane_id),
-                    border_style,
+                    pane_snapshot.and_then(|pane_snapshot| pane_snapshot.pane_name.as_deref()),
+                    pane_snapshot.and_then(|pane_snapshot| pane_snapshot.pane_folder.as_deref()),
+                    PaneLabelStyles {
+                        name_style: compute_pane_name_style(theme, is_focused, is_waiting),
+                        folder_style: compute_pane_folder_style(theme),
+                        border_style,
+                    },
+                    is_waiting,
+                    is_zoomed,
                     screen_buffer,
                 );
             }
@@ -1585,6 +1764,10 @@ fn draw_panes(
             }
         }
 
+        if let Some(button_strip) = button_strip.filter(|_| is_top_border_drawn) {
+            draw_pane_buttons(button_strip, is_zoomed, border_style, screen_buffer);
+        }
+
         if let Some(pane_chip_group) = pane_chip_group.filter(|_| is_top_border_drawn) {
             draw_client_chip_group(
                 &pane_chip_group.client_chip_group,
@@ -1603,59 +1786,118 @@ fn draw_panes(
     }
 }
 
-/// Write a pane's label into `label_area`, the one-row label cells of its top
-/// border, in `border_style`: ` <title> `, or ` <title> [fullscreen] ` while
-/// `is_zoomed` is `true` and `label_area` holds the 14 cells of
-/// ` [fullscreen] `. The title takes the cells the tag leaves and is cut
-/// before the tag. An empty title writes nothing, or ` [fullscreen] ` while
-/// the tag shows.
-///
-/// Example: in 20 cells a zoomed `vim` reads ` vim [fullscreen] `, in 16 cells
-/// ` v [fullscreen] `, and in 13 cells ` vim `.
-fn draw_pane_label(
-    label_area: RatatuiRect,
-    pane_title: &str,
+/// Write the buttons of a pane into `button_strip`, the 11 cells
+/// [`compute_pane_button_strip`] gives, in `border_style`: ` │ ─ ⧉ □ ✕ `.
+fn draw_pane_buttons(
+    button_strip: RatatuiRect,
     is_zoomed: bool,
     border_style: Style,
     screen_buffer: &mut Buffer,
 ) {
+    let mut strip_text = String::from(" ");
+    for pane_button in list_pane_buttons(is_zoomed) {
+        strip_text.push_str(pane_button.get_mark_text());
+        strip_text.push(' ');
+    }
+    screen_buffer.set_string(button_strip.x, button_strip.y, strip_text, border_style);
+}
+
+/// The styles of the parts of a pane's label.
+#[derive(Debug, Clone, Copy)]
+struct PaneLabelStyles {
+    /// The name and the waiting mark.
+    name_style: Style,
+    /// The folder.
+    folder_style: Style,
+    /// The `[fullscreen]` tag and the blank cells around the label.
+    border_style: Style,
+}
+
+/// `pane_name` with the waiting mark before it: `● codex`, or `●` for a pane
+/// with no name. A pane that does not wait keeps its name.
+fn mark_waiting_name(pane_name: Option<&str>, is_waiting: bool) -> Option<Cow<'_, str>> {
+    if !is_waiting {
+        return pane_name.map(Cow::Borrowed);
+    }
+    Some(match pane_name {
+        Some(pane_name) if !pane_name.is_empty() => {
+            Cow::Owned(format!("{WAITING_MARK_TEXT} {pane_name}"))
+        }
+        _ => Cow::Borrowed(WAITING_MARK_TEXT),
+    })
+}
+
+/// Write a pane's label into `label_area`, the one-row label cells of its top
+/// border: a blank cell, the name, two blank cells, the folder and a blank
+/// cell. `● ` stands before the name while `is_waiting` is `true`. While
+/// `is_zoomed` is `true` and `label_area` holds the 14 cells of
+/// ` [fullscreen] `, that tag follows the label. The name and the folder take
+/// the cells the tag and the blank cells leave ([`fit_pane_label`]). A pane
+/// with neither writes nothing, or the tag alone.
+///
+/// Example: in 20 cells a zoomed `vim` reads ` vim [fullscreen] `, in 16 cells
+/// ` … [fullscreen] `, and in 13 cells ` vim `.
+fn draw_pane_label(
+    label_area: RatatuiRect,
+    pane_name: Option<&str>,
+    pane_folder: Option<&str>,
+    label_styles: PaneLabelStyles,
+    is_waiting: bool,
+    is_zoomed: bool,
+    screen_buffer: &mut Buffer,
+) {
     let fullscreen_tag_width = get_text_width(FULLSCREEN_TAG_TEXT);
     let is_fullscreen_tag_shown = is_zoomed && label_area.width >= fullscreen_tag_width;
-    let (title_text, title_width) = match (pane_title.is_empty(), is_fullscreen_tag_shown) {
-        (true, _) => (String::new(), 0),
-        (false, true) => (
-            format!(" {pane_title}"),
-            label_area.width - fullscreen_tag_width,
-        ),
-        (false, false) => (format!(" {pane_title} "), label_area.width),
+    // The tag starts with the blank cell that otherwise follows the label.
+    // A label that fills the cells leaves out the blank cell after it.
+    let label_cell_count = if is_fullscreen_tag_shown {
+        (label_area.width - fullscreen_tag_width).saturating_sub(1)
+    } else {
+        label_area.width.saturating_sub(1)
     };
-    let title_end_column = set_line_clipped(
+    let marked_name = mark_waiting_name(pane_name, is_waiting);
+    let mut label = fit_pane_label(marked_name.as_deref(), pane_folder, label_cell_count);
+    // One cell holds the waiting mark, not the `…` of a cut name.
+    if is_waiting && label_cell_count == 1 {
+        label.name_text = WAITING_MARK_TEXT.to_string();
+    }
+
+    let mut label_spans = Vec::new();
+    if !label.name_text.is_empty() {
+        label_spans.push(Span::styled(" ", label_styles.border_style));
+        label_spans.push(Span::styled(label.name_text, label_styles.name_style));
+    }
+    if !label.folder_text.is_empty() {
+        let gap_text = if label_spans.is_empty() { " " } else { "  " };
+        label_spans.push(Span::styled(gap_text, label_styles.border_style));
+        label_spans.push(Span::styled(label.folder_text, label_styles.folder_style));
+    }
+    if !label_spans.is_empty() && !is_fullscreen_tag_shown {
+        label_spans.push(Span::styled(" ", label_styles.border_style));
+    }
+    if is_fullscreen_tag_shown {
+        label_spans.push(Span::styled(FULLSCREEN_TAG_TEXT, label_styles.border_style));
+    }
+    set_line_clipped(
         screen_buffer,
         label_area.x,
         label_area.y,
-        &Line::from(Span::styled(title_text, border_style)),
-        title_width,
+        &Line::from(label_spans),
+        label_area.width,
     );
-    if is_fullscreen_tag_shown {
-        set_line_clipped(
-            screen_buffer,
-            title_end_column,
-            label_area.y,
-            &Line::from(Span::styled(FULLSCREEN_TAG_TEXT, border_style)),
-            fullscreen_tag_width,
-        );
-    }
 }
 
 /// Draw the one-cell border of `pane_area`, cut to the buffer, in
-/// `border_style` on each row `drawn_rows` draws: `┌─┐` on the top row,
-/// `└─┘` on the bottom row and `│` at both ends of each row between. The
-/// cells inside the border keep their symbols and styles. A one-row area
-/// draws `┌─┐`, and a one-column area draws `┌`, then `│`, then `└`.
-/// Example: a `4x3` area draws `┌──┐`, `│  │` and `└──┘`.
+/// `border_style` on each row `drawn_rows` draws, with the characters of
+/// `border_glyph_set`: `╭─╮` on the top row, `╰─╯` on the bottom row and `│`
+/// at both ends of each row between. The cells inside the border keep their
+/// symbols and styles. A one-row area draws `╭─╮`, and a one-column area draws
+/// `╭`, then `│`, then `╰`. Example: a `4x3` area draws `╭──╮`, `│  │` and
+/// `╰──╯`.
 fn draw_pane_border(
     pane_area: RatatuiRect,
     border_style: Style,
+    border_glyph_set: BorderGlyphSet,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
 ) {
@@ -1663,17 +1905,22 @@ fn draw_pane_border(
     if border_area.is_empty() {
         return;
     }
+    let glyphs = border_glyph_set.get_border_glyphs();
     let left_column = border_area.left();
     let right_column = border_area.right() - 1;
     let top_row = border_area.top();
     let bottom_row = border_area.bottom() - 1;
     for row_index in drawn_rows.list_rows_between(border_area.top(), border_area.bottom()) {
         let (left_symbol, inner_symbol, right_symbol) = if row_index == top_row {
-            ("┌", Some("─"), "┐")
+            (glyphs.top_left, Some(glyphs.horizontal), glyphs.top_right)
         } else if row_index == bottom_row {
-            ("└", Some("─"), "┘")
+            (
+                glyphs.bottom_left,
+                Some(glyphs.horizontal),
+                glyphs.bottom_right,
+            )
         } else {
-            ("│", None, "│")
+            (glyphs.vertical, None, glyphs.vertical)
         };
         if let Some(inner_symbol) = inner_symbol {
             for column_index in left_column + 1..right_column {
@@ -1691,13 +1938,24 @@ fn draw_pane_border(
     }
 }
 
+/// The pane that takes the focus style: `viewer_chrome.placement_source_pane_id`,
+/// or, with no placement source, the client's `focused_pane_id`.
+fn find_focused_pane_id(
+    render_snapshot: &RenderSnapshot,
+    viewer_chrome: &ViewerChrome,
+) -> Option<PaneId> {
+    viewer_chrome
+        .placement_source_pane_id
+        .or(render_snapshot.client_snapshot.focused_pane_id)
+}
+
 /// The style of the border of the pane `pane_id`, and of the text drawn in
 /// that border. The first match wins:
 ///
 /// 1. The attention style, when `is_waiting` is `true`: the pane waits for a
 ///    person.
-/// 2. The focus style, when `pane_id` is `viewer_chrome.placement_source_pane_id`,
-///    or, with no placement source, the client's `focused_pane_id`.
+/// 2. The focus style, when `pane_id` is the focused pane
+///    ([`find_focused_pane_id`]).
 /// 3. The placement hover style, when `is_placement_hovered` is `true`.
 /// 4. The hover style, when `viewer_chrome.hovered_pane_id` is `pane_id` and
 ///    `viewer_chrome.is_pane_placement_visible` is `false`.
@@ -1710,12 +1968,9 @@ fn compute_pane_border_style(
     viewer_chrome: &ViewerChrome,
     theme: &Theme,
 ) -> Style {
-    let focused_pane_id = viewer_chrome
-        .placement_source_pane_id
-        .or(render_snapshot.client_snapshot.focused_pane_id);
     if is_waiting {
         compute_attention_border_style(theme)
-    } else if Some(pane_id) == focused_pane_id {
+    } else if Some(pane_id) == find_focused_pane_id(render_snapshot, viewer_chrome) {
         compute_focused_border_style(theme)
     } else if is_placement_hovered {
         compute_placement_hover_border_style(theme)
@@ -2204,9 +2459,6 @@ fn draw_stack_headers(
         clear_overlay_area(header_rect, drawn_rows, screen_buffer);
         screen_buffer.set_style(header_rect, stack_header_style);
 
-        let pane_label = pane_snapshot
-            .and_then(|pane_snapshot| pane_snapshot.pane_title.as_deref())
-            .unwrap_or("");
         let pane_chip_group =
             find_layer_pane_chip_group(placed_layout_area.pane_chip_groups, stack_header.pane_id);
         let pane_label_width = match pane_chip_group {
@@ -2218,6 +2470,24 @@ fn draw_stack_headers(
                 .min(header_rect.width),
             None => header_rect.width,
         };
+        let indicator_text = format_stack_header_indicator(stack_header);
+        let indicator_start_column =
+            compute_stack_header_indicator_start_column(header_rect, &indicator_text);
+        // The name and the folder take the cells after `▸ ` and before the
+        // blank cell in front of the indicator.
+        let label_cell_count = pane_label_width
+            .min(indicator_start_column.saturating_sub(header_rect.x))
+            .saturating_sub(3);
+        let marked_name = mark_waiting_name(
+            pane_snapshot.and_then(|pane_snapshot| pane_snapshot.pane_name.as_deref()),
+            pane_snapshot.is_some_and(|pane_snapshot| pane_snapshot.is_waiting),
+        );
+        let pane_label = fit_pane_label(
+            marked_name.as_deref(),
+            pane_snapshot.and_then(|pane_snapshot| pane_snapshot.pane_folder.as_deref()),
+            label_cell_count,
+        )
+        .into_text();
         let pane_label_line = Line::from(format!("▸ {pane_label}"));
         set_line_clipped(
             screen_buffer,
@@ -2230,9 +2500,6 @@ fn draw_stack_headers(
         // Right-align `[N/total]`, with its start column clamped to
         // `header_rect.x`. A strip narrower than the indicator writes only inside
         // the strip.
-        let indicator_text = format_stack_header_indicator(stack_header);
-        let indicator_start_column =
-            compute_stack_header_indicator_start_column(header_rect, &indicator_text);
         set_line_clipped(
             screen_buffer,
             indicator_start_column,
@@ -2277,7 +2544,7 @@ pub(super) fn compute_stack_header_indicator_start_column(
 }
 
 /// The mode indicator shown in the tabline: every active mode label joined with
-/// ` · `, or `BASE` when the client is in plain mode with the mouse ungrabbed
+/// ` · `, and empty while the client is in plain mode with the mouse ungrabbed
 /// and `link_tag` is `None`.
 ///
 /// The labels compose from independent axes, always in this order:
@@ -2290,8 +2557,7 @@ pub(super) fn compute_stack_header_indicator_start_column(
 /// contributes at most one tag (nothing when `Normal`), and mouse-selection mode adds
 /// `SELECT`. So that same client, locked and grabbing the mouse, reads
 /// `RECONNECTING (attempt 4, retry in 8s) · LOCK · SELECT`, and a plain one
-/// grabbing it reads `SELECT`. A client with `link_tag` set never reads
-/// `BASE`.
+/// grabbing it reads `SELECT`.
 fn build_mode_tags(
     lock_mode: LockMode,
     is_mouse_selection_enabled: bool,
@@ -2321,15 +2587,10 @@ fn build_mode_tags(
     if is_mouse_selection_enabled {
         mode_tag_labels.push("SELECT");
     }
-    if mode_tag_labels.is_empty() {
-        "BASE".to_string()
-    } else {
-        mode_tag_labels.join(" · ")
-    }
+    mode_tag_labels.join(" · ")
 }
 
-/// The tag for a non-plain lock mode, or `None` for `Normal` — which shows as
-/// `BASE` only when no other mode is active.
+/// The tag for a non-plain lock mode, or `None` for `Normal`.
 fn lock_mode_tag(lock_mode: LockMode) -> Option<&'static str> {
     match lock_mode {
         LockMode::Normal => None,
@@ -2339,6 +2600,7 @@ fn lock_mode_tag(lock_mode: LockMode) -> Option<&'static str> {
         LockMode::FloatingPaneMove => Some("MOVE FLOAT"),
         LockMode::FloatingPaneTray => Some("TRAY"),
         LockMode::NotificationCenter => Some("NOTIFICATIONS"),
+        LockMode::SessionList => Some("SESSIONS"),
         LockMode::FileUploadQuestion => Some("UPLOAD?"),
         LockMode::FileUploadProgress => Some("UPLOADING"),
         LockMode::SendEnterQuestion => Some("ENTER?"),
@@ -2685,7 +2947,7 @@ use tabline::{draw_tabline, TablineLayout};
 pub(crate) use style::{compute_attention_border_style, compute_bar_style, compute_mode_style};
 pub(crate) use tabline::{
     compute_right_block_start_column, find_floating_pane_tray_button_column, solve_tabline_layout,
-    FLOATING_PANE_TRAY_BUTTON_COLUMN_COUNT,
+    ScrollArrow, FLOATING_PANE_TRAY_BUTTON_COLUMN_COUNT,
 };
 
 #[cfg(test)]

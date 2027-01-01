@@ -35,7 +35,7 @@ use crate::command::{
     FocusPaneArgs, FocusTabArgs, FocusTarget, LockModeArgs, NewPaneArgs, NewPanePlacement,
     NewTabArgs, PanePlacementTarget, PlacePaneArgs, QuitArgs, ResizePaneArgs, ScrollPaneArgs,
     SetAllFloatingPanesMinimizedArgs, SetFloatingPaneMinimizedArgs, SetFloatingPanePinnedArgs,
-    TabTarget, ToggleFloatingPanePinnedArgs, ToggleLockModeArgs,
+    TabTarget, ToggleFloatingPanePinnedArgs, ToggleLockModeArgs, TogglePaneFullscreenArgs,
 };
 use crate::geometry::Direction;
 use crate::registry::ActionRegistry;
@@ -185,7 +185,9 @@ fn resolve_core_action(
         "focus-previous-floating-pane" => {
             build_focus_pane_command(FocusTarget::PreviousFloatingPane)
         }
-        "toggle-pane-fullscreen" => Command::TogglePaneFullscreen,
+        "toggle-pane-fullscreen" => {
+            Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default())
+        }
         "undock-pane" => Command::PlacePane(PlacePaneArgs {
             source_pane_id: None,
             placement_target: PanePlacementTarget::Floating {

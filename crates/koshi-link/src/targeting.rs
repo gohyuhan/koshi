@@ -125,8 +125,8 @@ pub fn resolve_session_address(
             discovered_sessions = fetch_sessions();
             select_only_session(
                 &discovered_sessions,
-                &format!("several sessions are running; name one: {command_form}"),
-                &format!("cannot tell which session is meant; name one: {command_form}"),
+                &format!("Several sessions are running. Name one: {command_form}"),
+                &format!("Cannot tell which session is meant. Name one: {command_form}"),
             )?
         }
     };
@@ -281,7 +281,7 @@ pub fn find_session_by_name<'a>(
             Err(build_target_rejection(
                 RejectReason::TargetAmbiguous,
                 format!(
-                    "several sessions are named `{session_name}`: {matching_session_ids}; use the session id"
+                    "Several sessions are named `{session_name}`: {matching_session_ids}. Use the session id."
                 ),
             ))
         }
@@ -331,7 +331,7 @@ fn select_only_session<'a>(
 ///
 /// A count rule refusal names the flags of
 /// [`session_choice_flags`](SessionTarget::session_choice_flags): `koshi lock`
-/// with two sessions running gives `several sessions are running; name one with
+/// with two sessions running gives `Several sessions are running. Name one with
 /// --client <client-id>`.
 ///
 /// # Errors
@@ -371,8 +371,8 @@ pub fn select_target_session<'a>(
         let session_choice_text = session_target.session_choice_flags.join(" or ");
         select_only_session(
             discovered_sessions,
-            &format!("several sessions are running; name one with {session_choice_text}"),
-            &format!("cannot tell which session to target; name one with {session_choice_text}"),
+            &format!("Several sessions are running. Name one with {session_choice_text}"),
+            &format!("Cannot tell which session to target. Name one with {session_choice_text}"),
         )?
     };
 
@@ -480,7 +480,7 @@ fn select_session_for_tab<'a>(
                     Err(build_target_rejection(
                         RejectReason::TargetAmbiguous,
                         format!(
-                            "several tabs are named `{tab_name}`: {tab_locations}; use the tab id or --session"
+                            "Several tabs are named `{tab_name}`: {tab_locations}. Use the tab id or --session."
                         ),
                     ))
                 }
@@ -538,7 +538,7 @@ fn resolve_target_tab(
                     Err(build_target_rejection(
                         RejectReason::TargetAmbiguous,
                         format!(
-                            "several tabs are named `{tab_name}` in session `{}`: {matching_tab_ids_text}; use the tab id",
+                            "Several tabs are named `{tab_name}` in session `{}`: {matching_tab_ids_text}. Use the tab id.",
                             session_overview.session.session_name
                         ),
                     ))

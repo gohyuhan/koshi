@@ -145,8 +145,15 @@ fn a_program_of_this_account_gets_no_answer_and_the_socket_file_goes_with_the_se
 
     let mut client_stream = UnixStream::connect(&socket_path).expect("the program connects");
     let _ = client_stream.write_all(&build_null_call_record(1));
-    let mut reply_bytes = Vec::new();
-    let _ = client_stream.read_to_end(&mut reply_bytes);
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reply_bytes = Vec::new();
+        let _ = client_stream.read_to_end(&mut reply_bytes);
+        let _ = reply_sender.send(reply_bytes);
+    });
+    let reply_bytes = reply_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the server closes the connection");
     assert_eq!(reply_bytes, Vec::<u8>::new());
 
     drop(server);
@@ -293,6 +300,6 @@ fn the_mount_options_name_the_socket_and_let_the_system_decide_access() {
     assert_eq!(
         format_mount_options(Path::new("/run/koshi/desk.sock")),
         "noexec,nosuid,nodev,vers=3,proto=ticotsord,port=/run/koshi/desk.sock,mountport=/run/koshi/desk.sock,noac,\
-         locallocks,soft,intr,noacl,noopaque_auth,timeo=100,retrans=1,deadtimeout=60"
+         locallocks,soft,intr,noacl,noopaque_auth,dumbtimer,timeo=100,retrans=1,deadtimeout=60"
     );
 }

@@ -383,7 +383,7 @@ fn end_session_leaves_an_unconfirmed_process_running_and_names_it() {
     assert_eq!(
         end_error.to_string(),
         format!(
-            "session {session_id} is not running; koshi cannot confirm that process {process_id} is {session_id}, and leaves it running. If it is, end it with: {kill_command}",
+            "session {session_id} is not running. koshi cannot confirm that process {process_id} is {session_id}, and leaves it running. If it is, end it with: {kill_command}",
             process_id = child.id(),
             kill_command = format_process_kill_command(child.id()),
         )

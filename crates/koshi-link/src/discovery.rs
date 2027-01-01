@@ -34,6 +34,7 @@ use koshi_ipc::endpoint::{
     EndpointFile,
 };
 use koshi_ipc::error::IpcError;
+use koshi_ipc::remote_wire::RemoteSessionRow;
 use koshi_ipc::validate::reclaim_stale_socket;
 
 use crate::error::CliError;
@@ -55,11 +56,14 @@ pub struct SessionRow {
     /// this session, for a session another local user started. `None` for a
     /// session of this user's and for a session on a saved server.
     pub owner_user_id: Option<u32>,
+    /// The name of the grant that started the session from another machine.
+    /// `None` for every other session, and for a row whose caller is not told.
+    pub started_by: Option<String>,
 }
 
 impl SessionRow {
-    /// One row for `session_id`, naming `server_name_or_address` and no owner,
-    /// with `session_name` filtered by [`sanitize_reported_text`].
+    /// One row for `session_id`, naming `server_name_or_address`, no owner and
+    /// no `started_by`, with `session_name` filtered by [`sanitize_reported_text`].
     ///
     /// `SessionRow::from_session(id, "web\u{7f}srv", None).session_name` is
     /// `"websrv"`.
@@ -74,6 +78,28 @@ impl SessionRow {
             session_name: sanitize_reported_text(session_name),
             server_name_or_address,
             owner_user_id: None,
+            started_by: None,
+        }
+    }
+
+    /// The row of `remote_session_row`, a session on the saved server
+    /// `server_name_or_address`, with its texts filtered by
+    /// [`sanitize_reported_text`].
+    #[must_use]
+    pub fn from_remote_row(
+        remote_session_row: &RemoteSessionRow,
+        server_name_or_address: String,
+    ) -> Self {
+        SessionRow {
+            started_by: remote_session_row
+                .started_by
+                .as_deref()
+                .map(sanitize_reported_text),
+            ..SessionRow::from_session(
+                remote_session_row.session_id,
+                &remote_session_row.session_name,
+                Some(server_name_or_address),
+            )
         }
     }
 }
@@ -96,8 +122,10 @@ pub struct TabRow {
 pub struct PaneRow {
     /// Stable pane id.
     pub pane_id: PaneId,
-    /// The pane's title, once the child has set one.
+    /// The pane's name, as [`PaneDiscovery::pane_name`] holds it.
     pub pane_name: Option<String>,
+    /// The pane's folder, as [`PaneDiscovery::pane_folder`] holds it.
+    pub pane_folder: Option<String>,
     /// The layout tree that holds the pane.
     pub layout_area: PaneRowLayoutArea,
     /// The session holding the pane.
@@ -516,6 +544,25 @@ pub fn fetch_planned_session_overviews(
     census_plan: SessionCensusPlan,
     answer_deadline: Instant,
 ) -> Discovered {
+    fetch_planned_session_overviews_reporting(
+        runtime_directory,
+        census_plan,
+        answer_deadline,
+        |_, _| {},
+    )
+}
+
+/// Ask as [`fetch_planned_session_overviews`] does, and call `report_overview`
+/// with each description as its session gives it, and the user id that owns the
+/// folder of the shared directory advertising that session: `None` for a
+/// session of this user's. `report_overview` runs on the asking threads, in
+/// the order the answers arrive.
+pub fn fetch_planned_session_overviews_reporting(
+    runtime_directory: &Path,
+    census_plan: SessionCensusPlan,
+    answer_deadline: Instant,
+    report_overview: impl Fn(&SessionOverview, Option<u32>) + Sync,
+) -> Discovered {
     let mut discovered_sessions = Discovered {
         unasked_session_count: census_plan.unlisted_session_count,
         unread_path_count: census_plan.unread_paths.len(),
@@ -533,19 +580,32 @@ pub fn fetch_planned_session_overviews(
     let session_answers = ipc_client::ask_sessions_at_once(
         &session_asks,
         Some(answer_deadline),
-        |(session_id, foreign_session_advertisement)| match foreign_session_advertisement {
-            None => fetch_session_overview(
-                runtime_directory,
-                None,
-                *session_id,
-                None,
-                Some(answer_deadline),
-            ),
-            Some(foreign_session_advertisement) => ipc_client::fetch_foreign_session_overview(
-                *session_id,
-                &foreign_session_advertisement.socket_address,
-                answer_deadline,
-            ),
+        |(session_id, foreign_session_advertisement)| {
+            let session_answer = match foreign_session_advertisement {
+                None => fetch_session_overview(
+                    runtime_directory,
+                    None,
+                    *session_id,
+                    None,
+                    Some(answer_deadline),
+                ),
+                Some(foreign_session_advertisement) => ipc_client::fetch_foreign_session_overview(
+                    *session_id,
+                    &foreign_session_advertisement.socket_address,
+                    answer_deadline,
+                ),
+            };
+            if let Ok(session_overview) = &session_answer {
+                report_overview(
+                    session_overview,
+                    foreign_session_advertisement
+                        .as_ref()
+                        .map(|foreign_session_advertisement| {
+                            foreign_session_advertisement.owner_user_id
+                        }),
+                );
+            }
+            session_answer
         },
     );
     for ((session_id, foreign_session_advertisement), session_answer) in
@@ -852,6 +912,7 @@ pub fn build_session_rows(discovered_sessions: &Discovered) -> Vec<SessionRow> {
             let session_id = session_overview.session.session_id;
             SessionRow {
                 owner_user_id: discovered_sessions.find_owner_user_id(session_id),
+                started_by: session_overview.session.started_by.clone(),
                 ..SessionRow::from_session(session_id, &session_overview.session.session_name, None)
             }
         })
@@ -906,7 +967,11 @@ pub fn build_pane_rows(session_overviews: &[SessionOverview]) -> Vec<PaneRow> {
                 Some(PaneRow {
                     pane_id: pane_discovery.pane_id,
                     pane_name: pane_discovery
-                        .pane_title
+                        .pane_name
+                        .as_deref()
+                        .map(sanitize_reported_text),
+                    pane_folder: pane_discovery
+                        .pane_folder
                         .as_deref()
                         .map(sanitize_reported_text),
                     layout_area,
@@ -954,7 +1019,7 @@ pub fn build_client_rows(session_overviews: &[SessionOverview]) -> Vec<ClientRow
 
 /// Filter every string `session_overview` took from the session that answered through
 /// [`sanitize_reported_text`]: the session name, each tab name, each pane's
-/// title, working directory and argv, and each client's label. Ids, times,
+/// name, folder, working directory and argv, and each client's label. Ids, times,
 /// sizes, counts and client indexes are left as they are.
 ///
 /// Every overview read off a socket passes through this before a listing row,
@@ -965,12 +1030,21 @@ pub fn build_client_rows(session_overviews: &[SessionOverview]) -> Vec<ClientRow
 pub fn filter_session_overview_text(session_overview: &mut SessionOverview) {
     session_overview.session.session_name =
         sanitize_reported_text(&session_overview.session.session_name);
+    session_overview.session.started_by = session_overview
+        .session
+        .started_by
+        .as_deref()
+        .map(sanitize_reported_text);
     for tab_discovery in &mut session_overview.tabs {
         tab_discovery.tab_name = sanitize_reported_text(&tab_discovery.tab_name);
     }
     for pane_discovery in &mut session_overview.panes {
-        pane_discovery.pane_title = pane_discovery
-            .pane_title
+        pane_discovery.pane_name = pane_discovery
+            .pane_name
+            .as_deref()
+            .map(sanitize_reported_text);
+        pane_discovery.pane_folder = pane_discovery
+            .pane_folder
             .as_deref()
             .map(sanitize_reported_text);
         pane_discovery.working_directory =

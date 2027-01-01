@@ -5,13 +5,14 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::SystemTime;
 
+use koshi_core::session_start::SessionStartRecord;
 use koshi_core::{
     attention::{Attention, HeldPane},
     constant::{
         FLOATING_TITLEBAR_STRIP_ROW_COUNT, MAX_FLOATING_PANES_PER_SESSION,
         MAX_TAB_FOCUS_MRU_ENTRY_COUNT,
     },
-    event::Event,
+    event::{Event, LastPanePlacement},
     geometry::{
         compute_percent_cell_count, FloatingPaneDimension, FloatingPanePosition, FloatingPaneSize,
         PixelCellSize, Rect, RequiredSize, Size,
@@ -39,12 +40,13 @@ use serde::{Deserialize, Serialize};
 use crate::{
     client::{
         compute_default_pane_area_size, compute_floating_pane_size_cap, place_floating_pane,
-        Client, ClientRegistry,
+        Client, ClientRegistry, SmallestViewerSize,
     },
     error::{FloatingSetError, InvalidTransition, SessionConsistencyError},
     session::cascade::{hand_off_suppressed_floating_focus, hand_off_suppressed_focus},
     session::focus::{build_floating_pane_minimized_changed_events, build_pane_focused_event},
     session::lifecycle::{SessionLifecycle, SessionLifecycleEvent},
+    session::tab_ops::list_landing_pane_ids,
 };
 
 /// The [`Session::last_pane_area`] of a session that no client left and whose
@@ -180,6 +182,11 @@ pub struct Tab {
     /// duplicate. Capped at [`MAX_TAB_FOCUS_MRU_ENTRY_COUNT`]. The first pane
     /// is this tab's most-recently-focused pane.
     focus_mru: Vec<PaneId>,
+    /// The last committed pane placement that named this tab as its source or
+    /// its destination, or `None` for a tab that no placement has named.
+    /// Serialization skips it, and a restored tab holds `None`.
+    #[serde(skip)]
+    last_pane_placement: Option<LastPanePlacement>,
 }
 
 impl Tab {
@@ -197,6 +204,7 @@ impl Tab {
             tab_index,
             layout_tree,
             focus_mru: Vec::new(),
+            last_pane_placement: None,
         }
     }
 
@@ -223,6 +231,19 @@ impl Tab {
     #[must_use]
     pub fn get_layout_tree(&self) -> &LayoutNode {
         &self.layout_tree
+    }
+
+    /// The last committed pane placement that named this tab, or `None` when
+    /// no placement has named it.
+    #[must_use]
+    pub fn get_last_pane_placement(&self) -> Option<&LastPanePlacement> {
+        self.last_pane_placement.as_ref()
+    }
+
+    /// Record `last_pane_placement` as the last committed pane placement that
+    /// named this tab.
+    pub fn set_last_pane_placement(&mut self, last_pane_placement: LastPanePlacement) {
+        self.last_pane_placement = Some(last_pane_placement);
     }
 
     /// Set this tab's display position. Returns whether the position
@@ -715,7 +736,9 @@ pub struct SessionViewChanges {
     /// order. A tab closed after its change stays listed.
     pub layout_changed_tab_ids: BTreeSet<TabId>,
     /// The clients whose own view changed, that attached, or that detached,
-    /// in id order (`ClientRegistry::take_changed_client_ids`).
+    /// in id order (`ClientRegistry::take_changed_client_ids`). A client that
+    /// lands on another pane in a tab it does not view is one of them
+    /// ([`Session::update_tab_layout`]).
     pub changed_client_ids: BTreeSet<ClientId>,
     /// The clients whose entry in every other client's peer list changed, in
     /// id order: the entry appeared or went away
@@ -820,6 +843,9 @@ pub struct Session {
     /// one the session started at. While no client is attached, a new pane is
     /// sized against it. `80x22` until the session's first pane sets it.
     pub last_pane_area: Size,
+    /// The start of this session from another machine, or `None` for a
+    /// session started on this machine. The resume file carries it.
+    pub session_start: Option<SessionStartRecord>,
     /// The session's notification queue, owned by
     /// [`NotificationQueueOwner::Session`] naming `session_id`. Every client
     /// attached to the session shows its entries. The resume file carries it,
@@ -866,6 +892,7 @@ impl Session {
             should_start_locked: false,
             starting_tab_id: None,
             last_pane_area: DEFAULT_LAST_PANE_AREA,
+            session_start: None,
             notification_queue: NotificationQueue::from_owner(NotificationQueueOwner::Session(
                 session_id,
             )),
@@ -1207,16 +1234,19 @@ impl Session {
     /// Every attached client whose [`Client::get_active_tab_id`] is `tab_id`
     /// contributes its [`Client::get_pane_area`]; a viewer that reports
     /// [`PaneArea::Starving`](koshi_core::geometry::PaneArea::Starving)
-    /// contributes nothing. Returns `None` when no viewer of `tab_id`
-    /// contributes a size. The result does not depend on which client (if any)
-    /// issued the command, nor on the order the viewers attached.
+    /// contributes nothing. A contributing viewer that can pan counts only
+    /// while each contributing viewer can ([`SmallestViewerSize`]). Returns
+    /// `None` when no viewer of `tab_id` contributes a size. The result does
+    /// not depend on which client (if any) issued the command, nor on the order
+    /// the viewers attached.
     #[must_use]
     pub fn get_tab_size(&self, tab_id: TabId) -> Option<Size> {
         self.clients
             .list_attached_clients()
             .filter(|client| client.get_active_tab_id() == tab_id)
-            .filter_map(Client::get_pane_area)
-            .reduce(Size::compute_minimum_axes)
+            .filter_map(|client| Some((client.can_pan_panes(), client.get_pane_area()?)))
+            .collect::<SmallestViewerSize>()
+            .get_size()
     }
 
     /// The pane sizing every tab of this session is solved with.
@@ -1416,6 +1446,10 @@ impl Session {
     /// records an attention change ([`SessionViewChanges::is_attention_changed`]):
     /// a waiting pane that moves from tab 1 to tab 2 records one at each tab.
     ///
+    /// The view of a client that views another tab changes only when the pane
+    /// the client lands on in `tab_id` changes: a resize there leaves the
+    /// view as it is, and closing the pane it lands on changes it.
+    ///
     /// Returns the events of steps 1 and 2. A tab id the session does not hold
     /// changes nothing and returns none.
     #[must_use]
@@ -1424,13 +1458,24 @@ impl Session {
         let Some(tab) = self.tabs.get_mut(&tab_id) else {
             return Vec::new();
         };
-        let is_layout_tree_changed = tab.layout_tree != layout_tree;
         let has_waiting_pane_before = has_waiting_pane(&self.panes, &tab.layout_tree);
         self.view_changes.is_attention_changed |=
             has_waiting_pane_before != has_waiting_pane(&self.panes, &layout_tree);
-        tab.layout_tree = layout_tree;
-        if is_layout_tree_changed {
+        let previous_layout_tree = std::mem::replace(&mut tab.layout_tree, layout_tree);
+        if previous_layout_tree != tab.layout_tree {
             self.view_changes.layout_changed_tab_ids.insert(tab_id);
+            for client in self.clients.list_attached_clients_mut() {
+                if client.get_active_tab_id() == tab_id {
+                    continue;
+                }
+                let focus_history = client.list_focus_history(tab_id);
+                let previous_landing_pane_id =
+                    list_landing_pane_ids(&previous_layout_tree, focus_history).next();
+                let landing_pane_id = list_landing_pane_ids(&tab.layout_tree, focus_history).next();
+                if landing_pane_id != previous_landing_pane_id {
+                    client.mark_view_changed();
+                }
+            }
         }
         self.clients.clear_own_active_tab_solves(tab_id);
         let mut emitted_events =
@@ -1656,7 +1701,8 @@ impl Session {
 
     /// The pane region to size the session's floating panes against: every
     /// attached client's floating viewport, whichever tab that client views,
-    /// reduced to the per-axis minimum.
+    /// reduced to the per-axis minimum. A client that can pan counts only
+    /// while each of those clients can ([`SmallestViewerSize`]).
     ///
     /// Each attached client contributes its [`Client::get_floating_viewport`];
     /// a client that reports
@@ -1675,8 +1721,9 @@ impl Session {
     /// ([`Client::get_floating_viewport`]) of the attached clients that show it
     /// ([`Client::is_floating_pane_shown`]). While no client with a floating
     /// viewport shows it, every attached client counts
-    /// ([`Session::get_shared_floating_viewport`]). `None` when no attached
-    /// client has a floating viewport.
+    /// ([`Session::get_shared_floating_viewport`]). Of those clients, one that
+    /// can pan counts only while each of them can ([`SmallestViewerSize`]).
+    /// `None` when no attached client has a floating viewport.
     ///
     /// A `120x40` client that shows the floating pane and an `80x22` client
     /// that holds it minimized → `120x40`. Once the `80x22` client shows it
@@ -2225,14 +2272,16 @@ impl Session {
 
 /// The per-axis minimum of the floating viewports
 /// ([`Client::get_floating_viewport`]) of every client attached in
-/// `client_registry`, whichever tab each one views. `None` when no attached
+/// `client_registry`, whichever tab each one views, over the ones that count
+/// ([`SmallestViewerSize`]). `None` when no attached
 /// client has a floating viewport. A `120x40` client and an `80x22` client →
 /// `80x22`; a third client with a `4x40` pane area keeps `80x22`.
 fn find_shared_floating_viewport(client_registry: &ClientRegistry) -> Option<Size> {
     client_registry
         .list_attached_clients()
-        .filter_map(Client::get_floating_viewport)
-        .reduce(Size::compute_minimum_axes)
+        .filter_map(|client| Some((client.can_pan_panes(), client.get_floating_viewport()?)))
+        .collect::<SmallestViewerSize>()
+        .get_size()
 }
 
 /// The floating viewport of the floating pane `floating_pane_id` among the
@@ -2240,7 +2289,8 @@ fn find_shared_floating_viewport(client_registry: &ClientRegistry) -> Option<Siz
 /// floating viewports of the clients that show it
 /// ([`Client::is_floating_pane_shown`]), else
 /// [`find_shared_floating_viewport`] while no client with a floating
-/// viewport shows it.
+/// viewport shows it. Of the clients that show it, one that can pan counts
+/// only while each of them can ([`SmallestViewerSize`]).
 fn find_floating_pane_viewport(
     client_registry: &ClientRegistry,
     floating_pane_id: FloatingPaneId,
@@ -2248,8 +2298,9 @@ fn find_floating_pane_viewport(
     client_registry
         .list_attached_clients()
         .filter(|client| client.is_floating_pane_shown(floating_pane_id))
-        .filter_map(Client::get_floating_viewport)
-        .reduce(Size::compute_minimum_axes)
+        .filter_map(|client| Some((client.can_pan_panes(), client.get_floating_viewport()?)))
+        .collect::<SmallestViewerSize>()
+        .get_size()
         .or_else(|| find_shared_floating_viewport(client_registry))
 }
 

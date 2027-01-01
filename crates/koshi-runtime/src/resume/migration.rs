@@ -1753,7 +1753,8 @@ pub(super) fn migrate_resume_five_to_six(resume_body: &mut Value) -> Result<(), 
 
 /// Give each client record of each session, and each saved view,
 /// `last_taken_request_id: 0`: a client of format 6 numbered its requests from
-/// the start on each connection. Give each session `last_pane_area`
+/// the start on each connection. Give each client record
+/// `can_pan_panes: false`. Give each session `last_pane_area`
 /// [`DEFAULT_LAST_PANE_AREA`].
 ///
 /// # Errors
@@ -1779,8 +1780,9 @@ fn migrate_resume_six_to_seven(resume_body: &mut Value) -> Result<(), StorageErr
             client_by_id,
             &format!("{clients_path}.client_by_id"),
             |client_record, record_path| {
-                get_json_object(client_record, record_path)?
-                    .insert("last_taken_request_id".to_string(), serde_json::json!(0));
+                let client_fields = get_json_object(client_record, record_path)?;
+                client_fields.insert("last_taken_request_id".to_string(), serde_json::json!(0));
+                client_fields.insert("can_pan_panes".to_string(), serde_json::json!(false));
                 Ok(())
             },
         )

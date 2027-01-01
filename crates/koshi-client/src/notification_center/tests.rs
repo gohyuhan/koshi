@@ -51,8 +51,8 @@ const CENTER_BODY_CELL: Point = Point {
     row: 18,
 };
 
-/// A cell of the open center's titlebar title.
-const CENTER_TITLE_CELL: Point = Point { column: 60, row: 2 };
+/// A cell of the open center's title.
+const CENTER_TITLE_CELL: Point = Point { column: 60, row: 1 };
 
 /// A cell of the pane's content, left of the open center.
 const PANE_CONTENT_CELL: Point = Point {
@@ -61,7 +61,7 @@ const PANE_CONTENT_CELL: Point = Point {
 };
 
 /// The center's close button `✕`.
-const CENTER_CLOSE_BUTTON_CELL: Point = Point { column: 76, row: 2 };
+const CENTER_CLOSE_BUTTON_CELL: Point = Point { column: 77, row: 1 };
 
 /// A cell of the center's `Clear all`.
 const CLEAR_ALL_CELL: Point = Point {
@@ -70,13 +70,13 @@ const CLEAR_ALL_CELL: Point = Point {
 };
 
 /// The dismiss button `✕` of the newest card, on body row `0`.
-const NEWEST_CARD_DISMISS_BUTTON_CELL: Point = Point { column: 75, row: 4 };
+const NEWEST_CARD_DISMISS_BUTTON_CELL: Point = Point { column: 75, row: 2 };
 
 /// A header cell of the second newest card, on body row `5`.
-const SECOND_CARD_HEADER_CELL: Point = Point { column: 60, row: 9 };
+const SECOND_CARD_HEADER_CELL: Point = Point { column: 60, row: 7 };
 
 /// The dismiss button `✕` of the second newest card, on body row `4`.
-const SECOND_CARD_DISMISS_BUTTON_CELL: Point = Point { column: 75, row: 8 };
+const SECOND_CARD_DISMISS_BUTTON_CELL: Point = Point { column: 75, row: 6 };
 
 /// A cell of a top-right toast's close control ` ✕ `.
 const TOAST_CLOSE_CONTROL_CELL: Point = Point { column: 76, row: 1 };
@@ -89,7 +89,7 @@ const TOP_LEFT_TOAST_CLOSE_CONTROL_CELL: Point = Point { column: 20, row: 1 };
 const TOAST_FOCUS_PANE_CONTROL_CELL: Point = Point { column: 73, row: 1 };
 
 /// The focus button `↗` of the newest card, on body row `0`.
-const NEWEST_CARD_FOCUS_PANE_BUTTON_CELL: Point = Point { column: 73, row: 4 };
+const NEWEST_CARD_FOCUS_PANE_BUTTON_CELL: Point = Point { column: 73, row: 2 };
 
 /// The text of the entry [`take_blocked_pane_post`] posts.
 const BLOCKED_PANE_TEXT: &str = "agents › pane …a1b2 · codex: blocked";
@@ -113,7 +113,7 @@ fn build_sliding_center_client() -> (Client, MouseFrame) {
 
 /// `mouse_frame` as `client` paints it now: with the viewer chrome `client`
 /// holds, and the notification cards and the toast that chrome draws.
-fn paint_mouse_frame(client: &Client, mouse_frame: &MouseFrame) -> MouseFrame {
+fn paint_mouse_frame(client: &mut Client, mouse_frame: &MouseFrame) -> MouseFrame {
     let mut painted_mouse_frame = mouse_frame.clone();
     painted_mouse_frame.viewer_chrome = client.build_viewer_chrome(
         mouse_frame.client_snapshot.active_tab_id,
@@ -122,6 +122,13 @@ fn paint_mouse_frame(client: &Client, mouse_frame: &MouseFrame) -> MouseFrame {
     painted_mouse_frame.drawn_notifications =
         client.build_drawn_notifications(painted_mouse_frame.build_frame_layout());
     painted_mouse_frame
+}
+
+/// An `80x24` frame that draws what `client` shows now, its open center
+/// included.
+pub(crate) fn paint_center_frame(client: &mut Client) -> MouseFrame {
+    let (_, mouse_frame) = build_center_client();
+    paint_mouse_frame(client, &mouse_frame)
 }
 
 /// `mouse_frame` with a `viewport_size` viewport and the compiled-in region
@@ -279,7 +286,7 @@ fn the_keys_of_the_open_center_fire_its_actions() {
             KeyOutcome::Fire(build_core_fired_action("clear-notifications")),
             KeyOutcome::Fire(build_core_fired_action("dismiss-selected-notification")),
             KeyOutcome::Fire(build_core_fired_action("accept-selected-question")),
-            KeyOutcome::Fire(build_core_fired_action("decline-selected-question")),
+            KeyOutcome::Fire(build_core_fired_action("deny-selected-question")),
             KeyOutcome::Fire(build_core_fired_action("select-newer-notification")),
             KeyOutcome::Fire(build_core_fired_action("select-older-notification")),
             KeyOutcome::Fire(build_core_fired_action("toggle-notification-center")),
@@ -309,14 +316,14 @@ fn the_close_action_closes_the_center_and_keeps_every_entry() {
 }
 
 #[test]
-fn the_clear_action_removes_every_entry_and_closes_the_center() {
+fn the_clear_action_removes_every_entry_and_keeps_the_center_open() {
     let (mut client, mouse_frame) = build_center_client();
     post_own_entries(&mut client, 2);
     open_center(&mut client, &mouse_frame);
 
     client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
 
-    assert_eq!(get_center(&client), None);
+    assert!(client.notification_history.is_notification_center_open());
     assert_eq!(list_merged_entry_texts(&client), Vec::<String>::new());
     assert_eq!(
         client.build_notification_button(),
@@ -369,7 +376,7 @@ fn the_select_actions_step_one_card_and_scroll_the_fewest_rows_that_show_it() {
     }
 
     // Card `entry 29 - n` takes body rows `4n..4n + 4`, and the body shows
-    // 17 rows.
+    // 19 rows.
     let build_step =
         |text: &str, scroll_row_offset| (Some(text.to_string()), Some(scroll_row_offset));
     assert_eq!(past_the_newest, build_step("entry 29", 0));
@@ -379,16 +386,16 @@ fn the_select_actions_step_one_card_and_scroll_the_fewest_rows_that_show_it() {
             build_step("entry 28", 0),
             build_step("entry 27", 0),
             build_step("entry 26", 0),
-            build_step("entry 25", 3),
-            build_step("entry 24", 7),
+            build_step("entry 25", 1),
+            build_step("entry 24", 5),
         ]
     );
     assert_eq!(
         newer_steps,
         [
-            build_step("entry 25", 7),
-            build_step("entry 26", 7),
-            build_step("entry 27", 7),
+            build_step("entry 25", 5),
+            build_step("entry 26", 5),
+            build_step("entry 27", 5),
             build_step("entry 28", 4),
             build_step("entry 29", 0),
         ]
@@ -482,10 +489,10 @@ fn the_dismiss_action_brings_the_card_selected_next_into_view() {
     );
 
     // 29 cards take 116 rows: the oldest card, `entry 1`, takes rows 112 to
-    // 115, and the body draws from row 99 at most.
-    assert_eq!(at_the_oldest, (Some("entry 0".to_string()), Some(103)));
+    // 115, and the body draws from row 97 at most.
+    assert_eq!(at_the_oldest, (Some("entry 0".to_string()), Some(101)));
     assert_eq!(find_selected_text(&client), Some("entry 1".to_string()));
-    assert_eq!(find_scroll_row_offset(&client), Some(99));
+    assert_eq!(find_scroll_row_offset(&client), Some(97));
 }
 
 #[test]
@@ -520,10 +527,10 @@ fn a_wheel_tick_over_the_center_scrolls_it_by_the_scroll_line_count_and_stops_at
     assert_eq!(above_the_top, Some(0));
     assert_eq!(down_answer, Some(Vec::new()));
     assert_eq!(after_the_down_tick, Some(3));
-    assert_eq!(at_the_bottom, Some(103));
-    assert_eq!(below_the_bottom, Some(103));
+    assert_eq!(at_the_bottom, Some(101));
+    assert_eq!(below_the_bottom, Some(101));
     assert_eq!(sideways_answer, Some(Vec::new()));
-    assert_eq!(find_scroll_row_offset(&client), Some(103));
+    assert_eq!(find_scroll_row_offset(&client), Some(101));
 }
 
 #[test]
@@ -542,8 +549,8 @@ fn a_scroll_from_past_the_last_row_starts_from_the_row_the_center_draws() {
         .set_notification_center_scroll_row_offset(150);
     client.scroll_notification_center(false, 1, Some(&mouse_frame));
 
-    assert_eq!(after_the_up_scroll, Some(102));
-    assert_eq!(find_scroll_row_offset(&client), Some(103));
+    assert_eq!(after_the_up_scroll, Some(100));
+    assert_eq!(find_scroll_row_offset(&client), Some(101));
 }
 
 #[test]
@@ -650,7 +657,7 @@ fn a_left_press_on_the_close_button_closes_the_center_and_a_right_press_does_not
 }
 
 #[test]
-fn a_left_press_on_clear_all_clears_and_closes_the_center() {
+fn a_left_press_on_clear_all_clears_and_keeps_the_center_open() {
     let (mut client, mouse_frame) = build_center_client();
     post_own_entries(&mut client, 2);
     open_center(&mut client, &mouse_frame);
@@ -659,8 +666,23 @@ fn a_left_press_on_clear_all_clears_and_closes_the_center() {
         .handle_notification_center_mouse(build_left_mouse_press(CLEAR_ALL_CELL), &mouse_frame);
 
     assert_eq!(clear_answer, Some(Vec::new()));
-    assert_eq!(get_center(&client), None);
+    assert!(client.notification_history.is_notification_center_open());
     assert_eq!(list_merged_entry_texts(&client), Vec::<String>::new());
+}
+
+#[test]
+fn a_left_press_on_undo_clear_puts_the_cleared_entries_back() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 2);
+    open_center(&mut client, &mouse_frame);
+    client.handle_notification_center_mouse(build_left_mouse_press(CLEAR_ALL_CELL), &mouse_frame);
+
+    let undo_answer = client
+        .handle_notification_center_mouse(build_left_mouse_press(CLEAR_ALL_CELL), &mouse_frame);
+
+    assert_eq!(undo_answer, Some(Vec::new()));
+    assert!(client.notification_history.is_notification_center_open());
+    assert_eq!(list_merged_entry_texts(&client), vec!["entry 0", "entry 1"]);
 }
 
 #[test]
@@ -668,7 +690,7 @@ fn a_left_press_on_a_card_selects_it_and_on_its_dismiss_button_removes_it() {
     let (mut client, mouse_frame) = build_center_client();
     post_own_entries(&mut client, 3);
     open_center(&mut client, &mouse_frame);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let card_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(SECOND_CARD_HEADER_CELL),
@@ -681,7 +703,7 @@ fn a_left_press_on_a_card_selects_it_and_on_its_dismiss_button_removes_it() {
     );
     let texts_after_the_newest_dismiss = list_merged_entry_texts(&client);
     let selected_after_the_newest_dismiss = find_selected_text(&client);
-    let repainted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let repainted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     client.handle_notification_center_mouse(
         build_left_mouse_press(SECOND_CARD_DISMISS_BUTTON_CELL),
         &repainted_mouse_frame,
@@ -708,7 +730,7 @@ fn a_press_on_a_card_under_a_painted_keybinding_hint_popup_that_closed_selects_t
         ClientActionKind::ToggleKeybindingHintPopup,
         Some(&mouse_frame),
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     assert!(client.close_keybinding_hint_popup(), "the popup was open");
 
     let card_answer = client.handle_notification_center_mouse(
@@ -726,7 +748,7 @@ fn a_press_on_a_drawn_card_acts_on_that_card_after_a_newer_entry_arrives() {
     let (mut client, mouse_frame) = build_center_client();
     post_own_entries(&mut client, 2);
     open_center(&mut client, &mouse_frame);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     client.post_core_notification(
         NotificationSeverity::Info,
         "entry 2",
@@ -891,7 +913,7 @@ fn a_center_that_slides_out_takes_the_events_on_its_cells_and_acts_on_none() {
 fn a_press_on_the_notification_button_opens_the_center_and_a_second_press_closes_it() {
     let (mut client, mouse_frame) = build_center_client();
     post_own_entries(&mut client, 1);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     let closed_center_button_cell = get_notification_button_cell(&painted_mouse_frame);
 
     let opening_actions = client.handle_mouse(
@@ -902,7 +924,7 @@ fn a_press_on_the_notification_button_opens_the_center_and_a_second_press_closes
     let is_open_after_the_first_press = client
         .get_notification_history()
         .is_notification_center_open();
-    let repainted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let repainted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     let open_center_button_cell = get_notification_button_cell(&repainted_mouse_frame);
     let center_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(open_center_button_cell),
@@ -1209,7 +1231,7 @@ fn the_toast_takes_the_text_rows_of_its_preview_at_the_panel_width() {
 
     client.post_core_notification(
         NotificationSeverity::Error,
-        "pane …a1b2 killed by signal 9 while it wrote to a full disk",
+        "pane …a1b2 killed by signal 9 while it wrote to a full disk.",
         NonZeroU32::MIN,
         SystemTime::UNIX_EPOCH,
     );
@@ -1221,6 +1243,7 @@ fn the_toast_takes_the_text_rows_of_its_preview_at_the_panel_width() {
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 2,
+            has_more_text_rows: true,
             hidden_per_mille: 1000,
         })
     );
@@ -1247,12 +1270,15 @@ fn the_toast_clock_slides_the_toast_in_and_names_its_next_wakeup() {
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 1,
-            hidden_per_mille: 500,
+            has_more_text_rows: false,
+            hidden_per_mille: 125,
         })
     );
     assert_eq!(
         client.compute_next_notification_wakeup(compute_instant_after_milliseconds(start, 520)),
-        Some(Duration::from_millis(30))
+        Some(compute_frame_interval(
+            koshi_core::constant::DEFAULT_MAX_FRAMES_PER_SECOND
+        ))
     );
 }
 
@@ -1281,6 +1307,7 @@ fn reduced_motion_and_a_longer_toast_duration_set_the_toast_clock() {
         toast_control: None,
         toast_position: ToastPosition::TopRight,
         text_row_count: 1,
+        has_more_text_rows: false,
         hidden_per_mille: 0,
     });
     assert_eq!(first_frame, shown_toast);
@@ -1302,7 +1329,7 @@ fn a_left_press_on_the_toast_close_control_withdraws_the_toast_and_keeps_its_ent
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let press_answer = client.handle_notification_toast_mouse(
         build_left_mouse_press(TOAST_CLOSE_CONTROL_CELL),
@@ -1344,7 +1371,7 @@ fn a_press_on_a_toast_close_control_under_a_painted_keybinding_hint_popup_that_c
         ClientActionKind::ToggleKeybindingHintPopup,
         Some(&mouse_frame),
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     assert!(client.close_keybinding_hint_popup(), "the popup was open");
 
     let press_answer = client.handle_notification_toast_mouse(
@@ -1381,7 +1408,7 @@ fn the_pointer_on_the_toast_close_control_hovers_no_pane() {
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let hovered_pane_ids: Vec<Option<PaneId>> = [PANE_CONTENT_CELL, TOAST_CLOSE_CONTROL_CELL]
         .into_iter()
@@ -1408,7 +1435,7 @@ fn a_press_on_a_drawn_toast_close_control_leaves_the_toast_that_replaced_it() {
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     client.advance_notification_clocks(
         compute_instant_after_milliseconds(start, 1500),
         false,
@@ -1449,6 +1476,7 @@ fn a_press_on_a_drawn_toast_close_control_leaves_the_toast_that_replaced_it() {
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 1,
+            has_more_text_rows: false,
             hidden_per_mille: 0,
         })
     );
@@ -1465,7 +1493,7 @@ fn a_right_press_on_the_toast_close_control_is_taken_and_keeps_the_toast() {
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let press_answer = client.handle_notification_toast_mouse(
         build_right_mouse_press(TOAST_CLOSE_CONTROL_CELL),
@@ -1484,6 +1512,7 @@ fn a_right_press_on_the_toast_close_control_is_taken_and_keeps_the_toast() {
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 1,
+            has_more_text_rows: false,
             hidden_per_mille: 0,
         })
     );
@@ -1501,7 +1530,7 @@ fn a_press_on_the_toast_body_opens_the_center_on_its_entry_and_a_motion_on_its_c
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     let toast_notification_id = client
         .notification_history
         .find_toast_notification_id()
@@ -1555,7 +1584,7 @@ fn two_viewers_of_one_session_keep_their_own_toast_setting_and_clear_state() {
     let posted_entry = session_queue
         .post_core_entry(
             NotificationSeverity::Error,
-            "pane …a1b2 killed by signal 9",
+            "pane …a1b2 killed by signal 9.",
             None,
             NonZeroU32::MIN,
             SystemTime::UNIX_EPOCH,
@@ -1580,7 +1609,7 @@ fn two_viewers_of_one_session_keep_their_own_toast_setting_and_clear_state() {
     );
     assert_eq!(
         list_merged_entry_texts(&quiet_client),
-        vec!["pane …a1b2 killed by signal 9"]
+        vec!["pane …a1b2 killed by signal 9."]
     );
     assert_eq!(
         list_merged_entry_texts(&toasting_client),
@@ -1623,7 +1652,7 @@ fn build_blocked_pane_toast_client() -> (Client, MouseFrame, PaneId) {
     let pane_id = PaneId::new();
     take_blocked_pane_post(&mut client, pane_id);
     client.advance_notification_clocks(Instant::now(), false, &|_| false);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     (client, painted_mouse_frame, pane_id)
 }
 
@@ -1732,7 +1761,7 @@ fn a_press_on_the_toast_focus_control_closes_the_open_tray() {
     let pane_id = PaneId::new();
     take_blocked_pane_post(&mut client, pane_id);
     client.advance_notification_clocks(Instant::now(), false, &|_| false);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let press_answer = client.handle_notification_toast_mouse(
         build_left_mouse_press(TOAST_FOCUS_PANE_CONTROL_CELL),
@@ -1749,7 +1778,7 @@ fn a_left_press_on_a_cards_focus_button_closes_the_center_and_returns_a_focus_pa
     let pane_id = PaneId::new();
     take_blocked_pane_post(&mut client, pane_id);
     open_center(&mut client, &mouse_frame);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let press_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(NEWEST_CARD_FOCUS_PANE_BUTTON_CELL),
@@ -1769,7 +1798,7 @@ fn a_press_on_the_focus_button_of_a_card_whose_pane_closed_since_the_paint_keeps
     let pane_id = PaneId::new();
     take_blocked_pane_post(&mut client, pane_id);
     open_center(&mut client, &mouse_frame);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     client.apply_notification_pane_removal(pane_id);
 
     let press_answer = client.handle_notification_center_mouse(
@@ -1831,12 +1860,12 @@ fn build_download_offer_center_client() -> (Client, TransferId, TransferId) {
     let first_download_id = TransferId::from_bytes([1; 32]);
     let second_download_id = TransferId::from_bytes([2; 32]);
     assert!(client.post_download_offer_notification(
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
         first_download_id,
         SystemTime::UNIX_EPOCH,
     ));
     assert!(client.post_download_offer_notification(
-        "desk sends b.pdf (1.5 kB) to your Downloads folder",
+        "desk sends b.pdf (1.5 kB) to your Downloads folder.",
         second_download_id,
         SystemTime::UNIX_EPOCH,
     ));
@@ -1866,7 +1895,7 @@ fn two_download_offers_with_the_same_text_stay_two_entries() {
     let mut client = build_test_client();
     for download_id_byte in [1, 2] {
         assert!(client.post_download_offer_notification(
-            "desk sends a.pdf (1.5 kB) to your Downloads folder",
+            "desk sends a.pdf (1.5 kB) to your Downloads folder.",
             TransferId::from_bytes([download_id_byte; 32]),
             SystemTime::UNIX_EPOCH,
         ));
@@ -1886,10 +1915,13 @@ fn enter_on_a_selected_download_offer_queues_save_and_removes_its_entry() {
     let (mut client, first_download_id, second_download_id) = build_download_offer_center_client();
     select_entry_with_text(
         &mut client,
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
     );
 
-    client.answer_selected_download(DownloadAnswer::Save, None);
+    let (_, mouse_frame) = build_center_client();
+    let mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+
+    client.answer_selected_download(DownloadAnswer::Save, Some(&mouse_frame));
 
     assert_eq!(
         client.take_download_answers(),
@@ -1907,7 +1939,7 @@ fn an_answer_key_on_an_entry_that_is_no_download_offer_changes_nothing() {
     let (mut client, first_download_id, second_download_id) = build_download_offer_center_client();
     select_entry_with_text(&mut client, "pane closed");
 
-    client.answer_selected_download(DownloadAnswer::Decline, None);
+    client.answer_selected_download(DownloadAnswer::Deny, None);
 
     assert_eq!(client.take_download_answers(), Vec::new());
     assert_eq!(
@@ -1921,7 +1953,7 @@ fn dismissing_a_selected_download_offer_keeps_it_and_answers_nothing() {
     let (mut client, first_download_id, second_download_id) = build_download_offer_center_client();
     select_entry_with_text(
         &mut client,
-        "desk sends b.pdf (1.5 kB) to your Downloads folder",
+        "desk sends b.pdf (1.5 kB) to your Downloads folder.",
     );
 
     client.dismiss_selected_notification(None);
@@ -1943,8 +1975,8 @@ fn clear_all_keeps_every_download_offer_and_answers_nothing() {
     assert_eq!(
         list_test_entry_texts(&client),
         vec![
-            "desk sends a.pdf (1.5 kB) to your Downloads folder".to_string(),
-            "desk sends b.pdf (1.5 kB) to your Downloads folder".to_string(),
+            "desk sends a.pdf (1.5 kB) to your Downloads folder.".to_string(),
+            "desk sends b.pdf (1.5 kB) to your Downloads folder.".to_string(),
         ]
     );
     assert_eq!(
@@ -1957,7 +1989,7 @@ fn clear_all_keeps_every_download_offer_and_answers_nothing() {
 fn a_full_history_evicts_its_oldest_entry_that_asks_about_no_download() {
     let mut client = build_test_client();
     assert!(client.post_download_offer_notification(
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
         TransferId::from_bytes([1; 32]),
         SystemTime::UNIX_EPOCH,
     ));
@@ -1975,7 +2007,7 @@ fn a_full_history_evicts_its_oldest_entry_that_asks_about_no_download() {
     assert_eq!(entry_texts.len(), 256);
     assert_eq!(
         entry_texts[0],
-        "desk sends a.pdf (1.5 kB) to your Downloads folder"
+        "desk sends a.pdf (1.5 kB) to your Downloads folder."
     );
     assert_eq!(entry_texts[1], "notice 1");
 }
@@ -1985,7 +2017,7 @@ fn a_full_history_evicts_its_oldest_entry_that_asks_about_no_download() {
 pub(crate) fn fill_with_questions(client: &mut Client) {
     for download_id_byte in 0..=254 {
         assert!(client.post_download_offer_notification(
-            "desk sends a.pdf (1.5 kB) to your Downloads folder",
+            "desk sends a.pdf (1.5 kB) to your Downloads folder.",
             TransferId::from_bytes([download_id_byte; 32]),
             SystemTime::UNIX_EPOCH,
         ));
@@ -1999,12 +2031,11 @@ fn a_history_full_of_questions_takes_no_other_question_and_every_notice() {
     let now = SystemTime::UNIX_EPOCH;
 
     assert!(!client.post_download_offer_notification(
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
         TransferId::from_bytes([255; 32]),
         now,
     ));
     assert!(!client.post_remote_action_request_notification("desk", now));
-    assert!(!client.post_clicked_file_notification("Open run.sh of desk?", now));
     for notice_text in ["first notice", "second notice"] {
         client.post_core_notification(
             NotificationSeverity::Info,
@@ -2065,11 +2096,11 @@ fn a_question_of_a_session_that_finds_no_place_says_so() {
                     now,
                 )
             },
-            format!("{pane_label} on desk asks to use your ssh agent (SSH_AUTH_SOCK)"),
+            format!("{pane_label} on desk asks to use your ssh agent (SSH_AUTH_SOCK)."),
         ),
         (
             &|client| client.post_clipboard_read_request_notification(pane_id, "desk", 1, now),
-            format!("{pane_label} on desk asks to read your clipboard"),
+            format!("{pane_label} on desk asks to read your clipboard."),
         ),
     ];
     for (post_question, question_text) in post_questions {
@@ -2087,7 +2118,7 @@ fn a_question_of_a_session_that_finds_no_place_says_so() {
         assert_eq!(
             newest_entry.text,
             format!(
-                "{question_text}, and koshi could not ask you: 255 questions wait in this terminal"
+                "{question_text} koshi could not ask you, because 255 questions wait in this terminal."
             )
         );
     }
@@ -2106,7 +2137,7 @@ fn list_test_entry_texts(client: &Client) -> Vec<String> {
 fn a_shown_download_offer_toast_draws_the_download_answer_controls() {
     let mut client = build_test_client();
     assert!(client.post_download_offer_notification(
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
         TransferId::from_bytes([1; 32]),
         SystemTime::UNIX_EPOCH,
     ));
@@ -2126,7 +2157,7 @@ fn a_shown_download_offer_toast_draws_the_download_answer_controls() {
 fn build_download_offer_toast_client() -> (Client, MouseFrame, Instant) {
     let (mut client, mouse_frame) = build_sliding_center_client();
     assert!(client.post_download_offer_notification(
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
         TransferId::from_bytes([1; 32]),
         SystemTime::UNIX_EPOCH,
     ));
@@ -2137,7 +2168,7 @@ fn build_download_offer_toast_client() -> (Client, MouseFrame, Instant) {
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     (client, painted_mouse_frame, start)
 }
 
@@ -2183,7 +2214,7 @@ fn a_left_press_on_the_toast_decline_control_queues_decline_and_removes_the_offe
     let decline_cell = find_region_cell(
         &painted_mouse_frame,
         HitRegion::NotificationToastQuestionAnswer {
-            question_answer: QuestionAnswer::DeclineDownload,
+            question_answer: QuestionAnswer::DenyDownload,
         },
     );
 
@@ -2195,7 +2226,7 @@ fn a_left_press_on_the_toast_decline_control_queues_decline_and_removes_the_offe
     assert_eq!(press_answer, Some(Vec::new()));
     assert_eq!(
         client.take_download_answers(),
-        vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Decline)]
+        vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Deny)]
     );
     assert_eq!(list_test_download_offer_ids(&client), Vec::new());
 }
@@ -2289,7 +2320,7 @@ fn build_open_request_toast_client(can_trust_url_scheme: bool) -> (Client, Mouse
         false,
         &|_| false,
     );
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
     (client, painted_mouse_frame, start)
 }
 
@@ -2364,10 +2395,10 @@ fn a_left_press_on_always_on_an_open_request_card_queues_always_and_removes_the_
         SystemTime::UNIX_EPOCH,
     ));
     open_center(&mut client, &mouse_frame);
-    let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     let press_answer = client.handle_notification_center_mouse(
-        build_left_mouse_press(Point { column: 66, row: 4 }),
+        build_left_mouse_press(Point { column: 66, row: 2 }),
         &painted_mouse_frame,
     );
 
@@ -2404,7 +2435,7 @@ fn take_queued_test_answers(client: &mut Client) -> QueuedTestAnswers {
 /// Post the download offer `[1; 32]`.
 fn post_test_download_offer(client: &mut Client) {
     assert!(client.post_download_offer_notification(
-        "desk sends a.pdf (1.5 kB) to your Downloads folder",
+        "desk sends a.pdf (1.5 kB) to your Downloads folder.",
         TransferId::from_bytes([1; 32]),
         SystemTime::UNIX_EPOCH,
     ));
@@ -2472,7 +2503,7 @@ fn list_test_questions() -> Vec<TestQuestion> {
                 ..QueuedTestAnswers::default()
             },
             declined_answers: QueuedTestAnswers {
-                download_answers: vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Decline)],
+                download_answers: vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Deny)],
                 ..QueuedTestAnswers::default()
             },
         },
@@ -2542,11 +2573,12 @@ fn accepting_and_declining_answer_a_selected_question_of_every_kind_and_remove_i
     {
         for (client_action_kind, expected_answers) in [
             (ClientActionKind::AcceptSelectedQuestion, accepted_answers),
-            (ClientActionKind::DeclineSelectedQuestion, declined_answers),
+            (ClientActionKind::DenySelectedQuestion, declined_answers),
         ] {
             let (mut client, mouse_frame) = build_center_client();
             post_question(&mut client);
             open_center(&mut client, &mouse_frame);
+            let mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
             client.apply_client_action(client_action_kind, Some(&mouse_frame));
 
@@ -2577,9 +2609,9 @@ fn a_withdrawn_question_of_every_kind_leaves_the_next_question_unselected_and_un
         (withdrawn_question.withdraw_question)(&mut client);
         for client_action_kind in [
             ClientActionKind::AcceptSelectedQuestion,
-            ClientActionKind::DeclineSelectedQuestion,
+            ClientActionKind::DenySelectedQuestion,
             ClientActionKind::SaveSelectedDownload,
-            ClientActionKind::DeclineSelectedDownload,
+            ClientActionKind::DenySelectedDownload,
             ClientActionKind::DismissSelectedNotification,
         ] {
             client.apply_client_action(client_action_kind, Some(&mouse_frame));
@@ -2596,6 +2628,7 @@ fn a_withdrawn_question_of_every_kind_leaves_the_next_question_unselected_and_un
             ClientActionKind::SelectOlderNotification,
             Some(&mouse_frame),
         );
+        let mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
         client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
 
         assert_eq!(
@@ -2613,15 +2646,9 @@ fn an_answer_key_pressed_twice_answers_one_question_and_leaves_the_next_unselect
             ClientActionKind::AcceptSelectedQuestion,
             DownloadAnswer::Save,
         ),
-        (
-            ClientActionKind::DeclineSelectedQuestion,
-            DownloadAnswer::Decline,
-        ),
+        (ClientActionKind::DenySelectedQuestion, DownloadAnswer::Deny),
         (ClientActionKind::SaveSelectedDownload, DownloadAnswer::Save),
-        (
-            ClientActionKind::DeclineSelectedDownload,
-            DownloadAnswer::Decline,
-        ),
+        (ClientActionKind::DenySelectedDownload, DownloadAnswer::Deny),
     ] {
         let (mut client, mouse_frame) = build_center_client();
         post_test_remote_action_request(&mut client);
@@ -2632,6 +2659,7 @@ fn an_answer_key_pressed_twice_answers_one_question_and_leaves_the_next_unselect
         ));
         post_test_download_offer(&mut client);
         open_center(&mut client, &mouse_frame);
+        let mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
         client.apply_client_action(client_action_kind, Some(&mouse_frame));
         client.apply_client_action(client_action_kind, Some(&mouse_frame));
@@ -2658,6 +2686,7 @@ fn the_center_closes_after_its_last_question_is_answered_and_its_plain_cards_sta
     post_own_entries(&mut client, 1);
     post_test_open_request(&mut client);
     open_center(&mut client, &mouse_frame);
+    let mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
 
     client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
 
@@ -2665,10 +2694,7 @@ fn the_center_closes_after_its_last_question_is_answered_and_its_plain_cards_sta
     assert!(client.notification_history.is_notification_center_open());
 
     select_entry_with_text(&mut client, REMOTE_ACTION_QUESTION_TEXT);
-    client.apply_client_action(
-        ClientActionKind::DeclineSelectedQuestion,
-        Some(&mouse_frame),
-    );
+    client.apply_client_action(ClientActionKind::DenySelectedQuestion, Some(&mouse_frame));
 
     assert!(!client.notification_history.is_notification_center_open());
     assert_eq!(list_merged_entry_texts(&client), vec!["entry 0"]);
@@ -2678,7 +2704,7 @@ fn the_center_closes_after_its_last_question_is_answered_and_its_plain_cards_sta
 fn accepting_and_declining_do_nothing_on_a_plain_card_and_on_a_closed_center() {
     for client_action_kind in [
         ClientActionKind::AcceptSelectedQuestion,
-        ClientActionKind::DeclineSelectedQuestion,
+        ClientActionKind::DenySelectedQuestion,
     ] {
         let (mut client, mouse_frame) = build_center_client();
         post_test_remote_action_request(&mut client);
@@ -2722,6 +2748,238 @@ fn dismissing_and_clearing_keep_a_question_of_every_kind() {
     }
 }
 
+/// A client whose center opened on the question whether `desk` may act on this
+/// machine, with the plain card `entry 0` below it.
+fn build_question_center_client() -> (Client, MouseFrame) {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 1);
+    post_test_remote_action_request(&mut client);
+    open_center(&mut client, &mouse_frame);
+    (client, mouse_frame)
+}
+
+#[test]
+fn a_question_that_ends_with_no_answer_closes_the_center_that_opened_for_it() {
+    for TestQuestion {
+        post_question,
+        withdraw_question,
+        ..
+    } in list_test_questions()
+    {
+        let (mut client, mouse_frame) = build_center_client();
+        post_question(&mut client);
+        open_center(&mut client, &mouse_frame);
+        client.close_notification_center_without_questions();
+        assert!(client.notification_history.is_notification_center_open());
+
+        withdraw_question(&mut client);
+        client.close_notification_center_without_questions();
+
+        assert!(!client.notification_history.is_notification_center_open());
+    }
+}
+
+#[test]
+fn a_press_on_the_last_answer_of_a_card_closes_the_center_that_opened_for_it() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_test_open_request(&mut client);
+    open_center(&mut client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+
+    client.handle_notification_center_mouse(
+        build_left_mouse_press(Point { column: 66, row: 2 }),
+        &painted_mouse_frame,
+    );
+
+    assert_eq!(
+        client.take_viewer_open_answers(),
+        vec![(7, ViewerOpenAnswer::AlwaysOpen)]
+    );
+    assert!(!client.notification_history.is_notification_center_open());
+}
+
+#[test]
+fn a_center_opened_with_no_question_stays_after_its_last_question() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 1);
+    open_center(&mut client, &mouse_frame);
+    post_test_remote_action_request(&mut client);
+    select_entry_with_text(&mut client, REMOTE_ACTION_QUESTION_TEXT);
+
+    client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
+    client.close_notification_center_without_questions();
+
+    assert!(client.notification_history.is_notification_center_open());
+}
+
+#[test]
+fn a_center_that_the_person_uses_stays_after_its_last_question() {
+    let use_the_center: [fn(&mut Client, &MouseFrame); 3] = [
+        |client, mouse_frame| {
+            client
+                .apply_client_action(ClientActionKind::SelectOlderNotification, Some(mouse_frame));
+        },
+        |client, mouse_frame| {
+            client.scroll_notification_center(false, 1, Some(mouse_frame));
+        },
+        |client, mouse_frame| {
+            client.apply_client_action(ClientActionKind::ClearNotifications, Some(mouse_frame));
+        },
+    ];
+    for use_center in use_the_center {
+        let (mut client, mouse_frame) = build_question_center_client();
+        let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+
+        use_center(&mut client, &painted_mouse_frame);
+        client.remove_remote_action_request_notification();
+        client.close_notification_center_without_questions();
+
+        assert!(client.notification_history.is_notification_center_open());
+    }
+}
+
+#[test]
+fn a_key_read_while_the_screen_draws_the_closed_center_is_held_back() {
+    let (mut client, _mouse_frame) = build_question_center_client();
+    let painted_at = Instant::now();
+    client.record_painted_notification_center(true, painted_at);
+    client.remove_remote_action_request_notification();
+
+    assert!(client.is_key_for_closed_center(painted_at));
+    client.record_painted_notification_center(true, painted_at);
+    assert!(client.is_key_for_closed_center(compute_instant_after_milliseconds(painted_at, 5)));
+    client.record_painted_notification_center(
+        false,
+        compute_instant_after_milliseconds(painted_at, 10),
+    );
+    assert!(client.is_key_for_closed_center(compute_instant_after_milliseconds(painted_at, 9)));
+    assert!(!client.is_key_for_closed_center(compute_instant_after_milliseconds(painted_at, 11)));
+    assert!(!client.is_key_for_closed_center(painted_at));
+}
+
+#[test]
+fn a_center_opened_again_before_the_next_frame_takes_the_keys() {
+    let (mut client, mouse_frame) = build_question_center_client();
+    client.record_painted_notification_center(true, Instant::now());
+    client.remove_remote_action_request_notification();
+    client.close_notification_center_without_questions();
+
+    open_center(&mut client, &mouse_frame);
+
+    assert!(!client.is_key_for_closed_center(Instant::now()));
+}
+
+#[test]
+fn a_center_that_no_frame_drew_holds_back_no_key() {
+    let (mut client, _mouse_frame) = build_question_center_client();
+
+    client.remove_remote_action_request_notification();
+
+    assert!(!client.is_key_for_closed_center(Instant::now()));
+}
+
+#[test]
+fn a_center_that_the_person_closes_holds_back_no_key() {
+    let (mut client, mouse_frame) = build_question_center_client();
+    client.record_painted_notification_center(true, Instant::now());
+
+    client.apply_client_action(
+        ClientActionKind::CloseNotificationCenter,
+        Some(&mouse_frame),
+    );
+
+    assert!(!client.is_key_for_closed_center(Instant::now()));
+}
+
+#[test]
+fn undo_puts_the_cleared_entries_back_before_the_ones_that_arrived_since() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 2);
+    post_test_remote_action_request(&mut client);
+    open_center(&mut client, &mouse_frame);
+    client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
+    client.post_core_notification(
+        NotificationSeverity::Info,
+        "after the clear",
+        NonZeroU32::MIN,
+        SystemTime::UNIX_EPOCH,
+    );
+
+    client.apply_client_action(ClientActionKind::UndoNotificationClear, Some(&mouse_frame));
+    client.apply_client_action(ClientActionKind::UndoNotificationClear, Some(&mouse_frame));
+
+    assert_eq!(
+        list_merged_entry_texts(&client),
+        vec![
+            "entry 0",
+            "entry 1",
+            REMOTE_ACTION_QUESTION_TEXT,
+            "after the clear"
+        ]
+    );
+    assert!(!client.notification_history.has_cleared_entries());
+}
+
+#[test]
+fn undo_leaves_out_a_question_that_ended_since_the_clear() {
+    let (mut client, mouse_frame) = build_question_center_client();
+    client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
+    client.remove_remote_action_request_notification();
+
+    client.apply_client_action(ClientActionKind::UndoNotificationClear, Some(&mouse_frame));
+
+    assert_eq!(list_merged_entry_texts(&client), vec!["entry 0"]);
+}
+
+#[test]
+fn a_second_clear_that_removes_nothing_keeps_the_first_one_to_undo() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 1);
+    open_center(&mut client, &mouse_frame);
+
+    client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
+    client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
+    client.apply_client_action(ClientActionKind::UndoNotificationClear, Some(&mouse_frame));
+
+    assert_eq!(list_merged_entry_texts(&client), vec!["entry 0"]);
+}
+
+#[test]
+fn closing_the_center_ends_the_undo() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_own_entries(&mut client, 1);
+    open_center(&mut client, &mouse_frame);
+    client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
+
+    client.apply_client_action(
+        ClientActionKind::CloseNotificationCenter,
+        Some(&mouse_frame),
+    );
+    open_center(&mut client, &mouse_frame);
+    client.apply_client_action(ClientActionKind::UndoNotificationClear, Some(&mouse_frame));
+
+    assert_eq!(list_merged_entry_texts(&client), Vec::<String>::new());
+}
+
+#[test]
+fn undo_on_one_terminal_puts_back_only_its_own_entries() {
+    let (mut first_client, mouse_frame) = build_center_client();
+    let (mut second_client, _) = build_center_client();
+    for client in [&mut first_client, &mut second_client] {
+        post_own_entries(client, 1);
+        open_center(client, &mouse_frame);
+        client.apply_client_action(ClientActionKind::ClearNotifications, Some(&mouse_frame));
+    }
+
+    first_client.apply_client_action(ClientActionKind::UndoNotificationClear, Some(&mouse_frame));
+
+    assert_eq!(list_merged_entry_texts(&first_client), vec!["entry 0"]);
+    assert_eq!(
+        list_merged_entry_texts(&second_client),
+        Vec::<String>::new()
+    );
+}
+
 /// The text of the question whether `desk` may act on this machine.
 const REMOTE_ACTION_QUESTION_TEXT: &str =
     "Let desk act on this machine? It can open links and files, forward its ports, and ask for \
@@ -2741,7 +2999,7 @@ fn the_center_opens_with_its_newest_question_selected_and_in_view() {
         find_selected_text(&client),
         Some(REMOTE_ACTION_QUESTION_TEXT.to_string())
     );
-    assert_eq!(find_scroll_row_offset(&client), Some(15));
+    assert_eq!(find_scroll_row_offset(&client), Some(13));
 
     client.close_notification_center();
     post_test_open_request(&mut client);
@@ -2769,12 +3027,13 @@ fn a_left_press_on_each_remote_action_toast_answer_records_it_and_removes_the_qu
             false,
             &|_| false,
         );
-        let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
+        let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
         assert_eq!(
             client.build_notification_toast(&mouse_frame.committed_regions),
             Some(NotificationToast {
                 toast_position: ToastPosition::TopRight,
                 text_row_count: 8,
+                has_more_text_rows: false,
                 hidden_per_mille: 0,
                 toast_control: Some(ToastControl::QuestionAnswers(QuestionKind::RemoteActions)),
             })
@@ -2824,47 +3083,313 @@ fn a_remote_action_answer_on_a_download_offer_changes_nothing() {
 }
 
 #[test]
-fn a_left_press_on_each_clicked_file_answer_says_whether_it_opens() {
-    for (question_answer, should_open) in [
-        (QuestionAnswer::Open, true),
-        (QuestionAnswer::DenyOpen, false),
+fn a_question_that_arrives_while_the_center_is_open_takes_no_key_already_on_its_way() {
+    for own_entry_count in [0, 1] {
+        let (mut client, mouse_frame) = build_center_client();
+        post_own_entries(&mut client, own_entry_count);
+        open_center(&mut client, &mouse_frame);
+
+        post_test_remote_action_request(&mut client);
+        for client_action_kind in [
+            ClientActionKind::AcceptSelectedQuestion,
+            ClientActionKind::DenySelectedQuestion,
+            ClientActionKind::OpenSelectedNotification,
+        ] {
+            client.apply_client_action(client_action_kind, Some(&mouse_frame));
+        }
+
+        assert_eq!(
+            client.answered_can_server_act_on_viewer, None,
+            "{own_entry_count} entries under the question"
+        );
+        assert!(client
+            .get_notification_history()
+            .is_notification_center_open());
+    }
+}
+
+#[test]
+fn opening_the_selected_card_goes_to_its_pane_and_closes_the_center() {
+    let (mut client, mouse_frame) = build_center_client();
+    let pane_id = PaneId::new();
+    take_blocked_pane_post(&mut client, pane_id);
+    open_center(&mut client, &mouse_frame);
+
+    let open_answer = client.apply_client_action(
+        ClientActionKind::OpenSelectedNotification,
+        Some(&mouse_frame),
+    );
+
+    let PlacementInputAction::SubmitCommand { command, .. } = open_answer else {
+        panic!("the card's pane takes a command: {open_answer:?}");
+    };
+    assert_eq!(
+        command,
+        Command::FocusPane(FocusPaneArgs {
+            focus_target: FocusTarget::Pane(pane_id),
+            client_id: None,
+        })
+    );
+    assert!(!client
+        .get_notification_history()
+        .is_notification_center_open());
+}
+
+#[test]
+fn opening_a_question_card_or_a_card_about_no_pane_answers_nothing_and_keeps_the_center_open() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_test_remote_action_request(&mut client);
+    post_own_entries(&mut client, 1);
+    open_center(&mut client, &mouse_frame);
+
+    let on_the_question = client.apply_client_action(
+        ClientActionKind::OpenSelectedNotification,
+        Some(&mouse_frame),
+    );
+    client.apply_client_action(
+        ClientActionKind::SelectNewerNotification,
+        Some(&mouse_frame),
+    );
+    let on_the_plain_card = client.apply_client_action(
+        ClientActionKind::OpenSelectedNotification,
+        Some(&mouse_frame),
+    );
+
+    assert_eq!(on_the_question, PlacementInputAction::Consumed);
+    assert_eq!(on_the_plain_card, PlacementInputAction::Consumed);
+    assert_eq!(client.answered_can_server_act_on_viewer, None);
+    assert!(client
+        .get_notification_history()
+        .is_notification_center_open());
+}
+
+#[test]
+fn a_question_that_arrives_while_the_tray_is_open_leaves_the_tray_the_keyboard() {
+    let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
+    let mut client = build_client_viewing(&mouse_frame);
+    client.apply_client_action(ClientActionKind::ToggleFloatingPaneTray, Some(&mouse_frame));
+    let open_floating_pane_tray = client.floating_pane_tray;
+
+    post_test_remote_action_request(&mut client);
+    client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
+
+    assert_eq!(client.floating_pane_tray, open_floating_pane_tray);
+    assert_eq!(client.get_active_input_mode(), LockMode::FloatingPaneTray);
+    assert_eq!(get_center(&client), None);
+    assert_eq!(client.take_remote_action_answer(), None);
+    assert_eq!(
+        list_merged_entry_texts(&client),
+        vec![REMOTE_ACTION_QUESTION_TEXT]
+    );
+}
+
+#[test]
+fn a_question_that_arrives_while_the_popup_is_open_leaves_the_popup_the_keyboard() {
+    let (mut client, mouse_frame) = build_center_client();
+    client.apply_client_action(
+        ClientActionKind::ToggleKeybindingHintPopup,
+        Some(&mouse_frame),
+    );
+
+    post_test_remote_action_request(&mut client);
+
+    assert_eq!(
+        client.get_active_input_mode(),
+        LockMode::KeybindingHintPopup
+    );
+    assert_eq!(get_center(&client), None);
+    assert_eq!(client.take_remote_action_answer(), None);
+}
+
+#[test]
+fn a_resize_that_leaves_no_room_keeps_the_question_of_the_open_center() {
+    let (mut client, mouse_frame) = build_question_center_client();
+    let narrow_viewport_size = Size {
+        column_count: 9,
+        row_count: 24,
+    };
+    let narrow_render_snapshot = build_render_snapshot_from_mouse_frame(&resize_mouse_frame(
+        &mouse_frame,
+        narrow_viewport_size,
+    ));
+
+    client.update_notification_center(
+        &narrow_render_snapshot,
+        &CommittedRegions::build_core(narrow_viewport_size, 0),
+    );
+    let center_on_the_narrow_frame = get_center(&client);
+    open_center(&mut client, &mouse_frame);
+
+    assert_eq!(center_on_the_narrow_frame, None);
+    assert_eq!(
+        find_selected_text(&client),
+        Some(REMOTE_ACTION_QUESTION_TEXT.to_string())
+    );
+    assert_eq!(client.take_remote_action_answer(), None);
+}
+
+#[test]
+fn an_answer_on_one_terminal_leaves_the_same_question_on_another() {
+    let (mut first_client, mouse_frame) = build_question_center_client();
+    let (mut second_client, _) = build_question_center_client();
+    let mouse_frame = paint_mouse_frame(&mut first_client, &mouse_frame);
+
+    first_client.apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
+
+    assert_eq!(first_client.take_remote_action_answer(), Some(true));
+    assert_eq!(second_client.take_remote_action_answer(), None);
+    assert_eq!(
+        list_merged_entry_texts(&second_client),
+        vec!["entry 0", REMOTE_ACTION_QUESTION_TEXT]
+    );
+}
+
+#[test]
+fn a_card_taller_than_the_body_is_answered_only_after_every_row_was_shown() {
+    let (mut client, mouse_frame) = build_center_client();
+    assert!(client.post_download_offer_notification(
+        &"long offer text ".repeat(50),
+        TransferId::from_bytes([2; 32]),
+        SystemTime::UNIX_EPOCH,
+    ));
+    open_center(&mut client, &mouse_frame);
+    let mut painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+
+    let mut press_count = 0;
+    while !list_merged_entry_texts(&client).is_empty() && press_count < 20 {
+        client.apply_client_action(
+            ClientActionKind::SaveSelectedDownload,
+            Some(&painted_mouse_frame),
+        );
+        painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+        press_count += 1;
+    }
+
+    assert!(press_count > 1 && press_count < 20, "{press_count} presses");
+    assert_ne!(
+        take_queued_test_answers(&mut client),
+        QueuedTestAnswers::default()
+    );
+}
+
+#[test]
+fn a_tall_card_read_in_part_before_a_resize_is_answered_after_every_row_shows_at_the_new_width() {
+    let (mut client, mouse_frame) = build_center_client();
+    let transfer_id = TransferId::from_bytes([2; 32]);
+    assert!(client.post_download_offer_notification(
+        &"long offer text ".repeat(100),
+        transfer_id,
+        SystemTime::UNIX_EPOCH,
+    ));
+    open_center(&mut client, &mouse_frame);
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+    // The first press moves the center past the rows read at 80 columns.
+    client.apply_client_action(
+        ClientActionKind::SaveSelectedDownload,
+        Some(&painted_mouse_frame),
+    );
+    paint_mouse_frame(&mut client, &mouse_frame);
+    // The center body is 22 columns wide at 80 columns and 18 at 20.
+    let narrow_viewport_size = Size {
+        column_count: 20,
+        row_count: 24,
+    };
+    client.set_viewport_size(narrow_viewport_size);
+    let narrow_mouse_frame = resize_mouse_frame(&mouse_frame, narrow_viewport_size);
+    let mut painted_mouse_frame = paint_mouse_frame(&mut client, &narrow_mouse_frame);
+
+    let mut press_count = 0;
+    while !list_merged_entry_texts(&client).is_empty() && press_count < 40 {
+        client.apply_client_action(
+            ClientActionKind::SaveSelectedDownload,
+            Some(&painted_mouse_frame),
+        );
+        painted_mouse_frame = paint_mouse_frame(&mut client, &narrow_mouse_frame);
+        press_count += 1;
+    }
+
+    assert!(press_count > 1 && press_count < 40, "{press_count} presses");
+    assert_eq!(
+        take_queued_test_answers(&mut client).download_answers,
+        vec![(transfer_id, DownloadAnswer::Save)]
+    );
+}
+
+#[test]
+fn a_move_question_is_answered_by_y_and_n_and_never_by_open() {
+    for (client_action_kind, expected_answer) in [
+        (ClientActionKind::AcceptSelectedQuestion, Some(true)),
+        (ClientActionKind::DenySelectedQuestion, Some(false)),
+        (ClientActionKind::OpenSelectedNotification, None),
     ] {
-        let (mut client, mouse_frame) = build_sliding_center_client();
-        assert!(
-            client.post_clicked_file_notification("Open run.sh of desk?", SystemTime::UNIX_EPOCH)
-        );
-        let start = Instant::now();
-        client.advance_notification_clocks(start, false, &|_| false);
-        client.advance_notification_clocks(
-            compute_instant_after_milliseconds(start, 1000),
-            false,
-            &|_| false,
+        let (mut client, mouse_frame) = build_center_client();
+        assert!(client.post_move_request_notification(
+            "pane 1 of session work asks to move this terminal",
+            SystemTime::now(),
+        ));
+        open_center(&mut client, &mouse_frame);
+        let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+
+        client.apply_client_action(client_action_kind, Some(&painted_mouse_frame));
+
+        assert_eq!(
+            client.take_move_request_answer(),
+            expected_answer,
+            "{client_action_kind:?}"
         );
         assert_eq!(
-            client.find_toast_control(),
-            Some(ToastControl::QuestionAnswers(QuestionKind::Open))
-        );
-        let painted_mouse_frame = paint_mouse_frame(&client, &mouse_frame);
-        let answer_cell = find_region_cell(
-            &painted_mouse_frame,
-            HitRegion::NotificationToastQuestionAnswer { question_answer },
-        );
-
-        let press_answer = client.handle_notification_toast_mouse(
-            build_left_mouse_press(answer_cell),
-            &painted_mouse_frame,
-        );
-
-        assert_eq!(press_answer, Some(Vec::new()));
-
-        assert_eq!(client.take_clicked_file_answer(), Some(should_open));
-        assert_eq!(client.take_viewer_open_answers(), Vec::new());
-        assert_eq!(
-            client
-                .get_notification_history()
-                .list_merged_entries()
-                .count(),
-            0
+            client.has_move_request_question(),
+            expected_answer.is_none()
         );
     }
+}
+
+#[test]
+fn y_answers_a_question_once_the_sliding_center_draws_every_cell_where_it_rests() {
+    let (mut client, mouse_frame) = build_sliding_center_client();
+    assert!(client.post_move_request_notification(
+        "pane 1 of session work asks to move this terminal",
+        SystemTime::now(),
+    ));
+    let start = Instant::now();
+    open_center(&mut client, &mouse_frame);
+    client.advance_notification_clocks(start, false, &|_| false);
+    // 140 ms of the 160 ms slide leaves 2 thousandths of the 24 columns past
+    // the edge, which rounds to no column.
+    client.advance_notification_clocks(
+        compute_instant_after_milliseconds(start, 140),
+        false,
+        &|_| false,
+    );
+    let painted_mouse_frame = paint_mouse_frame(&mut client, &mouse_frame);
+
+    client.apply_client_action(
+        ClientActionKind::AcceptSelectedQuestion,
+        Some(&painted_mouse_frame),
+    );
+
+    assert_eq!(
+        get_center(&client).map(|notification_center| notification_center.hidden_per_mille),
+        Some(2)
+    );
+    assert_eq!(client.take_move_request_answer(), Some(true));
+}
+
+#[test]
+fn a_move_question_takes_the_place_of_the_one_before_and_no_session_waits_on_it() {
+    let (mut client, _mouse_frame) = build_center_client();
+
+    assert!(client.post_move_request_notification("first", SystemTime::now()));
+    assert!(client.post_move_request_notification("second", SystemTime::now()));
+
+    let question_texts: Vec<&str> = client
+        .get_notification_history()
+        .list_merged_entries()
+        .filter(|notification_entry| {
+            notification_entry.subject == Some(NotificationSubject::MoveRequest)
+        })
+        .map(|notification_entry| notification_entry.text.as_str())
+        .collect();
+    assert_eq!(question_texts, ["second"]);
+    assert!(!client.has_waiting_question());
 }

@@ -81,6 +81,16 @@ impl TestFollow {
         }
     }
 
+    /// Ask about each saved file on a card of its own, as after the answer
+    /// `Look at each`.
+    fn look_at_each(&mut self) {
+        self.uplink
+            .session_folder_follow
+            .as_mut()
+            .expect("the follow stands")
+            .is_looking_at_each = true;
+    }
+
     /// Hand `session_folder_change` to the attach loop's side.
     fn take_change(&mut self, session_folder_change: SessionFolderChange) {
         self.uplink.handle_session_folder_report(
@@ -103,13 +113,14 @@ impl TestFollow {
         self.client
             .notification_history
             .open_notification_center(true);
+        let mouse_frame = crate::notification_center::tests::paint_center_frame(&mut self.client);
         self.client.apply_client_action(
             if is_accepting {
                 ClientActionKind::AcceptSelectedQuestion
             } else {
-                ClientActionKind::DeclineSelectedQuestion
+                ClientActionKind::DenySelectedQuestion
             },
-            None,
+            Some(&mouse_frame),
         );
         self.uplink.apply_waiting_edit_answers(&mut self.client);
     }
@@ -269,13 +280,12 @@ fn each_state_of_a_waiting_edit_posts_its_own_question() {
         (
             WaitingEditState::NeedsChoice,
             WaitingEditQuestion::SendEdit,
-            "report.pdf has an edit that desk does not have. Send it, discard it, or show it first",
+            "report.pdf has an edit that desk does not have. Send it, discard it, or show it first.",
         ),
         (
             WaitingEditState::DeletionNeedsChoice,
             WaitingEditQuestion::SendDeletion,
-            "report.pdf is deleted on this machine, and desk still has it. Keep the file, or \
-             send the deletion",
+            "report.pdf is deleted on this machine, and desk still has it. Keep the file, or send the deletion.",
         ),
         (
             build_changed_state(),
@@ -283,13 +293,12 @@ fn each_state_of_a_waiting_edit_posts_its_own_question() {
                 server_reference: "desk".to_string(),
                 copy_file_name: "report (laptop).pdf".to_string(),
             },
-            "desk's report.pdf changed since you opened it. Yours can be saved as report \
-             (laptop).pdf, or replace it",
+            "desk's report.pdf changed since you opened it. Yours can be saved as report (laptop).pdf, or replace it.",
         ),
         (
             WaitingEditState::GoneFromServer,
             WaitingEditQuestion::RestoreDeletedFile,
-            "desk's report.pdf is gone. Yours can create it again, or be kept on this machine",
+            "desk's report.pdf is gone. Yours can create it again, or be kept on this machine.",
         ),
         (
             WaitingEditState::Refused {
@@ -297,8 +306,7 @@ fn each_state_of_a_waiting_edit_posts_its_own_question() {
                 can_send_again: true,
             },
             WaitingEditQuestion::SendEdit,
-            "desk could not save report.pdf: no space left on device. Your edit waits in the \
-             session folder's outbox. Send it again, discard it, or show it first",
+            "desk could not save report.pdf: no space left on device. Your edit waits in the session folder's outbox. Send it again, discard it, or show it first.",
         ),
         (
             WaitingEditState::Refused {
@@ -306,16 +314,14 @@ fn each_state_of_a_waiting_edit_posts_its_own_question() {
                 can_send_again: false,
             },
             WaitingEditQuestion::KeepRefusedEdit,
-            "desk could not save report.pdf: the path is a folder. Your edit waits in the session \
-             folder's outbox. Keep it on this machine, discard it, or show it first",
+            "desk could not save report.pdf: the path is a folder. Your edit waits in the session folder's outbox. Keep it on this machine, discard it, or show it first.",
         ),
         (
             WaitingEditState::Unreadable {
                 reason_text: "its record is damaged".to_string(),
             },
             WaitingEditQuestion::KeepUnreadableEdit,
-            "the edit of report.pdf that waits for desk does not read: its record is damaged. \
-             Keep it in the session folder's outbox, or discard it",
+            "The edit of report.pdf that waits for desk does not read: its record is damaged. Keep it in the session folder's outbox, or discard it.",
         ),
     ] {
         let mut test_follow = TestFollow::build();
@@ -347,8 +353,7 @@ fn an_edit_with_no_path_that_reads_is_named_a_file() {
         list_posted_entries(&test_follow.client),
         vec![(
             NotificationSeverity::Info,
-            "the edit of a file that waits for desk does not read: its record is damaged. Keep it \
-             in the session folder's outbox, or discard it"
+            "The edit of a file that waits for desk does not read: its record is damaged. Keep it in the session folder's outbox, or discard it."
                 .to_string()
         )]
     );
@@ -468,9 +473,11 @@ fn an_answer_given_before_a_newer_save_arrives_names_the_revision_the_person_saw
         .client
         .notification_history
         .open_notification_center(true);
+    let mouse_frame =
+        crate::notification_center::tests::paint_center_frame(&mut test_follow.client);
     test_follow
         .client
-        .apply_client_action(ClientActionKind::DeclineSelectedQuestion, None);
+        .apply_client_action(ClientActionKind::DenySelectedQuestion, Some(&mouse_frame));
 
     test_follow.take_change(build_edit_change(WaitingEdit {
         edit_revision: 2,
@@ -562,7 +569,7 @@ fn a_lost_server_posts_one_notice_and_a_waiting_edit_takes_its_place() {
     test_follow.take_change(unreachable_change.clone());
     let unreachable_entry = (
         NotificationSeverity::Info,
-        "desk is not reachable; the files you read before still open in /home/user/koshi/desk"
+        "desk is not reachable. The files you read before still open in `/home/user/koshi/desk`."
             .to_string(),
     );
     assert_eq!(
@@ -582,7 +589,7 @@ fn a_lost_server_posts_one_notice_and_a_waiting_edit_takes_its_place() {
         list_posted_entries(&test_follow.client),
         vec![(
             NotificationSeverity::Info,
-            "report.pdf: an edit waits for desk".to_string()
+            "An edit of report.pdf waits for desk.".to_string()
         )]
     );
 }
@@ -614,13 +621,13 @@ fn edits_that_wait_and_then_reach_the_server_show_in_one_entry() {
     for (waiting_edits, expected_text) in [
         (
             vec![build_test_edit(7, WaitingEditState::WaitingToSend)],
-            "report.pdf: an edit waits for desk",
+            "An edit of report.pdf waits for desk.",
         ),
         (
             (7..=9)
                 .map(|entry_number| build_test_edit(entry_number, WaitingEditState::WaitingToSend))
                 .collect(),
-            "3 edits wait for desk",
+            "3 edits wait for desk.",
         ),
     ] {
         test_follow.take_change(SessionFolderChange {
@@ -631,11 +638,11 @@ fn edits_that_wait_and_then_reach_the_server_show_in_one_entry() {
     }
 
     for (file_name, expected_text) in [
-        ("a.txt", "a.txt → desk · saved"),
-        ("a.txt", "a.txt → desk · saved"),
-        ("b.txt", "2 files → desk · saved"),
-        ("a.txt", "2 files → desk · saved"),
-        ("c.txt", "3 files → desk · saved"),
+        ("a.txt", "a.txt → desk · saved."),
+        ("a.txt", "a.txt → desk · saved."),
+        ("b.txt", "2 files → desk · saved."),
+        ("a.txt", "2 files → desk · saved."),
+        ("c.txt", "3 files → desk · saved."),
     ] {
         test_follow.take_change(SessionFolderChange {
             folder_event: Some(SessionFolderEvent::EditSaved {
@@ -702,14 +709,14 @@ fn a_save_more_than_ten_seconds_after_the_last_one_starts_a_new_burst() {
     assert!(!save_burst.note_save(&build_path("b.txt"), second_saved_at));
     assert_eq!(
         save_burst.format_text(&build_path("b.txt"), "desk"),
-        "2 files → desk · saved"
+        "2 files → desk · saved."
     );
 
     let late_saved_at = second_saved_at + SAVE_BURST_GAP_DURATION + Duration::from_millis(1);
     assert!(save_burst.note_save(&build_path("c.txt"), late_saved_at));
     assert_eq!(
         save_burst.format_text(&build_path("c.txt"), "desk"),
-        "c.txt → desk · saved"
+        "c.txt → desk · saved."
     );
 }
 
@@ -720,8 +727,8 @@ fn a_burst_counts_a_thousand_files_at_most() {
     for file_number in 1..=1001 {
         save_burst.note_save(&[format!("{file_number}.txt")], saved_at);
         let expected_text = match file_number {
-            999 => "999 files → desk · saved",
-            1000 | 1001 => "1000+ files → desk · saved",
+            999 => "999 files → desk · saved.",
+            1000 | 1001 => "1000+ files → desk · saved.",
             _ => continue,
         };
         assert_eq!(
@@ -746,7 +753,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             SessionFolderEvent::EditSaved {
                 path_names: vec!["docs".to_string(), "report.pdf".to_string()],
             },
-            (NotificationSeverity::Info, "report.pdf → desk · saved"),
+            (NotificationSeverity::Info, "report.pdf → desk · saved."),
         ),
         (
             SessionFolderEvent::DeletionRefused {
@@ -755,7 +762,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk kept report.pdf, which you deleted: it changed there",
+                "desk kept report.pdf, which you deleted: it changed there.",
             ),
         ),
         (
@@ -768,7 +775,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk's /home/user/proj holds 1 name that this machine cannot show: a\\b",
+                "desk's /home/user/proj holds 1 name that this machine cannot show: a\\b.",
             ),
         ),
         (
@@ -781,8 +788,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk's /home/user/proj holds 5 names that this machine cannot show: a\\b, c\\d, \
-                 e\\f and 2 more",
+                "desk's /home/user/proj holds 5 names that this machine cannot show: a\\b, c\\d, e\\f and 2 more.",
             ),
         ),
         (
@@ -791,7 +797,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk no longer accepts this terminal; its files no longer show here",
+                "desk no longer accepts this terminal. Its files no longer show here.",
             ),
         ),
         (
@@ -800,8 +806,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk no longer accepts this terminal; your edit waits in the session folder's \
-                 outbox",
+                "desk no longer accepts this terminal. Your edit waits in the session folder's outbox. To save a copy, run `koshi folder desk --keep <folder>`.",
             ),
         ),
         (
@@ -810,8 +815,7 @@ fn a_saved_edit_and_an_ended_grant_post_what_happened() {
             },
             (
                 NotificationSeverity::Warning,
-                "desk no longer accepts this terminal; your 3 edits wait in the session folder's \
-                 outbox",
+                "desk no longer accepts this terminal. Your 3 edits wait in the session folder's outbox. To save copies, run `koshi folder desk --keep <folder>`.",
             ),
         ),
     ] {
@@ -939,7 +943,7 @@ fn an_edit_kept_on_this_machine_goes_to_the_download_folder_and_its_path_shows()
             list_posted_entries(&test_follow.client),
             vec![(
                 NotificationSeverity::Info,
-                "report.pdf is kept at /home/user/received/report.pdf".to_string()
+                "report.pdf is kept at `/home/user/received/report.pdf`.".to_string()
             )]
         );
     }
@@ -992,7 +996,7 @@ fn shown_details_and_a_failed_answer_bring_the_question_back() {
             })),
             (
                 NotificationSeverity::Info,
-                "docs/report.pdf: 4 B with your edit; changed: 1 B from byte 2",
+                "docs/report.pdf: 4 B with your edit. Changed: 1 B from byte 2",
             ),
         ),
         (
@@ -1074,20 +1078,19 @@ fn the_details_of_an_edit_name_its_length_and_its_first_changed_parts() {
     for (shown_edit, expected_text) in [
         (
             build_shown_edit(0, 0),
-            "docs/report.pdf: 2.4 MB with your edit; only the length changed",
+            "docs/report.pdf: 2.4 MB with your edit. Only the length changed.",
         ),
         (
             build_shown_edit(2, 2),
-            "docs/report.pdf: 2.4 MB with your edit; changed: 512 B from byte 0, 512 B from byte \
-             4096",
+            "docs/report.pdf: 2.4 MB with your edit. Changed: 512 B from byte 0, 512 B from byte 4096.",
         ),
         (
             build_shown_edit(1, 2),
-            "docs/report.pdf: 2.4 MB with your edit; changed: 512 B from byte 0, and 1 more part",
+            "docs/report.pdf: 2.4 MB with your edit. Changed: 512 B from byte 0, and 1 more part.",
         ),
         (
             build_shown_edit(1, 4),
-            "docs/report.pdf: 2.4 MB with your edit; changed: 512 B from byte 0, and 3 more parts",
+            "docs/report.pdf: 2.4 MB with your edit. Changed: 512 B from byte 0, and 3 more parts.",
         ),
     ] {
         assert_eq!(format_shown_edit_text(&shown_edit), expected_text);
@@ -1351,8 +1354,7 @@ fn a_folder_with_stored_edits_that_did_not_open_posts_a_warning() {
         list_posted_entries(&test_follow.client),
         vec![(
             NotificationSeverity::Warning,
-            "desk does not have all your edits, and its folder did not open: desk is not \
-             reachable. They wait in the session folder's outbox"
+            "desk does not have all your edits, and its folder did not open: desk is not reachable. They wait in the session folder's outbox."
                 .to_string()
         )]
     );
@@ -1386,6 +1388,7 @@ fn list_warning_texts(client: &Client) -> Vec<String> {
 #[test]
 fn a_question_that_finds_no_place_is_asked_once_a_place_is_free() {
     let mut test_follow = TestFollow::build();
+    test_follow.look_at_each();
     for _ in 0..2 {
         test_follow.take_change(build_test_change(build_asking_edits(257)));
         test_follow
@@ -1399,8 +1402,7 @@ fn a_question_that_finds_no_place_is_asked_once_a_place_is_free() {
     assert_eq!(
         list_warning_texts(&test_follow.client),
         [
-            "report.pdf has an edit that desk does not have. Send it, discard it, or show it \
-             first, and koshi could not ask you: 255 questions wait in this terminal"
+            "report.pdf has an edit that desk does not have. Send it, discard it, or show it first. koshi could not ask you, because 255 questions wait in this terminal."
         ]
     );
 
@@ -1430,6 +1432,7 @@ fn a_question_that_finds_no_place_is_asked_once_a_place_is_free() {
 #[test]
 fn questions_without_a_place_are_tried_again_only_after_the_history_changes() {
     let mut test_follow = TestFollow::build();
+    test_follow.look_at_each();
     test_follow.take_change(build_test_change(build_asking_edits(256)));
     test_follow
         .uplink
@@ -1474,6 +1477,7 @@ fn questions_without_a_place_are_tried_again_only_after_the_history_changes() {
 #[test]
 fn a_question_that_comes_back_to_a_full_terminal_waits_for_a_place() {
     let mut test_follow = TestFollow::build();
+    test_follow.look_at_each();
     test_follow.take_change(build_test_change(build_asking_edits(256)));
     test_follow.client.remove_waiting_edit_notification(0);
     test_follow
@@ -1516,9 +1520,319 @@ fn an_edit_whose_file_moved_is_asked_about_under_its_new_name() {
         list_posted_entries(&test_follow.client),
         vec![(
             NotificationSeverity::Info,
-            "summary.pdf has an edit that desk does not have. Send it, discard it, or show it \
-             first"
+            "summary.pdf has an edit that desk does not have. Send it, discard it, or show it first."
                 .to_string()
         )]
+    );
+}
+
+/// A change with one edit of each entry number of `entry_numbers`, each in the
+/// state `NeedsChoice`.
+fn build_saved_change(entry_numbers: std::ops::RangeInclusive<u64>) -> SessionFolderChange {
+    build_test_change(
+        entry_numbers
+            .map(|entry_number| build_test_edit(entry_number, WaitingEditState::NeedsChoice))
+            .collect(),
+    )
+}
+
+/// The text of the entry about all the saved files.
+fn build_summary_text(saved_file_count: u64) -> String {
+    format!("{saved_file_count} saved files are not on desk yet.")
+}
+
+/// The texts of the entries of `client` about all the saved files.
+fn list_summary_texts(client: &Client) -> Vec<String> {
+    client
+        .get_notification_history()
+        .list_merged_entries()
+        .filter(|merged_entry| {
+            merged_entry.subject == Some(NotificationSubject::WaitingEditSummary)
+        })
+        .map(|merged_entry| merged_entry.text.clone())
+        .collect()
+}
+
+#[test]
+fn several_saved_files_are_asked_about_on_one_card_with_their_count() {
+    for saved_file_count in [2, 30, 255, 300] {
+        let mut test_follow = TestFollow::build();
+
+        test_follow.take_change(build_saved_change(1..=saved_file_count));
+
+        assert_eq!(
+            list_summary_texts(&test_follow.client),
+            [build_summary_text(saved_file_count)],
+            "{saved_file_count}"
+        );
+        assert_eq!(list_waiting_questions(&test_follow.client), []);
+    }
+}
+
+#[test]
+fn one_saved_file_is_asked_about_on_its_own_card() {
+    let mut test_follow = TestFollow::build();
+
+    test_follow.take_change(build_saved_change(7..=7));
+
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        list_waiting_questions(&test_follow.client),
+        [(7, WaitingEditQuestion::SendEdit)]
+    );
+}
+
+#[test]
+fn a_file_that_needs_another_answer_keeps_its_own_card_beside_the_count() {
+    let mut test_follow = TestFollow::build();
+    let mut waiting_edits: Vec<WaitingEdit> = (1..=27)
+        .map(|entry_number| build_test_edit(entry_number, WaitingEditState::NeedsChoice))
+        .collect();
+    waiting_edits
+        .extend((28..=29).map(|entry_number| build_test_edit(entry_number, build_changed_state())));
+    waiting_edits.push(build_test_edit(30, WaitingEditState::DeletionNeedsChoice));
+
+    test_follow.take_change(build_test_change(waiting_edits));
+
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        [build_summary_text(27)]
+    );
+    let asked_entry_numbers: Vec<u64> = list_waiting_questions(&test_follow.client)
+        .into_iter()
+        .map(|(entry_number, _)| entry_number)
+        .collect();
+    assert_eq!(asked_entry_numbers, [28, 29, 30]);
+}
+
+#[test]
+fn accepting_the_card_about_all_files_sends_one_request_that_names_each_edit() {
+    let mut test_follow = TestFollow::build();
+    let request_receiver = spawn_test_router(
+        test_follow.runtime_directory.path(),
+        vec![RouterScript {
+            answer_results: vec![RouterResult::WaitingEditAnswered(
+                WaitingEditOutcome::Applied,
+            )],
+            should_hang_up: false,
+        }],
+    );
+    test_follow.take_change(build_saved_change(1..=30));
+
+    test_follow.answer_newest_question(true);
+
+    assert_eq!(
+        request_receiver
+            .recv_timeout(REPORT_WAIT_LIMIT)
+            .expect("the router gets the request"),
+        RouterRequestKind::SendWaitingEdits {
+            server_reference: "desk".to_string(),
+            sent_edits: (1..=30)
+                .map(|entry_number| SentWaitingEdit {
+                    entry_number,
+                    edit_revision: 1,
+                })
+                .collect(),
+        }
+    );
+    test_follow.take_ended_answer();
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        Vec::<String>::new()
+    );
+    assert_eq!(list_waiting_questions(&test_follow.client), []);
+    assert_eq!(list_posted_entries(&test_follow.client), []);
+}
+
+#[test]
+fn a_send_of_all_files_that_fails_asks_about_them_again() {
+    let mut test_follow = TestFollow::build();
+    let _request_receiver = spawn_test_router(
+        test_follow.runtime_directory.path(),
+        vec![RouterScript {
+            answer_results: vec![build_refusal("the folder is closing")],
+            should_hang_up: false,
+        }],
+    );
+    test_follow.take_change(build_saved_change(1..=2));
+
+    test_follow.answer_newest_question(true);
+    test_follow.take_ended_answer();
+
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        [build_summary_text(2)]
+    );
+    assert_eq!(
+        list_posted_entries(&test_follow.client)[0],
+        (
+            NotificationSeverity::Warning,
+            "the folder is closing".to_string()
+        )
+    );
+}
+
+#[test]
+fn declining_the_card_about_all_files_asks_about_each_one_and_sends_nothing() {
+    let mut test_follow = TestFollow::build();
+    test_follow.take_change(build_saved_change(1..=3));
+
+    test_follow.answer_newest_question(false);
+    test_follow.take_change(build_saved_change(1..=3));
+
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        list_waiting_questions(&test_follow.client),
+        [
+            (1, WaitingEditQuestion::SendEdit),
+            (2, WaitingEditQuestion::SendEdit),
+            (3, WaitingEditQuestion::SendEdit),
+        ]
+    );
+}
+
+#[test]
+fn the_count_follows_the_files_that_still_wait() {
+    let mut test_follow = TestFollow::build();
+    test_follow.take_change(build_saved_change(1..=4));
+
+    test_follow.take_change(build_saved_change(3..=4));
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        [build_summary_text(2)]
+    );
+
+    test_follow.take_change(build_saved_change(4..=4));
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        list_waiting_questions(&test_follow.client),
+        [(4, WaitingEditQuestion::SendEdit)]
+    );
+
+    test_follow.take_change(build_test_change(Vec::new()));
+    assert_eq!(list_posted_entries(&test_follow.client), []);
+}
+
+#[test]
+fn an_answer_that_another_terminal_gave_first_is_reported_and_is_no_failure() {
+    let mut test_follow = TestFollow::build();
+    let _request_receiver = spawn_test_router(
+        test_follow.runtime_directory.path(),
+        vec![RouterScript {
+            answer_results: vec![RouterResult::WaitingEditAnswered(
+                WaitingEditOutcome::AnsweredElsewhere,
+            )],
+            should_hang_up: false,
+        }],
+    );
+    test_follow.take_change(build_saved_change(7..=7));
+
+    test_follow.answer_newest_question(true);
+    test_follow.take_ended_answer();
+
+    assert_eq!(
+        list_posted_entries(&test_follow.client)[0],
+        (
+            NotificationSeverity::Info,
+            "Another terminal answered the question about report.pdf.".to_string()
+        )
+    );
+}
+
+#[test]
+fn the_card_about_all_files_stays_through_a_clear_and_its_undo() {
+    let mut test_follow = TestFollow::build();
+    test_follow.take_change(build_saved_change(1..=3));
+    test_follow
+        .client
+        .notification_history
+        .open_notification_center(true);
+
+    for client_action in [
+        ClientActionKind::ClearNotifications,
+        ClientActionKind::UndoNotificationClear,
+    ] {
+        test_follow.client.apply_client_action(client_action, None);
+
+        assert_eq!(
+            list_summary_texts(&test_follow.client),
+            [build_summary_text(3)],
+            "{client_action:?}"
+        );
+    }
+}
+
+#[test]
+fn a_center_that_opened_for_the_card_about_all_files_closes_at_send_all_only() {
+    for (is_sending_all, is_center_open) in [(true, false), (false, true)] {
+        let mut test_follow = TestFollow::build();
+        let _request_receiver = spawn_test_router(
+            test_follow.runtime_directory.path(),
+            vec![RouterScript {
+                answer_results: vec![RouterResult::WaitingEditAnswered(
+                    WaitingEditOutcome::Applied,
+                )],
+                should_hang_up: false,
+            }],
+        );
+        test_follow.take_change(build_saved_change(1..=3));
+
+        test_follow.answer_newest_question(is_sending_all);
+
+        assert_eq!(
+            test_follow
+                .client
+                .notification_history
+                .is_notification_center_open(),
+            is_center_open,
+            "{is_sending_all}"
+        );
+    }
+}
+
+#[test]
+fn the_card_about_all_files_waits_for_a_place_in_a_full_terminal_and_is_told_once() {
+    let mut test_follow = TestFollow::build();
+    let deletions: Vec<WaitingEdit> = (100..355)
+        .map(|entry_number| build_test_edit(entry_number, WaitingEditState::DeletionNeedsChoice))
+        .collect();
+    test_follow.take_change(build_test_change(deletions.clone()));
+    let mut waiting_edits = deletions;
+    waiting_edits.extend(
+        (1..=2).map(|entry_number| build_test_edit(entry_number, WaitingEditState::NeedsChoice)),
+    );
+
+    test_follow.take_change(build_test_change(waiting_edits.clone()));
+    test_follow.take_change(build_test_change(waiting_edits));
+
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        list_warning_texts(&test_follow.client),
+        [
+            "2 saved files are not on desk yet. koshi could not ask you, because 255 questions \
+             wait in this terminal."
+        ]
+    );
+
+    test_follow.client.remove_waiting_edit_notification(100);
+    test_follow
+        .uplink
+        .apply_waiting_edit_answers(&mut test_follow.client);
+
+    assert_eq!(
+        list_summary_texts(&test_follow.client),
+        [build_summary_text(2)]
     );
 }

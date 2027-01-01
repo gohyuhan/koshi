@@ -56,7 +56,9 @@ use std::io::{IsTerminal, Read, StdinLock, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
+use std::time::Duration;
 
+use koshi_core::notification::end_sentence;
 use koshi_host::program_path::resolve_program_path;
 use koshi_host::viewer_tools::{find_real_viewer_tool, CLIPBOARD_TOOL_NAMES, VIEWER_TOOL_NAMES};
 use koshi_ipc::protocol::{
@@ -235,7 +237,10 @@ pub fn run_clipboard_tool(tool_name: &str) -> ExitCode {
             return match crate::paste::run_stand_in_paste_command_with_targets(clipboard_targets) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(paste_error) => {
-                    eprintln!("koshi: {tool_name}: {paste_error}");
+                    eprintln!(
+                        "{}",
+                        end_sentence(&format!("koshi: {tool_name}: {paste_error}"))
+                    );
                     ExitCode::FAILURE
                 }
             };
@@ -261,7 +266,10 @@ pub fn run_clipboard_tool(tool_name: &str) -> ExitCode {
             ) {
                 Ok(copy_routing) => copy_routing,
                 Err(read_error) => {
-                    eprintln!("koshi: {tool_name}: {read_error}");
+                    eprintln!(
+                        "{}",
+                        end_sentence(&format!("koshi: {tool_name}: {read_error}"))
+                    );
                     return ExitCode::FAILURE;
                 }
             };
@@ -286,7 +294,12 @@ pub fn run_clipboard_tool(tool_name: &str) -> ExitCode {
             ) {
                 Ok(copy_routing) => copy_routing,
                 Err(read_error) => {
-                    eprintln!("koshi: {tool_name}: reading standard input failed: {read_error}");
+                    eprintln!(
+                        "{}",
+                        end_sentence(&format!(
+                            "koshi: {tool_name}: reading standard input failed: {read_error}"
+                        ))
+                    );
                     return ExitCode::FAILURE;
                 }
             };
@@ -325,7 +338,7 @@ fn finish_clipboard_copy(
                     false,
                 );
             }
-            eprintln!("koshi: {tool_name}: {reason}");
+            eprintln!("{}", end_sentence(&format!("koshi: {tool_name}: {reason}")));
             ExitCode::FAILURE
         }
         CopyRouting::Refused { refusal } => {
@@ -338,11 +351,20 @@ fn finish_clipboard_copy(
                     false,
                 );
             }
-            eprintln!("koshi: {tool_name}: {}", format_copy_refusal(&refusal));
+            eprintln!(
+                "{}",
+                end_sentence(&format!(
+                    "koshi: {tool_name}: {}",
+                    format_copy_refusal(&refusal)
+                ))
+            );
             ExitCode::FAILURE
         }
         CopyRouting::Unanswered(unanswered_error) => {
-            eprintln!("koshi: {tool_name}: {unanswered_error}");
+            eprintln!(
+                "{}",
+                end_sentence(&format!("koshi: {tool_name}: {unanswered_error}"))
+            );
             ExitCode::FAILURE
         }
     }
@@ -369,7 +391,7 @@ fn format_copy_refusal(refusal: &koshi_ipc::protocol::ClipboardCopyRefusal) -> S
             "several terminals are attached and no operator is recorded".to_owned()
         }
         ClipboardCopyRefusal::ViewerClipboardWritesDisabled { client_label } => {
-            format!("{client_label} takes no copies from this machine; allow-clipboard-writes")
+            format!("{client_label} takes no copies from this machine. Set `allow-clipboard-writes` in koshi.kdl on the machine of that terminal")
         }
         ClipboardCopyRefusal::ReceivingTerminalRefused { client_label } => {
             format!("{client_label} did not take the clipboard copy")
@@ -971,6 +993,7 @@ fn route_copy_input(
         has_local_clipboard_tool,
         &runtime_directory,
         &in_session_context,
+        SERVER_ANSWER_TIMEOUT_DURATION,
     )
 }
 
@@ -983,7 +1006,7 @@ fn route_copy_input(
 ///    ([`open_clipboard_copy_exchange`]). Each part after the first goes out
 ///    after the session took the part before it
 ///    ([`ClipboardCopyExchange::send_copy_part`](koshi_link::ipc_client::ClipboardCopyExchange::send_copy_part)).
-///    The session has [`SERVER_ANSWER_TIMEOUT_DURATION`] to answer each
+///    The session has `server_answer_timeout` to answer each
 ///    part.
 /// 2. A part after the first that meets the session while it replaces its
 ///    process image ([`is_ended_by_image_replacement`]) leaves no part in the
@@ -1009,6 +1032,7 @@ fn route_copy_input_to_session(
     has_local_clipboard_tool: bool,
     runtime_directory: &Path,
     in_session_context: &InSessionContext,
+    server_answer_timeout: Duration,
 ) -> std::io::Result<CopyRouting> {
     let mut has_reopened_after_restart = false;
     'copy_exchange: loop {
@@ -1024,7 +1048,7 @@ fn route_copy_input_to_session(
             first_copy_part,
             is_last_part,
             has_local_clipboard_tool,
-            SERVER_ANSWER_TIMEOUT_DURATION,
+            server_answer_timeout,
         ) {
             Ok(opened_exchange) => opened_exchange,
             Err(copy_error) => return Ok(classify_copy_failure(copy_error)),
@@ -1115,7 +1139,7 @@ fn run_real_clipboard_tool(
         if is_copy_taken_by_terminal {
             return ExitCode::SUCCESS;
         }
-        eprintln!("koshi: no {tool_name} found on PATH outside koshi's stand-in folder");
+        eprintln!("koshi: no {tool_name} found on PATH outside koshi's stand-in folder.");
         return ExitCode::from(MISSING_CLIPBOARD_TOOL_EXIT_CODE);
     };
     let mut real_tool_command = Command::new(&real_tool_path);
@@ -1140,13 +1164,25 @@ fn run_real_clipboard_tool(
     }
     let Some(copy_input) = copy_input else {
         let exec_error = exec_and_keep_ignoring_sigpipe(&mut real_tool_command);
-        eprintln!("koshi: {}: {exec_error}", real_tool_path.display());
+        eprintln!(
+            "{}",
+            end_sentence(&format!(
+                "koshi: {}: {exec_error}",
+                real_tool_path.display()
+            ))
+        );
         return ExitCode::from(UNSTARTABLE_CLIPBOARD_TOOL_EXIT_CODE);
     };
     let mut real_tool_process = match real_tool_command.stdin(Stdio::piped()).spawn() {
         Ok(real_tool_process) => real_tool_process,
         Err(spawn_error) => {
-            eprintln!("koshi: {}: {spawn_error}", real_tool_path.display());
+            eprintln!(
+                "{}",
+                end_sentence(&format!(
+                    "koshi: {}: {spawn_error}",
+                    real_tool_path.display()
+                ))
+            );
             return ExitCode::from(UNSTARTABLE_CLIPBOARD_TOOL_EXIT_CODE);
         }
     };
@@ -1165,12 +1201,23 @@ fn run_real_clipboard_tool(
             ExitCode::from(u8::try_from(exit_code).unwrap_or(u8::MAX))
         }
         Err(wait_error) => {
-            eprintln!("koshi: {}: {wait_error}", real_tool_path.display());
+            eprintln!(
+                "{}",
+                end_sentence(&format!(
+                    "koshi: {}: {wait_error}",
+                    real_tool_path.display()
+                ))
+            );
             ExitCode::FAILURE
         }
     };
     if let Err(read_error) = input_read_result {
-        eprintln!("koshi: {tool_name}: reading standard input failed: {read_error}");
+        eprintln!(
+            "{}",
+            end_sentence(&format!(
+                "koshi: {tool_name}: reading standard input failed: {read_error}"
+            ))
+        );
         return ExitCode::FAILURE;
     }
     exit_code
@@ -1317,7 +1364,7 @@ pub fn run_open_tool(tool_name: &str) -> ExitCode {
             run_real_viewer_tool_in_place(tool_name, &invoked_name, &tool_arguments)
         }
         OpenToolCall::InvalidTarget => {
-            eprintln!("koshi: {tool_name}: a target argument is not valid UTF-8");
+            eprintln!("koshi: {tool_name}: a target argument is not valid UTF-8.");
             ExitCode::from(1)
         }
         OpenToolCall::Open { targets, options } => {
@@ -1328,7 +1375,10 @@ pub fn run_open_tool(tool_name: &str) -> ExitCode {
             {
                 Ok(viewer_targets) => viewer_targets,
                 Err(failure_detail) => {
-                    eprintln!("koshi: {tool_name}: {failure_detail}");
+                    eprintln!(
+                        "{}",
+                        end_sentence(&format!("koshi: {tool_name}: {failure_detail}"))
+                    );
                     return ExitCode::from(1);
                 }
             };
@@ -1362,7 +1412,7 @@ pub fn run_open_tool(tool_name: &str) -> ExitCode {
                     } else {
                         format_viewer_open_refusal(&refusal)
                     };
-                    eprintln!("koshi: {tool_name}: {reason}");
+                    eprintln!("{}", end_sentence(&format!("koshi: {tool_name}: {reason}")));
                     ExitCode::from(1)
                 }
                 Err(cli_error) => {
@@ -1375,7 +1425,10 @@ pub fn run_open_tool(tool_name: &str) -> ExitCode {
                             &tool_arguments,
                         );
                     }
-                    eprintln!("koshi: {tool_name}: {cli_error}");
+                    eprintln!(
+                        "{}",
+                        end_sentence(&format!("koshi: {tool_name}: {cli_error}"))
+                    );
                     ExitCode::from(1)
                 }
             }
@@ -1407,12 +1460,18 @@ fn run_real_viewer_tool_in_place(
     let Some(real_tool_path) =
         find_real_viewer_tool(tool_name, std::env::var_os("PATH").as_deref())
     else {
-        eprintln!("koshi: no {tool_name} found on PATH outside koshi's stand-in folder");
+        eprintln!("koshi: no {tool_name} found on PATH outside koshi's stand-in folder.");
         return ExitCode::from(MISSING_CLIPBOARD_TOOL_EXIT_CODE);
     };
     let mut real_tool_command = Command::new(&real_tool_path);
     real_tool_command.arg0(invoked_name).args(tool_arguments);
     let exec_error = exec_and_keep_ignoring_sigpipe(&mut real_tool_command);
-    eprintln!("koshi: {}: {exec_error}", real_tool_path.display());
+    eprintln!(
+        "{}",
+        end_sentence(&format!(
+            "koshi: {}: {exec_error}",
+            real_tool_path.display()
+        ))
+    );
     ExitCode::from(UNSTARTABLE_CLIPBOARD_TOOL_EXIT_CODE)
 }

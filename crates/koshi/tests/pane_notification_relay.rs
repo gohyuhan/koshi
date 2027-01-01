@@ -88,6 +88,7 @@ impl AttachedTestClient {
                     resume_client_id: None,
                     resume_token: None,
                     pane_area: None,
+                    can_pan_panes: false,
                     graphics_capabilities: GraphicsCapabilities::default(),
                     cell_size: None,
                     link_timeout_ms: None,

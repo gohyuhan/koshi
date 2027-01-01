@@ -20,6 +20,7 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 
 use koshi_core::client::ClientOrigin;
+use koshi_core::event::LastPanePlacement;
 use koshi_core::geometry::{Rect, Size};
 use koshi_core::ids::{ClientId, CommandId, FloatingPaneId, PaneId, SessionId, TabId};
 use koshi_core::lock::LockMode;
@@ -153,8 +154,8 @@ pub struct FramePeer {
 /// A shown floating pane travels as
 /// `{"Shown": {"floating_pane_id": …, "pane_id": …}}`, and a minimized one of
 /// 3 panes whose input pane is titled `htop` as
-/// `{"Minimized": {"floating_pane_id": …, "pane_id": …, "pane_title": "htop",
-/// "pane_count": 3, "is_waiting": false}}`.
+/// `{"Minimized": {"floating_pane_id": …, "pane_id": …, "pane_name": "htop",
+/// "pane_folder": "~", "pane_count": 3, "is_waiting": false}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FrameFloatingPane {
     /// The viewing client shows the pane. The frame holds the pane's slot in
@@ -177,10 +178,10 @@ pub enum FrameFloatingPane {
         /// The pane that takes the viewing client's input inside the floating
         /// pane.
         pane_id: PaneId,
-        /// The pane's resolved display title, by the rule of
-        /// [`FramePane::pane_title`]. `None` when the pane has reported
-        /// neither a working directory nor a title.
-        pane_title: Option<String>,
+        /// The pane's name, as [`FramePane::pane_name`] holds it.
+        pane_name: Option<String>,
+        /// The pane's folder, as [`FramePane::pane_folder`] holds it.
+        pane_folder: Option<String>,
         /// The panes the floating pane holds. A frame with `0` fails to
         /// decode.
         pane_count: NonZeroUsize,
@@ -203,6 +204,9 @@ pub struct FrameTab {
     /// pane area draws this layout at its top-left and letterboxes the
     /// remaining cells.
     pub layout_area: FrameLayoutArea,
+    /// The last committed pane placement that named this tab, or `None` for a
+    /// tab that no placement has named.
+    pub last_pane_placement: Option<LastPanePlacement>,
 }
 
 /// One layout tree solved for the viewing client into placed pane slots: a
@@ -247,6 +251,12 @@ pub struct FrameTabMetadata {
     /// Whether a pane of the tab's layout tree waits for a person. A floating
     /// pane belongs to no tab. A frame without it fails to decode.
     pub has_waiting_pane: bool,
+    /// The name of the pane of this tab that the viewing client has focused, or
+    /// lands on when it has focused none there, as [`FramePane::pane_name`]
+    /// holds it. `None` for a tab with no such pane.
+    pub pane_name: Option<String>,
+    /// The folder of that pane, as [`FramePane::pane_folder`] holds it.
+    pub pane_folder: Option<String>,
 }
 
 /// One pane's placement in the solved layout: where its box sits, its content
@@ -754,11 +764,12 @@ pub struct FramePane {
     /// The pane this content belongs to, matched to a [`FrameSlot`] or a
     /// [`FrameFloatingPaneSlot`] by id.
     pub pane_id: PaneId,
-    /// The pane's resolved display title: on the alternate screen the running
-    /// app's OSC 0/1/2 title; on the primary screen the shell's OSC 7 working
-    /// directory (`~`-shortened), falling back to the OSC title. `None` when
-    /// the pane has reported neither.
-    pub pane_title: Option<String>,
+    /// The pane's name: its program's OSC 0/1/2 title, else the file name of the
+    /// program the pane was started with. `None` when neither is known.
+    pub pane_name: Option<String>,
+    /// The pane's folder, with the session machine's home as `~`, or
+    /// `host:/path` for a folder on another host. `None` when unknown.
+    pub pane_folder: Option<String>,
     /// The complete image placements whose rectangles fit inside this pane's
     /// visible window. Empty when the pane has no image to draw.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

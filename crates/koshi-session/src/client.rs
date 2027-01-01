@@ -210,6 +210,60 @@ pub enum ArrivalNotice {
     Reconnected,
 }
 
+/// The sizes that viewers give, reduced to the size that bounds them: the
+/// per-axis minimum over the viewers that count. A viewer counts when it
+/// cannot pan ([`Client::can_pan_panes`]). While every added viewer can pan,
+/// every one counts.
+///
+/// `200x50` that cannot pan and `48x40` that can → `200x50`. `48x40` and
+/// `60x30` that both can pan → `48x30`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SmallestViewerSize {
+    /// The per-axis minimum over the viewers that cannot pan.
+    non_panning_viewer_size: Option<Size>,
+    /// The per-axis minimum over every viewer.
+    every_viewer_size: Option<Size>,
+}
+
+impl SmallestViewerSize {
+    /// Add one viewer: whether it can pan, and the size it gives.
+    pub fn add_viewer(&mut self, can_pan_panes: bool, viewer_size: Size) {
+        let reduce = |held_size: Option<Size>| {
+            Some(held_size.map_or(viewer_size, |held_size| {
+                held_size.compute_minimum_axes(viewer_size)
+            }))
+        };
+        self.every_viewer_size = reduce(self.every_viewer_size);
+        if !can_pan_panes {
+            self.non_panning_viewer_size = reduce(self.non_panning_viewer_size);
+        }
+    }
+
+    /// Whether an added viewer with this `can_pan_panes` counts.
+    #[must_use]
+    pub fn is_counted(self, can_pan_panes: bool) -> bool {
+        !can_pan_panes || self.non_panning_viewer_size.is_none()
+    }
+
+    /// The per-axis minimum over the viewers that count, or `None` with no
+    /// viewer added.
+    #[must_use]
+    pub fn get_size(self) -> Option<Size> {
+        self.non_panning_viewer_size.or(self.every_viewer_size)
+    }
+}
+
+/// Each item is one viewer, as [`SmallestViewerSize::add_viewer`] takes it.
+impl FromIterator<(bool, Size)> for SmallestViewerSize {
+    fn from_iter<Viewers: IntoIterator<Item = (bool, Size)>>(viewers: Viewers) -> Self {
+        let mut smallest_viewer_size = Self::default();
+        for (can_pan_panes, viewer_size) in viewers {
+            smallest_viewer_size.add_viewer(can_pan_panes, viewer_size);
+        }
+        smallest_viewer_size
+    }
+}
+
 /// One attached client: a single terminal connected to a session, holding the
 /// identity the server gave it at attach and the view state that is the
 /// client's alone. Two clients on the same session — and even viewing the same
@@ -231,6 +285,9 @@ pub struct Client {
     /// The pane region this client reported for the tab it views. `None`
     /// when the client reported none.
     pane_area: Option<PaneArea>,
+    /// Whether this client's renderer can move its view over a pane that is
+    /// larger than its content rect. Each `Attach` and `Resize` sets it.
+    can_pan_panes: bool,
     active_tab_id: TabId,
     /// Where this client connected from, set by the server at attach.
     origin: ClientOrigin,
@@ -423,6 +480,7 @@ impl Client {
             cell_size: None,
             supports_native_images: true,
             pane_area,
+            can_pan_panes: false,
             active_tab_id,
             origin,
             label,
@@ -1202,6 +1260,19 @@ impl Client {
         self.clear_own_active_tab_solve();
     }
 
+    /// Whether this client can move its view over a pane that is larger than
+    /// its content rect. A client starts with `false`.
+    #[must_use]
+    pub fn can_pan_panes(&self) -> bool {
+        self.can_pan_panes
+    }
+
+    /// Set whether this client can move its view over a pane that is larger
+    /// than its content rect.
+    pub fn update_can_pan_panes(&mut self, can_pan_panes: bool) {
+        self.can_pan_panes = can_pan_panes;
+    }
+
     /// Set where this client's current connection came from.
     pub fn update_origin(&mut self, origin: ClientOrigin) {
         self.origin = origin;
@@ -1654,6 +1725,11 @@ impl Client {
         self.floating_pane_view_by_floating_pane_id = floating_pane_view_by_floating_pane_id;
         self.shown_floating_pane_ids = shown_floating_pane_ids;
         self.focused_floating_pane_id = focused_floating_pane_id;
+    }
+
+    /// Record that state this client's own frame shows changed.
+    pub(crate) fn mark_view_changed(&mut self) {
+        self.is_view_changed = true;
     }
 
     /// Whether state that this client's own frame shows changed since the

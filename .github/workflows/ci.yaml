@@ -142,7 +142,7 @@ jobs:
             sudo apt-get install --yes fuse3
             cargo test -p koshi-daemon --all-features --locked -- --ignored a_mounted_session_folder
           fi
-          cargo test -p koshi --all-features --locked --test mounted_session_folder -- --ignored
+          cargo test -p koshi --all-features --locked --test mounted_session_folder -- --ignored --skip no_call_in_the_mounted_folder_fails_with_an_io_error_over_200_outages
 
       # The address watch tests add documentation addresses to the loopback
       # interface: they need root, or admin on Windows, where the runner already
@@ -155,3 +155,33 @@ jobs:
           else
             sudo -E env "PATH=$PATH" cargo test -p koshi-host --all-features --locked -- --ignored address_watch
           fi
+
+  mounted-folder-outages:
+    name: mounted folder outages (${{ matrix.os }})
+    needs: cargo-deny
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    # Builds the koshi test binaries, then runs 200 link outages under a
+    # mounted session folder, which takes about 20 minutes.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+
+      # The mounted folder needs /dev/fuse and fusermount3 on Linux, which the
+      # fuse3 package holds, and mount_nfs on macOS.
+      - name: Install fuse3
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes fuse3
+
+      - name: 200 outages under a mounted session folder
+        run: cargo test -p koshi --all-features --locked --test mounted_session_folder -- --ignored --exact no_call_in_the_mounted_folder_fails_with_an_io_error_over_200_outages

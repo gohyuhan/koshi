@@ -18,6 +18,7 @@
 
 mod common;
 
+use koshi_core::command::TogglePaneFullscreenArgs;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -1094,17 +1095,17 @@ fn switching_session_detaches_the_client_here_and_lets_it_join_the_other_session
             attach_test_client(&mut large_client_connection, 2, LARGE_VIEWPORT_SIZE);
             let (_, source_pane_id) = get_seeded_tab_and_pane_ids(&runtime_directory, session_id);
 
-            let mut small_client_connection =
-                open_session_connection(&runtime_directory, session_id);
-            let small_client_id =
-                attach_test_client(&mut small_client_connection, 2, SMALL_VIEWPORT_SIZE).client_id;
-
-            // Read the large client past its own first frame. The next frame it
-            // reads is the one the small client's join caused.
+            // Read the large client past its own first frame, and then attach the
+            // small client. The next frame the large client reads is the one the
+            // small client's join caused.
             let (large_client_connection, _) = read_session_frames_until_tab_size(
                 large_client_connection,
                 LARGE_PANE_VIEWPORT_SIZE,
             );
+            let mut small_client_connection =
+                open_session_connection(&runtime_directory, session_id);
+            let small_client_id =
+                attach_test_client(&mut small_client_connection, 2, SMALL_VIEWPORT_SIZE).client_id;
             let (large_client_connection, joined_frame) =
                 read_next_painted_frame(large_client_connection);
             assert_eq!(
@@ -1127,8 +1128,11 @@ fn switching_session_detaches_the_client_here_and_lets_it_join_the_other_session
                 session_id,
                 Command::SwitchSession(SwitchSessionArgs {
                     client_id: Some(small_client_id),
-                    session_id: destination_session_id,
-                    owner_user_id: None,
+                    target: koshi_core::command::SwitchTarget::Session {
+                        session_id: destination_session_id,
+                        owner_user_id: None,
+                        session_name: None,
+                    },
                 }),
                 3,
             );
@@ -1145,8 +1149,12 @@ fn switching_session_detaches_the_client_here_and_lets_it_join_the_other_session
             assert_eq!(
                 switch_session_frames.last(),
                 Some(&SessionFrame::Event(SessionEvent::SwitchTo {
-                    session_id: destination_session_id,
-                    owner_user_id: None,
+                    target: koshi_core::command::SwitchTarget::Session {
+                        session_id: destination_session_id,
+                        owner_user_id: None,
+                        session_name: None,
+                    },
+                    pane_id: None,
                 })),
             );
 
@@ -1291,8 +1299,11 @@ fn move_the_only_client_away(runtime_directory: PathBuf, session_id: SessionId) 
         session_id,
         Command::SwitchSession(SwitchSessionArgs {
             client_id: Some(client_id),
-            session_id: destination_session_id,
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: destination_session_id,
+                owner_user_id: None,
+                session_name: None,
+            },
         }),
         3,
     );
@@ -1308,8 +1319,12 @@ fn move_the_only_client_away(runtime_directory: PathBuf, session_id: SessionId) 
     assert_eq!(
         session_frames.last(),
         Some(&SessionFrame::Event(SessionEvent::SwitchTo {
-            session_id: destination_session_id,
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: destination_session_id,
+                owner_user_id: None,
+                session_name: None,
+            },
+            pane_id: None,
         })),
     );
 
@@ -1688,7 +1703,7 @@ fn a_remote_person_who_joins_drops_dials_again_and_leaves_is_announced_once_for_
                 (
                     NotificationSource::Core,
                     NotificationSeverity::Info,
-                    "bob (2) joined remotely",
+                    "bob (2) joined remotely.",
                     Some(NotificationSubject::Client(bob_attachment.client_id)),
                     1,
                 ),
@@ -1703,7 +1718,7 @@ fn a_remote_person_who_joins_drops_dials_again_and_leaves_is_announced_once_for_
                 (
                     NotificationSource::Core,
                     NotificationSeverity::Info,
-                    "bob (2) disconnected",
+                    "bob (2) disconnected.",
                     Some(NotificationSubject::Client(bob_attachment.client_id)),
                     1,
                 ),
@@ -1727,7 +1742,7 @@ fn a_remote_person_who_joins_drops_dials_again_and_leaves_is_announced_once_for_
                 (
                     NotificationSource::Core,
                     NotificationSeverity::Info,
-                    "bob (2) reconnected",
+                    "bob (2) reconnected.",
                     Some(NotificationSubject::Client(
                         redialed_bob_attachment.client_id
                     )),
@@ -1746,7 +1761,7 @@ fn a_remote_person_who_joins_drops_dials_again_and_leaves_is_announced_once_for_
                 (
                     NotificationSource::Core,
                     NotificationSeverity::Info,
-                    "bob (2) left",
+                    "bob (2) left.",
                     Some(NotificationSubject::Client(
                         redialed_bob_attachment.client_id
                     )),
@@ -1780,7 +1795,7 @@ fn a_second_terminal_of_the_host_account_beside_a_remote_person_posts_no_notice(
             let bob_client_id =
                 attach_test_client(&mut bob_connection, 2, SMALL_VIEWPORT_SIZE).client_id;
             let (alice_connection, joined_notice) = read_next_posted_notice(alice_connection);
-            assert_eq!(joined_notice.text, "bob (2) joined remotely");
+            assert_eq!(joined_notice.text, "bob (2) joined remotely.");
 
             let mut caller_connection = open_session_connection(&runtime_directory, session_id);
             let mut second_alice_connection =
@@ -1799,7 +1814,7 @@ fn a_second_terminal_of_the_host_account_beside_a_remote_person_posts_no_notice(
                 (
                     NotificationSource::Core,
                     NotificationSeverity::Info,
-                    "bob (2) left",
+                    "bob (2) left.",
                     Some(NotificationSubject::Client(bob_client_id)),
                     1,
                 ),
@@ -1841,14 +1856,14 @@ fn the_host_accounts_terminals_are_host_and_host_2_and_two_grants_named_bob_are_
             let first_host_connection = host_connections.remove(0);
             let (first_host_connection, first_bob_notice) =
                 read_next_posted_notice(first_host_connection);
-            assert_eq!(first_bob_notice.text, "bob (3) joined remotely");
+            assert_eq!(first_bob_notice.text, "bob (3) joined remotely.");
 
             let mut second_bob_connection =
                 open_remote_session_connection(&runtime_directory, session_id, "bob");
             attach_test_client(&mut second_bob_connection, 2, SMALL_VIEWPORT_SIZE);
             let (first_host_connection, second_bob_notice) =
                 read_next_posted_notice(first_host_connection);
-            assert_eq!(second_bob_notice.text, "bob-2 (4) joined remotely");
+            assert_eq!(second_bob_notice.text, "bob-2 (4) joined remotely.");
             let first_host_connection =
                 read_until_earlier_requests_handled_with_no_notice(first_host_connection, 4);
 
@@ -2114,6 +2129,7 @@ fn each_client_follows_its_own_terminal_as_it_resizes() {
                     request_kind: IpcRequestKind::Resize {
                         viewport_size: GROWN_VIEWPORT_SIZE,
                         pane_area: None,
+                        can_pan_panes: false,
                         cell_size: None,
                     },
                 })
@@ -2127,6 +2143,7 @@ fn each_client_follows_its_own_terminal_as_it_resizes() {
                     request_kind: IpcRequestKind::Resize {
                         viewport_size: PAST_THE_LARGE_CLIENT_VIEWPORT_SIZE,
                         pane_area: None,
+                        can_pan_panes: false,
                         cell_size: None,
                     },
                 })
@@ -2752,7 +2769,7 @@ fn a_session_carried_by_0_6_0_comes_back_with_both_clients_their_numbers_views_p
                 .iter()
                 .find(|pane_snapshot| pane_snapshot.pane_id == percent_pane_id)
                 .expect("client 5 draws the 60% floating pane")
-                .pane_title
+                .pane_name
                 .clone();
 
             let (second_viewer, second_frames) = read_session_frames_until_painted_frame(
@@ -2776,7 +2793,8 @@ fn a_session_carried_by_0_6_0_comes_back_with_both_clients_their_numbers_views_p
                     &FrameFloatingPane::Minimized {
                         floating_pane_id: percent_floating_pane_id,
                         pane_id: percent_pane_id,
-                        pane_title: percent_pane_title,
+                        pane_name: percent_pane_title,
+                        pane_folder: None,
                         pane_count: NonZeroUsize::MIN,
                         is_waiting: false,
                     }
@@ -3021,7 +3039,7 @@ fn a_client_changing_its_own_view_leaves_every_field_of_another_clients_view_as_
                         focus_target: FocusTarget::Pane(layout.right_pane_id),
                         client_id: Some(layout.alice_client_id),
                     }),
-                    Command::TogglePaneFullscreen,
+                    Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
                 ]
             },
             is_shown_to_alice: |layout, frame| {
@@ -3063,7 +3081,11 @@ fn a_client_changing_its_own_view_leaves_every_field_of_another_clients_view_as_
         },
         IndependenceCase {
             case_name: "zoom a pane inside the floating pane",
-            build_alice_commands: |_| vec![Command::TogglePaneFullscreen],
+            build_alice_commands: |_| {
+                vec![Command::TogglePaneFullscreen(
+                    TogglePaneFullscreenArgs::default(),
+                )]
+            },
             is_shown_to_alice: |layout, frame| {
                 find_floating_pane_slot(frame, layout.floating_pane_id).is_some_and(
                     |floating_pane_slot| {
@@ -3547,7 +3569,7 @@ fn run_command_in_fresh_session(
                 Command::SetLockMode(_) => "SetLockMode",
                 Command::ToggleMouseSelect => "ToggleMouseSelect",
                 Command::Visual(_) => "Visual",
-                Command::TogglePaneFullscreen => "TogglePaneFullscreen",
+                Command::TogglePaneFullscreen(_) => "TogglePaneFullscreen",
                 Command::MoveTab(_) => "MoveTab",
                 Command::MovePane(_) => "MovePane",
                 Command::PlacePane(_) => "PlacePane",
@@ -3679,7 +3701,7 @@ fn every_command_from_a_remote_person_gets_the_answer_a_local_client_gets() {
                 pane_id: targets.right_pane_id,
             }))
         },
-        |_| Command::TogglePaneFullscreen,
+        |_| Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
         |targets| {
             Command::MoveTab(MoveTabArgs {
                 tab_reference: Some(TabReference::TabId(targets.second_tab_id)),
@@ -3761,8 +3783,11 @@ fn every_command_from_a_remote_person_gets_the_answer_a_local_client_gets() {
         |targets| {
             Command::SwitchSession(SwitchSessionArgs {
                 client_id: None,
-                session_id: targets.destination_session_id,
-                owner_user_id: None,
+                target: koshi_core::command::SwitchTarget::Session {
+                    session_id: targets.destination_session_id,
+                    owner_user_id: None,
+                    session_name: None,
+                },
             })
         },
     ];

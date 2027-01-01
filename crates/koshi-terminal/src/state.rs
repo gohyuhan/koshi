@@ -1914,9 +1914,17 @@ impl TerminalState {
         self.title.as_deref()
     }
 
+    /// Drop the OSC 0/1/2 title, and mark the change when there was one.
+    fn clear_title(&mut self) {
+        if self.title.take().is_some() {
+            self.is_title_changed = true;
+        }
+    }
+
     /// Whether the title ([`get_title`](Self::get_title)) changed value since
     /// the last call, and clear the mark. An OSC 0/1/2 naming another title,
-    /// and a reset (`ESC c`) that cleared a title, set the mark. An OSC 0/1/2
+    /// a reset (`ESC c`) that cleared a title, and a command end (`OSC 133`) that
+    /// cleared one, set the mark. An OSC 0/1/2
     /// that repeats the current title leaves it as it is.
     ///
     /// On a pane titled `htop`, `ESC ] 2 ; vim BEL` makes the next call give

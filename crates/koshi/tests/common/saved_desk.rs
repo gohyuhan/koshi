@@ -25,6 +25,14 @@ pub const OPEN_CENTER_KEY: &str = "\x1bn";
 /// The label on the last row of the open notification center.
 pub const CLEAR_ALL_LABEL: &str = "Clear all";
 
+/// Whether `screen_text` shows the whole top border of the notification center.
+/// A center that still slides in shows no right corner.
+pub fn is_center_in_place(screen_text: &str) -> bool {
+    screen_text.lines().any(|screen_row| {
+        screen_row.contains("╭ Notifications") && screen_row.trim_end().ends_with("✕ ╮")
+    })
+}
+
 /// A session on a server that this home saved as `desk`. The fields drop in
 /// this order: the session, the router, the home.
 pub struct SavedDesk {
@@ -81,6 +89,16 @@ impl SavedDesk {
             _router: router,
             home_directory,
         }
+    }
+
+    /// The id of the router process.
+    pub fn get_router_process_id(&self) -> u32 {
+        self._router.get_process_id()
+    }
+
+    /// The id of the process of the session.
+    pub fn get_session_process_id(&self) -> u32 {
+        self._session_processes.session_addresses[0].process_id
     }
 
     /// Join the session with `koshi join --remote desk` on a pseudo terminal.

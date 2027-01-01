@@ -42,6 +42,7 @@ use koshi_core::command::{Command, CommandEnvelope, CommandResult, CommandSource
 use koshi_core::discovery::SessionOverview;
 use koshi_core::event::RejectReason;
 use koshi_core::ids::{format_session_target, ClientId, CommandId, PaneId, SessionId, TabId};
+use koshi_core::notification::end_sentence;
 use koshi_core::recent_event::RecentEvent;
 use koshi_core::text::sanitize_reported_text;
 #[cfg(unix)]
@@ -1744,7 +1745,8 @@ pub fn wait_for_refused_session_restart(
     let build_refusal_error =
         |refusing_server_build: &RefusingServerBuild| CliError::ProtocolVersionRefused {
             detail: format!(
-                "{refusal_detail}; {}",
+                "{} {}",
+                end_sentence(&refusal_detail),
                 refusing_server_build
                     .format_refusal_hint(&format!("end it with: koshi kill-session {session_id}"))
             ),
@@ -2071,11 +2073,11 @@ pub(crate) fn compute_poll_pause_duration(wait_deadline: Instant) -> Duration {
 
 /// The failure an exchange with the session `session_id` ends in while that
 /// session replaces its process image: [`CliError::SessionRestarting`] reading
-/// `session session-<uuid> is restarting; ask again in a moment`.
+/// `session session-<uuid> is restarting. Ask again in a moment.`.
 #[must_use]
 pub fn build_session_restarting_error(session_id: SessionId) -> CliError {
     CliError::SessionRestarting {
-        detail: format!("session {session_id} is restarting; ask again in a moment"),
+        detail: format!("session {session_id} is restarting. Ask again in a moment."),
     }
 }
 
@@ -2370,8 +2372,8 @@ impl DuplicatedForeignSession {
 }
 
 impl std::fmt::Display for DuplicatedForeignSession {
-    /// `session session-<uuid> is advertised 2 times in the shared directory,
-    /// by user ids 1001, 1002; koshi reaches none of them; name the owner to
+    /// `Session session-<uuid> is advertised 2 times in the shared directory,
+    /// by user ids 1001, 1002. koshi reaches none of them. Name the owner to
     /// reach one, such as 1001/session-<uuid>`. One owner reads `by user id
     /// 1001`. The example names `reachable_owner_user_id`. With none, the
     /// sentence ends at `none of them`.
@@ -2389,8 +2391,7 @@ impl std::fmt::Display for DuplicatedForeignSession {
             .join(", ");
         write!(
             formatter,
-            "session {} is advertised {} times in the shared directory, by {owner_noun} \
-             {owner_user_id_list}; koshi reaches none of them",
+            "Session {} is advertised {} times in the shared directory, by {owner_noun} {owner_user_id_list}. koshi reaches none of them",
             self.session_id, self.advertisement_count
         )?;
         let Some(reachable_owner_user_id) = self.reachable_owner_user_id else {
@@ -2398,7 +2399,7 @@ impl std::fmt::Display for DuplicatedForeignSession {
         };
         write!(
             formatter,
-            "; name the owner to reach one, such as {}",
+            ". Name the owner to reach one, such as {}",
             format_session_target(self.session_id, Some(reachable_owner_user_id))
         )
     }
@@ -3321,16 +3322,16 @@ pub(crate) fn is_answer_deadline_reached(answer_deadline: Option<Instant>) -> bo
 /// # Errors
 /// [`CliError::SessionNotFound`] for an id no searched place holds, and for the
 /// endpoint file of a koshi 0.1.0 window that [`is_koshi_0_1_0_window_closed`]
-/// finds closed. With an `owner_user_id`, the name it carries is
-/// `<user id>/session-<uuid>`. [`CliError::InvalidArgs`] for an `owner_user_id`
-/// that owns `runtime_directory`; for the user id `1001`, its message reads
-/// ``1001/<session id> names a session of yours; name it by its id alone: `<session id>` ``.
-/// The failure [`build_session_restarting_error`] gives for a session that is
-/// restarting; [`CliError::IpcUnavailable`] carrying the sentence of a failure
-/// to read the owner of `runtime_directory`, or of a failure that
-/// `find_foreign_session_advertisement` gives; and [`CliError::IpcUnavailable`]
-/// for an endpoint file that exists and cannot be read, a koshi 0.1.0 window's
-/// that is still open included.
+/// finds closed. With an `owner_user_id`, the name it carries is `<user
+/// id>/session-<uuid>`. [`CliError::InvalidArgs`] for an `owner_user_id` that
+/// owns `runtime_directory`; for the user id `1001`, its message reads
+/// ``1001/<session id> names a session of yours. Name it by its id alone:
+/// `<session id>` ``. The failure [`build_session_restarting_error`] gives for
+/// a session that is restarting; [`CliError::IpcUnavailable`] carrying the
+/// sentence of a failure to read the owner of `runtime_directory`, or of a
+/// failure that `find_foreign_session_advertisement` gives; and
+/// [`CliError::IpcUnavailable`] for an endpoint file that exists and cannot be
+/// read, a koshi 0.1.0 window's that is still open included.
 pub fn load_session_endpoint(
     runtime_directory: &Path,
     shared_sessions_base_directory: Option<&Path>,
@@ -3341,7 +3342,7 @@ pub fn load_session_endpoint(
         if is_own_user_id(runtime_directory, owner_user_id)? {
             return Err(CliError::InvalidArgs {
                 detail: format!(
-                    "{} names a session of yours; name it by its id alone: `{session_id}`",
+                    "{} names a session of yours. Name it by its id alone: `{session_id}`",
                     format_session_target(session_id, Some(owner_user_id))
                 ),
             });

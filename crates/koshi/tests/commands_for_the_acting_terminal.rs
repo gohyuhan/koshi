@@ -182,7 +182,7 @@ fn a_script_opens_a_tab_and_runs_a_command_in_a_session_with_no_terminal() {
     assert!(
         next_tab_output
             .standard_error
-            .contains("the command acts on an attached terminal; attach one first"),
+            .contains("the command acts on an attached terminal. Attach one first"),
         "{}",
         next_tab_output.standard_error
     );

@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::file_service::FileServiceCall;
+
 /// The kind byte of a binary frame that holds forward stream data: 4.
 /// Kind 1 is a painted update, kind 2 is an image chunk, and kind 3 is a
 /// file transfer chunk.
@@ -34,7 +36,8 @@ pub const MAX_STREAM_COUNT_PER_CONNECTION: usize = 256;
 pub const FORWARD_KEEPALIVE_INTERVAL_DURATION: Duration = Duration::from_secs(5);
 
 /// How long a forward link may receive no frame, keepalives included, before
-/// the link counts as dropped: 20 s.
+/// the link counts as dropped: 20 s. A link that a call waits on ends sooner,
+/// as `ForwardStreamEngine::check_waiting_link` states.
 pub const FORWARD_LINK_SILENCE_LIMIT_DURATION: Duration = Duration::from_secs(20);
 
 /// One JSON control frame of a forward connection.
@@ -59,6 +62,20 @@ pub enum ForwardControlFrame {
     OpenCallStream {
         /// The stream identifier the opening side chose. Never reused
         /// on one connection.
+        stream_id: u32,
+        /// When the receiving side sends the bytes of the stream, beside
+        /// those of the other streams.
+        stream_urgency: StreamUrgency,
+        /// The call the stream serves. The stream's bytes from the viewer
+        /// are the range bytes of a `WriteSessionFile` call, and no bytes
+        /// for every other call.
+        call: FileServiceCall,
+    },
+    /// Makes one call stream that the viewer opened as
+    /// [`StreamUrgency::Background`] a [`StreamUrgency::Foreground`] stream.
+    /// A stream that already ended is left as it is. Viewer to router only.
+    RaiseStreamUrgency {
+        /// The call stream to raise.
         stream_id: u32,
     },
     /// Opens the watch stream of a file service connection. Sent by
@@ -106,6 +123,18 @@ pub enum ForwardControlFrame {
     ResetStream {
         /// The stream to reset.
         stream_id: u32,
+    },
+    /// Ask the peer for a [`ForwardControlFrame::LinkProbeAnswer`]. The peer's
+    /// link reader queues the answer ahead of every queued frame. Both
+    /// directions.
+    LinkProbe {
+        /// The number the answer carries.
+        probe_id: u64,
+    },
+    /// The answer to a [`ForwardControlFrame::LinkProbe`]. Both directions.
+    LinkProbeAnswer {
+        /// The number the probe carried.
+        probe_id: u64,
     },
     /// The viewer ends the connection on purpose. The router ends every
     /// stream and forgets the resume token. Viewer to router only.
@@ -172,6 +201,18 @@ pub enum ForwardControlFrame {
         /// The record that ended.
         forward_id: u64,
     },
+}
+
+/// When a side sends the bytes of one call stream, beside those of the other
+/// streams of its connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamUrgency {
+    /// Sent before the bytes of every background stream, in turn with the
+    /// other foreground streams, 64 KiB at a time.
+    Foreground,
+    /// Sent only while no foreground stream has bytes to send, in turn with
+    /// the other background streams.
+    Background,
 }
 
 pub use koshi_core::forward::{

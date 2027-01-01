@@ -109,9 +109,9 @@ impl Server {
     ///    ([`Self::resolve_command_source`], [`Self::resolve_view_client`]).
     /// 5. A client whose record came across a restart and has not attached
     ///    again: [`RejectReason::InvalidState`] `client <id> is reconnecting`.
-    /// 6. A client with no subscriber, or whose queue has no room for the
+    /// 6. A Client with no subscriber, or whose queue has no room for the
     ///    request: [`RejectReason::InvalidState`] `client <id> is not reading
-    ///    the session; the action did not run`.
+    ///    the session. The action did not run.`.
     ///
     /// A request that passes waits for the client's answer until
     /// [`CLIENT_ACTION_ANSWER_TIMEOUT_DURATION`] from now.
@@ -148,7 +148,7 @@ impl Server {
         let not_reading_rejection = || {
             Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
-                &format!("client {client_id} is not reading the session; the action did not run"),
+                &format!("Client {client_id} is not reading the session. The action did not run."),
             )
         };
         let Some(subscriber_id) = self.find_subscriber_id_by_client_id(client_id) else {
@@ -263,8 +263,8 @@ impl Server {
     }
 
     /// Answer every request whose answer deadline is at or before
-    /// `current_time`: [`RejectReason::InvalidState`] `client <id> did not
-    /// answer within 5 s; the action runs if that client reads the request`.
+    /// `current_time`: [`RejectReason::InvalidState`] `Client <id> did not
+    /// answer within 5 s. The action runs if that client reads the request.`.
     pub(crate) fn answer_overdue_client_actions(&mut self, current_time: Instant) {
         let waiting_client_actions = &mut self
             .waiting_client_actions
@@ -278,8 +278,7 @@ impl Server {
             waiting_client_action.send_answer(Some(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
                 &format!(
-                    "client {client_id} did not answer within {} s; the action runs if that \
-                     client reads the request",
+                    "Client {client_id} did not answer within {} s. The action runs if that client reads the request.",
                     CLIENT_ACTION_ANSWER_TIMEOUT_DURATION.as_secs()
                 ),
             )));
@@ -287,9 +286,9 @@ impl Server {
     }
 
     /// Answer every waiting request, for a session that ends with
-    /// `session_ending`: [`RejectReason::InvalidState`] `the session began to
-    /// stop before client <id> answered; the action ran if that client read
-    /// the request`, or `the session began to restart before ...`.
+    /// `session_ending`: [`RejectReason::InvalidState`] `The session began to
+    /// stop before client <id> answered. The action ran if that client read the
+    /// request.`, or `the session began to restart before ...`.
     pub fn answer_client_actions_at_session_ending(&mut self, session_ending: SessionEnding) {
         let ending_text = match session_ending {
             SessionEnding::Quit => "stop",
@@ -305,8 +304,7 @@ impl Server {
             waiting_client_action.send_answer(Some(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
                 &format!(
-                    "the session began to {ending_text} before client {client_id} answered; \
-                     the action ran if that client read the request"
+                    "The session began to {ending_text} before client {client_id} answered. The action ran if that client read the request."
                 ),
             )));
         }

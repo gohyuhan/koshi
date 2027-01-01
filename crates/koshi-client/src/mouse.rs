@@ -52,10 +52,11 @@ use ratatui::layout::{Position, Rect as RatatuiRect};
 
 use koshi_config::types::WheelScroll;
 use koshi_core::command::{
-    ClearSelectionArgs, CloseFloatingPaneArgs, Command, CopyArgs, FocusPaneArgs, FocusTabArgs,
-    FocusTarget, GridPosition, MoveFloatingPaneArgs, PanePlacementAnchor, Selection, SelectionKind,
+    ClearSelectionArgs, CloseFloatingPaneArgs, ClosePaneArgs, Command, CopyArgs, FocusPaneArgs,
+    FocusTabArgs, FocusTarget, GridPosition, MoveFloatingPaneArgs, NewPaneArgs, NewPanePlacement,
+    PanePlacementAnchor, PanePlacementTarget, PlacePaneArgs, Selection, SelectionKind,
     SetFloatingPaneMinimizedArgs, SetSelectionArgs, TabTarget, TiledPlacementTarget,
-    ToggleFloatingPanePinnedArgs, VisualCommand,
+    ToggleFloatingPanePinnedArgs, TogglePaneFullscreenArgs, VisualCommand,
 };
 use koshi_core::command_target::TabReference;
 use koshi_core::geometry::{Direction, Point, Rect, Size};
@@ -65,6 +66,7 @@ use koshi_core::mouse::{
     is_mouse_kind_reported, MouseButton, MouseInput, MouseKind, MouseTracking, ScrollDirection,
 };
 use koshi_layout::placement::{find_insertion_at_point, PlacementDestinations};
+use koshi_renderer::pane_buttons::{find_pane_button, PaneButton, PaneButtonHit};
 use koshi_renderer::snapshot::{
     find_shown_placement_handle_hover, CommittedRegions, FloatingPaneMoveDraft, FrameLayout,
     LayoutAreaSnapshot, MouseFrame, MousePane, PlacementHandleHover, TabSnapshot, ViewerChrome,
@@ -72,7 +74,8 @@ use koshi_renderer::snapshot::{
 use koshi_renderer::{
     compute_clamped_pane_cell_to_grid, compute_content_rect, compute_first_visible_tab_index,
     compute_pane_area, compute_tiled_pane_top_border, find_pane_content_rect, find_tooltip_hover,
-    resolve_hit_region, HitRegion, PaintedClientChipGroups, TooltipHover,
+    resolve_hit_region, ChromeButton, ChromeButtonHover, HitRegion, PaintedClientChipGroups,
+    TooltipHover,
 };
 
 use crate::input::is_same_tab_placement_noop;
@@ -275,6 +278,9 @@ pub(crate) enum LeftButtonGesture {
     TablinePeek(TablineDrag),
     /// Moving a floating pane by its grab handle.
     FloatingPaneMove(FloatingPaneHandleDrag),
+    /// Holding a button on a pane's top border. A release on the same button
+    /// of the same pane runs it, and every other release runs nothing.
+    PaneButton(PaneButtonHit),
 }
 
 /// The run of clicks a press makes — one, two, or three — which is what picks
@@ -364,6 +370,7 @@ impl Client {
         let is_pane_placement_visible = self.is_pane_placement_visible();
         let active_input_mode = self.get_active_input_mode();
         ViewerChrome {
+            raised_pane_ids: Vec::new(),
             hovered_pane_id: if is_pane_placement_visible {
                 None
             } else {
@@ -391,6 +398,7 @@ impl Client {
                 .filter(|tabline_peek| tabline_peek.active_tab_id == active_tab_id)
                 .map(|tabline_peek| tabline_peek.first_visible_tab_index),
             link_status: self.link_status,
+            session_list: self.find_session_list_content(),
             linked_tag: self.find_linked_tag(),
             server_label: self.server_label.clone(),
             floating_pane_move_draft: match (
@@ -553,6 +561,7 @@ impl Client {
                 | HitRegion::NotificationButton
                 | HitRegion::NotificationCenterClose
                 | HitRegion::NotificationCenterClearAll
+                | HitRegion::NotificationCenterUndoClear
                 | HitRegion::NotificationCenterBody
                 | HitRegion::NotificationCenter
                 | HitRegion::NotificationToastClose
@@ -565,6 +574,10 @@ impl Client {
                 | HitRegion::PromptCardButton { .. }
                 | HitRegion::PromptCard
                 | HitRegion::Statusline
+                | HitRegion::SessionListButton
+                | HitRegion::SessionListClose
+                | HitRegion::SessionListRow { .. }
+                | HitRegion::SessionList
                 | HitRegion::None => PlacementInputAction::Consumed,
             },
             MouseKind::Drag(MouseButton::Left) => {
@@ -1289,6 +1302,14 @@ impl Client {
         current_time: Instant,
     ) -> Vec<MouseAction> {
         let frame_layout = build_frame_layout_without_overlays(mouse_frame);
+        if let Some(pane_button_hit) = find_pane_button(
+            frame_layout.clone(),
+            &mouse_frame.client_chip_groups,
+            mouse_input.position,
+        ) {
+            self.left_button_gesture = Some(LeftButtonGesture::PaneButton(pane_button_hit));
+            return Vec::new();
+        }
         match resolve_hit_region(frame_layout.clone(), mouse_input.position) {
             HitRegion::Tab { tab_id } => {
                 // The click reveals the tab it names, so any peek is over.
@@ -1424,12 +1445,20 @@ impl Client {
                 self.toggle_notification_center(Some(mouse_frame));
                 Vec::new()
             }
-            HitRegion::FloatingPaneTrayTile { .. }
+            HitRegion::SessionListButton => {
+                self.toggle_session_list();
+                Vec::new()
+            }
+            HitRegion::SessionListClose
+            | HitRegion::SessionListRow { .. }
+            | HitRegion::SessionList
+            | HitRegion::FloatingPaneTrayTile { .. }
             | HitRegion::FloatingPaneTrayToggleMinimizeAll
             | HitRegion::FloatingPaneTrayClose
             | HitRegion::FloatingPaneTray
             | HitRegion::NotificationCenterClose
             | HitRegion::NotificationCenterClearAll
+            | HitRegion::NotificationCenterUndoClear
             | HitRegion::NotificationCenterBody
             | HitRegion::NotificationCenter
             | HitRegion::NotificationToastClose
@@ -1577,6 +1606,8 @@ impl Client {
                 self.drag_floating_pane_to(floating_pane_handle_drag, mouse_input.position);
                 Vec::new()
             }
+            // A held pane button drives no drag.
+            Some(LeftButtonGesture::PaneButton(_)) => Vec::new(),
             None => self.forward_mouse_input(mouse_input, mouse_frame),
         }
     }
@@ -1590,7 +1621,9 @@ impl Client {
     /// reads the highlighted text at that instant and puts it on the clipboard.
     /// A grab-handle release sends the move
     /// ([`submit_floating_pane_move`](Self::submit_floating_pane_move)). A
-    /// border or tab-strip release sends nothing.
+    /// release on the button of the pane the press landed on runs it
+    /// ([`build_pane_button_command`]). A border or tab-strip release sends
+    /// nothing.
     fn release_mouse_gesture(
         &mut self,
         mouse_input: MouseInput,
@@ -1612,6 +1645,23 @@ impl Client {
             }
             Some(LeftButtonGesture::BorderResize(_) | LeftButtonGesture::TablinePeek(_)) => {
                 Vec::new()
+            }
+            Some(LeftButtonGesture::PaneButton(pressed_button)) => {
+                let released_button = find_pane_button(
+                    build_frame_layout_without_overlays(mouse_frame),
+                    &mouse_frame.client_chip_groups,
+                    mouse_input.position,
+                );
+                let is_same_button = released_button.is_some_and(|released_button| {
+                    released_button.pane_id == pressed_button.pane_id
+                        && released_button.pane_button == pressed_button.pane_button
+                });
+                if !is_same_button {
+                    return Vec::new();
+                }
+                vec![MouseAction::Command(Box::new(build_pane_button_command(
+                    pressed_button,
+                )))]
             }
             Some(LeftButtonGesture::FloatingPaneMove(floating_pane_handle_drag)) => self
                 .submit_floating_pane_move_as_mouse_actions(
@@ -1808,7 +1858,11 @@ impl Client {
     /// [`Double`](ClickCount::Double); again at `260ms` →
     /// [`Triple`](ClickCount::Triple); again at `900ms` → `Single`, the run
     /// having lapsed. A fourth press right after a `Triple` also starts over.
-    fn record_click(&mut self, button: MouseButton, current_time: Instant) -> ClickCount {
+    pub(crate) fn record_click(
+        &mut self,
+        button: MouseButton,
+        current_time: Instant,
+    ) -> ClickCount {
         let click_count = match self.last_mouse_press {
             Some(last_mouse_press) if last_mouse_press.button != button => ClickCount::Single,
             Some(last_mouse_press)
@@ -1986,6 +2040,9 @@ impl Client {
                         is_pane_drawn(mouse_frame, resize_drag.pane_id)
                     }
                     LeftButtonGesture::TablinePeek(_) => true,
+                    LeftButtonGesture::PaneButton(pane_button_hit) => {
+                        is_pane_drawn(mouse_frame, pane_button_hit.pane_id)
+                    }
                     LeftButtonGesture::FloatingPaneMove(floating_pane_handle_drag) => mouse_frame
                         .build_frame_layout()
                         .find_drawn_floating_pane_slot(floating_pane_handle_drag.floating_pane_id)
@@ -2015,7 +2072,9 @@ impl Client {
     /// Record `mouse_input`'s cell as the pointer cell, and find the hovered
     /// pane and the placement handle hover at that cell (`find_pointer_hover`)
     /// against `mouse_frame` with this viewer's chrome as it stands now. A
-    /// tiled pane's handle shows only after a pointer motion. The attach loop
+    /// tiled pane's handle and buttons show only after a pointer motion. A
+    /// press or release on a shown button keeps them, and so does a held
+    /// button wherever the pointer goes. The attach loop
     /// calls it after it answers each mouse event.
     ///
     /// Example: a wheel tick on the top border of `pane-1` hovers `pane-1`
@@ -2034,15 +2093,28 @@ impl Client {
             matches!(mouse_input.mouse_kind, MouseKind::Press(_)),
         );
         let is_pointer_motion = mouse_input.mouse_kind == MouseKind::Motion;
+        let is_on_pane_button = matches!(
+            pointer_hover.tooltip_hover,
+            Some(TooltipHover::ChromeButton(ChromeButtonHover {
+                chrome_button: ChromeButton::Pane { .. },
+                ..
+            }))
+        );
+        let shown_tiled_handle_pane_id = self.find_shown_tiled_handle_pane_id();
+        let placement_handle_hover =
+            pointer_hover
+                .placement_handle_hover
+                .filter(|placement_handle_hover| match placement_handle_hover {
+                    PlacementHandleHover::TiledTopBorder { pane_id }
+                    | PlacementHandleHover::TiledHandle { pane_id } => {
+                        is_pointer_motion
+                            || (is_on_pane_button && shown_tiled_handle_pane_id == Some(*pane_id))
+                    }
+                    PlacementHandleHover::FloatingHandle { .. } => true,
+                });
         self.pointer_hover = PointerHover {
             tooltip_hover: self.find_shown_tooltip_hover(pointer_hover.tooltip_hover),
-            placement_handle_hover: pointer_hover.placement_handle_hover.filter(
-                |placement_handle_hover| match placement_handle_hover {
-                    PlacementHandleHover::TiledTopBorder { .. }
-                    | PlacementHandleHover::TiledHandle { .. } => is_pointer_motion,
-                    PlacementHandleHover::FloatingHandle { .. } => true,
-                },
-            ),
+            placement_handle_hover: self.keep_pane_button_hover(placement_handle_hover),
             ..pointer_hover
         };
     }
@@ -2067,25 +2139,45 @@ impl Client {
             find_pointer_hover(frame_layout, client_chip_groups, pointer_position);
         self.update_pressed_chrome_button(pointer_hover.tooltip_hover, false);
         pointer_hover.tooltip_hover = self.find_shown_tooltip_hover(pointer_hover.tooltip_hover);
-        let shown_tiled_handle_pane_id = match self.pointer_hover.placement_handle_hover {
-            Some(
-                PlacementHandleHover::TiledTopBorder { pane_id }
-                | PlacementHandleHover::TiledHandle { pane_id },
-            ) => Some(pane_id),
-            _ => None,
-        };
-        self.pointer_hover = PointerHover {
-            placement_handle_hover: pointer_hover.placement_handle_hover.filter(
-                |placement_handle_hover| match placement_handle_hover {
+        let shown_tiled_handle_pane_id = self.find_shown_tiled_handle_pane_id();
+        let placement_handle_hover =
+            pointer_hover
+                .placement_handle_hover
+                .filter(|placement_handle_hover| match placement_handle_hover {
                     PlacementHandleHover::TiledTopBorder { pane_id }
                     | PlacementHandleHover::TiledHandle { pane_id } => {
                         shown_tiled_handle_pane_id == Some(*pane_id)
                     }
                     PlacementHandleHover::FloatingHandle { .. } => true,
-                },
-            ),
+                });
+        self.pointer_hover = PointerHover {
+            placement_handle_hover: self.keep_pane_button_hover(placement_handle_hover),
             ..pointer_hover
         };
+    }
+
+    /// The tiled pane whose top border the pointer hover marks.
+    fn find_shown_tiled_handle_pane_id(&self) -> Option<PaneId> {
+        match self.pointer_hover.placement_handle_hover {
+            Some(
+                PlacementHandleHover::TiledTopBorder { pane_id }
+                | PlacementHandleHover::TiledHandle { pane_id },
+            ) => Some(pane_id),
+            _ => None,
+        }
+    }
+
+    /// While a pane button is held, the placement handle hover stays as it was
+    /// at the press, so the buttons stay drawn wherever the pointer goes.
+    /// Otherwise `placement_handle_hover`.
+    fn keep_pane_button_hover(
+        &self,
+        placement_handle_hover: Option<PlacementHandleHover>,
+    ) -> Option<PlacementHandleHover> {
+        match self.left_button_gesture {
+            Some(LeftButtonGesture::PaneButton(_)) => self.pointer_hover.placement_handle_hover,
+            _ => placement_handle_hover,
+        }
     }
 
     /// Close the tooltip and keep it closed until the next mouse event. A key
@@ -2423,7 +2515,7 @@ impl Client {
         &self,
         mouse_input: MouseInput,
         mouse_frame: &MouseFrame,
-    ) -> Option<(PaneId, GridPosition)> {
+    ) -> Option<(PaneId, GridPosition, bool)> {
         let is_link_click = mouse_input.mouse_kind == MouseKind::Press(MouseButton::Left)
             && mouse_input.modifier_flags == BindingModifierFlags::CTRL;
         if !is_link_click
@@ -2444,7 +2536,9 @@ impl Client {
         }
         let grid_position =
             self.find_grid_position_at_screen_point(mouse_frame, pane_id, mouse_input.position)?;
-        Some((pane_id, grid_position))
+        let is_mouse_reported = find_mouse_pane(mouse_frame, pane_id)
+            .is_some_and(|mouse_pane| mouse_pane.mouse_tracking != MouseTracking::Off);
+        Some((pane_id, grid_position, is_mouse_reported))
     }
 
     /// Which way the view must scroll for a drag held at `screen_point`: `-1` above the
@@ -2516,6 +2610,45 @@ pub(crate) fn build_frame_layout_without_keybinding_hint_popup(
     frame_layout
 }
 
+/// The command the button of `pane_button_hit` runs on its pane: a split to
+/// the right or downward, a move into a floating pane, the zoom toggle or a
+/// close.
+fn build_pane_button_command(pane_button_hit: PaneButtonHit) -> Command {
+    let pane_id = pane_button_hit.pane_id;
+    let build_split_command = |direction| {
+        Command::NewPane(NewPaneArgs {
+            placement: NewPanePlacement::Split {
+                source_pane_id: Some(pane_id),
+                tab_reference: None,
+                direction,
+            },
+            working_directory: None,
+            spawn_spec: None,
+            client_id: None,
+        })
+    };
+    match pane_button_hit.pane_button {
+        PaneButton::SplitRight => build_split_command(Direction::Right),
+        PaneButton::SplitDown => build_split_command(Direction::Down),
+        PaneButton::Float => Command::PlacePane(PlacePaneArgs {
+            source_pane_id: Some(pane_id),
+            placement_target: PanePlacementTarget::Floating {
+                top_left_cell: None,
+            },
+        }),
+        PaneButton::Zoom | PaneButton::Unzoom => {
+            Command::TogglePaneFullscreen(TogglePaneFullscreenArgs {
+                pane_id: Some(pane_id),
+            })
+        }
+        PaneButton::Close => Command::ClosePane(ClosePaneArgs {
+            pane_id: Some(pane_id),
+            should_force_close: false,
+            should_kill_process_tree: false,
+        }),
+    }
+}
+
 /// A `FocusPane` for `pane_id` that names no client: it moves the focus of the
 /// viewer that sends it.
 pub(crate) fn build_focus_pane_action(pane_id: PaneId) -> MouseAction {
@@ -2525,12 +2658,14 @@ pub(crate) fn build_focus_pane_action(pane_id: PaneId) -> MouseAction {
     })))
 }
 
-/// Whether `hit_region` is on the tab strip: the tabline row, the floating
-/// pane tray button, the notification button, a tab, or a scroll arrow.
+/// Whether `hit_region` is on the tab strip: the tabline row, the session
+/// name, the floating pane tray button, the notification button, a tab, or a
+/// scroll arrow.
 fn is_tab_strip_region(hit_region: HitRegion) -> bool {
     matches!(
         hit_region,
         HitRegion::Tabline
+            | HitRegion::SessionListButton
             | HitRegion::FloatingPaneTrayButton
             | HitRegion::NotificationButton
             | HitRegion::Tab { .. }

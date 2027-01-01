@@ -55,8 +55,8 @@ pub enum Command {
     ToggleMouseSelect,
     /// Selection and copy — the commands of visual mode.
     Visual(VisualCommand),
-    /// Toggle fullscreen for the focused pane.
-    TogglePaneFullscreen,
+    /// Toggle the fullscreen zoom of a pane (defaults to the focused one).
+    TogglePaneFullscreen(TogglePaneFullscreenArgs),
     /// Move a tab to a new index.
     MoveTab(MoveTabArgs),
     /// Swap a pane with its visible neighbor in one direction, in one step:
@@ -86,9 +86,9 @@ pub enum Command {
     ///   placing. This command is the first change the session sees.
     /// - The session emits
     ///   [`PanePlacementCommitted`](crate::event::PanePlacementCommitted)
-    ///   first. The client that confirmed in pane placement mode skips the
-    ///   slide. Every other viewer showing the source or destination tab
-    ///   slides to the new layout.
+    ///   first. On the client that confirmed in pane placement mode, each pane
+    ///   stays where the preview drew it. Every other viewer showing the source
+    ///   or destination tab slides to the new layout.
     PlacePane(PlacePaneArgs),
     /// Float the pane that the command source acts on while it is tiled or
     /// stacked, and dock it while it floats, as one [`Command::PlacePane`].
@@ -312,6 +312,15 @@ pub enum NewPanePlacement {
         /// `top_left_cell` or at the drawn default placement.
         is_pinned: bool,
     },
+}
+
+/// Arguments for [`Command::TogglePaneFullscreen`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TogglePaneFullscreenArgs {
+    /// The pane to zoom; `None` zooms the focused pane. A client that is
+    /// already zoomed on the tab or the floating pane of the pane returns to
+    /// tiled.
+    pub pane_id: Option<PaneId>,
 }
 
 /// Arguments for [`Command::ClosePane`].
@@ -739,16 +748,38 @@ pub struct SwitchSessionArgs {
     /// Client to move; `None` moves the issuing client. A session with several
     /// attached clients and no named target is rejected.
     pub client_id: Option<ClientId>,
-    /// Session the client moves to. The caller resolves it; this session never
-    /// looks a name up.
-    pub session_id: SessionId,
-    /// The user id whose folder of the shared directory advertises
-    /// `session_id`, as `koshi join 1001/session-<uuid>` names it. The client
-    /// that moves reads that one folder. `None` looks the id up in the runtime
-    /// directory, then in every folder of the shared directory. A message
-    /// without `owner_user_id` is refused.
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub owner_user_id: Option<u32>,
+    /// Where the client moves to.
+    pub target: SwitchTarget,
+}
+
+/// Where a client that moves goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchTarget {
+    /// A session of the machine that runs this session. The caller resolves it;
+    /// this session never looks a name up.
+    Session {
+        /// The session.
+        session_id: SessionId,
+        /// The user id whose folder of the shared directory advertises
+        /// `session_id`, as `koshi join 1001/session-<uuid>` names it. The
+        /// client that moves reads that one folder. `None` looks the id up in
+        /// the runtime directory, then in every folder of the shared directory.
+        /// A message without `owner_user_id` is refused.
+        #[serde(deserialize_with = "Option::deserialize")]
+        owner_user_id: Option<u32>,
+        /// The name of the session, or `None` when the caller read none.
+        session_name: Option<String>,
+    },
+    /// A session on a server that the machine of the moving terminal saved.
+    /// This session reads neither text: the terminal asks its person, then
+    /// looks them up.
+    SavedServer {
+        /// The server's name or address, as typed.
+        server_reference: String,
+        /// The session's name or id, as typed, or `None` for the only session
+        /// of the server.
+        session_argument: Option<String>,
+    },
 }
 
 /// Selection and copy commands — the commands of visual mode.

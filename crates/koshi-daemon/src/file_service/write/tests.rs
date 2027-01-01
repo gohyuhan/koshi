@@ -13,8 +13,7 @@ use super::*;
 use crate::file_service::tests::{connected_pair, path_names_of, read_answer_record};
 use crate::session_folder::write_log::compute_unix_nanoseconds;
 use koshi_ipc::file_service::{
-    write_file_service_record, FileServiceAnswer, FileServiceCall, FileServiceRefusal,
-    NotWritableReason,
+    FileServiceAnswer, FileServiceCall, FileServiceRefusal, NotWritableReason,
 };
 use koshi_test_support::timed_stream_socket::TimedStreamSocket;
 
@@ -98,10 +97,10 @@ fn exchange_call_with_bytes(
     let (client_end, server_end) = connected_pair();
     let mut client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(20));
     let served_server = Arc::clone(server);
+    let served_call = call.clone();
     let server_thread = std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
+        serve_one_call(&served_server, &served_call, server_end);
     });
-    write_file_service_record(&mut client_end, call).expect("the call record writes");
     if !range_bytes.is_empty() {
         client_end
             .write_all(range_bytes)
@@ -2527,14 +2526,10 @@ fn a_link_swapped_after_the_open_answers_changed_and_the_link_target_keeps_its_b
     let (client_end, server_end) = connected_pair();
     let mut client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(20));
     let served_server = Arc::clone(&test_server.server);
+    let served_call = write_call(&path_names, &base_version, 10, &[(0, 4)]);
     let server_thread = std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
+        serve_one_call(&served_server, &served_call, server_end);
     });
-    write_file_service_record(
-        &mut client_end,
-        &write_call(&path_names, &base_version, 10, &[(0, 4)]),
-    )
-    .expect("the call record writes");
     client_end
         .write_all(b"WXYZ")
         .expect("the range bytes write");
@@ -3446,14 +3441,10 @@ fn a_save_that_starts_while_another_save_of_the_same_file_receives_its_bytes_sav
     let mut first_client =
         TimedStreamSocket::from_stream_socket(first_client, Duration::from_secs(20));
     let first_served_server = Arc::clone(&test_server.server);
+    let served_call = write_call(&path_names, &base_version, 10, &[(0, 4)]);
     let first_server_thread = std::thread::spawn(move || {
-        serve_one_call(&first_served_server, first_server_end);
+        serve_one_call(&first_served_server, &served_call, first_server_end);
     });
-    write_file_service_record(
-        &mut first_client,
-        &write_call(&path_names, &base_version, 10, &[(0, 4)]),
-    )
-    .expect("the first call record writes");
     first_client
         .write_all(b"WX")
         .expect("the first half writes");
@@ -3509,7 +3500,7 @@ fn a_refused_write_reads_every_announced_byte_before_the_stream_ends() {
 }
 
 #[test]
-fn a_refused_write_whose_client_never_ends_its_write_direction_ends_after_the_read_timeout() {
+fn a_refused_write_drains_until_its_client_closes_the_stream() {
     let test_server = create_write_test_server();
     let directory = TempDir::new().expect("the directory makes");
     let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
@@ -3518,21 +3509,21 @@ fn a_refused_write_whose_client_never_ends_its_write_direction_ends_after_the_re
     let mut client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(20));
     let served_server = Arc::clone(&test_server.server);
     let (served_sender, served_receiver) = mpsc::channel();
+    let served_call = write_call(&path_names, "stale-base-version", 10, &[(0, 4)]);
     std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
+        serve_one_call(&served_server, &served_call, server_end);
         let _ = served_sender.send(());
     });
-    write_file_service_record(
-        &mut client_end,
-        &write_call(&path_names, "stale-base-version", 10, &[(0, 4)]),
-    )
-    .expect("the call record writes");
     let answer = read_answer_record(&mut client_end).ok();
     assert_eq!(answer, refused_answer(FileServiceRefusal::Changed));
-    served_receiver
-        .recv_timeout(CALL_RECORD_READ_TIMEOUT_DURATION + Duration::from_secs(10))
-        .expect("the call ends after the read timeout");
+    assert_eq!(
+        served_receiver.recv_timeout(Duration::from_millis(2500)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
     drop(client_end);
+    served_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the call ends when its client closes the stream");
 }
 
 #[test]
@@ -3559,7 +3550,7 @@ fn a_saved_write_leaves_no_staging_file_and_no_record() {
 }
 
 #[test]
-fn range_bytes_that_come_later_than_the_call_record_limit_are_saved() {
+fn range_bytes_that_come_seconds_after_the_call_are_saved() {
     let test_server = create_write_test_server();
     let directory = TempDir::new().expect("the directory makes");
     let file_path = make_file(directory.path(), "notes.txt", b"abcdefghij");
@@ -3568,15 +3559,11 @@ fn range_bytes_that_come_later_than_the_call_record_limit_are_saved() {
     let (client_end, server_end) = connected_pair();
     let mut client_end = TimedStreamSocket::from_stream_socket(client_end, Duration::from_secs(20));
     let served_server = Arc::clone(&test_server.server);
+    let served_call = write_call(&path_names, &base_version, 10, &[(0, 4)]);
     let server_thread = std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
+        serve_one_call(&served_server, &served_call, server_end);
     });
-    write_file_service_record(
-        &mut client_end,
-        &write_call(&path_names, &base_version, 10, &[(0, 4)]),
-    )
-    .expect("the call record writes");
-    std::thread::sleep(CALL_RECORD_READ_TIMEOUT_DURATION + Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(2500));
     client_end
         .write_all(b"WXYZ")
         .expect("the range bytes write");

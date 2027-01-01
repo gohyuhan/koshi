@@ -339,8 +339,7 @@ fn a_mutated_length_prefix_is_refused_or_read_and_never_panics() {
 fn a_remote_protocol_version_refusal_names_this_builds_range_then_the_callers_then_the_step() {
     assert_eq!(
         format_version_refusal(1, 2),
-        "this server speaks remote protocol versions 4 to 4 and your koshi speaks 1 to 2; \
-         install the same koshi version on both machines"
+        "this server speaks remote protocol versions 4 to 4 and your koshi speaks 1 to 2. Install the same koshi version on both machines."
     );
 }
 
@@ -581,18 +580,19 @@ fn every_server_frame_travels_as_these_exact_bytes() {
                 remote_protocol_version: None,
                 server_remote_protocol_versions: Some((3, 3)),
             },
-            r#"{"Refused":{"message":"this server speaks remote protocol versions 4 to 4 and your koshi speaks 2 to 2; install the same koshi version on both machines","server_remote_protocol_versions":[3,3]}}"#,
+            r#"{"Refused":{"message":"this server speaks remote protocol versions 4 to 4 and your koshi speaks 2 to 2. Install the same koshi version on both machines.","server_remote_protocol_versions":[3,3]}}"#,
         ),
         (
             RemoteServerFrame::Sessions(RemoteSessionListing {
                 session_rows: vec![RemoteSessionRow {
                     session_id: SessionId::from_uuid(build_fixed_test_uuid()),
                     session_name: "quiet-lake".to_string(),
+                    started_by: None,
                 }],
                 has_whole_machine_grant: true,
                 unanswered_session_count: 0,
             }),
-            r#"{"Sessions":{"session_rows":[{"session_id":"00000000-0000-0000-0000-000000000001","session_name":"quiet-lake"}],"has_whole_machine_grant":true,"unanswered_session_count":0}}"#,
+            r#"{"Sessions":{"session_rows":[{"session_id":"00000000-0000-0000-0000-000000000001","session_name":"quiet-lake","started_by":null}],"has_whole_machine_grant":true,"unanswered_session_count":0}}"#,
         ),
         (
             RemoteServerFrame::Sessions(RemoteSessionListing {
@@ -919,6 +919,7 @@ fn a_server_frame_or_row_carrying_an_unknown_field_still_decodes() {
         RemoteSessionRow {
             session_id: SessionId::from_uuid(build_fixed_test_uuid()),
             session_name: "quiet-lake".to_string(),
+            started_by: None,
         }
     );
 

@@ -24,7 +24,7 @@
 
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use koshi_core::client::TerminalFocus;
 use koshi_core::command::{Selection, SelectionKind};
@@ -38,10 +38,12 @@ use koshi_renderer::snapshot::{
 };
 use koshi_session::client::Client;
 use koshi_session::session::state::Session;
+use koshi_session::session::tab_ops::find_landing_pane;
 use koshi_terminal::scrollback::Scrollback;
 use koshi_terminal::selection::order_selection_positions;
-use koshi_terminal::state::{Screen, TerminalState};
+use koshi_terminal::state::Screen;
 
+use crate::runtime::pane_label::PaneLabel;
 use crate::server::Server;
 
 impl Server {
@@ -64,8 +66,10 @@ impl Server {
     /// session, in the order they were created: `Shown` while the
     /// client shows it, and `Minimized` with the title of its input pane, its
     /// pane count and whether one of its panes waits for a person while the
-    /// client minimized it. Each tab entry says whether a pane of its tree
-    /// waits for a person, each pane snapshot whether its pane waits, and
+    /// client minimized it. Each tab entry carries the name and the folder of
+    /// the pane the client has focused in that tab, or lands on there
+    /// ([`find_landing_pane`]), and says whether a pane of its tree waits for a
+    /// person, each pane snapshot whether its pane waits, and
     /// `waiting_pane_count` counts every pane of the session that waits
     /// ([`PaneRecord::attention`](koshi_pane::pane::state::PaneRecord::attention)
     /// is `Some`). While the client's terminal focus is
@@ -98,6 +102,7 @@ impl Server {
                 layout_mode,
                 session.get_pane_sizing().gap_cell_count,
             ),
+            last_pane_placement: tab.get_last_pane_placement().cloned(),
         };
 
         let unmarked_pane_id = if client.get_terminal_focus() == TerminalFocus::Unreported {
@@ -121,12 +126,22 @@ impl Server {
         let mut tabs_metadata: Vec<TabMetadata> = session
             .tabs
             .values()
-            .map(|tab| TabMetadata {
-                tab_id: tab.get_tab_id(),
-                tab_name: tab.get_tab_name().to_owned(),
-                tab_index: tab.get_tab_index(),
-                is_active: tab.get_tab_id() == active_tab_id,
-                has_waiting_pane: holds_waiting_pane(tab.get_layout_tree()),
+            .map(|tab| {
+                let PaneLabel {
+                    pane_name,
+                    pane_folder,
+                } = find_landing_pane(session, client, tab.get_tab_id())
+                    .map(|pane_id| self.resolve_pane_label(pane_id))
+                    .unwrap_or_default();
+                TabMetadata {
+                    tab_id: tab.get_tab_id(),
+                    tab_name: tab.get_tab_name().to_owned(),
+                    tab_index: tab.get_tab_index(),
+                    is_active: tab.get_tab_id() == active_tab_id,
+                    has_waiting_pane: holds_waiting_pane(tab.get_layout_tree()),
+                    pane_name,
+                    pane_folder,
+                }
             })
             .collect();
         tabs_metadata.sort_by_key(|tab_metadata| tab_metadata.tab_index);
@@ -150,14 +165,15 @@ impl Server {
                             pane_id,
                         });
                     }
+                    let PaneLabel {
+                        pane_name,
+                        pane_folder,
+                    } = self.resolve_pane_label(pane_id);
                     Some(FloatingPane::Minimized {
                         floating_pane_id,
                         pane_id,
-                        pane_title: self.terminal_engine_by_pane_id.get(&pane_id).and_then(
-                            |terminal_engine| {
-                                resolve_pane_title(terminal_engine.get_terminal_state())
-                            },
-                        ),
+                        pane_name,
+                        pane_folder,
                         pane_count: NonZeroUsize::new(floating_pane.list_pane_ids().len())?,
                         is_waiting: holds_waiting_pane(floating_pane.get_layout_tree()),
                     })
@@ -294,8 +310,14 @@ impl Server {
         pane_selection: Option<Selection>,
         is_waiting: bool,
     ) -> PaneSnapshot {
+        let PaneLabel {
+            pane_name,
+            pane_folder,
+        } = self.resolve_pane_label(pane_id);
         let Some(terminal_engine) = self.terminal_engine_by_pane_id.get(&pane_id) else {
             return PaneSnapshot {
+                pane_name,
+                pane_folder,
                 is_waiting,
                 ..PaneSnapshot::from_empty_pane(pane_id)
             };
@@ -329,7 +351,8 @@ impl Server {
         PaneSnapshot {
             pane_id,
             hyperlink_pane_number: None,
-            pane_title: resolve_pane_title(terminal_state),
+            pane_name,
+            pane_folder,
             cursor_snapshot: CursorSnapshot {
                 row_index,
                 column_index,
@@ -439,97 +462,6 @@ fn build_client_snapshot(client: &Client) -> ClientSnapshot {
         last_taken_request_id: client.get_last_taken_request_id(),
         input_refusal_count: client.get_input_refusal_count(),
     }
-}
-
-/// The display title of the pane whose terminal is `terminal_state`. On the
-/// alternate screen it is the app's OSC 0/1/2 title. On the primary screen it
-/// is the shell's OSC 7 working directory ([`format_display_path`]), else the
-/// OSC title. `None` when the pane reported neither.
-///
-/// A shell in `/home/user/project` with home `/home/user` gives
-/// `~/project`, and `htop` on the alternate screen titled `htop` gives `htop`.
-pub(crate) fn resolve_pane_title(terminal_state: &TerminalState) -> Option<String> {
-    match terminal_state.get_active_screen() {
-        Screen::Alternate => terminal_state.get_title().map(str::to_owned),
-        Screen::Primary => terminal_state
-            .get_current_working_directory()
-            .map(|reported_working_directory| {
-                format_display_path(reported_working_directory.get_working_directory_path())
-            })
-            .or_else(|| terminal_state.get_title().map(str::to_owned)),
-    }
-}
-
-/// Whether [`resolve_pane_title`] can give `terminal_state` another title than
-/// it gave before one terminal advance. The advance started on
-/// `active_screen_before`, changed the OSC 0/1/2 title when
-/// `is_title_changed`, and changed the OSC 7 working directory when
-/// `is_working_directory_changed`.
-///
-/// - A change of the active screen counts.
-/// - On the alternate screen, a title change counts.
-/// - On the primary screen, a working directory change counts, and a title
-///   change counts while the pane reports no working directory.
-///
-/// A shell in `/home/user/project` that sets its title to `make` gives
-/// `false`, and `cd /tmp` gives `true`.
-pub(crate) fn is_pane_title_input_changed(
-    terminal_state: &TerminalState,
-    active_screen_before: Screen,
-    is_title_changed: bool,
-    is_working_directory_changed: bool,
-) -> bool {
-    let active_screen = terminal_state.get_active_screen();
-    if active_screen != active_screen_before {
-        return true;
-    }
-    match active_screen {
-        Screen::Alternate => is_title_changed,
-        Screen::Primary => {
-            is_working_directory_changed
-                || (is_title_changed && terminal_state.get_current_working_directory().is_none())
-        }
-    }
-}
-
-/// One path as pane-title text: the user's home directory prefix shortened to
-/// `~`, then bounded and filtered by
-/// [`sanitize_reported_text`](koshi_core::text::sanitize_reported_text).
-///
-/// `/tmp/a\u{7f}b` results in `/tmp/ab`.
-fn format_display_path(display_path: &std::path::Path) -> String {
-    koshi_core::text::sanitize_reported_text(&shorten_home_path(display_path, get_home_path_text()))
-}
-/// The home directory as display text, read from the environment on the first
-/// call and reused — `HOME`, or `USERPROFILE` on Windows. `None` when neither
-/// is set, which leaves every path whole. A change to either variable after the
-/// first call does not alter the stored value.
-fn get_home_path_text() -> Option<&'static str> {
-    static HOME: OnceLock<Option<String>> = OnceLock::new();
-    HOME.get_or_init(|| {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|home_path| std::path::Path::new(&home_path).display().to_string())
-    })
-    .as_deref()
-}
-
-/// The `~`-shortening behind [`format_display_path`], with the home directory passed
-/// in. The prefix must end on a path boundary — a sibling like `/home/user2`
-/// next to home `/home/user` stays whole.
-fn shorten_home_path(display_path: &std::path::Path, home_path_text: Option<&str>) -> String {
-    let display_path_text = display_path.display().to_string();
-    if let Some(home_path_text) = home_path_text {
-        if let Some(relative_path_text) = display_path_text.strip_prefix(home_path_text) {
-            if relative_path_text.is_empty()
-                || relative_path_text.starts_with('/')
-                || relative_path_text.starts_with('\\')
-            {
-                return format!("~{relative_path_text}");
-            }
-        }
-    }
-    display_path_text
 }
 
 /// Cut `selection` down to the rows this frame shows, as a column range per

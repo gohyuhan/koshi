@@ -43,7 +43,7 @@ pub fn render_session_end_report(session_end_report: &SessionEndReport) -> Strin
         SessionEndReport::Quit {
             stopped_process_count,
         } => format!(
-            "the session quit; koshi ended {} it left running\n",
+            "the session quit, and koshi ended {} it left running.\n",
             format_counted_noun(*stopped_process_count, "process", "processes")
         ),
         SessionEndReport::Stopped {
@@ -51,7 +51,7 @@ pub fn render_session_end_report(session_end_report: &SessionEndReport) -> Strin
             session_process_id,
             stopped_process_count,
         } => format!(
-            "the session did not quit ({kill_session_failure}); koshi ended its process {session_process_id} and {} under it\n",
+            "the session did not quit ({kill_session_failure}), so koshi ended its process {session_process_id} and {} under it.\n",
             format_counted_noun(*stopped_process_count, "process", "processes")
         ),
     }

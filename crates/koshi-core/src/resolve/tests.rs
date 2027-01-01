@@ -3,6 +3,7 @@
 //! actions that need CLI arguments, and the unregistered refusal.
 
 use super::*;
+use crate::command::TogglePaneFullscreenArgs;
 
 use crate::action::{build_core_action_seeds, ClientActionKind};
 use crate::command::CommandKind;
@@ -35,7 +36,7 @@ const CLI_ONLY: [&str; 12] = [
 ];
 
 /// The viewer-local actions: each resolves to [`DispatchPlan::ClientAction`].
-const CLIENT_ACTIONS: [&str; 56] = [
+const CLIENT_ACTIONS: [&str; 66] = [
     "begin-pane-placement",
     "select-pane-target-left",
     "select-pane-target-down",
@@ -72,14 +73,24 @@ const CLIENT_ACTIONS: [&str; 56] = [
     "activate-selected-tray-tile",
     "toggle-notification-center",
     "close-notification-center",
+    "toggle-session-list",
+    "close-session-list",
+    "select-previous-session-list-row",
+    "select-next-session-list-row",
+    "open-selected-session-list-row",
+    "find-in-session-list",
+    "start-session-from-list",
+    "reload-session-list",
     "clear-notifications",
+    "undo-notification-clear",
     "select-newer-notification",
     "select-older-notification",
     "dismiss-selected-notification",
+    "open-selected-notification",
     "save-selected-download",
-    "decline-selected-download",
+    "deny-selected-download",
     "accept-selected-question",
-    "decline-selected-question",
+    "deny-selected-question",
     "upload-pasted-files",
     "paste-pasted-text",
     "stop-file-upload",
@@ -295,7 +306,10 @@ fn build_bindable_action_table() -> Vec<(&'static str, Command)> {
                 scroll_line_count: -3,
             }),
         ),
-        ("toggle-pane-fullscreen", Command::TogglePaneFullscreen),
+        (
+            "toggle-pane-fullscreen",
+            Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+        ),
         (
             "undock-pane",
             Command::PlacePane(PlacePaneArgs {
@@ -499,7 +513,7 @@ fn find_command_kind(command: &Command) -> Option<CommandKind> {
         Command::ToggleLockMode(_) => Some(CommandKind::ToggleLockMode),
         Command::SetLockMode(_) => Some(CommandKind::SetLockMode),
         Command::ToggleMouseSelect => Some(CommandKind::ToggleMouseSelect),
-        Command::TogglePaneFullscreen => Some(CommandKind::TogglePaneFullscreen),
+        Command::TogglePaneFullscreen(_) => Some(CommandKind::TogglePaneFullscreen),
         Command::MoveTab(_) => Some(CommandKind::MoveTab),
         Command::MovePane(_) => Some(CommandKind::MovePane),
         Command::PlacePane(_) => Some(CommandKind::PlacePane),

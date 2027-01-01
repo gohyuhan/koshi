@@ -14,11 +14,19 @@
 //! token from the session's endpoint file (`EndpointFile` in `koshi-ipc`)
 //! when it connects.
 
+use std::ffi::OsString;
+use std::path::Path;
+
 use koshi_core::ids::{ClientId, PaneId, SessionId};
+use koshi_ipc::endpoint::compute_viewer_socket_environment_value;
 use uuid::Uuid;
 
 use crate::environment_variable::{parse_environment_variable_id, read_environment_variable};
 use crate::error::CliError;
+use crate::rejoin_claim::{
+    REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME, REJOIN_CLIENT_ID_VARIABLE_NAME,
+    REJOIN_TOKEN_VARIABLE_NAME,
+};
 
 /// The environment variable whose presence marks a process as running inside a
 /// koshi pane: `KOSHI`. Its value is not read.
@@ -83,6 +91,79 @@ impl InSessionContext {
             pane_id,
         }))
     }
+}
+
+/// `variables` without what koshi added for one pane or one rejoin.
+///
+/// Removed: `KOSHI`, `KOSHI_SESSION_ID`, `KOSHI_CLIENT_ID`, `KOSHI_PANE_ID`,
+/// `KOSHI_SOCKET` and the three `KOSHI_REJOIN_*` variables. With a
+/// `KOSHI_SESSION_ID` that parses, also: every variable whose value is the
+/// viewer socket path that `runtime_directory` gives the session for its name,
+/// such as `SSH_AUTH_SOCK`. On Linux and macOS with that id, also: the
+/// session's stand-in viewer tool folder in `PATH`, and a `BROWSER` that names
+/// the `xdg-open` of that folder. Every other variable stays as it is.
+#[must_use]
+pub fn remove_pane_variables(
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+    runtime_directory: &Path,
+) -> Vec<(OsString, OsString)> {
+    let mut variables: Vec<(OsString, OsString)> = variables.into_iter().collect();
+    let session_id = variables
+        .iter()
+        .find(|(variable_name, _)| variable_name == "KOSHI_SESSION_ID")
+        .and_then(|(_, variable_value)| {
+            parse_environment_variable_id(
+                "KOSHI_SESSION_ID",
+                &variable_value.to_string_lossy(),
+                "session",
+            )
+            .ok()
+        })
+        .map(SessionId::from_uuid);
+    variables.retain(|(variable_name, _)| {
+        ![
+            IN_SESSION_MARKER_VARIABLE_NAME,
+            "KOSHI_SESSION_ID",
+            "KOSHI_CLIENT_ID",
+            "KOSHI_PANE_ID",
+            "KOSHI_SOCKET",
+            REJOIN_CLIENT_ID_VARIABLE_NAME,
+            REJOIN_TOKEN_VARIABLE_NAME,
+            REJOIN_CERTIFICATE_FINGERPRINT_VARIABLE_NAME,
+        ]
+        .iter()
+        .any(|removed_name| variable_name == removed_name)
+    });
+    let Some(session_id) = session_id else {
+        return variables;
+    };
+    variables.retain(|(variable_name, variable_value)| {
+        variable_name.to_str().is_none_or(|variable_name| {
+            compute_viewer_socket_environment_value(runtime_directory, session_id, variable_name)
+                .is_none_or(|socket_path| *variable_value != *socket_path)
+        })
+    });
+    #[cfg(unix)]
+    {
+        let viewer_tool_directory =
+            koshi_ipc::endpoint::resolve_viewer_tool_directory_path(runtime_directory, session_id);
+        let browser_path = viewer_tool_directory.join("xdg-open");
+        variables.retain(|(variable_name, variable_value)| {
+            variable_name != "BROWSER" || Path::new(variable_value) != browser_path
+        });
+        for (variable_name, variable_value) in &mut variables {
+            if variable_name != "PATH" {
+                continue;
+            }
+            let kept_entries = std::env::split_paths(variable_value)
+                .filter(|path_entry| *path_entry != viewer_tool_directory);
+            // Entries that `split_paths` gave always join back.
+            if let Ok(joined_path) = std::env::join_paths(kept_entries) {
+                *variable_value = joined_path;
+            }
+        }
+    }
+    variables
 }
 
 /// Parse a variable the in-session identity requires: missing or malformed

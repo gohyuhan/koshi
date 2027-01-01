@@ -328,7 +328,7 @@ fn a_code_lets_one_device_in_until_a_revoke_also_across_a_restart() {
         invite_output.standard_error,
         format!(
             "{}{}",
-            koshi::output::render_invite_warning(invite_code.host_name.as_deref()),
+            koshi::output::render_invite_warning(invite_code.host_name.as_deref(), None),
             koshi::output::render_invite_steps(None, Expiry::After(Duration::from_secs(86_400)))
         )
     );
@@ -429,7 +429,7 @@ fn a_loopback_port_makes_no_code() {
         format!(
             "koshi: the router listens on {}, a loopback address, so no other machine can use a \
              code. Set remote-listen in koshi.kdl to an address of this machine, such as \
-             0.0.0.0:{}, then run `koshi invite` again\n",
+             0.0.0.0:{}, then run `koshi invite` again.\n",
             scene.remote_listen_address,
             scene.remote_listen_address.port()
         )
@@ -476,7 +476,7 @@ fn a_session_no_server_runs_opens_no_port_and_makes_no_code() {
         invite_output,
         KoshiRunOutput {
             standard_output: String::new(),
-            standard_error: "koshi: session ghost-session is not running\n".to_string(),
+            standard_error: "koshi: session ghost-session is not running.\n".to_string(),
             exit_code: Some(3),
         }
     );
@@ -523,7 +523,7 @@ fn a_tailscale_device_collects_its_invite_and_gets_in_also_across_a_restart() {
         KoshiRunOutput {
             standard_output: format!(
                 "This invite is for laptop, a device of bob@example.com. It can run anything you \
-                 can on {machine_name}.\n\
+                 can on {machine_name}, also when no session runs there.\n\
                  On laptop, run `koshi join --remote desk:{port}` within 10 minutes. Cancel the \
                  invite with `koshi invite --cancel`.\n\
                  The device then keeps access until `koshi invite --revoke` stops it. `koshi \
@@ -644,9 +644,7 @@ fn a_device_that_cannot_be_invited_opens_no_port() {
         invite_output,
         KoshiRunOutput {
             standard_output: String::new(),
-            standard_error: "koshi: no Tailscale device is named tablet; `tailscale status` lists \
-                             the devices. To let the device in with a code instead, run `koshi \
-                             invite`\n"
+            standard_error: "koshi: No Tailscale device is named tablet. `tailscale status` lists the devices.. To let the device in with a code instead, run `koshi invite`.\n"
                 .to_string(),
             exit_code: Some(RUNTIME_ACTION_EXIT_CODE),
         }
@@ -661,7 +659,7 @@ fn a_device_that_cannot_be_invited_opens_no_port() {
             standard_error: format!(
                 "koshi: laptop (eve@example.com) and {machine_name} do not have the same owner in \
                  Tailscale. To let it in, give its whole name: `--tailscale \
-                 laptop.example-tailnet.ts.net`\n"
+                 laptop.example-tailnet.ts.net`.\n"
             ),
             exit_code: Some(RUNTIME_ACTION_EXIT_CODE),
         }
@@ -688,7 +686,7 @@ fn a_port_outside_tailscale_makes_no_invite_and_names_the_addresses_that_work() 
             standard_error: format!(
                 "koshi: the router listens on {listen_address}, which is not a Tailscale address \
                  of this machine. Set remote-listen in koshi.kdl to 100.101.102.103:{port} or \
-                 0.0.0.0:{port}, then run this command again\n"
+                 0.0.0.0:{port}, then run this command again.\n"
             ),
             exit_code: Some(RUNTIME_ACTION_EXIT_CODE),
         }

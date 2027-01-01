@@ -15,10 +15,7 @@
 //! `terminal_client` runs a `koshi` command on a pseudo terminal.
 //! [`RouterStartedByClient`] ends a router that such a command started.
 //! [`RunningClient`] holds a `koshi` client the test started, and the waits
-//! below read what it did. [`spawn_stand_in_remote_server`] answers each remote
-//! connection with the frames a test gives it, and
-//! [`spawn_scripted_remote_server`] answers each connection with frames of its
-//! own.
+//! below read what it did.
 //! [`write_saved_server_store`] writes the saved-server store under a test
 //! home, and [`list_saved_server_records`] reads it.
 //! [`run_koshi_under_home`] runs one `koshi` command to its end and returns
@@ -42,7 +39,7 @@ pub mod terminal_client;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -64,17 +61,14 @@ use koshi_ipc::remote_wire::{
 };
 use koshi_ipc::router::{
     resolve_router_endpoint_path, RemotePort, RouterRequest, RouterRequestKind, RouterResponse,
-    RouterResult, SessionAddress, SessionSelector,
+    RouterResult, SessionAddress, SessionSelector, MIN_ROUTER_PROTOCOL_VERSION,
 };
-use koshi_ipc::tls;
-use koshi_ipc::transport::{build_frame_halves, Connection};
+use koshi_ipc::transport::Connection;
 use koshi_link::router_ends::RouterEndLog;
 use koshi_link::session_end::list_pane_holder_records;
 use koshi_terminal::engine::TerminalEngine;
 use koshi_test_support::fixtures::start_program_process;
 use koshi_test_support::tcp_port::find_unassigned_loopback_address;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{ServerConfig, ServerConnection};
 use tempfile::TempDir;
 
 /// How long a poll waits for something a started process or a session server
@@ -430,12 +424,21 @@ pub fn build_shell_spawn_spec(shell_script: &str) -> SpawnSpec {
 }
 
 /// Copy the `koshi` binary into `directory` and hand back the copy's path. A
-/// test that renames its binary or changes its mode owns that file alone.
+/// test that renames its binary or changes its mode owns that file alone. On
+/// Unix, `cp` writes the copy: this process never holds the copy open for
+/// writing, and no program that it forks at that moment does.
 pub fn copy_koshi_binary(directory: &Path) -> PathBuf {
     let binary_path = directory.join(if cfg!(windows) { "koshi.exe" } else { "koshi" });
+    #[cfg(windows)]
     std::fs::copy(env!("CARGO_BIN_EXE_koshi"), &binary_path).expect("the koshi binary is copied");
     #[cfg(unix)]
     {
+        let copy_status = std::process::Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_koshi"))
+            .arg(&binary_path)
+            .status()
+            .expect("cp runs");
+        assert!(copy_status.success(), "the koshi binary is copied");
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&binary_path, std::fs::Permissions::from_mode(0o755))
             .expect("the copy runs");
@@ -813,7 +816,10 @@ fn try_connect_to_router(runtime_directory: &Path) -> Option<(Connection, Option
     let mut connection = Connection::connect(&router_endpoint_file.socket_address).ok()?;
     let hello_request = RouterRequest {
         request_id: 1,
-        request_kind: RouterRequestKind::build_hello_request(router_endpoint_file.connection_token),
+        request_kind: RouterRequestKind::build_hello_request(
+            MIN_ROUTER_PROTOCOL_VERSION,
+            router_endpoint_file.connection_token,
+        ),
     };
     connection.send(&hello_request).ok()?;
     let router_response: RouterResponse = connection.recv().ok()?;
@@ -998,6 +1004,8 @@ pub fn create_session(connection: &mut Connection) -> SessionAddress {
             profile: None,
             working_directory: None,
             is_other_user_access_allowed: None,
+            environment: None,
+            is_claim_required: None,
         },
     ) {
         RouterResult::Created(session_address) => session_address,
@@ -1288,101 +1296,6 @@ pub fn read_client_output_text(running_client: &mut RunningClient) -> String {
         .read_to_string(&mut client_output_text)
         .expect("the client's output reads as text");
     client_output_text
-}
-
-/// Start a TLS server on a loopback port that presents a certificate made for
-/// this call, and serve every connection it accepts, one after another, on a
-/// thread of its own. For each frame of `answer_frames`, in order, the thread
-/// reads one client frame, then sends that answer frame. A connection ends
-/// after the last answer, or at the first handshake, read or write that fails,
-/// and the thread then accepts the next one. After the last answer, a thread
-/// of the connection's own closes it with
-/// [`tls::close_tcp_stream_after_last_frame`], waiting at most
-/// [`WAIT_DURATION`] for the client to close. The thread ends when an accept
-/// fails.
-///
-/// Returns the server's address and the fingerprint of its certificate.
-pub fn spawn_stand_in_remote_server(answer_frames: Vec<RemoteServerFrame>) -> (String, String) {
-    spawn_scripted_remote_server(std::iter::repeat(answer_frames))
-}
-
-/// Start a TLS server on a loopback port as [`spawn_stand_in_remote_server`]
-/// does, and answer the connection it accepts at position `N` with the answer
-/// frames at position `N` of `answer_frames_by_connection`. The thread ends
-/// after the last list, or when an accept fails.
-///
-/// Example — `vec![vec![Welcome], vec![Refused]].into_iter()` answers the
-/// first Hello with `Welcome` and the second with `Refused`.
-///
-/// Returns the server's address and the fingerprint of its certificate.
-pub fn spawn_scripted_remote_server(
-    answer_frames_by_connection: impl Iterator<Item = Vec<RemoteServerFrame>> + Send + 'static,
-) -> (String, String) {
-    let generated_certificate = rcgen::generate_simple_self_signed(vec!["koshi".to_string()])
-        .expect("the test certificate is generated");
-    let certificate_der_bytes = generated_certificate.cert.der().to_vec();
-    let certificate_fingerprint = tls::compute_certificate_fingerprint(&certificate_der_bytes);
-    let server_config = ServerConfig::builder_with_provider(tls::build_remote_crypto_provider())
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs supports every default protocol version")
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(certificate_der_bytes)],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                generated_certificate.signing_key.serialize_der(),
-            )),
-        )
-        .expect("the test certificate is usable");
-    let server_listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
-    let server_address = server_listener
-        .local_addr()
-        .expect("the bound loopback address")
-        .to_string();
-
-    let server_config = Arc::new(server_config);
-    std::thread::spawn(move || {
-        for answer_frames in answer_frames_by_connection {
-            let Ok((socket, _)) = server_listener.accept() else {
-                return;
-            };
-            serve_stand_in_connection(socket, &server_config, &answer_frames);
-        }
-    });
-    (server_address, certificate_fingerprint)
-}
-
-/// Run the TLS handshake on `socket` with `server_config`, then, for each frame
-/// of `answer_frames` in order, read one client frame and send that answer
-/// frame. Returns after the last answer, or at the first handshake, read or
-/// write that fails. After the last answer, a thread of its own closes the
-/// connection with [`tls::close_tcp_stream_after_last_frame`].
-fn serve_stand_in_connection(
-    mut socket: TcpStream,
-    server_config: &Arc<ServerConfig>,
-    answer_frames: &[RemoteServerFrame],
-) {
-    let mut tls_connection = rustls::Connection::Server(
-        ServerConnection::new(Arc::clone(server_config)).expect("the TLS server side starts"),
-    );
-    let handshake_deadline = Instant::now() + WAIT_DURATION;
-    if tls::run_tls_handshake(&mut tls_connection, &mut socket, handshake_deadline).is_err() {
-        return;
-    }
-    let closing_socket = socket.try_clone().expect("the test socket is duplicated");
-    let (tls_reader, tls_writer) =
-        tls::split_tls_stream(tls_connection, socket).expect("the TLS stream splits");
-    let (mut frame_reader, mut frame_writer) =
-        build_frame_halves(Box::new(tls_reader), Box::new(tls_writer));
-    for answer_frame in answer_frames {
-        if frame_reader.recv::<RemoteClientFrame>().is_err()
-            || frame_writer.send(answer_frame).is_err()
-        {
-            return;
-        }
-    }
-    std::thread::spawn(move || {
-        tls::close_tcp_stream_after_last_frame(&closing_socket, WAIT_DURATION);
-    });
 }
 
 /// A saved server named `server_name` at `server_address`, holding

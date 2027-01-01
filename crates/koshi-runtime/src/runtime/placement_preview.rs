@@ -425,12 +425,12 @@ fn build_placement_preview(
                     .source_tab_size
                     .unwrap_or(empty_tab_size)
             };
-            PlacementSource::Tiled(build_placement_tab_snapshot(
+            PlacementSource::Tiled(Box::new(build_placement_tab_snapshot(
                 acting_client,
                 source_tab,
                 source_tab_size,
                 pane_sizing,
-            ))
+            )))
         }
         None => PlacementSource::Floating,
     };
@@ -485,6 +485,7 @@ fn build_placement_tab_snapshot(
                 LayoutMode::Tiled,
                 pane_sizing.gap_cell_count,
             ),
+            last_pane_placement: tab.get_last_pane_placement().cloned(),
         },
     }
 }

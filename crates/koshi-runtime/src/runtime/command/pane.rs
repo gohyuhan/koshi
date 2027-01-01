@@ -4,6 +4,7 @@
 
 use super::*;
 use koshi_core::client::compute_client_number;
+use koshi_core::command::TogglePaneFullscreenArgs;
 use koshi_core::event::SEVERAL_CLIENTS_ATTACHED_HELP;
 use koshi_ipc::protocol::FiredAction;
 use std::num::NonZeroU64;
@@ -19,11 +20,11 @@ const MINIMUM_WINDOWS_ERROR_STATUS: u32 = 0xC000_0000;
 /// holds a spawn specification) rather than the default shell.
 ///
 /// The first rule that matches decides:
-/// 1. [`UNOBSERVED_EXIT`]: `pane …a1b2 ended; its exit status was not
-///    received`.
+/// 1. [`UNOBSERVED_EXIT`]: `pane …a1b2 ended. Its exit status was not
+///    received.`.
 /// 2. An exit code at or above [`MINIMUM_WINDOWS_ERROR_STATUS`] as an
 ///    unsigned 32-bit number: `pane …a1b2 exited 0xC0000005`.
-/// 3. A signal: `pane …a1b2 killed by signal 9`.
+/// 3. A signal: `pane …a1b2 killed by signal 9.`.
 /// 4. A non-zero exit code of a command pane: `pane …a1b2 exited 101`.
 /// 5. Any other exit, such as exit code `0`, or exit code `1` of a shell
 ///    pane: `None`.
@@ -35,19 +36,19 @@ fn format_pane_exit_notice(
     let pane_label = pane_id.format_short_label();
     match exit_status {
         UNOBSERVED_EXIT => Some(format!(
-            "{pane_label} ended; its exit status was not received"
+            "{pane_label} ended. Its exit status was not received."
         )),
         ExitStatus::ExitCode(exit_code)
             if exit_code.cast_unsigned() >= MINIMUM_WINDOWS_ERROR_STATUS =>
         {
             Some(format!(
-                "{pane_label} exited 0x{:08X}",
+                "{pane_label} exited 0x{:08X}.",
                 exit_code.cast_unsigned()
             ))
         }
-        ExitStatus::Signaled(signal) => Some(format!("{pane_label} killed by signal {signal}")),
+        ExitStatus::Signaled(signal) => Some(format!("{pane_label} killed by signal {signal}.")),
         ExitStatus::ExitCode(exit_code) if exit_code != 0 && is_command_pane => {
-            Some(format!("{pane_label} exited {exit_code}"))
+            Some(format!("{pane_label} exited {exit_code}."))
         }
         ExitStatus::ExitCode(_) => None,
     }
@@ -385,6 +386,10 @@ impl Server {
                 .spawn_spec
                 .is_some()
                 .then(|| spawn_spec.clone()),
+            shell_program: command_args
+                .spawn_spec
+                .is_none()
+                .then(|| spawn_spec.program.clone()),
         };
         let runtime_directory_path = koshi_paths::resolve_runtime_directory();
         add_koshi_environment(
@@ -738,19 +743,27 @@ impl Server {
     /// ([`Self::remove_pane_output_queue`]). Clear each attached client's
     /// scroll offset and selection for it. Every pane removal calls this for
     /// runtime bookkeeping.
-    pub(super) fn release_pane_bookkeeping(&mut self, session_id: SessionId, pane_id: PaneId) {
+    pub(in crate::runtime) fn release_pane_bookkeeping(
+        &mut self,
+        session_id: SessionId,
+        pane_id: PaneId,
+    ) {
         self.live_pane_ids.remove(&pane_id);
         self.pty_size_by_pane_id.remove(&pane_id);
         self.terminal_engine_by_pane_id.remove(&pane_id);
         self.command_started_at_by_pane_id.remove(&pane_id);
         self.last_operator_by_pane_id.remove(&pane_id);
         self.last_typist_client_id_by_pane_id.remove(&pane_id);
+        self.port_hints.remove_pane(pane_id);
         self.withdraw_clipboard_reads_of_pane(pane_id);
         self.notification_relay_windows_by_pane_id.remove(&pane_id);
         self.pane_animation_deadlines
             .set_pane_render_deadline(pane_id, None);
         self.pane_synchronized_output_deadlines
             .set_pane_render_deadline(pane_id, None);
+        self.pane_folder_read_deadlines
+            .set_pane_render_deadline(pane_id, None);
+        self.process_folder_by_pane_id.remove(&pane_id);
         self.remove_pane_output_queue(pane_id);
         self.remove_held_mouse_buttons_in_pane(pane_id);
         let Some(session) = self.session_by_id.get_mut(&session_id) else {
@@ -841,10 +854,10 @@ impl Server {
     ///
     /// When the removal leaves the session running, the exit posts the text
     /// `format_pane_exit_notice` gives as one `Error` to the session's
-    /// notification queue ([`Self::post_session_notification`]), such as
-    /// `pane …a1b2 killed by signal 9`. An exit that quits the session posts
-    /// nothing, and neither does an exit for a pane no session holds, such as
-    /// a pane a command already closed.
+    /// notification queue ([`Self::post_session_notification`]), such as `pane
+    /// …a1b2 killed by signal 9.`. An exit that quits the session posts
+    /// nothing, and neither does an exit for a pane no session holds, such as a
+    /// pane a command already closed.
     pub fn handle_child_exit(&mut self, pane_id: PaneId, exit_status: ExitStatus) -> Vec<Event> {
         // Exactly one of `exit_code` and `signal` is `Some`.
         let pane_exit = match exit_status {
@@ -2176,11 +2189,11 @@ impl Server {
         Ok(self.commit_events(command_id, Vec::new()))
     }
 
-    /// Refuse a confirmed placement whose destination tab, as the acting
-    /// client draws it once the placement put `source_pane_id` in
+    /// Refuse a confirmed placement whose destination tab, as the acting client
+    /// draws it once the placement put `source_pane_id` in
     /// `placed_layout_tree`, differs from `expected_placed_tab_layout`:
-    /// [`RejectReason::InvalidState`] `placement preview is stale; confirm
-    /// again`. The drawn tab is [`solve_placed_tab`] of `placed_layout_tree`
+    /// [`RejectReason::InvalidState`] `Placement preview is stale. Confirm
+    /// again.`. The drawn tab is [`solve_placed_tab`] of `placed_layout_tree`
     /// at `destination_tab_size`, with the acting client's focus history in
     /// `destination_tab_id` and the session's pane sizing. `None` checks
     /// nothing.
@@ -2212,7 +2225,7 @@ impl Server {
         if placed_tab_layout != *expected_placed_tab_layout {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
-                "placement preview is stale; confirm again",
+                "Placement preview is stale. Confirm again.",
             ));
         }
         Ok(())
@@ -2249,14 +2262,13 @@ impl Server {
     ///   [`RejectReason::InvalidState`] `<pane> has no left or right border to
     ///   move`, or `top or bottom` for `Up` and `Down`;
     /// - a border whose donor holds no cell above its minimum size, at that
-    ///   size or suppressed for lack of room, is
-    ///   [`RejectReason::MinimumSize`], unlogged: `<pane> cannot grow left
-    ///   here; the pane next to it has no room to give` on a grow, `<pane>
-    ///   cannot shrink from the left here; it has no room to give` on a
-    ///   shrink;
+    ///   size or suppressed for lack of room, is [`RejectReason::MinimumSize`],
+    ///   unlogged: `<pane> cannot grow left here: the pane next to it has no
+    ///   room to give` on a grow, `<pane> cannot shrink from the left here: it
+    ///   has no room to give` on a shrink;
     /// - a border the layout holds in place is [`RejectReason::InvalidState`],
-    ///   unlogged: `<pane> cannot grow left here; the layout holds this border
-    ///   in place`, or `<pane> cannot shrink from the left here; the layout
+    ///   unlogged: `<pane> cannot grow left here: the layout holds this border
+    ///   in place`, or `<pane> cannot shrink from the left here: the layout
     ///   holds this border in place`.
     ///
     /// A grow names the direction (`left`, `right`, `up`, `down`), a shrink
@@ -2307,12 +2319,11 @@ impl Server {
         }
     }
 
-    /// The hint for a border of `pane_id` that cannot move one cell:
-    /// `<pane> cannot grow <direction> here; <cause>` when `is_pane_growing`,
-    /// else `<pane> cannot shrink from the <side> here; <cause>`. `Left`
-    /// growing with `the pane next to it has no room to give` gives
-    /// `pane-… cannot grow left here; the pane next to it has no room to
-    /// give`.
+    /// The hint for a border of `pane_id` that cannot move one cell: `<pane>
+    /// cannot grow <direction> here: <cause>` when `is_pane_growing`, else
+    /// `<pane> cannot shrink from the <side> here: <cause>`. `Left` growing
+    /// with `the pane next to it has no room to give` gives `pane-… cannot grow
+    /// left here: the pane next to it has no room to give`.
     pub(super) fn format_unmovable_border_help(
         pane_id: PaneId,
         direction: Direction,
@@ -2321,7 +2332,7 @@ impl Server {
     ) -> String {
         if !is_pane_growing {
             let side_name = format_side_name(direction);
-            return format!("{pane_id} cannot shrink from the {side_name} here; {cause}");
+            return format!("{pane_id} cannot shrink from the {side_name} here: {cause}.");
         }
         let direction_name = match direction {
             Direction::Left => "left",
@@ -2329,7 +2340,7 @@ impl Server {
             Direction::Up => "up",
             Direction::Down => "down",
         };
-        format!("{pane_id} cannot grow {direction_name} here; {cause}")
+        format!("{pane_id} cannot grow {direction_name} here: {cause}.")
     }
 
     /// Handle [`Command::FocusPane`]: move the target client's focus to the
@@ -2340,16 +2351,15 @@ impl Server {
     /// ([`apply_tiled_pane_focus`]). A tiled pane in another tab first
     /// switches the client to that tab, in the same command.
     ///
-    /// A tiled pane must have room in the solve of the client's layout mode:
-    /// in the client's active tab, the tab's own solve
+    /// A tiled pane must have room in the solve of the client's layout mode: in
+    /// the client's active tab, the tab's own solve
     /// ([`Session::compute_layout_mode_solve`]); in another tab, the solve at
     /// the tab size the tab takes once the client arrives
     /// ([`compute_tab_size_after_clients_move`], [`solve_layout_with_mode`]).
-    /// One suppressed for lack of space is [`RejectReason::InvalidState`]
-    /// `pane is suppressed; not enough space to show it`. A tab that would
+    /// One suppressed for lack of space is [`RejectReason::InvalidState`] `Pane
+    /// is suppressed. There is not enough space to show it.`. A tab that would
     /// have no tab size, with no attached client contributing a pane area, is
-    /// [`RejectReason::InvalidState`] `pane's tab is not viewed by any
-    /// client`.
+    /// [`RejectReason::InvalidState`] `pane's tab is not viewed by any client`.
     ///
     /// A stack member collapsed to its header in the client's own view of the
     /// tab ([`LayoutNode::is_pane_collapsed`] with its focus history) is a valid
@@ -2441,7 +2451,7 @@ impl Server {
         if is_pane_suppressed {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
-                "pane is suppressed; not enough space to show it",
+                "Pane is suppressed. There is not enough space to show it.",
             ));
         }
 
@@ -2523,8 +2533,9 @@ impl Server {
     /// client's input ([`apply_floating_pane_focus`]).
     ///
     /// - A pane suppressed for lack of space in the client's view, with its
-    ///   zoom moved onto the pane, is [`RejectReason::InvalidState`] `pane is
-    ///   suppressed; not enough space to show it`, and nothing changes.
+    ///   zoom moved onto the pane, is [`RejectReason::InvalidState`] `Pane is
+    ///   suppressed. There is not enough space to show it.`, and nothing
+    ///   changes.
     /// - A stack member collapsed to its header in the client's tiled view
     ///   ([`LayoutNode::is_pane_collapsed`] with its focus history inside the
     ///   floating pane) opens in that view.
@@ -2586,7 +2597,7 @@ impl Server {
         if is_pane_suppressed {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
-                "pane is suppressed; not enough space to show it",
+                "Pane is suppressed. There is not enough space to show it.",
             ));
         }
         let is_stack_member_opened = view_layout_mode == LayoutMode::Tiled
@@ -2635,8 +2646,9 @@ impl Server {
     /// [`Self::resolve_fullscreen_target`] is the single resolver validation
     /// also used: the client is the one the caller named on the command line
     /// when there is one, else the issuer while it is still attached, else the
-    /// session's sole attached client; the pane is that client's focused pane,
-    /// or the issuing pane for an in-session CLI command. Example:
+    /// session's sole attached client; the pane is the one `command_args`
+    /// names, else that client's focused pane, or the issuing pane for an
+    /// in-session CLI command. Example:
     /// `koshi toggle-pane-fullscreen --client <B>` zooms B's focused pane on
     /// B's screen while every other client of that tab stays tiled, and a CLI
     /// command from a pane whose client has gone zooms that pane for the one
@@ -2663,9 +2675,12 @@ impl Server {
         &mut self,
         command_id: CommandId,
         command_source: &CommandSource,
+        command_args: &TogglePaneFullscreenArgs,
     ) -> Result<CommandResult, Rejection> {
         let acting_session = self.resolve_acting_session(command_source)?;
-        let pane_target = match self.resolve_fullscreen_target(command_source, acting_session)? {
+        let fullscreen_target =
+            self.resolve_fullscreen_target(command_args.pane_id, command_source, acting_session)?;
+        let pane_target = match fullscreen_target {
             ClientViewPaneTarget::Tiled(client_pane_target) => client_pane_target,
             ClientViewPaneTarget::Floating(floating_pane_view_target) => {
                 return self.toggle_pane_fullscreen_in_floating_pane(
@@ -2956,8 +2971,12 @@ impl Server {
     /// contributes. A tab whose viewers all contribute nothing falls back to
     /// [`Session::get_tab_size`].
     ///
+    /// Of the contributing clients, the ones that count for a size
+    /// ([`SmallestViewerSize`]) give the split its size.
+    ///
     /// `candidate_layout_tree` is the post-split tree fit is judged against. It
-    /// must fit every contributing viewer's area. Fails
+    /// must fit the area of every client that counts and of the
+    /// `focus_client_id` client. Fails
     /// [`RejectReason::MinimumSize`] when it does not. A bystander client is never
     /// switched to satisfy a command that named none.
     fn resolve_new_pane_tab_size(
@@ -3014,21 +3033,36 @@ impl Server {
             )
         };
 
+        // Each viewer of `viewer_areas` whose area cannot hold the split, of
+        // the viewers that count for the size ([`SmallestViewerSize`]) and the
+        // designated client.
+        let list_failing_viewers = |viewer_areas: &[(&Client, Size)]| {
+            let smallest_viewer_size: SmallestViewerSize = viewer_areas
+                .iter()
+                .map(|&(client, viewer_area)| (client.can_pan_panes(), viewer_area))
+                .collect();
+            viewer_areas
+                .iter()
+                .filter(|&&(client, viewer_area)| {
+                    (smallest_viewer_size.is_counted(client.can_pan_panes())
+                        || Some(client.get_client_id()) == focus_client_id)
+                        && !can_fit_candidate_layout(viewer_area)
+                })
+                .map(|&(client, viewer_area)| (client.get_client_id(), Some(viewer_area)))
+                .collect::<Vec<(ClientId, Option<Size>)>>()
+        };
+
         // With a designated client, every tiled viewer draws the new pane and
         // that client's zoom drops. With none, every viewer's zoom drops.
         let is_every_viewer_unzoomed = focus_client_id.is_none();
-        let mut viewer_areas: Vec<(ClientId, Size)> = session
+        let mut viewer_areas: Vec<(&Client, Size)> = session
             .clients
             .list_attached_clients()
             .filter(|client| client.get_active_tab_id() == tab_id)
             .filter(|client| {
                 is_every_viewer_unzoomed || client.get_layout_mode(tab_id) == LayoutMode::Tiled
             })
-            .filter_map(|client| {
-                client
-                    .get_pane_area()
-                    .map(|pane_area| (client.get_client_id(), pane_area))
-            })
+            .filter_map(|client| client.get_pane_area().map(|pane_area| (client, pane_area)))
             .collect();
 
         if let Some(client_id) = focus_client_id {
@@ -3036,9 +3070,9 @@ impl Server {
             if let Some(designated_area) = designated_client.get_pane_area() {
                 if !viewer_areas
                     .iter()
-                    .any(|(viewer_client_id, _)| *viewer_client_id == client_id)
+                    .any(|(viewer, _)| viewer.get_client_id() == client_id)
                 {
-                    viewer_areas.push((client_id, designated_area));
+                    viewer_areas.push((designated_client, designated_area));
                 }
             }
         }
@@ -3049,18 +3083,17 @@ impl Server {
             // tab nobody can size still has no room.
             if let Some(tab_size) = session.get_tab_size(tab_id) {
                 if !can_fit_candidate_layout(tab_size) {
-                    let failing_viewers: Vec<(ClientId, Option<Size>)> = session
+                    let tab_viewer_areas: Vec<(&Client, Size)> = session
                         .clients
                         .list_attached_clients()
                         .filter(|client| client.get_active_tab_id() == tab_id)
                         .filter_map(|client| {
-                            client
-                                .get_pane_area()
-                                .filter(|viewer_area| !can_fit_candidate_layout(*viewer_area))
-                                .map(|viewer_area| (client.get_client_id(), Some(viewer_area)))
+                            client.get_pane_area().map(|pane_area| (client, pane_area))
                         })
                         .collect();
-                    return Err(build_no_room_rejection(&failing_viewers));
+                    return Err(build_no_room_rejection(&list_failing_viewers(
+                        &tab_viewer_areas,
+                    )));
                 }
                 return Ok((tab_size, focus_client_id));
             }
@@ -3106,19 +3139,15 @@ impl Server {
             return Ok((sole_client_area, Some(sole_client.get_client_id())));
         }
 
-        let failing_viewers: Vec<(ClientId, Option<Size>)> = viewer_areas
-            .iter()
-            .copied()
-            .filter(|&(_, viewer_area)| !can_fit_candidate_layout(viewer_area))
-            .map(|(client_id, viewer_area)| (client_id, Some(viewer_area)))
-            .collect();
+        let failing_viewers = list_failing_viewers(&viewer_areas);
         if !failing_viewers.is_empty() {
             return Err(build_no_room_rejection(&failing_viewers));
         }
         let layout_area_size = viewer_areas
             .iter()
-            .map(|&(_, viewer_area)| viewer_area)
-            .reduce(Size::compute_minimum_axes)
+            .map(|&(client, viewer_area)| (client.can_pan_panes(), viewer_area))
+            .collect::<SmallestViewerSize>()
+            .get_size()
             .expect("the viewers are not empty");
         Ok((layout_area_size, focus_client_id))
     }

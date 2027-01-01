@@ -38,6 +38,7 @@ fn build_region_test_render_snapshot() -> RenderSnapshot {
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tabs_metadata: vec![TabMetadata {
                 tab_id,
@@ -45,6 +46,8 @@ fn build_region_test_render_snapshot() -> RenderSnapshot {
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: false,
+                pane_name: None,
+                pane_folder: None,
             }],
             floating_pane_slots: Vec::new(),
             floating_panes: Vec::new(),

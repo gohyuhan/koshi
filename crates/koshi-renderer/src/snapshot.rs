@@ -39,7 +39,7 @@ use koshi_core::client::ClientOrigin;
 use koshi_core::constant::FLOATING_TITLEBAR_STRIP_ROW_COUNT;
 use koshi_core::download_offer::DownloadOfferSummary;
 use koshi_core::event::{
-    HeldCommandRejection, PaneAttentionCleared, PaneAttentionRaised, PanePlacementCommitted,
+    HeldCommandRejection, LastPanePlacement, PaneAttentionCleared, PaneAttentionRaised,
     PaneRemoved, RejectReason, SubscriberLagged,
 };
 use koshi_core::geometry::{Point, Rect, Size};
@@ -67,6 +67,7 @@ use crate::notification::NotificationCardRow;
 use crate::prompt_card::PromptCard;
 use crate::region::{solve_core_regions, LinkTag, TablineInputs};
 use crate::render::TooltipHover;
+use crate::session_list::SessionListContent;
 
 /// The statusline data the renderer draws, re-exported from the keymap crate
 /// that produces it: `koshi_config::hints`.
@@ -169,7 +170,7 @@ pub struct PlacementSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlacementSource {
     /// A leaf of this tab's layout: the source tab's tree and solved layout.
-    Tiled(PlacementTabSnapshot),
+    Tiled(Box<PlacementTabSnapshot>),
     /// A floating pane.
     Floating,
 }
@@ -331,10 +332,9 @@ impl CommittedRegions {
     }
 }
 
-/// One item on a subscriber's queue: a pane placement the session committed,
-/// a pane that began or stopped waiting for a person, a pane that closed,
-/// the end of the session, the frame composed for the subscriber's client, a
-/// fresh frame that resyncs a subscriber whose queue overflowed, one post the
+/// One item on a subscriber's queue: a pane that began or stopped waiting for
+/// a person, a pane that closed, the end of the session, the frame composed
+/// for the subscriber's client, a fresh frame that resyncs a subscriber whose queue overflowed, one post the
 /// session's notification queue took, the answers to one round of mouse
 /// actions, a wake-up for the bytes that wait for the subscriber's own
 /// terminal, the session its client moves to, a command from the
@@ -345,8 +345,6 @@ impl CommittedRegions {
 /// reads the backlog it already had, then the frame, then live events again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
-    /// A pane placement the session committed.
-    PanePlacementCommitted(PanePlacementCommitted),
     /// A pane began to wait for a person, or the reason it waits changed.
     PaneAttentionRaised(PaneAttentionRaised),
     /// A pane stopped waiting for a person.
@@ -417,12 +415,11 @@ pub enum Delivery {
     HostWrite,
     /// The session the subscriber's client leaves this one for.
     SwitchTo {
-        /// The session the client attaches to next.
-        session_id: SessionId,
-        /// The user id whose folder of the shared directory advertises
-        /// `session_id`, or `None` for a session the client looks up by its id
-        /// alone.
-        owner_user_id: Option<u32>,
+        /// Where the client goes.
+        target: koshi_core::command::SwitchTarget,
+        /// The pane whose program asked for the move, or `None` for a move
+        /// that no pane asked for.
+        pane_id: Option<PaneId>,
     },
     /// The session rejected a command from the subscriber's key binding, a
     /// pane placement its client confirmed, or a floating pane move from its
@@ -547,6 +544,10 @@ pub struct DownloadOfferDelivery {
 /// when it paints one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ViewerChrome {
+    /// The tiled panes drawn over every other tiled pane, or empty. A raised
+    /// pane covers the border, the content, the images, the cursor markers and
+    /// the hardware cursor of a tiled pane that is not raised.
+    pub raised_pane_ids: Vec<PaneId>,
     /// The pane the viewer's pointer is over, or `None` over koshi's own chrome.
     /// The renderer draws an unfocused pane under the pointer in the hover color
     /// outside pane placement mode; the focused pane keeps its focus color.
@@ -599,6 +600,9 @@ pub struct ViewerChrome {
     /// area under the tray and hit-tested after it, while it is open and
     /// while it slides out. `None` while the center is closed.
     pub notification_center: Option<NotificationCenter>,
+    /// The viewer's session list, drawn over the panes and hit-tested before
+    /// them. `None` while the list is closed.
+    pub session_list: Option<Arc<SessionListContent>>,
     /// The tabline's notification button `●` and the unread count it shows.
     pub notification_button: NotificationButton,
     /// The viewer's toast as this frame draws it, over every other part of
@@ -658,6 +662,11 @@ pub struct NotificationCenter {
     /// The entry whose card the center's keys act on, drawn with the hover
     /// border. `None` while no card is selected.
     pub selected_notification_id: Option<NotificationId>,
+    /// Whether a clear removes anything: the center lists an entry that asks
+    /// no question, or counts a dropped one.
+    pub has_clearable_entries: bool,
+    /// Whether `core:undo-notification-clear` has a clear to undo.
+    pub has_cleared_entries: bool,
     /// How much of the center's width lies past the pane area's right edge,
     /// in thousandths: `0` in place, `1000` fully past the edge, and `500`
     /// half past it.
@@ -698,11 +707,13 @@ pub struct NotificationToast {
     /// [`MAX_TOAST_TEXT_ROW_COUNT`](crate::notification::MAX_TOAST_TEXT_ROW_COUNT)
     /// otherwise.
     pub text_row_count: u16,
+    /// Whether the toast's text wraps to more rows than `text_row_count`.
+    pub has_more_text_rows: bool,
     /// How much of the toast's width lies past its side edge, in thousandths:
     /// `0` in place, `1000` fully past the edge, and `500` half past it.
     pub hidden_per_mille: u16,
-    /// What the toast's top border holds left of its close control, or
-    /// `None` for the close control alone.
+    /// What the toast holds besides its title and its close control, or
+    /// `None` for nothing.
     pub toast_control: Option<crate::notification::ToastControl>,
 }
 
@@ -767,7 +778,8 @@ pub fn find_shown_placement_handle_hover(
                 | LockMode::PaneMoveChoice
                 | LockMode::FloatingPaneTray
                 | LockMode::NotificationCenter => true,
-                LockMode::PanePlacement
+                LockMode::SessionList
+                | LockMode::PanePlacement
                 | LockMode::FloatingPaneMove
                 | LockMode::FileUploadQuestion
                 | LockMode::FileUploadProgress
@@ -782,7 +794,8 @@ pub fn find_shown_placement_handle_hover(
             | LockMode::FloatingPaneMove
             | LockMode::FloatingPaneTray
             | LockMode::NotificationCenter => !is_pinned && !is_floating_pane_move_waiting,
-            LockMode::PanePlacement
+            LockMode::SessionList
+            | LockMode::PanePlacement
             | LockMode::FileUploadQuestion
             | LockMode::FileUploadProgress
             | LockMode::SendEnterQuestion
@@ -1339,10 +1352,10 @@ pub enum FloatingPane {
         /// The pane that takes the viewing client's input inside the floating
         /// pane.
         pane_id: PaneId,
-        /// The pane's resolved display title, by the rule of
-        /// [`PaneSnapshot::pane_title`]. `None` when the pane has reported
-        /// neither a working directory nor a title.
-        pane_title: Option<String>,
+        /// The pane's name, as [`PaneSnapshot::pane_name`] holds it.
+        pane_name: Option<String>,
+        /// The pane's folder, as [`PaneSnapshot::pane_folder`] holds it.
+        pane_folder: Option<String>,
         /// The panes the floating pane holds.
         pane_count: NonZeroUsize,
         /// Whether a pane of the floating pane waits for a person.
@@ -1396,8 +1409,14 @@ pub struct TabMetadata {
     /// Whether this is the client's active tab (drawn with the active marker).
     pub is_active: bool,
     /// Whether a pane of the tab's layout tree waits for a person: the tab
-    /// draws `●` before its name. A floating pane belongs to no tab.
+    /// draws `●`. A floating pane belongs to no tab.
     pub has_waiting_pane: bool,
+    /// The name of the pane of this tab that the viewing client has focused, or
+    /// lands on when it has focused none there, as [`PaneSnapshot::pane_name`]
+    /// holds it. `None` for a tab with no such pane.
+    pub pane_name: Option<String>,
+    /// The folder of that pane, as [`PaneSnapshot::pane_folder`] holds it.
+    pub pane_folder: Option<String>,
 }
 
 /// The active tab, with its layout already solved into placed pane slots.
@@ -1416,6 +1435,9 @@ pub struct TabSnapshot {
     /// While every pane is suppressed, the renderer fills the whole frame
     /// with the "terminal too small" overlay.
     pub layout_area: LayoutAreaSnapshot,
+    /// The last committed pane placement that named this tab, or `None` for a
+    /// tab that no placement has named.
+    pub last_pane_placement: Option<LastPanePlacement>,
 }
 
 /// One layout tree solved for the viewing client into placed pane slots: a
@@ -1746,11 +1768,12 @@ pub struct PaneSnapshot {
     /// in a snapshot the server builds, which draws the pane's cells with no
     /// link. The client sets `Some` on every snapshot it builds.
     pub hyperlink_pane_number: Option<NonZeroU32>,
-    /// The pane's resolved display title: on the alternate screen the running
-    /// app's OSC 0/1/2 title; on the primary screen the shell's OSC 7 working
-    /// directory (`~`-shortened), falling back to the OSC title. `None` when
-    /// the pane has reported neither.
-    pub pane_title: Option<String>,
+    /// The pane's name: its program's OSC 0/1/2 title, else the file name of the
+    /// program the pane was started with. `None` when neither is known.
+    pub pane_name: Option<String>,
+    /// The pane's folder, with the session machine's home as `~`, or
+    /// `host:/path` for a folder on another host. `None` when unknown.
+    pub pane_folder: Option<String>,
     /// The cursor's position and visibility within the content area.
     pub cursor_snapshot: CursorSnapshot,
     /// The visible terminal cells. `None` for a pane that shows nothing this
@@ -1805,16 +1828,17 @@ pub struct PaneSnapshot {
 }
 
 impl PaneSnapshot {
-    /// A snapshot of `pane_id` that shows nothing: no title, no grid, no
-    /// images, a hidden non-blinking cursor at `(0, 0)` with no shape, mouse
-    /// tracking off, the primary screen at view row `0`, no highlight, no
-    /// wait for a person, and no retained scrollback lines.
+    /// A snapshot of `pane_id` that shows nothing: no name, no folder, no grid,
+    /// no images, a hidden non-blinking cursor at `(0, 0)` with no shape, mouse
+    /// tracking off, the primary screen at view row `0`, no highlight, no wait
+    /// for a person, and no retained scrollback lines.
     #[must_use]
     pub fn from_empty_pane(pane_id: PaneId) -> Self {
         Self {
             pane_id,
             hyperlink_pane_number: None,
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             cursor_snapshot: CursorSnapshot {
                 row_index: 0,
                 column_index: 0,

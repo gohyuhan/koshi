@@ -64,6 +64,7 @@ fn cache_bytes_on_disk_never_pass_limit_while_reading_3_mib_through_1_mib_cache(
                 "v1",
                 block_index,
                 &block_bytes(0x61, 256 * 1024),
+                None,
                 || 0,
                 |_, _| false,
             )
@@ -104,6 +105,7 @@ fn block_with_wrong_trailer_is_a_miss_and_file_is_deleted() {
             "v1",
             0,
             &block_bytes(0x62, 16),
+            None,
             || 0,
             |_, _| false,
         )
@@ -137,6 +139,7 @@ fn block_with_cut_length_is_a_miss_and_file_is_deleted() {
             "v1",
             0,
             &block_bytes(0x63, 256 * 1024),
+            None,
             || 0,
             |_, _| false,
         )
@@ -172,6 +175,7 @@ fn block_stored_under_one_version_misses_under_another_version() {
             "v1",
             0,
             &block_bytes(0x64, 8),
+            None,
             || 0,
             |_, _| false,
         )
@@ -200,6 +204,7 @@ fn block_read_with_wrong_expected_length_is_a_miss_and_file_is_deleted() {
             "v1",
             0,
             &block_bytes(0x65, 100),
+            None,
             || 0,
             |_, _| false,
         )
@@ -227,6 +232,7 @@ fn least_recently_read_block_leaves_first() {
             "v1",
             0,
             &block_bytes(0x66, 256 * 1024),
+            None,
             || 0,
             |_, _| false,
         )
@@ -238,6 +244,7 @@ fn least_recently_read_block_leaves_first() {
             "v1",
             1,
             &block_bytes(0x67, 256 * 1024),
+            None,
             || 0,
             |_, _| false,
         )
@@ -256,6 +263,7 @@ fn least_recently_read_block_leaves_first() {
             "v1",
             2,
             &block_bytes(0x68, 256 * 1024),
+            None,
             || 0,
             |_, _| false,
         )
@@ -293,6 +301,7 @@ fn reopened_cache_finds_blocks_by_path_and_version() {
                 "v7",
                 3,
                 &block_bytes(0x69, 32),
+                None,
                 || 0,
                 |_, _| false,
             )
@@ -322,6 +331,7 @@ fn cache_write_fails_in_read_only_folder_and_leaves_no_block() {
         "v1",
         0,
         &block_bytes(0x6c, 8),
+        None,
         || 0,
         |_, _| false,
     );
@@ -349,6 +359,7 @@ fn concurrent_puts_never_pass_the_byte_limit() {
                         "v1",
                         block_index,
                         &block_bytes(0x70, 256 * 1024),
+                        None,
                         || 0,
                         |_, _| false,
                     )
@@ -383,7 +394,7 @@ fn recovery_drops_partial_duplicate_and_oversized_trailers() {
     let path = &test_cache.cache_folder_path;
     test_cache
         .cache
-        .put_block(&[], "v1", 0, b"abc", || 0, |_, _| false)
+        .put_block(&[], "v1", 0, b"abc", None, || 0, |_, _| false)
         .unwrap();
     let file = path.join(&file_names_in(path)[0]);
     fs::copy(&file, path.join("other.bin")).unwrap();
@@ -407,6 +418,7 @@ fn tiny_files_consume_space() {
                 "v1",
                 0,
                 b"x",
+                None,
                 || 0,
                 |_, _| false,
             )
@@ -444,6 +456,7 @@ fn block_indexes_list_one_version_of_one_file_and_a_removed_block_leaves_its_fol
                 file_version,
                 block_index,
                 &block_bytes(0x61, 4),
+                None,
                 || 0,
                 |_, _| false,
             )
@@ -482,6 +495,7 @@ fn a_full_cache_evicts_no_block_of_an_edit_and_stores_nothing_once_only_such_blo
                 file_version,
                 block_index,
                 &block_bytes(0x61, BLOCK_BYTE_COUNT),
+                None,
                 || 0,
                 is_edit_base,
             )
@@ -526,7 +540,15 @@ fn removing_the_blocks_without_an_edit_leaves_the_file_of_each_other_block() {
         (&other_file, "v1"),
     ] {
         cache
-            .put_block(path_names, file_version, 0, b"abc", || 0, |_, _| false)
+            .put_block(
+                path_names,
+                file_version,
+                0,
+                b"abc",
+                None,
+                || 0,
+                |_, _| false,
+            )
             .expect("the block stores");
     }
 
@@ -567,6 +589,7 @@ fn a_cache_full_of_edit_blocks_checks_them_again_only_after_an_edit_base_changed
                 "v1",
                 block_index,
                 &block_bytes(0x61, BLOCK_BYTE_COUNT),
+                None,
                 || base_change_count.get(),
                 |path_names, file_version| {
                     checked_block_count.set(checked_block_count.get() + 1);
@@ -605,7 +628,7 @@ fn a_block_file_that_does_not_read_now_is_a_miss_and_its_block_stays() {
     let cache = &test_cache.cache;
     let path_names = ["file.bin".to_string()];
     cache
-        .put_block(&path_names, "v1", 0, b"abc", || 0, |_, _| false)
+        .put_block(&path_names, "v1", 0, b"abc", None, || 0, |_, _| false)
         .expect("the block stores");
     let block_file_name = file_names_in(&test_cache.cache_folder_path).remove(0);
     let block_file_path = test_cache.cache_folder_path.join(block_file_name);
@@ -654,6 +677,7 @@ fn a_moved_block_keeps_its_file_and_its_bytes_and_stands_under_its_new_key_after
             "v1",
             1,
             &last_block_bytes,
+            None,
             || 0,
             |_, _| false,
         )
@@ -666,6 +690,7 @@ fn a_moved_block_keeps_its_file_and_its_bytes_and_stands_under_its_new_key_after
                 &build_file_version(from.0, from.1, file_length_bytes),
                 &build_file_version(to.0, to.1, file_length_bytes),
                 1,
+                None,
                 || 0,
                 |_, _| false,
             )
@@ -704,6 +729,7 @@ fn a_moved_block_replaces_the_block_under_its_new_key() {
                 "v1",
                 0,
                 &block_bytes(block_seed, 8),
+                None,
                 || 0,
                 |_, _| false,
             )
@@ -714,6 +740,7 @@ fn a_moved_block_replaces_the_block_under_its_new_key() {
             &build_file_version(&saved_file, "v1", 8),
             &build_file_version(&replaced_file, "v1", 8),
             0,
+            None,
             || 0,
             |_, _| false,
         )
@@ -733,13 +760,22 @@ fn a_block_whose_file_does_not_match_does_not_move_and_leaves_the_cache() {
     let cache = &test_cache.cache;
     let path_names = ["file.bin".to_string()];
     cache
-        .put_block(&path_names, "v1", 0, &block_bytes(3, 8), || 0, |_, _| false)
+        .put_block(
+            &path_names,
+            "v1",
+            0,
+            &block_bytes(3, 8),
+            None,
+            || 0,
+            |_, _| false,
+        )
         .expect("the block stores");
     let move_error = cache
         .move_block(
             &build_file_version(&path_names, "v1", 9),
             &build_file_version(&path_names, "v2", 9),
             0,
+            None,
             || 0,
             |_, _| false,
         )
@@ -763,7 +799,15 @@ fn a_read_of_a_block_that_moved_meanwhile_leaves_the_moved_block() {
     let cache = &test_cache.cache;
     let path_names = ["file.bin".to_string()];
     cache
-        .put_block(&path_names, "v1", 0, &block_bytes(3, 8), || 0, |_, _| false)
+        .put_block(
+            &path_names,
+            "v1",
+            0,
+            &block_bytes(3, 8),
+            None,
+            || 0,
+            |_, _| false,
+        )
         .expect("the block stores");
     let block_file_name = file_names_in(&test_cache.cache_folder_path).remove(0);
     cache
@@ -771,6 +815,7 @@ fn a_read_of_a_block_that_moved_meanwhile_leaves_the_moved_block() {
             &build_file_version(&path_names, "v1", 8),
             &build_file_version(&path_names, "v2", 8),
             0,
+            None,
             || 0,
             |_, _| false,
         )

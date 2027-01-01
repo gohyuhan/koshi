@@ -53,8 +53,8 @@ const HIDDEN_FILE_NAME: &str = "hidden";
 /// `line-read`, or a line it does not show.
 const LINE_READ_FILE_NAME: &str = "line-read";
 
-/// The mode tag on the client's screen while its keys are not locked.
-const UNLOCKED_MODE_TAG: &str = "BASE";
+/// The mode tag on the client's screen while its keys are locked.
+const LOCKED_MODE_TAG: &str = "LOCK";
 
 /// The tag on the client's screen while it has no link.
 const RECONNECTING_TAG: &str = "RECONNECTING";
@@ -76,11 +76,13 @@ const SETTLE_DURATION: Duration = Duration::from_millis(50);
 /// - `marked-three-keys` prints [`KEYS_PROMPT`] and OSC 133 `B`, and goes on as
 ///   `three-keys` does;
 /// - `line-read` makes the file [`LINE_READ_FILE_NAME`];
+/// - `flood` prints `y` lines until Ctrl+C;
 /// - an empty line and a line that starts with `#` do nothing.
 #[cfg(unix)]
 fn build_marked_shell_spawn_spec(home_directory: &Path) -> SpawnSpec {
     build_shell_spawn_spec(&format!(
         r#"cd '{}' || exit
+trap : INT
 while :; do
     printf '{PROMPT}\033]133;B\007'
     read -r line
@@ -96,6 +98,8 @@ while :; do
         read -r hidden; stty echo icanon; : > {LINE_READ_FILE_NAME}; echo;;
     line-read)
         : > {LINE_READ_FILE_NAME};;
+    flood)
+        yes;;
     esac
 done"#,
         home_directory.display()
@@ -272,7 +276,7 @@ impl SlowLink {
                 }),
             );
             self.wait_until("showed the lock change", |slow_link| {
-                slow_link.is_text_on_screen(UNLOCKED_MODE_TAG) != is_locked
+                slow_link.is_text_on_screen(LOCKED_MODE_TAG) == is_locked
             });
         }
     }
@@ -514,4 +518,320 @@ fn text_typed_before_a_question_arrives_shows_until_the_question_does() {
     slow_link.link_relay.release_client_bytes();
     slow_link.wait_for_line_after(KEYS_PROMPT, ("aby", false));
     slow_link.wait_for_line_after(HIDDEN_PROMPT, ("", false));
+}
+
+/// Measurements on a release build. Each prints its numbers. Run one with
+/// `cargo test --release -p koshi --test local_echo_on_a_slow_link -- --ignored --nocapture <name>`.
+#[cfg(unix)]
+mod measurements {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::process::Command;
+
+    use koshi_terminal::engine::TerminalEngine;
+
+    use super::*;
+
+    /// The times of one measurement, printed as median and worst.
+    fn print_times(setup: &str, mut times: Vec<Duration>) {
+        times.sort_unstable();
+        eprintln!(
+            "{setup}: median {:?}, worst {:?}, {} samples",
+            times[times.len() / 2],
+            times[times.len() - 1],
+            times.len()
+        );
+    }
+
+    /// The time from each of `key_count` keys to its character on the screen.
+    fn time_keys(
+        slow_link: &mut SlowLink,
+        round_trip: Duration,
+        key_count: usize,
+    ) -> Vec<Duration> {
+        let mut typed_text = String::new();
+        ('a'..='z')
+            .cycle()
+            .take(key_count)
+            .map(|character| {
+                typed_text.push(character);
+                let started_at = Instant::now();
+                slow_link.terminal_client.type_text(&character.to_string());
+                while slow_link
+                    .find_line_after(PROMPT)
+                    .is_none_or(|(line_text, _)| line_text != typed_text)
+                {
+                    assert!(
+                        started_at.elapsed() < WAIT_DURATION,
+                        "{typed_text} never showed"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let key_time = started_at.elapsed();
+                thread::sleep(round_trip + SETTLE_DURATION * 2);
+                key_time
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn keystroke_to_glyph_time() {
+        for round_trip_ms in [0, 50, 180] {
+            let round_trip = Duration::from_millis(round_trip_ms);
+            for (predictions, local_echo_line) in [("on", ""), ("off", "local-echo \"never\"\n")] {
+                for run in 1..=3 {
+                    let mut slow_link = SlowLink::start(round_trip / 2, local_echo_line);
+                    // The toast of the attach covers part of the line and withdraws in this wait.
+                    thread::sleep(Duration::from_secs(8));
+                    let times = time_keys(&mut slow_link, round_trip, 20);
+                    print_times(
+                        &format!(
+                            "round trip {round_trip_ms} ms, predictions {predictions}, run {run}"
+                        ),
+                        times,
+                    );
+                }
+            }
+        }
+    }
+
+    /// A server that reads each connection to its end, then answers one byte.
+    fn start_sink() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port for the sink");
+        let sink_address = listener.local_addr().expect("the sink address");
+        thread::spawn(move || {
+            for connection in listener.incoming() {
+                let mut connection = connection.expect("the sink accepts");
+                thread::spawn(move || {
+                    let mut read_buffer = vec![0u8; 64 * 1024];
+                    while connection.read(&mut read_buffer).expect("the sink reads") > 0 {}
+                    let _ = connection.write_all(b"k");
+                });
+            }
+        });
+        sink_address
+    }
+
+    /// The time to send `byte_count` bytes to the sink behind `address` and to
+    /// hear that the sink read them all.
+    fn time_transfer(address: SocketAddr, byte_count: usize) -> Duration {
+        let mut connection = TcpStream::connect(address).expect("the forwarded port connects");
+        let block = vec![0x5au8; 64 * 1024];
+        let started_at = Instant::now();
+        for _ in 0..byte_count / block.len() {
+            connection.write_all(&block).expect("the bytes are sent");
+        }
+        connection
+            .shutdown(std::net::Shutdown::Write)
+            .expect("the send ends");
+        let mut answer = [0u8; 1];
+        connection
+            .read_exact(&mut answer)
+            .expect("the sink answers");
+        started_at.elapsed()
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn forward_throughput_and_frame_delay() {
+        const BYTE_COUNT: usize = 1 << 30;
+        let mebibytes_per_second = |time: Duration| (BYTE_COUNT >> 20) as f64 / time.as_secs_f64();
+        for round_trip_ms in [0, 50, 180] {
+            let round_trip = Duration::from_millis(round_trip_ms);
+            let sink_address = start_sink();
+            for run in 1..=3 {
+                let plain_relay = start_link_relay(sink_address, round_trip / 2);
+                let plain_time = time_transfer(plain_relay.relay_address, BYTE_COUNT);
+
+                let mut slow_link = SlowLink::start(round_trip / 2, "local-echo \"never\"\n");
+                // The toast of the attach covers part of the line and withdraws in this wait.
+                thread::sleep(Duration::from_secs(8));
+                let listen_port = TcpListener::bind("127.0.0.1:0")
+                    .expect("a free port")
+                    .local_addr()
+                    .expect("its address")
+                    .port();
+                let listen_address = SocketAddr::from(([127, 0, 0, 1], listen_port));
+                let forward_command = start_terminal_koshi_command(
+                    slow_link.home_directory.path(),
+                    &[
+                        "forward",
+                        "-L",
+                        &format!("{listen_port}:127.0.0.1:{}", sink_address.port()),
+                        "--remote",
+                        "desk",
+                    ],
+                    &[],
+                );
+                forward_command.wait_for_terminal_text(&listen_port.to_string());
+                let transfer_thread =
+                    thread::spawn(move || time_transfer(listen_address, BYTE_COUNT));
+                let mut key_times = Vec::new();
+                while !transfer_thread.is_finished() && key_times.len() < 200 {
+                    // Each key starts a new line, so the line holds that key alone.
+                    key_times.extend(time_keys(&mut slow_link, round_trip, 1));
+                    slow_link.terminal_client.type_text("\r");
+                    slow_link.wait_for_line_after(PROMPT, ("", false));
+                }
+                let forward_time = transfer_thread.join().expect("the transfer ends");
+                eprintln!(
+                    "round trip {round_trip_ms} ms, 1 GiB, run {run}: koshi forward {:.1} MiB/s, \
+                     the relay alone {:.1} MiB/s",
+                    mebibytes_per_second(forward_time),
+                    mebibytes_per_second(plain_time)
+                );
+                print_times(
+                    &format!(
+                        "round trip {round_trip_ms} ms, run {run}, key to glyph during the forward"
+                    ),
+                    key_times,
+                );
+            }
+        }
+    }
+
+    /// The screen of the client, fed each byte the client wrote one time.
+    struct FollowedScreen {
+        terminal_engine: TerminalEngine,
+        read_byte_count: usize,
+    }
+
+    impl FollowedScreen {
+        fn has_prompt(&mut self, slow_link: &SlowLink) -> bool {
+            let output_bytes = slow_link
+                .terminal_client
+                .terminal_output
+                .read_output_bytes();
+            let _ = self
+                .terminal_engine
+                .process_pty_output(&output_bytes[self.read_byte_count..]);
+            self.read_byte_count = output_bytes.len();
+            let grid = self.terminal_engine.get_terminal_state().get_active_grid();
+            (0..TERMINAL_SIZE.row_count).any(|row_index| {
+                (0..TERMINAL_SIZE.column_count)
+                    .filter_map(|column_index| grid.get_cell(row_index, column_index))
+                    .map(Cell::get_character)
+                    .collect::<String>()
+                    .contains(PROMPT)
+            })
+        }
+
+        fn wait_for_prompt(&mut self, slow_link: &SlowLink, is_shown: bool) -> Duration {
+            let started_at = Instant::now();
+            while self.has_prompt(slow_link) != is_shown {
+                assert!(
+                    started_at.elapsed() < WAIT_DURATION,
+                    "the prompt stayed {}",
+                    if is_shown { "away" } else { "on the screen" }
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            started_at.elapsed()
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn prompt_after_ctrl_c_on_flooding_output() {
+        let slow_link = &mut SlowLink::start(Duration::ZERO, "");
+        let mut screen = FollowedScreen {
+            terminal_engine: TerminalEngine::from_pty_size(TERMINAL_SIZE),
+            read_byte_count: 0,
+        };
+        let times = (0..200)
+            .map(|_| {
+                screen.wait_for_prompt(slow_link, true);
+                slow_link.terminal_client.type_text("flood\r");
+                screen.wait_for_prompt(slow_link, false);
+                thread::sleep(Duration::from_millis(100));
+                slow_link.terminal_client.type_text("\u{3}");
+                screen.wait_for_prompt(slow_link, true)
+            })
+            .collect::<Vec<_>>();
+        let slow_count = times
+            .iter()
+            .filter(|time| **time > Duration::from_millis(500))
+            .count();
+        print_times("prompt after Ctrl+C", times);
+        eprintln!("{slow_count} of 200 took more than 500 ms");
+    }
+
+    /// The process id of each process under this test process.
+    fn list_descendant_process_ids() -> Vec<String> {
+        let process_table = Command::new("ps")
+            .args(["-axo", "pid=,ppid="])
+            .output()
+            .expect("ps runs");
+        let process_table = String::from_utf8_lossy(&process_table.stdout).into_owned();
+        let mut process_ids = vec![std::process::id().to_string()];
+        let mut parent_index = 0;
+        while parent_index < process_ids.len() {
+            for line in process_table.lines() {
+                let mut fields = line.split_whitespace();
+                if let (Some(process_id), Some(parent_id)) = (fields.next(), fields.next()) {
+                    if parent_id == process_ids[parent_index] {
+                        process_ids.push(process_id.to_string());
+                    }
+                }
+            }
+            parent_index += 1;
+        }
+        process_ids.split_off(1)
+    }
+
+    fn print_process_table(columns: &str, process_ids: &[String]) {
+        let ps_output = Command::new("ps")
+            .args(["-o", columns, "-p", &process_ids.join(",")])
+            .output()
+            .expect("ps runs");
+        eprintln!("{}", String::from_utf8_lossy(&ps_output.stdout));
+    }
+
+    /// `KOSHI_PROBE_FLOOD_SECONDS` sets how long the output floods, 600 by
+    /// default.
+    #[test]
+    #[ignore = "a measurement, on macOS"]
+    fn idle_wake_ups_and_memory() {
+        let flood_seconds = std::env::var("KOSHI_PROBE_FLOOD_SECONDS")
+            .ok()
+            .and_then(|seconds| seconds.parse().ok())
+            .unwrap_or(600);
+        let slow_link = &mut SlowLink::start(Duration::ZERO, "");
+        thread::sleep(Duration::from_secs(10));
+        let process_ids = list_descendant_process_ids();
+        eprintln!("before the idle minute:");
+        print_process_table("pid,time,rss,command", &process_ids);
+        // The second sample holds the wake-ups of the 60 seconds before it.
+        let top = Command::new("top")
+            .args([
+                "-l",
+                "2",
+                "-s",
+                "60",
+                "-c",
+                "d",
+                "-stats",
+                "pid,idlew,csw,command",
+            ])
+            .output()
+            .expect("top runs");
+        let top = String::from_utf8_lossy(&top.stdout).into_owned();
+        let second_sample = &top[top.rfind("PID").expect("top prints a header")..];
+        eprintln!("idle wake-ups and context switches in 60 s:");
+        for line in second_sample.lines() {
+            let process_id = line.split_whitespace().next().unwrap_or_default();
+            if process_id == "PID" || process_ids.iter().any(|id| id == process_id) {
+                eprintln!("{line}");
+            }
+        }
+        eprintln!("after the idle minute:");
+        print_process_table("pid,time,rss,command", &process_ids);
+
+        slow_link.terminal_client.type_text("flood\r");
+        thread::sleep(Duration::from_secs(flood_seconds));
+        eprintln!("after {flood_seconds} s of output:");
+        print_process_table("pid,time,rss,command", &list_descendant_process_ids());
+        slow_link.terminal_client.type_text("\u{3}");
+    }
 }

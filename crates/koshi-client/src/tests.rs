@@ -109,6 +109,7 @@ pub(crate) fn create_session_with_attached_client(
         client_id,
         TEST_VIEWPORT_SIZE,
         None,
+        false,
         tab_id,
         None,
         true,
@@ -244,6 +245,7 @@ fn build_one_pane_placement_tab_snapshot(
                 is_every_pane_suppressed: false,
                 gap_cell_count: 0,
             },
+            last_pane_placement: None,
         },
     }
 }
@@ -261,11 +263,11 @@ pub(crate) fn build_test_placement_snapshot(
     let destination_pane_id = PaneId::new();
     PlacementSnapshot {
         source_pane_id,
-        source: PlacementSource::Tiled(build_one_pane_placement_tab_snapshot(
+        source: PlacementSource::Tiled(Box::new(build_one_pane_placement_tab_snapshot(
             source_tab_id,
             "source",
             source_pane_id,
-        )),
+        ))),
         destination_tab_id,
         destination_tab_snapshot: Some(build_one_pane_placement_tab_snapshot(
             destination_tab_id,
@@ -363,7 +365,7 @@ pub(crate) fn float_placement_source_pane(placement_snapshot: &mut PlacementSnap
     else {
         panic!("the test placement preview's source pane is tiled");
     };
-    placement_snapshot.destination_tab_snapshot = Some(source_tab_snapshot);
+    placement_snapshot.destination_tab_snapshot = Some(*source_tab_snapshot);
     placement_snapshot.swap_tab_sizes.clear();
 }
 
@@ -402,6 +404,8 @@ pub(crate) fn build_placement_frame(
             tab_index,
             is_active: tab_id == active_tab_id,
             has_waiting_pane: false,
+            pane_name: None,
+            pane_folder: None,
         })
         .collect();
     render_snapshot.client_snapshot.active_tab_id = active_tab_id;
@@ -1599,6 +1603,7 @@ pub(crate) fn build_render_snapshot(
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tabs_metadata: Vec::new(),
             floating_pane_slots: Vec::new(),
@@ -2439,7 +2444,8 @@ fn the_focused_pane_is_floating_only_when_the_session_lists_it_as_floating() {
     render_snapshot.session_snapshot.floating_panes = vec![FloatingPane::Minimized {
         floating_pane_id: build_floating_pane_id(floating_slot_pane_id),
         pane_id: floating_slot_pane_id,
-        pane_title: None,
+        pane_name: None,
+        pane_folder: None,
         pane_count: NonZeroUsize::MIN,
         is_waiting: false,
     }];
@@ -2519,6 +2525,7 @@ fn frame_hints_follow_the_viewers_own_mode() {
             "Toggle Pane Floating",
             "Toggle Pane Fullscreen",
             "Toggle Pane Pinned",
+            "Toggle Session List",
             "Undock Pane",
             "Upload Clipboard Image",
         ]
@@ -3127,5 +3134,29 @@ fn a_rejected_lock_command_waits_for_the_frame_that_names_it_settled() {
     assert_eq!(
         (client.get_lock_mode(), client.get_pending_lock_command_id()),
         (LockMode::Normal, None)
+    );
+}
+
+#[test]
+fn a_config_reload_keeps_the_color_depth_of_the_terminal() {
+    let mut client = build_test_client();
+    client.set_color_depth(koshi_renderer::theme::ColorDepth::Palette256);
+
+    client.apply_config_reading(crate::tests::build_viewer_config_reading(
+        None,
+        Some(build_focused_border_theme(RgbColor::from_channels(
+            0xff, 0, 0,
+        ))),
+        None,
+    ));
+
+    assert_eq!(
+        client.get_theme().color_depth,
+        koshi_renderer::theme::ColorDepth::Palette256
+    );
+    // `#ff0000` is index 196 of the 256-color palette.
+    assert_eq!(
+        client.get_theme().focused_border_color,
+        ratatui::style::Color::Indexed(196)
     );
 }

@@ -57,6 +57,7 @@ pub(crate) fn build_tray_test_render_snapshot(
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tabs_metadata: vec![TabMetadata {
                 tab_id,
@@ -64,6 +65,8 @@ pub(crate) fn build_tray_test_render_snapshot(
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: false,
+                pane_name: None,
+                pane_folder: None,
             }],
             floating_pane_slots: Vec::new(),
             floating_panes: floating_pane_titles
@@ -73,7 +76,8 @@ pub(crate) fn build_tray_test_render_snapshot(
                     FloatingPane::Minimized {
                         floating_pane_id: build_floating_pane_id(pane_id),
                         pane_id,
-                        pane_title: Some(floating_pane_title.to_string()),
+                        pane_name: Some(floating_pane_title.to_string()),
+                        pane_folder: None,
                         pane_count: NonZeroUsize::MIN,
                         is_waiting: false,
                     }
@@ -91,7 +95,8 @@ pub(crate) fn build_tray_test_render_snapshot(
             active_tab_id: tab_id,
             focused_pane_id: Some(tiled_pane_id),
             active_tab_focused_pane_id: Some(tiled_pane_id),
-            lock_mode: LockMode::Normal,
+            // Locked: the row ends in the six cells of ` LOCK `.
+            lock_mode: LockMode::Locked,
             last_settled_lock_command_id: None,
             last_applied_floating_pane_move_command_id: None,
             is_mouse_selection_enabled: false,
@@ -119,7 +124,8 @@ pub(crate) fn show_tray_test_floating_pane(
     let FloatingPane::Minimized {
         floating_pane_id,
         pane_id,
-        pane_title,
+        pane_name,
+        pane_folder,
         ..
     } = floating_pane.clone()
     else {
@@ -136,7 +142,8 @@ pub(crate) fn show_tray_test_floating_pane(
             pane_id, outer_rect, false,
         ));
     render_snapshot.pane_snapshots.push(PaneSnapshot {
-        pane_title,
+        pane_name,
+        pane_folder,
         ..PaneSnapshot::from_empty_pane(pane_id)
     });
     pane_id
@@ -177,8 +184,8 @@ fn find_core_button_rect(render_snapshot: &RenderSnapshot) -> Option<Rect> {
 }
 
 /// The `80x24` viewport the tray tests paint: the tabline on row `0`, the
-/// pane area at `(0, 1)` `80x22`, the mode tag ` BASE ` at column `74`, and
-/// the tray of a session with a floating pane at `(5, 1)` `69x10`.
+/// pane area at `(0, 1)` `80x22`, the mode tag ` LOCK ` at column `74`, and
+/// the tray of a session with a floating pane at `(5, 1)` `69x8`.
 pub(crate) const EIGHTY_BY_TWENTY_FOUR_SIZE: Size = Size {
     column_count: 80,
     row_count: 24,
@@ -211,7 +218,7 @@ fn a_session_with_no_floating_pane_draws_the_button_and_has_room_for_the_tray() 
     );
     assert_eq!(
         compute_core_tray_layout(&render_snapshot).map(|tray_layout| tray_layout.tray_rect),
-        Some(build_cell_rect(5, 1, 69, 10))
+        Some(build_cell_rect(5, 1, 69, 8))
     );
 }
 
@@ -231,7 +238,7 @@ fn a_frame_with_every_pane_suppressed_draws_no_button_and_no_tray() {
 
 #[test]
 fn a_row_with_fewer_than_three_cells_left_of_the_mode_tag_draws_no_button() {
-    // ` BASE ` takes columns 2 to 7 of an 8-column row, leaving 2 cells.
+    // ` LOCK ` takes columns 2 to 7 of an 8-column row, leaving 2 cells.
     let render_snapshot = build_tray_test_render_snapshot(
         Size {
             column_count: 8,
@@ -251,36 +258,36 @@ fn an_eighty_column_tray_holds_six_slots_per_row_under_the_button() {
 
     let tray_layout = compute_core_tray_layout(&render_snapshot).expect("the tray fits");
 
-    assert_eq!(tray_layout.tray_rect, build_cell_rect(5, 1, 69, 10));
+    assert_eq!(tray_layout.tray_rect, build_cell_rect(5, 1, 69, 8));
     assert_eq!(tray_layout.slots_per_row, 6);
     assert_eq!(
         tray_layout.slot_rects,
         [
-            build_cell_rect(7, 4, 10, 3),
-            build_cell_rect(18, 4, 10, 3),
-            build_cell_rect(29, 4, 10, 3),
-            build_cell_rect(40, 4, 10, 3),
-            build_cell_rect(51, 4, 10, 3),
-            build_cell_rect(62, 4, 10, 3),
-            build_cell_rect(7, 7, 10, 3),
-            build_cell_rect(18, 7, 10, 3),
-            build_cell_rect(29, 7, 10, 3),
-            build_cell_rect(40, 7, 10, 3),
-            build_cell_rect(51, 7, 10, 3),
-            build_cell_rect(62, 7, 10, 3),
+            build_cell_rect(7, 2, 10, 3),
+            build_cell_rect(18, 2, 10, 3),
+            build_cell_rect(29, 2, 10, 3),
+            build_cell_rect(40, 2, 10, 3),
+            build_cell_rect(51, 2, 10, 3),
+            build_cell_rect(62, 2, 10, 3),
+            build_cell_rect(7, 5, 10, 3),
+            build_cell_rect(18, 5, 10, 3),
+            build_cell_rect(29, 5, 10, 3),
+            build_cell_rect(40, 5, 10, 3),
+            build_cell_rect(51, 5, 10, 3),
+            build_cell_rect(62, 5, 10, 3),
         ]
     );
     assert_eq!(
         tray_layout.tile_title_rect,
-        Some(build_cell_rect(7, 2, 47, 1))
+        Some(build_cell_rect(7, 1, 48, 1))
     );
     assert_eq!(
         tray_layout.toggle_minimize_all_rect,
-        Some(build_cell_rect(56, 2, 12, 1))
+        Some(build_cell_rect(57, 1, 12, 1))
     );
     assert_eq!(
-        compute_floating_titlebar(tray_layout.tray_rect).close_button_rect,
-        Some(build_cell_rect(70, 2, 1, 1))
+        compute_floating_frame_top(tray_layout.tray_rect).close_button_rect,
+        Some(build_cell_rect(71, 1, 1, 1))
     );
 }
 
@@ -293,11 +300,11 @@ fn the_restore_all_label_takes_one_cell_less_than_the_minimize_all_label() {
 
     assert_eq!(
         tray_layout.tile_title_rect,
-        Some(build_cell_rect(7, 2, 48, 1))
+        Some(build_cell_rect(7, 1, 49, 1))
     );
     assert_eq!(
         tray_layout.toggle_minimize_all_rect,
-        Some(build_cell_rect(57, 2, 11, 1))
+        Some(build_cell_rect(58, 1, 11, 1))
     );
 }
 
@@ -331,7 +338,7 @@ fn a_session_with_no_floating_pane_has_no_label_and_the_tile_title_takes_every_t
     assert_eq!(tray_layout.toggle_minimize_all_rect, None);
     assert_eq!(
         tray_layout.tile_title_rect,
-        Some(build_cell_rect(7, 2, 61, 1))
+        Some(build_cell_rect(7, 1, 62, 1))
     );
 }
 
@@ -355,90 +362,112 @@ fn a_forty_column_tray_holds_two_slots_per_row_and_still_twelve_slots() {
 
     let tray_layout = compute_core_tray_layout(&render_snapshot).expect("the tray fits");
 
-    // ` BASE ` starts at column 34, so the button takes 31 to 33 and the tray
+    // ` LOCK ` starts at column 34, so the button takes 31 to 33 and the tray
     // ends at column 34: 3 slots per row would take 36 columns, 2 slots per
-    // row take 25, and 6 rows take 22 rows, the pane area's height.
-    assert_eq!(tray_layout.tray_rect, build_cell_rect(9, 1, 25, 22));
+    // row take 25, and 6 rows take 20 rows.
+    assert_eq!(tray_layout.tray_rect, build_cell_rect(9, 1, 25, 20));
     assert_eq!(tray_layout.slots_per_row, 2);
-    assert_eq!(tray_layout.slot_rects[0], build_cell_rect(11, 4, 10, 3));
-    assert_eq!(tray_layout.slot_rects[3], build_cell_rect(22, 7, 10, 3));
-    assert_eq!(tray_layout.slot_rects[11], build_cell_rect(22, 19, 10, 3));
+    assert_eq!(tray_layout.slot_rects[0], build_cell_rect(11, 2, 10, 3));
+    assert_eq!(tray_layout.slot_rects[3], build_cell_rect(22, 5, 10, 3));
+    assert_eq!(tray_layout.slot_rects[11], build_cell_rect(22, 17, 10, 3));
     assert_eq!(
         tray_layout.tile_title_rect,
-        Some(build_cell_rect(11, 2, 4, 1))
+        Some(build_cell_rect(11, 1, 5, 1))
     );
     assert_eq!(
         tray_layout.toggle_minimize_all_rect,
-        Some(build_cell_rect(17, 2, 11, 1))
+        Some(build_cell_rect(18, 1, 11, 1))
     );
     assert_eq!(
-        compute_floating_titlebar(tray_layout.tray_rect).close_button_rect,
-        Some(build_cell_rect(30, 2, 1, 1))
+        compute_floating_frame_top(tray_layout.tray_rect).close_button_rect,
+        Some(build_cell_rect(31, 1, 1, 1))
     );
 }
 
 #[test]
 fn a_one_slot_tray_fits_a_pane_area_of_exactly_its_height_and_drops_the_label() {
-    // ` BASE ` starts at column 14 of a 20-column row, so the button takes 11
+    // ` LOCK ` starts at column 14 of a 20-column row, so the button takes 11
     // to 13 and 14 columns hold one slot per row: 12 rows of slots under the
-    // titlebar are 40 rows tall, the pane area's height.
+    // border are 38 rows tall, the pane area's height.
     let render_snapshot = build_tray_test_render_snapshot(
         Size {
             column_count: 20,
-            row_count: 42,
+            row_count: 40,
         },
         &["htop"],
     );
 
     let tray_layout = compute_core_tray_layout(&render_snapshot).expect("the tray fits");
 
-    assert_eq!(tray_layout.tray_rect, build_cell_rect(0, 1, 14, 40));
+    assert_eq!(tray_layout.tray_rect, build_cell_rect(0, 1, 14, 38));
     assert_eq!(tray_layout.slots_per_row, 1);
-    assert_eq!(tray_layout.slot_rects[11], build_cell_rect(2, 37, 10, 3));
+    assert_eq!(tray_layout.slot_rects[11], build_cell_rect(2, 35, 10, 3));
     assert_eq!(
         tray_layout.tile_title_rect,
-        Some(build_cell_rect(2, 2, 6, 1))
+        Some(build_cell_rect(2, 1, 7, 1))
     );
     assert_eq!(tray_layout.toggle_minimize_all_rect, None);
     assert_eq!(
-        compute_floating_titlebar(tray_layout.tray_rect).close_button_rect,
-        Some(build_cell_rect(10, 2, 1, 1))
+        compute_floating_frame_top(tray_layout.tray_rect).close_button_rect,
+        Some(build_cell_rect(11, 1, 1, 1))
     );
 }
 
 #[test]
-fn a_pane_area_shorter_than_the_tray_has_no_room_for_it() {
-    // An 11-row viewport leaves a 9-row pane area, and a six-slot tray is 10
-    // rows tall.
-    let short_render_snapshot = build_tray_test_render_snapshot(
+fn a_pane_area_shorter_than_every_row_of_slots_shows_the_row_of_the_selected_tile() {
+    // A 9-row viewport leaves a 7-row pane area: one row of six slots fits.
+    let render_snapshot = build_tray_test_render_snapshot(
         Size {
             column_count: 80,
-            row_count: 11,
+            row_count: 9,
         },
         &["htop"],
     );
-    let exact_render_snapshot = build_tray_test_render_snapshot(
+    let committed_regions =
+        CommittedRegions::build_core(render_snapshot.client_snapshot.viewport_size, 0);
+
+    for (selected_tile_index, shown_slot_index, hidden_slot_index) in [(0, 0, 6), (7, 6, 0)] {
+        let tray_layout =
+            compute_floating_pane_tray_layout(render_snapshot.build_painted_frame_layout(
+                build_open_tray_viewer_chrome(selected_tile_index),
+                &committed_regions,
+            ))
+            .expect("one row of slots fits");
+
+        assert_eq!(tray_layout.tray_rect, build_cell_rect(5, 1, 69, 5));
+        assert_eq!(
+            tray_layout.slot_rects[shown_slot_index],
+            build_cell_rect(7, 2, 10, 3),
+            "tile {selected_tile_index}"
+        );
+        assert_eq!(
+            tray_layout.slot_rects[hidden_slot_index].size.row_count, 0,
+            "tile {selected_tile_index}"
+        );
+    }
+}
+
+#[test]
+fn a_pane_area_shorter_than_one_row_of_slots_has_no_room_for_the_tray() {
+    // A 6-row viewport leaves a 4-row pane area, and one row of slots takes 5.
+    let render_snapshot = build_tray_test_render_snapshot(
         Size {
             column_count: 80,
-            row_count: 12,
+            row_count: 6,
         },
         &["htop"],
     );
 
     assert_eq!(
-        find_core_button_rect(&short_render_snapshot),
+        find_core_button_rect(&render_snapshot),
         Some(build_cell_rect(71, 0, 3, 1))
     );
-    assert_eq!(compute_core_tray_layout(&short_render_snapshot), None);
-    assert_eq!(
-        compute_core_tray_layout(&exact_render_snapshot).map(|tray_layout| tray_layout.tray_rect),
-        Some(build_cell_rect(5, 1, 69, 10))
-    );
+    assert_eq!(compute_core_tray_layout(&render_snapshot), None);
 }
 
 #[test]
 fn a_pane_area_narrower_than_a_one_slot_tray_left_of_the_border_has_no_room_for_it() {
-    // ` BASE ` starts at column 13 of a 19-column row, so the tray would end
+    // ` LOCK ` starts at column 13 of a 19-column row, so the tray would end
     // at column 13: 13 columns, one short of a one-slot tray.
     let render_snapshot = build_tray_test_render_snapshot(
         Size {
@@ -472,6 +501,6 @@ fn the_drawn_tray_follows_the_viewers_tray_state() {
                 .build_painted_frame_layout(build_open_tray_viewer_chrome(0), &committed_regions)
         )
         .map(|tray_layout| tray_layout.tray_rect),
-        Some(build_cell_rect(5, 1, 69, 10))
+        Some(build_cell_rect(5, 1, 69, 8))
     );
 }

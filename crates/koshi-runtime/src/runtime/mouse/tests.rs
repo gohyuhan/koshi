@@ -9,6 +9,7 @@
 use super::*;
 use crate::runtime::delivery_queue::DeliveryReceiver;
 use koshi_core::client::ClientOrigin;
+use koshi_core::command::TogglePaneFullscreenArgs;
 use koshi_core::event::{Event, PaneCreated, RejectReason};
 use koshi_test_support::fixtures::build_new_pane_args;
 
@@ -1086,7 +1087,7 @@ fn grabbing_the_frame_of_a_fullscreen_pane_starts_no_resize() {
     let command_envelope = CommandEnvelope::from_parts(
         CommandId::new(),
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let _ = server.dispatch(command_envelope);
     let active_tab_id = server
@@ -1125,7 +1126,7 @@ fn grabbing_the_frame_of_a_fullscreen_pane_starts_no_resize() {
     let command_envelope = CommandEnvelope::from_parts(
         CommandId::new(),
         CommandSource::from_key_binding(client_id),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     let _ = server.dispatch(command_envelope);
     assert_eq!(
@@ -1417,6 +1418,7 @@ fn a_click_from_a_starving_sole_viewer_forwards_nothing() {
             row_count: 24,
         },
         Some(PaneArea::Starving),
+        false,
         None,
     );
     let mut viewer = build_viewer(client_id);
@@ -3632,7 +3634,7 @@ fn a_refused_floating_pane_move_is_rejected_ahead_of_an_empty_answer() {
                 command_id,
                 fired_action: None,
                 reject_reason: RejectReason::InvalidState,
-                help: Some(format!("{htop_pane_id} is pinned; unpin it to move it")),
+                help: Some(format!("{htop_pane_id} is pinned. Unpin it to move it.")),
             },
             Delivery::MouseAnswer {
                 request_id: 6,
@@ -3695,7 +3697,7 @@ fn a_refused_command_a_mouse_round_carries_is_rejected_to_that_client_ahead_of_t
     assert_eq!(*reject_reason, RejectReason::InvalidState);
     assert_eq!(
         *help,
-        Some(format!("{htop_pane_id} is pinned; unpin it to move it"))
+        Some(format!("{htop_pane_id} is pinned. Unpin it to move it."))
     );
     assert_eq!(
         *mouse_answer,
@@ -3939,6 +3941,7 @@ fn a_floating_pane_border_drag_from_a_client_too_short_to_draw_it_answers_no_cel
             column_count: 80,
             row_count: 4,
         })),
+        false,
         None,
     );
     assert_eq!(
@@ -3996,6 +3999,7 @@ fn a_pinned_floating_pane_drawn_pulled_in_answers_the_cells_it_shrank_though_its
             column_count: 50,
             row_count: 22,
         })),
+        false,
         None,
     );
     assert_eq!(
@@ -4064,6 +4068,7 @@ fn a_pinned_floating_pane_drawn_pulled_in_shrinks_only_as_far_as_its_right_borde
             column_count: 50,
             row_count: 22,
         })),
+        false,
         None,
     );
     let mut viewer = build_viewer(client_id);
@@ -4154,6 +4159,7 @@ fn a_floating_pane_border_drag_from_a_too_short_client_answers_the_cells_a_talle
             column_count: 80,
             row_count: 4,
         })),
+        false,
         None,
     );
 
@@ -4511,6 +4517,7 @@ fn a_token_that_takes_a_client_over_releases_the_button_that_client_held() {
             None,
             viewport_size,
             None,
+            false,
             None,
             true,
             SystemTime::UNIX_EPOCH,
@@ -4539,6 +4546,7 @@ fn a_token_that_takes_a_client_over_releases_the_button_that_client_held() {
             Some(first_attachment.resume_token.clone()),
             viewport_size,
             None,
+            false,
             None,
             true,
             SystemTime::UNIX_EPOCH,

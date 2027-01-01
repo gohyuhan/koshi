@@ -4,6 +4,7 @@
 //! may reach, host paste, and pane resize.
 
 use super::*;
+use koshi_core::command::TogglePaneFullscreenArgs;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -1577,6 +1578,7 @@ fn a_key_from_a_starving_sole_viewer_writes_nothing() {
             row_count: 24,
         },
         Some(PaneArea::Starving),
+        false,
         None,
     );
 
@@ -1611,6 +1613,7 @@ fn a_key_writes_nothing_when_the_focused_pane_is_suppressed() {
             row_count: 3,
         },
         None,
+        false,
         None,
     );
     assert!(
@@ -1653,6 +1656,7 @@ fn a_key_reaches_the_pane_again_once_it_is_no_longer_suppressed() {
             row_count: 3,
         },
         None,
+        false,
         None,
     );
     apply_key_press(
@@ -1675,6 +1679,7 @@ fn a_key_reaches_the_pane_again_once_it_is_no_longer_suppressed() {
             row_count: 24,
         },
         None,
+        false,
         None,
     );
     apply_key_press(
@@ -1736,6 +1741,7 @@ fn a_key_reaches_the_focused_floating_pane_only_while_its_client_has_room_to_dra
             row_count: 3,
         },
         None,
+        false,
         None,
     );
     apply_key_press(
@@ -1828,6 +1834,7 @@ fn a_key_reaches_no_pane_while_every_tiled_pane_is_suppressed_after_a_floating_p
             row_count: 7,
         },
         None,
+        false,
         None,
     );
 
@@ -1911,7 +1918,7 @@ fn one_client_zooming_does_not_stop_another_client_keys() {
     dispatch_test_command(
         &mut server,
         first_client_id,
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
         &["LayoutChanged"],
     );
 
@@ -2229,6 +2236,7 @@ fn a_key_reaches_the_stack_member_the_clients_history_opens_after_a_close_in_a_t
             row_count: 3,
         },
         None,
+        false,
         None,
     );
     let close_command_envelope = CommandEnvelope::from_parts(
@@ -2259,6 +2267,7 @@ fn a_key_reaches_the_stack_member_the_clients_history_opens_after_a_close_in_a_t
             row_count: 24,
         },
         None,
+        false,
         None,
     );
     apply_key_press(
@@ -2809,6 +2818,7 @@ fn a_host_paste_writes_nothing_when_the_focused_pane_is_suppressed() {
             row_count: 3,
         },
         None,
+        false,
         None,
     );
     assert!(
@@ -3273,6 +3283,31 @@ fn keys_and_paste_set_the_last_typist_and_pane_operator_and_mouse_input_sets_onl
             .map(|operator| &operator.client_id),
         Some(&alice_client_id),
         "alternate-screen scroll leaves the operator unchanged"
+    );
+
+    server.handle_key_inputs(
+        alice_client_id,
+        &[build_key_input_for_chord(build_key_chord(
+            BindingModifierFlags::NONE,
+            'y',
+        ))],
+    );
+    assert_eq!(
+        server.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&alice_client_id)
+    );
+    server.forward_mouse_to_pane_with_input_sequence(
+        bob_client_id,
+        pane_id,
+        MouseKind::Scroll(ScrollDirection::Up),
+        BindingModifierFlags::NONE,
+        Point { column: 0, row: 0 },
+        None,
+    );
+    assert_eq!(
+        server.last_typist_client_id_by_pane_id.get(&pane_id),
+        Some(&alice_client_id),
+        "a wheel tick over a pane leaves its last typist unchanged"
     );
 }
 

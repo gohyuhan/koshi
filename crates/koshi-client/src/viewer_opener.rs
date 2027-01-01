@@ -14,15 +14,24 @@
 //! - a request that would open more than
 //!   [`UNASKED_OPEN_LIMIT`] targets in [`UNASKED_OPEN_WINDOW_DURATION`].
 //!
+//! A target that the person clicked ([`ClickedTargetFacts`]) takes the same
+//! checks. Its file or folder gets no question here while the text on the
+//! screen names it. Its URL asks also while the text on the screen does not
+//! name it.
+//!
 //! A URL that [`url_check`] refuses opens nothing. [`open_on_viewer`] then
-//! opens the targets in order.
+//! reads each file and folder on this terminal, links followed. While one of
+//! them can run a program and the person has not approved it, it opens
+//! nothing ([`ViewerOpenAttempt::NeedsProgramConsent`]). Otherwise it opens
+//! the targets in order.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use std::{fs, io};
 
 use koshi_core::ids::PaneId;
-use koshi_core::text::{decode_percent_escapes, format_visible_text};
+use koshi_core::text::{decode_percent_escapes, format_visible_text, is_hidden_character};
 use koshi_host::viewer_opener::{
     find_unsupported_viewer_open_option, open_target_with_system_viewer, SystemViewerOpenError,
     SystemViewerOpenOptions, SystemViewerTarget,
@@ -47,6 +56,214 @@ pub(crate) const UNASKED_OPEN_LIMIT: usize = 5;
 /// How long an opened target counts toward [`UNASKED_OPEN_LIMIT`].
 pub(crate) const UNASKED_OPEN_WINDOW_DURATION: Duration = Duration::from_secs(10);
 
+/// The ends of a name, after its last `.`, that a desktop runs, mounts or
+/// installs when it opens it, or reads as a pointer to something else.
+const PROGRAM_EXTENSIONS: [&str; 173] = [
+    "accda",
+    "accdb",
+    "accde",
+    "accdr",
+    "action",
+    "ade",
+    "adp",
+    "app",
+    "appimage",
+    "appinstaller",
+    "applescript",
+    "application",
+    "appref-ms",
+    "appx",
+    "appxbundle",
+    "as",
+    "atloc",
+    "bas",
+    "bat",
+    "bgi",
+    "caction",
+    "cdr",
+    "cer",
+    "chm",
+    "cmd",
+    "com",
+    "command",
+    "configprofile",
+    "cpgz",
+    "cpl",
+    "crt",
+    "dart",
+    "dc42",
+    "deb",
+    "definition",
+    "der",
+    "desktop",
+    "diagcab",
+    "diagcfg",
+    "diagpkg",
+    "diskcopy42",
+    "dmg",
+    "dmgpart",
+    "dvdr",
+    "exe",
+    "fileloc",
+    "flatpakref",
+    "flatpakrepo",
+    "ftploc",
+    "fxp",
+    "gadget",
+    "grp",
+    "hlp",
+    "hta",
+    "img",
+    "imgpart",
+    "inetloc",
+    "inf",
+    "ins",
+    "internetconnect",
+    "inx",
+    "iqy",
+    "iso",
+    "isp",
+    "isu",
+    "jar",
+    "jnlp",
+    "job",
+    "library-ms",
+    "lnk",
+    "mad",
+    "maf",
+    "mag",
+    "mam",
+    "maq",
+    "mar",
+    "mas",
+    "mat",
+    "mau",
+    "mav",
+    "maw",
+    "mda",
+    "mdb",
+    "mde",
+    "mdt",
+    "mdw",
+    "mdz",
+    "mmc",
+    "mobileconfig",
+    "mof",
+    "mpkg",
+    "msc",
+    "msh",
+    "msh1",
+    "msh1xml",
+    "msh2",
+    "msh2xml",
+    "mshxml",
+    "msi",
+    "msix",
+    "msixbundle",
+    "msp",
+    "mst",
+    "msu",
+    "ndif",
+    "networkconnect",
+    "osas",
+    "osax",
+    "oxt",
+    "paf",
+    "pax",
+    "pcd",
+    "pet",
+    "pif",
+    "pkg",
+    "plg",
+    "prefpane",
+    "prf",
+    "prg",
+    "ps1",
+    "ps1xml",
+    "ps2",
+    "ps2xml",
+    "psc1",
+    "psc2",
+    "psm1",
+    "pup",
+    "reg",
+    "rgs",
+    "rpm",
+    "saver",
+    "scf",
+    "scpt",
+    "scptd",
+    "scr",
+    "sct",
+    "search-ms",
+    "searchconnector-ms",
+    "seplugin",
+    "service",
+    "settingcontent-ms",
+    "shb",
+    "shs",
+    "slk",
+    "slp",
+    "smi",
+    "snap",
+    "sparsebundle",
+    "sparseimage",
+    "terminal",
+    "toast",
+    "tool",
+    "u3p",
+    "udif",
+    "url",
+    "vb",
+    "vbe",
+    "vbs",
+    "vbscript",
+    "vhd",
+    "vhdx",
+    "vsmacros",
+    "webloc",
+    "website",
+    "wflow",
+    "workflow",
+    "ws",
+    "wsc",
+    "xbap",
+    "xip",
+    "xll",
+    "xnk",
+    "xrm-ms",
+];
+
+/// The ends of names that Windows runs and other systems open in an editor.
+const WINDOWS_PROGRAM_EXTENSIONS: [&str; 17] = [
+    "bash", "csh", "js", "jse", "ksh", "pl", "py", "pyc", "pyo", "pyw", "pyz", "pyzw", "rb", "sh",
+    "tcsh", "wsf", "wsh",
+];
+
+/// Whether `file_name` ends in one of [`PROGRAM_EXTENSIONS`], in any case, or on
+/// Windows in one of [`WINDOWS_PROGRAM_EXTENSIONS`].
+fn is_program_name(file_name: &str) -> bool {
+    let Some((_, extension)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    let extension = extension.to_ascii_lowercase();
+    PROGRAM_EXTENSIONS.contains(&extension.as_str())
+        || (cfg!(windows) && WINDOWS_PROGRAM_EXTENSIONS.contains(&extension.as_str()))
+}
+
+/// What this terminal knows about a target that the person clicked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClickedTargetFacts {
+    /// The saved server of the session, such as `desk`.
+    pub(crate) server_reference: String,
+    /// Whether the text that this terminal showed at the click names the
+    /// target.
+    pub(crate) is_named_on_screen: bool,
+    /// The path of a file or folder target on the session machine, such as
+    /// `/home/user/run.sh`, or `None` for a URL.
+    pub(crate) session_path: Option<String>,
+}
+
 /// What the plan of one open request reads about this terminal, beside the
 /// request itself.
 pub(crate) struct ViewerOpenSituation<'a> {
@@ -62,6 +279,9 @@ pub(crate) struct ViewerOpenSituation<'a> {
     /// The targets this terminal opened inside
     /// [`UNASKED_OPEN_WINDOW_DURATION`], at most [`UNASKED_OPEN_LIMIT`].
     pub(crate) recent_open_count: usize,
+    /// What is known about the one target when the person clicked it, or
+    /// `None` for a request of a pane's program.
+    pub(crate) clicked_target: Option<&'a ClickedTargetFacts>,
 }
 
 /// What this terminal does with one open request before it opens it.
@@ -105,8 +325,8 @@ pub(crate) struct ViewerOpenQuestion {
 /// # Errors
 /// The refusal of the first target that cannot open:
 /// [`ViewerOpenRefusal::InvalidUrl`] for a URL that [`check_url`] refuses,
-/// [`ViewerOpenRefusal::WrongTargetKind`] for a file or a folder
-/// on a Windows viewer, which shows no session folder, and
+/// [`ViewerOpenRefusal::WrongTargetKind`] for a file or a folder on a Windows
+/// viewer, which shows no session folder, and
 /// [`ViewerOpenRefusal::UnsupportedOption`] when an open option cannot apply
 /// on this platform.
 pub(crate) fn build_viewer_open_plan(
@@ -118,6 +338,10 @@ pub(crate) fn build_viewer_open_plan(
     let mut should_ask = options.application_name.is_some()
         || open_situation.recent_open_count + targets.len() > UNASKED_OPEN_LIMIT;
     let mut unforwarded_ports: Vec<u16> = Vec::new();
+    let is_named_on_screen = open_situation
+        .clicked_target
+        .is_none_or(|clicked_target| clicked_target.is_named_on_screen);
+    let mut has_hidden_character = false;
     let mut target_texts: Vec<String> = Vec::new();
     for target in targets {
         let (path_kind, path_names) = match target {
@@ -128,7 +352,7 @@ pub(crate) fn build_viewer_open_plan(
                         ViewerOpenRefusal::InvalidUrl,
                     ));
                 };
-                should_ask |= checked_url.should_ask;
+                should_ask |= checked_url.should_ask || !is_named_on_screen;
                 target_texts.push(checked_url.shown_text);
                 let url_scheme = checked_url.url_scheme;
                 if url_scheme == "http" || url_scheme == "https" {
@@ -149,14 +373,19 @@ pub(crate) fn build_viewer_open_plan(
                 ViewerOpenRefusal::WrongTargetKind,
             ));
         }
-        should_ask = true;
-        let path_owner = match open_situation.server_reference {
-            Some(server_reference) => format!("{server_reference}'s"),
-            None => "the".to_string(),
-        };
-        target_texts.push(format!(
-            "{path_owner} {path_kind} {}",
-            format_visible_text(&format!("/{}", path_names.join("/")))
+        match open_situation.clicked_target {
+            None => should_ask = true,
+            Some(_) => {
+                has_hidden_character = path_names
+                    .iter()
+                    .any(|path_name| path_name.chars().any(is_hidden_character));
+                should_ask |= !is_named_on_screen || has_hidden_character;
+            }
+        }
+        target_texts.push(format_path_target_text(
+            open_situation.server_reference,
+            path_kind,
+            path_names,
         ));
     }
     unforwarded_ports.retain(|port| !(open_situation.is_port_forwarded)(*port));
@@ -184,14 +413,25 @@ pub(crate) fn build_viewer_open_plan(
         [only_url_scheme] if !should_ask => Some(only_url_scheme.clone()),
         _ => None,
     };
+    let question_text = match (open_situation.clicked_target, targets.first()) {
+        (Some(clicked_target), Some(target)) => format_clicked_question_text(
+            open_situation,
+            clicked_target,
+            target,
+            &target_texts.join(", "),
+            has_hidden_character,
+            &unforwarded_ports,
+        ),
+        _ => format_viewer_open_question_text(
+            open_situation,
+            &target_texts,
+            &unforwarded_ports,
+            options.application_name.as_deref(),
+        ),
+    };
     Ok(ViewerOpenPlan {
         open_question: Some(ViewerOpenQuestion {
-            question_text: format_viewer_open_question_text(
-                open_situation,
-                &target_texts,
-                &unforwarded_ports,
-                options.application_name.as_deref(),
-            ),
+            question_text,
             trusted_url_scheme,
         }),
         unforwarded_ports,
@@ -206,6 +446,31 @@ fn build_system_viewer_open_options(options: &ViewerOpenOptions) -> SystemViewer
         is_new_instance: options.is_new_instance,
         is_in_background: options.is_in_background,
     }
+}
+
+/// A file or folder target as a question about a pane's request shows it, such
+/// as `desk's file /home/user/run.sh`, or `the folder /home/user` with no
+/// `server_reference`.
+fn format_path_target_text(
+    server_reference: Option<&str>,
+    path_kind: &str,
+    path_names: &[String],
+) -> String {
+    let path_owner = match server_reference {
+        Some(server_reference) => format!("{server_reference}'s"),
+        None => "the".to_string(),
+    };
+    format!(
+        "{path_owner} {path_kind} {}",
+        format_visible_text(&format!("/{}", path_names.join("/")))
+    )
+}
+
+/// The name of a clicked file or folder as its question shows it, such as
+/// `run.sh of desk`.
+fn format_clicked_subject(server_reference: &str, path_names: &[String]) -> String {
+    let name = path_names.last().map_or("/", String::as_str);
+    format_visible_text(&format!("{name} of {server_reference}"))
 }
 
 /// The loopback ports `url` names ([`find_loopback_url_port`]): its own, and
@@ -260,15 +525,9 @@ fn format_viewer_open_question_text(
         question_text.push_str(&format!(" in {}", format_visible_text(application_name)));
     }
     if !unforwarded_ports.is_empty() {
-        let port_texts: Vec<String> = unforwarded_ports.iter().map(u16::to_string).collect();
-        let port_word = if unforwarded_ports.len() == 1 {
-            "port"
-        } else {
-            "ports"
-        };
         question_text.push_str(&format!(
-            " and forward localhost {port_word} {} on this machine",
-            port_texts.join(", ")
+            " and forward localhost {} on this machine",
+            format_port_words(unforwarded_ports)
         ));
     }
     if open_situation.recent_open_count + target_texts.len() > UNASKED_OPEN_LIMIT {
@@ -280,22 +539,185 @@ fn format_viewer_open_question_text(
     question_text
 }
 
-/// Open `targets` in order on this terminal and return the outcome.
+/// `port 5173`, or `ports 3000, 5173`.
+fn format_port_words(ports: &[u16]) -> String {
+    let port_texts: Vec<String> = ports.iter().map(u16::to_string).collect();
+    let port_word = if ports.len() == 1 { "port" } else { "ports" };
+    format!("{port_word} {}", port_texts.join(", "))
+}
+
+/// The text of the question about `target`, which the person clicked and which
+/// a question shows as `target_text`.
 ///
-/// A file or folder target on Unix resolves under the session-folder mount of
-/// the saved server `saved_server_handle` follows. A file or folder target with
-/// no `saved_server_handle` is refused with
-/// [`ViewerOpenRefusal::SessionFolderUnavailable`].
+/// - `Open run.sh of desk? The text you clicked may name another file. The file
+///   is /home/user/run.sh`
+/// - `Open http://localhost:5173? This forwards localhost port 5173 on this
+///   machine.`
+fn format_clicked_question_text(
+    open_situation: &ViewerOpenSituation<'_>,
+    clicked_target: &ClickedTargetFacts,
+    target: &ViewerOpenTarget,
+    target_text: &str,
+    has_hidden_character: bool,
+    unforwarded_ports: &[u16],
+) -> String {
+    let (kind, subject) = match target {
+        ViewerOpenTarget::Url { .. } => ("address", target_text.to_string()),
+        ViewerOpenTarget::File { path_names } | ViewerOpenTarget::Folder { path_names } => {
+            let kind = if matches!(target, ViewerOpenTarget::File { .. }) {
+                "file"
+            } else {
+                "folder"
+            };
+            (
+                kind,
+                format_clicked_subject(&clicked_target.server_reference, path_names),
+            )
+        }
+    };
+    let mut question_text = format!("Open {subject}?");
+    if !clicked_target.is_named_on_screen {
+        question_text.push_str(&format!(" The text you clicked may name another {kind}."));
+    }
+    if has_hidden_character {
+        question_text.push_str(" Its path holds a hidden character.");
+    }
+    if !unforwarded_ports.is_empty() {
+        question_text.push_str(&format!(
+            " This forwards localhost {} on this machine.",
+            format_port_words(unforwarded_ports)
+        ));
+    }
+    if open_situation.recent_open_count >= UNASKED_OPEN_LIMIT {
+        question_text.push_str(&format!(
+            " That makes more than {UNASKED_OPEN_LIMIT} in {} seconds.",
+            UNASKED_OPEN_WINDOW_DURATION.as_secs()
+        ));
+    }
+    if let Some(session_path) = &clicked_target.session_path {
+        question_text.push_str(&format!(
+            " The {kind} is {}",
+            format_visible_text(session_path)
+        ));
+    }
+    question_text
+}
+
+/// A file or folder that can run a program, which the person has not approved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProgramTarget {
+    /// The target as the request names it, a file or a folder.
+    pub(crate) target: ViewerOpenTarget,
+    /// The path on this terminal that the target leads to, links followed. An
+    /// approval of this target names this path.
+    pub(crate) real_path: PathBuf,
+}
+
+/// What one call of [`open_on_viewer`] ended with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ViewerOpenAttempt {
+    /// The targets opened, or one was refused.
+    Finished(ViewerOpenOutcome),
+    /// Nothing opened. Each of these can run a program and is not approved.
+    NeedsProgramConsent(Vec<ProgramTarget>),
+}
+
+/// The text of the question about `programs`, the targets of a request from
+/// `pane_id` that can run a program. `clicked_target` is what the person
+/// clicked, or `None` for a request of a pane's program.
+///
+/// - `Open run of desk? Opening it can run a program. The file is
+///   /home/user/run`
+/// - `pane …a1b2 on desk asks to open desk's file /home/user/notes. Opening it
+///   can run a program. It leads to /home/user/setup.command`
+///
+/// `It leads to` names the real path of each target whose real name differs
+/// from the name of the target.
+pub(crate) fn format_program_question_text(
+    pane_id: PaneId,
+    server_reference: Option<&str>,
+    clicked_target: Option<&ClickedTargetFacts>,
+    programs: &[ProgramTarget],
+) -> String {
+    let mut target_texts = Vec::new();
+    let mut link_texts = String::new();
+    let mut clicked_kind = "file";
+    for program in programs {
+        let (path_kind, path_names) = match &program.target {
+            ViewerOpenTarget::File { path_names } => ("file", path_names),
+            ViewerOpenTarget::Folder { path_names } => ("folder", path_names),
+            ViewerOpenTarget::Url { .. } => continue,
+        };
+        clicked_kind = path_kind;
+        target_texts.push(match clicked_target {
+            None => format_path_target_text(server_reference, path_kind, path_names),
+            Some(clicked_target) => {
+                format_clicked_subject(&clicked_target.server_reference, path_names)
+            }
+        });
+        let real_name = program.real_path.file_name().map(OsStr::to_string_lossy);
+        if real_name.as_deref() != path_names.last().map(String::as_str) {
+            link_texts.push_str(&format!(
+                " It leads to {}",
+                format_visible_text(&program.real_path.to_string_lossy())
+            ));
+        }
+    }
+    let target_texts = target_texts.join(", ");
+    match clicked_target {
+        None => {
+            let server_text = server_reference
+                .map(|server_reference| format!(" on {server_reference}"))
+                .unwrap_or_default();
+            format!(
+                "{}{server_text} asks to open {target_texts}. Opening it can run a program.\
+                 {link_texts}",
+                pane_id.format_short_label()
+            )
+        }
+        Some(clicked_target) => {
+            let session_path_text = clicked_target
+                .session_path
+                .as_deref()
+                .map(|session_path| {
+                    format!(
+                        " The {clicked_kind} is {}",
+                        format_visible_text(session_path)
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "Open {target_texts}? Opening it can run a program.{link_texts}{session_path_text}"
+            )
+        }
+    }
+}
+
+/// Open `targets` in order on this terminal.
+///
+/// A file or folder target resolves under the session-folder mount of the saved
+/// server `saved_server_handle` follows. With no `saved_server_handle` it is
+/// refused with [`ViewerOpenRefusal::SessionFolderUnavailable`].
+///
+/// Unless `options` reveals it, each file and folder is read on this terminal
+/// first, links followed. It can run a program when its name or the name it
+/// leads to passes [`is_program_name`], or, on Unix, when it leads to a file
+/// with an execute bit outside the session-folder mount. When one can and `approved_program_paths` does not hold
+/// its real path, nothing opens. One that cannot be read is refused with
+/// [`ViewerOpenRefusal::OpenFailed`]. Outside Windows the real path is the one
+/// that opens.
 #[must_use]
-pub fn open_on_viewer(
+pub(crate) fn open_on_viewer(
     targets: &[ViewerOpenTarget],
     options: &ViewerOpenOptions,
     saved_server_handle: Option<&SavedServerHandle>,
-) -> ViewerOpenOutcome {
+    approved_program_paths: &[PathBuf],
+) -> ViewerOpenAttempt {
     open_on_viewer_with_path(
         targets,
         options,
         saved_server_handle,
+        approved_program_paths,
         std::env::var_os("PATH").as_deref(),
         &resolve_viewer_session_folder_mount_path,
     )
@@ -305,43 +727,90 @@ fn open_on_viewer_with_path(
     targets: &[ViewerOpenTarget],
     options: &ViewerOpenOptions,
     saved_server_handle: Option<&SavedServerHandle>,
+    approved_program_paths: &[PathBuf],
     path_entries: Option<&OsStr>,
     resolve_mount_path: &dyn Fn(&SavedServerHandle) -> Result<PathBuf, ViewerOpenRefusal>,
-) -> ViewerOpenOutcome {
+) -> ViewerOpenAttempt {
     let system_options = build_system_viewer_open_options(options);
     if let Some(first_target) = targets.first() {
         if let Some(option_name) = find_unsupported_viewer_open_option(&system_options) {
-            return build_viewer_open_refusal_outcome(
+            return ViewerOpenAttempt::Finished(build_viewer_open_refusal_outcome(
                 first_target,
                 ViewerOpenRefusal::UnsupportedOption {
                     option_name: option_name.to_string(),
                 },
-            );
+            ));
         }
     }
     let mut resolved_mount_path: Option<PathBuf> = None;
+    let mut prepared_targets = Vec::with_capacity(targets.len());
+    let mut unapproved_programs = Vec::new();
     for target in targets {
-        let system_target = match target {
-            ViewerOpenTarget::Url { url } => SystemViewerTarget::Url(url.clone()),
+        let prepared_target = match target {
+            ViewerOpenTarget::Url { url } => Ok(SystemViewerTarget::Url(url.clone())),
             ViewerOpenTarget::File { path_names } | ViewerOpenTarget::Folder { path_names } => {
-                let mount_path = if let Some(mount_path) = &resolved_mount_path {
-                    mount_path.clone()
-                } else {
-                    let Some(saved_server_handle) = saved_server_handle else {
-                        return build_viewer_open_refusal_outcome(
-                            target,
-                            ViewerOpenRefusal::SessionFolderUnavailable,
-                        );
-                    };
-                    match resolve_mount_path(saved_server_handle) {
-                        Ok(mount_path) => {
-                            resolved_mount_path = Some(mount_path.clone());
-                            mount_path
-                        }
-                        Err(refusal) => return build_viewer_open_refusal_outcome(target, refusal),
-                    }
+                let named_path = match saved_server_handle {
+                    None => Err(ViewerOpenRefusal::SessionFolderUnavailable),
+                    Some(saved_server_handle) => match &resolved_mount_path {
+                        Some(mount_path) => Ok(build_viewer_path(mount_path, path_names)),
+                        None => resolve_mount_path(saved_server_handle)
+                            .and_then(|mount_path| {
+                                fs::canonicalize(mount_path)
+                                    .map_err(|_| ViewerOpenRefusal::SessionFolderUnavailable)
+                            })
+                            .map(|mount_path| {
+                                build_viewer_path(
+                                    resolved_mount_path.insert(mount_path),
+                                    path_names,
+                                )
+                            }),
+                    },
                 };
-                SystemViewerTarget::Path(build_viewer_path(&mount_path, path_names))
+                named_path.and_then(|named_path| {
+                    if options.is_revealed {
+                        return Ok(SystemViewerTarget::Path(named_path));
+                    }
+                    let inspected_path = inspect_path_to_open(
+                        &named_path,
+                        resolved_mount_path.as_deref(),
+                    )
+                    .map_err(|read_error| {
+                        tracing::warn!(%read_error, "could not read a target before opening it");
+                        ViewerOpenRefusal::OpenFailed
+                    })?;
+                    if inspected_path.can_run_a_program
+                        && !approved_program_paths.contains(&inspected_path.real_path)
+                    {
+                        unapproved_programs.push(ProgramTarget {
+                            target: target.clone(),
+                            real_path: inspected_path.real_path.clone(),
+                        });
+                    }
+                    // ShellExecuteW takes no `\\?\` path, which the real path is.
+                    Ok(SystemViewerTarget::Path(if cfg!(windows) {
+                        named_path
+                    } else {
+                        inspected_path.real_path
+                    }))
+                })
+            }
+        };
+        let is_refused = prepared_target.is_err();
+        prepared_targets.push((target, prepared_target));
+        if is_refused {
+            break;
+        }
+    }
+    if !unapproved_programs.is_empty() {
+        return ViewerOpenAttempt::NeedsProgramConsent(unapproved_programs);
+    }
+    for (target, prepared_target) in prepared_targets {
+        let system_target = match prepared_target {
+            Ok(system_target) => system_target,
+            Err(refusal) => {
+                return ViewerOpenAttempt::Finished(build_viewer_open_refusal_outcome(
+                    target, refusal,
+                ))
             }
         };
         if let Err(open_error) =
@@ -354,10 +823,55 @@ fn open_on_viewer_with_path(
                     ViewerOpenRefusal::OpenFailed
                 }
             };
-            return build_viewer_open_refusal_outcome(target, refusal);
+            return ViewerOpenAttempt::Finished(build_viewer_open_refusal_outcome(target, refusal));
         }
     }
-    ViewerOpenOutcome::Opened
+    ViewerOpenAttempt::Finished(ViewerOpenOutcome::Opened)
+}
+
+/// What this terminal reads about one path before it opens it.
+struct InspectedPath {
+    /// The path with every link followed.
+    real_path: PathBuf,
+    /// Whether opening it can run a program.
+    can_run_a_program: bool,
+}
+
+/// Read what `named_path` leads to. An execute bit counts for a file outside
+/// `session_folder_path`, the mount that runs no program, given with every link
+/// followed.
+///
+/// # Errors
+/// The read error when a link does not resolve or the metadata cannot be read.
+fn inspect_path_to_open(
+    named_path: &Path,
+    session_folder_path: Option<&Path>,
+) -> io::Result<InspectedPath> {
+    let real_path = fs::canonicalize(named_path)?;
+    let metadata = fs::metadata(&real_path)?;
+    let can_run_a_program = [named_path, &real_path].iter().any(|path| {
+        path.file_name()
+            .is_some_and(|file_name| is_program_name(&file_name.to_string_lossy()))
+    }) || (has_execute_bit(&metadata)
+        && !session_folder_path.is_some_and(|folder_path| real_path.starts_with(folder_path)));
+    Ok(InspectedPath {
+        real_path,
+        can_run_a_program,
+    })
+}
+
+/// Whether `metadata` is of a file with an execute bit.
+#[cfg(unix)]
+fn has_execute_bit(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+}
+
+/// Whether `metadata` is of a file with an execute bit, which only Unix files
+/// have.
+#[cfg(not(unix))]
+fn has_execute_bit(_metadata: &fs::Metadata) -> bool {
+    false
 }
 
 fn build_viewer_open_refusal_outcome(

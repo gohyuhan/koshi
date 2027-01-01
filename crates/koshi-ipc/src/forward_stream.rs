@@ -21,24 +21,26 @@
 pub mod connect;
 pub mod engine;
 pub mod frame;
+mod link_check;
 pub mod stream_socket;
 
 pub use connect::connect_forward_end;
 pub use engine::{
-    split_stream_socket, CallStreamHandler, CarriedForwardConnection, CarriedForwardStream,
-    CarriedHeldForward, CarriedStreamOpenState, ConnectStreamEndFunction,
-    ExportCarriedConnectionError, ForwardControlAnswer, ForwardControlAskRequest,
-    ForwardLinkEndReason, ForwardStreamEngine, ForwardStreamRole, ImportedCarriedConnection,
-    PrepareResumeError, SplitStreamSocket, StreamOpenRefusal, StreamService,
+    split_stream_socket, CallDelivery, CallDeliveryState, CallStreamHandler,
+    CarriedForwardConnection, CarriedForwardStream, CarriedHeldForward, CarriedStreamOpenState,
+    ConnectStreamEndFunction, ExportCarriedConnectionError, ForwardControlAnswer,
+    ForwardControlAskRequest, ForwardLinkEndReason, ForwardStreamEngine, ForwardStreamRole,
+    ImportedCarriedConnection, PrepareResumeError, SplitStreamSocket, StreamOpenRefusal,
+    StreamService,
 };
 pub use frame::{
     build_forward_data_frame_head, classify_connect_error, decode_forward_data_frame,
     ForwardConnectEnd, ForwardControlFrame, ForwardDataFrame, ForwardDataFrameDecodeError,
     ForwardDirection, ForwardListenEnd, ForwardRecordRow, ForwardRecordState,
-    ForwardRegisterRefusal, PaneListeningPort, StreamRefusal, FORWARD_DATA_FRAME_HEAD_BYTE_COUNT,
-    FORWARD_DATA_FRAME_KIND, FORWARD_KEEPALIVE_INTERVAL_DURATION,
-    FORWARD_LINK_SILENCE_LIMIT_DURATION, MAX_FORWARD_DATA_BYTE_COUNT,
-    MAX_STREAM_COUNT_PER_CONNECTION, STREAM_RECEIVE_WINDOW_BYTE_COUNT,
+    ForwardRegisterRefusal, PaneListeningPort, StreamRefusal, StreamUrgency,
+    FORWARD_DATA_FRAME_HEAD_BYTE_COUNT, FORWARD_DATA_FRAME_KIND,
+    FORWARD_KEEPALIVE_INTERVAL_DURATION, FORWARD_LINK_SILENCE_LIMIT_DURATION,
+    MAX_FORWARD_DATA_BYTE_COUNT, MAX_STREAM_COUNT_PER_CONNECTION, STREAM_RECEIVE_WINDOW_BYTE_COUNT,
 };
 pub use stream_socket::{
     carried_socket_from_stream_socket, close_carried_socket, CarriedSocket, StreamHalvesCloser,
@@ -98,6 +100,30 @@ pub fn find_loopback_url_port(url_text: &str) -> Option<u16> {
     } else {
         None
     }
+}
+
+/// The loopback URL `url_text` with the explicit port `port`. `None` when
+/// [`find_loopback_url_port`] reads no port from it. Example:
+/// `http://localhost:5173/app` with `5174` gives
+/// `http://localhost:5174/app`.
+#[must_use]
+pub fn replace_loopback_url_port(url_text: &str, port: u16) -> Option<String> {
+    find_loopback_url_port(url_text)?;
+    let authority_start = url_text.find("://")? + "://".len();
+    let authority_end = url_text[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(url_text.len(), |offset| authority_start + offset);
+    let authority = &url_text[authority_start..authority_end];
+    // The port stands after the last colon that follows the host's bracket.
+    let host_start = authority.rfind(['@', ']']).map_or(0, |index| index + 1);
+    let host_end = authority[host_start..]
+        .rfind(':')
+        .map_or(authority.len(), |offset| host_start + offset);
+    Some(format!(
+        "{}:{port}{}",
+        &url_text[..authority_start + host_end],
+        &url_text[authority_end..]
+    ))
 }
 
 #[cfg(test)]

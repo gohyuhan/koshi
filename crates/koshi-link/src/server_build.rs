@@ -111,23 +111,22 @@ impl RefusingServerBuild {
         is_other_program_file.then_some(server_program_file)
     }
 
-    /// The clause that follows the server's refusal: which koshi the server
+    /// The sentences that follow the server's refusal: which koshi the server
     /// runs, and what to do. `end_instruction` is the clause that ends the
     /// server, such as `end it with: koshi kill-session session-<uuid>`, and
     /// follows each hint that offers it. The server's version and path pass
     /// through [`sanitize_reported_text`].
     ///
-    /// Example, on a `0.6.0` build: a newer server gives `it runs koshi 0.7.0
-    /// from /usr/local/bin/koshi, which is newer than this koshi 0.6.0; use
-    /// /usr/local/bin/koshi for it`.
+    /// Example, on a `0.6.0` build: a newer server gives `It runs koshi 0.7.0
+    /// from /usr/local/bin/koshi, which is newer than this koshi 0.6.0. Use
+    /// /usr/local/bin/koshi for it.`.
     #[must_use]
     pub fn format_refusal_hint(&self, end_instruction: &str) -> String {
         match self {
             RefusingServerBuild::Newer(server_program_file) => {
                 let program_path = sanitize_reported_text(&server_program_file.program_path);
                 format!(
-                    "it runs koshi {} from {program_path}, which is newer than this koshi \
-                     {CURRENT_BUILD_VERSION}; use {program_path} for it",
+                    "It runs koshi {} from {program_path}, which is newer than this koshi {CURRENT_BUILD_VERSION}. Use {program_path} for it.",
                     sanitize_reported_text(&server_program_file.build_version)
                 )
             }
@@ -135,9 +134,7 @@ impl RefusingServerBuild {
                 server_program_file,
                 program_file_match: ProgramFileMatch::Same,
             } => format!(
-                "it runs koshi {} and has not restarted into this koshi {CURRENT_BUILD_VERSION} \
-                 yet; it tries again at each command from this koshi, and its log says what \
-                 stopped it",
+                "It runs koshi {} and has not restarted into this koshi {CURRENT_BUILD_VERSION} yet. It tries again at each command from this koshi, and its log says what stopped it.",
                 sanitize_reported_text(&server_program_file.build_version)
             ),
             RefusingServerBuild::Older {
@@ -148,7 +145,7 @@ impl RefusingServerBuild {
                 server_program_file,
                 program_file_match: ProgramFileMatch::Undetermined,
             } if !Path::new(&server_program_file.program_path).exists() => format!(
-                "it runs koshi {} from {}, which no longer exists; {end_instruction}",
+                "It runs koshi {} from {}, which no longer exists. To recover, {end_instruction}",
                 sanitize_reported_text(&server_program_file.build_version),
                 sanitize_reported_text(&server_program_file.program_path)
             ),
@@ -156,9 +153,7 @@ impl RefusingServerBuild {
                 server_program_file,
                 program_file_match: ProgramFileMatch::Undetermined,
             } => format!(
-                "it runs koshi {} from {} and has not restarted into this koshi \
-                 {CURRENT_BUILD_VERSION} yet; it tries again at each command from this koshi, \
-                 and its log says what stopped it",
+                "It runs koshi {} from {} and has not restarted into this koshi {CURRENT_BUILD_VERSION} yet. It tries again at each command from this koshi, and its log says what stopped it.",
                 sanitize_reported_text(&server_program_file.build_version),
                 sanitize_reported_text(&server_program_file.program_path)
             ),
@@ -166,8 +161,7 @@ impl RefusingServerBuild {
                 server_program_file,
                 program_file_match: ProgramFileMatch::Other,
             } => format!(
-                "it runs koshi {} from {}, a program file this koshi does not replace; use that \
-                 koshi for it, or {end_instruction}",
+                "It runs koshi {} from {}, a program file this koshi does not replace. Use that koshi for it, or {end_instruction}",
                 sanitize_reported_text(&server_program_file.build_version),
                 sanitize_reported_text(&server_program_file.program_path)
             ),
@@ -175,8 +169,7 @@ impl RefusingServerBuild {
                 server_program_file,
                 program_file_match: ProgramFileMatch::Same,
             } => format!(
-                "it runs another build of koshi {} from {}, the program file of this koshi; \
-                 {end_instruction}",
+                "It runs another build of koshi {} from {}, the program file of this koshi. To recover, {end_instruction}",
                 sanitize_reported_text(&server_program_file.build_version),
                 sanitize_reported_text(&server_program_file.program_path)
             ),
@@ -184,16 +177,15 @@ impl RefusingServerBuild {
                 server_program_file,
                 program_file_match: ProgramFileMatch::Other | ProgramFileMatch::Undetermined,
             } => format!(
-                "it runs koshi {} from {}; use that koshi for it, or {end_instruction}",
+                "It runs koshi {} from {}. Use that koshi for it, or {end_instruction}",
                 sanitize_reported_text(&server_program_file.build_version),
                 sanitize_reported_text(&server_program_file.program_path)
             ),
             RefusingServerBuild::NotRecorded => format!(
-                "it runs a koshi older than {CURRENT_BUILD_VERSION} that cannot restart into it; \
-                 {end_instruction}"
+                "It runs a koshi older than {CURRENT_BUILD_VERSION} that cannot restart into it. To recover, {end_instruction}"
             ),
             RefusingServerBuild::Unreadable(program_file_error) => format!(
-                "koshi cannot tell which koshi it runs ({}); {end_instruction}",
+                "koshi cannot tell which koshi it runs ({}). To recover, {end_instruction}",
                 sanitize_reported_text(program_file_error)
             ),
         }

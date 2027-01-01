@@ -70,6 +70,7 @@ pub mod redact;
 pub mod registry;
 pub mod resolve;
 pub mod selection;
+pub mod session_start;
 pub mod text;
 pub mod utc_time;
 pub mod varint;

@@ -22,8 +22,7 @@ use std::fs::File;
 use std::io::Read;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -60,10 +59,6 @@ pub(crate) const WINDOWS_WATCH_LIMIT: usize = 1024;
 /// and 64 elsewhere. A macOS batch opens every entry of its folders.
 pub(crate) const MAX_WATCH_INSTALL_BATCH_FOLDER_COUNT: usize =
     if cfg!(target_os = "macos") { 1 } else { 64 };
-
-/// The soft open-file limit that a macOS router asks for: 32768.
-#[cfg(target_os = "macos")]
-const ROUTER_OPEN_FILE_LIMIT: u64 = 32_768;
 
 /// The most folders and entries that one macOS router watches, or opens to watch:
 /// 16384. Each one takes one open file.
@@ -110,8 +105,7 @@ pub(crate) struct FileServiceWatchRegistry {
     watch_limit: usize,
     next_connection_number: AtomicU64,
     locked_registry: Mutex<LockedWatchRegistry>,
-    raw_event_sender: SyncSender<notify::Result<Event>>,
-    has_raw_event_queue_overflowed: Arc<AtomicBool>,
+    raw_event_queue: Arc<RawEventQueue>,
     /// The system watcher. Empty before the first watch, and `None` when it cannot
     /// start.
     #[cfg(target_os = "macos")]
@@ -345,48 +339,113 @@ fn is_path_end(event_kind: &EventKind) -> bool {
     )
 }
 
-/// Enqueue one raw notify event for the drain thread. A full queue
-/// sets `has_raw_event_queue_overflowed`. This function takes no
-/// registry lock.
-fn enqueue_raw_event(
-    raw_event_sender: &SyncSender<notify::Result<Event>>,
-    has_raw_event_queue_overflowed: &AtomicBool,
-    event_result: notify::Result<Event>,
-) {
-    match raw_event_sender.try_send(event_result) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_unused_event)) => {
-            has_raw_event_queue_overflowed.store(true, Ordering::SeqCst);
+/// The raw events of the system watcher that wait for the drain thread.
+struct RawEventQueue {
+    queue_state: Mutex<RawEventQueueState>,
+    changed: Condvar,
+}
+
+/// What a [`RawEventQueue`] holds, under one lock.
+struct RawEventQueueState {
+    event_results: VecDeque<notify::Result<Event>>,
+    /// Events left the queue that no drain took.
+    has_lost_events: bool,
+    is_closed: bool,
+}
+
+/// What the drain thread takes from a [`RawEventQueue`].
+#[derive(Debug)]
+enum RawEventBatch {
+    /// The oldest events, at most [`MAX_DRAINED_EVENT_COUNT`].
+    Events(Vec<notify::Result<Event>>),
+    /// Events were lost since the batch before this one.
+    Lost,
+    /// The registry of the queue is gone.
+    Closed,
+}
+
+impl RawEventQueue {
+    fn new() -> RawEventQueue {
+        RawEventQueue {
+            queue_state: Mutex::new(RawEventQueueState {
+                event_results: VecDeque::new(),
+                has_lost_events: false,
+                is_closed: false,
+            }),
+            changed: Condvar::new(),
         }
-        Err(TrySendError::Disconnected(_unused_event)) => {}
+    }
+
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, RawEventQueueState> {
+        self.queue_state
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+    }
+
+    /// Queue one raw event. A queue that holds [`MAX_RAW_EVENT_COUNT`] events
+    /// drops them all, and the event, and reads lost. Takes no registry lock.
+    fn push_event(&self, event_result: notify::Result<Event>) {
+        let mut queue_state = self.lock_queue();
+        if queue_state.event_results.len() >= MAX_RAW_EVENT_COUNT {
+            queue_state.event_results.clear();
+            queue_state.has_lost_events = true;
+        } else {
+            queue_state.event_results.push_back(event_result);
+        }
+        drop(queue_state);
+        self.changed.notify_all();
+    }
+
+    /// Wait until the queue holds an event, reads lost or is closed, and take
+    /// what comes first of: the close, the loss, the oldest events.
+    fn take_batch(&self) -> RawEventBatch {
+        let mut queue_state = self
+            .changed
+            .wait_while(self.lock_queue(), |queue_state| {
+                !queue_state.is_closed
+                    && !queue_state.has_lost_events
+                    && queue_state.event_results.is_empty()
+            })
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        if queue_state.is_closed {
+            return RawEventBatch::Closed;
+        }
+        if std::mem::take(&mut queue_state.has_lost_events) {
+            return RawEventBatch::Lost;
+        }
+        let batch_length = queue_state.event_results.len().min(MAX_DRAINED_EVENT_COUNT);
+        RawEventBatch::Events(queue_state.event_results.drain(..batch_length).collect())
+    }
+
+    /// End the drain of the queue.
+    fn close(&self) {
+        self.lock_queue().is_closed = true;
+        self.changed.notify_all();
+    }
+}
+
+impl Drop for FileServiceWatchRegistry {
+    fn drop(&mut self) {
+        self.raw_event_queue.close();
     }
 }
 
 /// The most raw events that the drain thread handles under one registry lock.
 const MAX_DRAINED_EVENT_COUNT: usize = 256;
 
-/// Drain raw notify events until the sender side drops. The events that
-/// already wait are handled together, up to [`MAX_DRAINED_EVENT_COUNT`]. An
-/// overflow flag marks every connection lost.
-fn run_raw_event_drain(
-    registry: Weak<FileServiceWatchRegistry>,
-    raw_event_receiver: std::sync::mpsc::Receiver<notify::Result<Event>>,
-    has_raw_event_queue_overflowed: Arc<AtomicBool>,
-) {
-    while let Ok(first_event_result) = raw_event_receiver.recv() {
+/// Handle the raw events of `raw_event_queue` until it is closed. A queue that
+/// reads lost marks every connection lost.
+fn run_raw_event_drain(registry: Weak<FileServiceWatchRegistry>, raw_event_queue: &RawEventQueue) {
+    loop {
+        let raw_event_batch = raw_event_queue.take_batch();
         let Some(registry) = registry.upgrade() else {
-            break;
+            return;
         };
-        let mut event_results = vec![first_event_result];
-        event_results.extend(
-            raw_event_receiver
-                .try_iter()
-                .take(MAX_DRAINED_EVENT_COUNT - 1),
-        );
-        if registry.handle_raw_event_queue_overflow(&has_raw_event_queue_overflowed) {
-            continue;
+        match raw_event_batch {
+            RawEventBatch::Events(event_results) => registry.handle_raw_events(event_results),
+            RawEventBatch::Lost => registry.mark_every_connection_lost(),
+            RawEventBatch::Closed => return,
         }
-        registry.handle_raw_events(event_results);
     }
 }
 
@@ -402,20 +461,13 @@ pub(crate) fn create_watch_registry() -> Arc<FileServiceWatchRegistry> {
 pub(crate) fn create_watch_registry_with_limit(
     watch_limit: usize,
 ) -> Arc<FileServiceWatchRegistry> {
-    let (raw_event_sender, raw_event_receiver) = sync_channel(MAX_RAW_EVENT_COUNT);
-    let has_raw_event_queue_overflowed = Arc::new(AtomicBool::new(false));
+    let raw_event_queue = Arc::new(RawEventQueue::new());
     Arc::new_cyclic(|drain_registry: &Weak<FileServiceWatchRegistry>| {
         let drain_registry = Weak::clone(drain_registry);
-        let has_drain_queue_overflowed = Arc::clone(&has_raw_event_queue_overflowed);
+        let drained_queue = Arc::clone(&raw_event_queue);
         let drain_spawn_result = std::thread::Builder::new()
             .name("koshi-file-service-watch-drain".to_string())
-            .spawn(move || {
-                run_raw_event_drain(
-                    drain_registry,
-                    raw_event_receiver,
-                    has_drain_queue_overflowed,
-                )
-            });
+            .spawn(move || run_raw_event_drain(drain_registry, &drained_queue));
         let effective_watch_limit = match drain_spawn_result {
             Ok(_drain_thread) => watch_limit,
             Err(spawn_error) => {
@@ -440,8 +492,7 @@ pub(crate) fn create_watch_registry_with_limit(
                 #[cfg(test)]
                 unwatch_update_count: 0,
             }),
-            raw_event_sender,
-            has_raw_event_queue_overflowed,
+            raw_event_queue,
             #[cfg(target_os = "macos")]
             folder_watcher: OnceLock::new(),
             #[cfg(test)]
@@ -473,7 +524,7 @@ pub(crate) fn compute_router_watch_limit() -> usize {
     }
     #[cfg(target_os = "macos")]
     {
-        return read_open_file_soft_limit() / 12;
+        return read_open_file_count_limit() / 12;
     }
     #[cfg(windows)]
     {
@@ -485,45 +536,12 @@ pub(crate) fn compute_router_watch_limit() -> usize {
     }
 }
 
-/// The macOS soft open-file limit now. `0` when it cannot be read.
+/// The open file limit of this process now. `0` when it cannot be read.
 #[cfg(target_os = "macos")]
-fn read_open_file_soft_limit() -> usize {
-    let mut limits = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: the limit storage is writable and sized for the call.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } != 0 {
-        return 0;
-    }
-    usize::try_from(limits.rlim_cur).unwrap_or(usize::MAX)
-}
-
-/// Raise the macOS soft open-file limit to min([`ROUTER_OPEN_FILE_LIMIT`], hard).
-/// Answers the limit before the raise.
-#[cfg(target_os = "macos")]
-pub(crate) fn raise_open_file_soft_limit() -> Option<libc::rlimit> {
-    let mut current_limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: the limit storage is writable and sized for the call.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut current_limit) } != 0 {
-        return None;
-    }
-    let original_limit = current_limit;
-    let raised_cur = ROUTER_OPEN_FILE_LIMIT.min(current_limit.rlim_max);
-    if current_limit.rlim_cur < raised_cur {
-        let raised_limit = libc::rlimit {
-            rlim_cur: raised_cur,
-            rlim_max: current_limit.rlim_max,
-        };
-        // SAFETY: the raised limit stays at or below the hard limit.
-        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised_limit) } != 0 {
-            return Some(original_limit);
-        }
-    }
-    Some(original_limit)
+fn read_open_file_count_limit() -> usize {
+    koshi_host::open_file_limit::read_open_file_limit().map_or(0, |open_file_limit| {
+        usize::try_from(open_file_limit).unwrap_or(usize::MAX)
+    })
 }
 
 /// The Linux file system magic of ext2, ext3 and ext4.
@@ -834,12 +852,11 @@ impl FileServiceWatchRegistry {
     fn start_folder_watcher(&self) -> Option<&FolderWatcher> {
         self.folder_watcher
             .get_or_init(|| {
-                let event_sender = self.raw_event_sender.clone();
-                let has_queue_overflowed = Arc::clone(&self.has_raw_event_queue_overflowed);
+                let raw_event_queue = Arc::clone(&self.raw_event_queue);
                 let maximum_followed_count =
-                    MAX_FOLLOWED_COUNT.min(read_open_file_soft_limit() / 2);
+                    MAX_FOLLOWED_COUNT.min(read_open_file_count_limit() / 2);
                 let start_result = FolderWatcher::start(maximum_followed_count, move |event| {
-                    enqueue_raw_event(&event_sender, &has_queue_overflowed, Ok(event));
+                    raw_event_queue.push_event(Ok(event));
                 });
                 if let Err(start_error) = &start_result {
                     tracing::warn!(%start_error, "the file service system watcher cannot start");
@@ -1233,11 +1250,7 @@ impl FileServiceWatchRegistry {
         reservations: &[WatchReservation],
     ) -> Vec<bool> {
         let mut is_failed_by_position = vec![true; reservations.len()];
-        if !ensure_system_watcher(
-            locked_registry,
-            &self.raw_event_sender,
-            &self.has_raw_event_queue_overflowed,
-        ) {
+        if !ensure_system_watcher(locked_registry, &self.raw_event_queue) {
             return is_failed_by_position;
         }
         let Some(system_watcher) = locked_registry.system_watcher.as_mut() else {
@@ -1386,15 +1399,9 @@ impl FileServiceWatchRegistry {
         }
     }
 
-    /// Consume one raw queue overflow flag. Answers whether the
-    /// flag stood. A standing flag marks every connection lost.
-    fn handle_raw_event_queue_overflow(&self, has_raw_event_queue_overflowed: &AtomicBool) -> bool {
-        if has_raw_event_queue_overflowed.swap(false, Ordering::SeqCst) {
-            Self::mark_every_connection_lost_locked(&self.lock_registry().registry_state);
-            true
-        } else {
-            false
-        }
+    /// Mark every connection's queue lost.
+    fn mark_every_connection_lost(&self) {
+        Self::mark_every_connection_lost_locked(&self.lock_registry().registry_state);
     }
 
     /// Mark every connection's queue lost. The caller holds the registry lock.
@@ -1574,20 +1581,14 @@ impl FileServiceWatchRegistry {
 #[cfg(not(target_os = "macos"))]
 fn ensure_system_watcher(
     locked_registry: &mut LockedWatchRegistry,
-    raw_event_sender: &SyncSender<notify::Result<Event>>,
-    has_raw_event_queue_overflowed: &Arc<AtomicBool>,
+    raw_event_queue: &Arc<RawEventQueue>,
 ) -> bool {
     if locked_registry.system_watcher.is_some() {
         return true;
     }
-    let callback_sender = raw_event_sender.clone();
-    let has_callback_queue_overflowed = Arc::clone(has_raw_event_queue_overflowed);
+    let callback_queue = Arc::clone(raw_event_queue);
     match notify::recommended_watcher(move |event_result: notify::Result<Event>| {
-        enqueue_raw_event(
-            &callback_sender,
-            &has_callback_queue_overflowed,
-            event_result,
-        );
+        callback_queue.push_event(event_result);
     }) {
         Ok(system_watcher) => {
             locked_registry.system_watcher = Some(system_watcher);

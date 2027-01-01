@@ -77,6 +77,7 @@ impl Server {
             runtime_directory_path.as_deref(),
             &self.viewer_socket_environment_bindings(),
         );
+        let shell_program = spawn_spec.program.clone();
         pty_backend.spawn_pane(pane_id, spawn_spec, root_pane_pty_size)?;
 
         // Assemble the session, then commit the tab + root pane.
@@ -93,6 +94,7 @@ impl Server {
         let new_pane_spec = NewPaneSpec {
             working_directory: None,
             spawn_spec: None,
+            shell_program: Some(shell_program),
         };
         let _ =
             tab_ops::commit_new_tab(&mut session, tab_id, pane_id, tab_name, None, new_pane_spec);
@@ -137,6 +139,7 @@ impl Server {
             let new_pane_spec = NewPaneSpec {
                 working_directory: None,
                 spawn_spec: None,
+                shell_program: None,
             };
             let _ = tab_ops::commit_new_tab(
                 &mut session,
@@ -355,6 +358,7 @@ impl Server {
                 let new_pane_spec = NewPaneSpec {
                     working_directory,
                     spawn_spec: Some(spawn_spec.clone()),
+                    shell_program: None,
                 };
                 (spawn_spec, new_pane_spec)
             }
@@ -364,6 +368,7 @@ impl Server {
                 let new_pane_spec = NewPaneSpec {
                     working_directory,
                     spawn_spec: None,
+                    shell_program: Some(spawn_spec.program.clone()),
                 };
                 (spawn_spec, new_pane_spec)
             }

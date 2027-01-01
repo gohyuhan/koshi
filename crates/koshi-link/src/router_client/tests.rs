@@ -8,6 +8,7 @@
 use super::*;
 use koshi_ipc::router::ROUTER_PROTOCOL_VERSION;
 
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use koshi_core::ids::SessionId;
@@ -131,11 +132,16 @@ fn spawn_fake_router(
             &router_listener,
             first_router_connection_token,
             first_router_script,
+            None,
         );
         for router_script in router_scripts {
             let router_connection_token = advertise_router(&router_script);
-            router_request_kind =
-                answer_router_connection(&router_listener, router_connection_token, router_script);
+            router_request_kind = answer_router_connection(
+                &router_listener,
+                router_connection_token,
+                router_script,
+                None,
+            );
         }
         router_request_kind
     })
@@ -144,12 +150,15 @@ fn spawn_fake_router(
 /// Accept one caller on `router_listener`, answer the Hello, then read the
 /// request behind it and answer it per `router_script`, with
 /// `router_connection_token` as the router's own token, and close the
-/// connection once the caller hung up. Hands back the kind of the request
-/// behind the Hello.
+/// connection once the caller hung up. With `request_stop`, stops it once the
+/// request is read, before the request's answer goes out, and a reply that
+/// cannot be written is dropped. Hands back the kind of the request behind the
+/// Hello.
 fn answer_router_connection(
     router_listener: &Listener,
     router_connection_token: ConnectionToken,
     router_script: RouterScript,
+    request_stop: Option<&TransferStop>,
 ) -> RouterRequestKind {
     let mut router_connection = router_listener.accept().expect("accept the caller");
     let mut router_handshake = RouterHandshake::from_connection_token(router_connection_token);
@@ -174,17 +183,25 @@ fn answer_router_connection(
         })
         .expect("send the hello reply");
     let router_request: RouterRequest = router_connection.recv().expect("read the request");
+    if let Some(request_stop) = request_stop {
+        request_stop.stop();
+    }
 
     match (
         router_handshake.validate_request_kind(&router_request.request_kind),
         router_script,
     ) {
-        (Ok(()), RouterScript::AcceptAndAnswer(router_result)) => router_connection
-            .send(&RouterResponse {
+        (Ok(()), RouterScript::AcceptAndAnswer(router_result)) => {
+            let reply_send = router_connection.send(&RouterResponse {
                 request_id: Some(router_request.request_id),
                 answer_result: router_result,
-            })
-            .expect("send the request reply"),
+            });
+            // A stop closes the caller's connection, so the reply may find no
+            // reader.
+            if request_stop.is_none() {
+                reply_send.expect("send the request reply");
+            }
+        }
         (Ok(()), RouterScript::RefuseHello | RouterScript::RefuseVersion) => {
             panic!("a refused hello leaves the handshake closed")
         }
@@ -200,6 +217,45 @@ fn answer_router_connection(
     }
     close_connection_after_peer_hangs_up(router_connection);
     router_request.request_kind
+}
+
+/// Bind the router's address in `runtime_directory` and serve one caller as
+/// [`answer_router_connection`] does for `router_script`, stopping
+/// `request_stop` once the request behind the Hello is read. The endpoint file
+/// carries the router's own token for [`RouterScript::AcceptAndAnswer`], and
+/// another token for [`RouterScript::RefuseHello`]. The thread hands back the
+/// kind of that request, with the router's listener, which still holds the
+/// router's address.
+fn spawn_router_stopping_at_request(
+    runtime_directory: &Path,
+    router_script: RouterScript,
+    request_stop: Arc<TransferStop>,
+) -> JoinHandle<(RouterRequestKind, Listener)> {
+    let router_socket_address = compute_router_socket_address(runtime_directory);
+    let router_listener = Listener::bind(&router_socket_address).expect("bind the stand-in router");
+    let router_connection_token = ConnectionToken::generate();
+    let advertised_connection_token = match router_script {
+        RouterScript::RefuseHello => ConnectionToken::generate(),
+        RouterScript::AcceptAndAnswer(_) | RouterScript::RefuseVersion => {
+            router_connection_token.clone()
+        }
+    };
+    EndpointFile {
+        socket_address: router_socket_address,
+        connection_token: advertised_connection_token,
+        process_id: std::process::id(),
+    }
+    .write_to_path(&resolve_router_endpoint_path(runtime_directory))
+    .expect("write the router endpoint file");
+    std::thread::spawn(move || {
+        let router_request_kind = answer_router_connection(
+            &router_listener,
+            router_connection_token,
+            router_script,
+            Some(&request_stop),
+        );
+        (router_request_kind, router_listener)
+    })
 }
 
 /// The state of a folder with no waiting edit, mounted at `mount_path`.
@@ -580,6 +636,7 @@ fn a_token_retry_hands_back_the_endpoint_file_its_second_run_used() {
     let (exchanged_router_endpoint, router_result) = run_router_exchange(
         runtime_directory.path(),
         None,
+        None,
         |connection, router_endpoint| {
             exchange_router_request_on_connection(
                 connection,
@@ -667,7 +724,10 @@ fn a_restart_the_router_answers_nothing_to_by_the_deadline_is_unanswered_and_clo
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
         vec![
-            RouterRequestKind::build_hello_request(router_connection_token),
+            RouterRequestKind::build_hello_request(
+                MIN_ROUTER_PROTOCOL_VERSION,
+                router_connection_token
+            ),
             RouterRequestKind::Restart,
         ]
     );
@@ -691,6 +751,7 @@ fn a_restart_whose_hello_gets_no_answer_by_the_deadline_writes_no_restart() {
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
         vec![RouterRequestKind::build_hello_request(
+            MIN_ROUTER_PROTOCOL_VERSION,
             router_connection_token
         )]
     );
@@ -714,6 +775,7 @@ fn a_router_version_read_with_no_answer_by_the_deadline_is_a_router_answer_timeo
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
         vec![RouterRequestKind::build_hello_request(
+            MIN_ROUTER_PROTOCOL_VERSION,
             router_connection_token
         )]
     );
@@ -935,7 +997,10 @@ fn a_router_that_answers_nothing_by_the_deadline_reports_no_answer() {
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
         vec![
-            RouterRequestKind::build_hello_request(router_connection_token),
+            RouterRequestKind::build_hello_request(
+                MIN_ROUTER_PROTOCOL_VERSION,
+                router_connection_token
+            ),
             RouterRequestKind::RemoteStatus,
         ]
     );
@@ -962,7 +1027,10 @@ fn a_router_that_answers_the_hello_and_no_count_by_the_deadline_reports_no_answe
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
         vec![
-            RouterRequestKind::build_hello_request(router_connection_token),
+            RouterRequestKind::build_hello_request(
+                MIN_ROUTER_PROTOCOL_VERSION,
+                router_connection_token
+            ),
             RouterRequestKind::RemoteStatus,
         ]
     );
@@ -1302,11 +1370,44 @@ fn no_running_router_yields_no_version() {
 
 // --- Making a session -------------------------------------------------------
 
+#[test]
+fn session_variables_over_the_limit_are_refused_and_at_the_limit_pass() {
+    let variables_of = |value_byte_count: usize| {
+        vec![(
+            OsString::from("A"),
+            OsString::from("x".repeat(value_byte_count)),
+        )]
+    };
+    let runtime_directory = Path::new("/tmp/koshi-1000");
+
+    let at_limit = build_session_variables(
+        variables_of(MAX_SESSION_ENVIRONMENT_BYTE_COUNT - 1),
+        runtime_directory,
+    );
+    let over_limit = build_session_variables(
+        variables_of(MAX_SESSION_ENVIRONMENT_BYTE_COUNT),
+        runtime_directory,
+    );
+
+    assert_eq!(at_limit.map(|variables| variables.0.len()).ok(), Some(1));
+    let CliError::IpcUnavailable { detail } = over_limit.expect_err("over the limit") else {
+        panic!("expected IpcUnavailable");
+    };
+    assert_eq!(
+        detail,
+        "no session was started: the environment of this command holds 3145729 bytes, and a \
+         session takes at most 3145728. Unset the large variables, then run the command again"
+    );
+}
+
 /// The create request [`request_new_session`] sends for `profile_name` and
-/// `is_other_user_access_allowed`, from this test process's directory.
+/// `is_other_user_access_allowed`, from this test process's directory and
+/// environment, with `is_claim_required`.
 fn build_expected_create_session_request(
+    runtime_directory: &Path,
     profile_name: Option<&str>,
     is_other_user_access_allowed: Option<bool>,
+    is_claim_required: Option<bool>,
 ) -> RouterRequestKind {
     RouterRequestKind::CreateSession {
         profile: profile_name.map(str::to_string),
@@ -1314,6 +1415,11 @@ fn build_expected_create_session_request(
             std::env::current_dir().expect("this test process has a directory"),
         ),
         is_other_user_access_allowed,
+        environment: Some(SessionVariables(remove_pane_variables(
+            std::env::vars_os(),
+            runtime_directory,
+        ))),
+        is_claim_required,
     }
 }
 
@@ -1339,7 +1445,210 @@ fn a_create_sends_this_directory_and_hands_back_the_id_the_router_made() {
     assert_eq!(returned_session_id, created_session_id);
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
-        build_expected_create_session_request(None, None)
+        build_expected_create_session_request(runtime_directory.path(), None, None, None)
+    );
+}
+
+#[test]
+fn a_claimed_create_stopped_after_it_was_written_closes_its_connection_and_fails() {
+    let runtime_directory = build_test_runtime_directory();
+    let request_stop = Arc::new(TransferStop::default());
+    let router_thread = spawn_router_stopping_at_request(
+        runtime_directory.path(),
+        RouterScript::AcceptAndAnswer(RouterResult::Created(SessionAddress {
+            session_id: SessionId::new(),
+            session_name: "S-quiet-lake".to_string(),
+            socket_address: "/nowhere.sock".to_string(),
+            process_id: 4321,
+        })),
+        Arc::clone(&request_stop),
+    );
+
+    let stopped_create = request_claimed_session(runtime_directory.path(), &request_stop);
+
+    let Err(CliError::IpcUnavailable { .. }) = stopped_create else {
+        panic!("a create stopped after it was written reads no answer");
+    };
+    let (router_request_kind, _router_listener) =
+        router_thread.join().expect("the stand-in router exits");
+    assert_eq!(
+        router_request_kind,
+        build_expected_create_session_request(runtime_directory.path(), None, None, Some(true))
+    );
+}
+
+#[test]
+fn a_claimed_create_the_router_refused_is_not_sent_again_after_a_stop() {
+    let runtime_directory = build_test_runtime_directory();
+    let request_stop = Arc::new(TransferStop::default());
+    let router_thread = spawn_router_stopping_at_request(
+        runtime_directory.path(),
+        RouterScript::RefuseHello,
+        Arc::clone(&request_stop),
+    );
+    let caller_runtime_directory = runtime_directory.path().to_path_buf();
+    let caller_request_stop = Arc::clone(&request_stop);
+    let caller_thread = std::thread::spawn(move || {
+        request_claimed_session(&caller_runtime_directory, &caller_request_stop)
+            .map(|(session_id, _session_claim)| session_id)
+    });
+
+    let (router_request_kind, _router_listener) =
+        router_thread.join().expect("the stand-in router exits");
+    let stopped_at = Instant::now();
+    assert_eq!(
+        router_request_kind,
+        build_expected_create_session_request(runtime_directory.path(), None, None, Some(true))
+    );
+    // The endpoint file keeps the refused token, so only the stop ends the
+    // caller's wait for another one.
+    let Err(CliError::Runtime { detail }) = caller_thread.join().expect("the caller ends") else {
+        panic!("a stopped create is not sent again");
+    };
+    assert_eq!(detail, "the request was stopped before it was sent");
+    assert!(stopped_at.elapsed() < REFUSED_TOKEN_ADVERTISE_WAIT_DURATION / 2);
+}
+
+/// Bind the router's address in `runtime_directory`, write the endpoint file
+/// advertising it, and serve one caller on a thread of its own: answer its
+/// Hello with `hello_result`, answer a `CreateSession` with `Created` naming
+/// `created_session_id`, answer nothing else, and read every request until the
+/// caller closes the connection. Hands back the kind of each request read.
+fn spawn_router_answering_create(
+    runtime_directory: &Path,
+    hello_result: RouterResult,
+    created_session_id: SessionId,
+) -> JoinHandle<Vec<RouterRequestKind>> {
+    let router_listener = Listener::bind(&compute_router_socket_address(runtime_directory))
+        .expect("bind the stand-in router");
+    write_router_endpoint_file(runtime_directory, "secret");
+    std::thread::spawn(move || {
+        let mut router_connection = router_listener.accept().expect("accept the caller");
+        let mut request_kinds = Vec::new();
+        while let Ok(router_request) = router_connection.recv::<RouterRequest>() {
+            let answer_result = match &router_request.request_kind {
+                RouterRequestKind::Hello { .. } => Some(hello_result.clone()),
+                RouterRequestKind::CreateSession { .. } => {
+                    Some(RouterResult::Created(SessionAddress {
+                        session_id: created_session_id,
+                        session_name: "S-quiet-lake".to_string(),
+                        socket_address: "/nowhere.sock".to_string(),
+                        process_id: 4321,
+                    }))
+                }
+                _ => None,
+            };
+            if let Some(answer_result) = answer_result {
+                router_connection
+                    .send(&RouterResponse {
+                        request_id: Some(router_request.request_id),
+                        answer_result,
+                    })
+                    .expect("send the reply");
+            }
+            request_kinds.push(router_request.request_kind);
+        }
+        request_kinds
+    })
+}
+
+/// The kinds of requests a caller writes for a claimed create of
+/// `created_session_id`, then `trailing_request_kinds`: the Hello, with the
+/// token the stand-in router advertises, and the create.
+fn build_expected_claimed_create_requests(
+    runtime_directory: &Path,
+    trailing_request_kinds: Vec<RouterRequestKind>,
+) -> Vec<RouterRequestKind> {
+    let mut request_kinds = vec![
+        RouterRequestKind::build_hello_request(
+            CLAIMED_SESSION_PROTOCOL_VERSION,
+            ConnectionToken::from_secret("secret"),
+        ),
+        build_expected_create_session_request(runtime_directory, None, None, Some(true)),
+    ];
+    request_kinds.extend(trailing_request_kinds);
+    request_kinds
+}
+
+#[test]
+fn a_claimed_create_hands_back_the_id_and_the_claim_writes_claim_session_before_the_close() {
+    let runtime_directory = build_test_runtime_directory();
+    let created_session_id = SessionId::new();
+    let router_thread = spawn_router_answering_create(
+        runtime_directory.path(),
+        build_hello_result("9.9.9"),
+        created_session_id,
+    );
+
+    let (returned_session_id, session_claim) =
+        request_claimed_session(runtime_directory.path(), &TransferStop::default())
+            .expect("the create succeeds");
+    session_claim.claim().expect("the claim is written");
+
+    assert_eq!(returned_session_id, created_session_id);
+    assert_eq!(
+        router_thread.join().expect("the stand-in router exits"),
+        build_expected_claimed_create_requests(
+            runtime_directory.path(),
+            vec![RouterRequestKind::ClaimSession {
+                session_id: created_session_id
+            }]
+        )
+    );
+}
+
+#[test]
+fn a_claimed_create_dropped_unclaimed_closes_its_connection_with_no_claim() {
+    let runtime_directory = build_test_runtime_directory();
+    let created_session_id = SessionId::new();
+    let router_thread = spawn_router_answering_create(
+        runtime_directory.path(),
+        build_hello_result("9.9.9"),
+        created_session_id,
+    );
+
+    let (_, session_claim) =
+        request_claimed_session(runtime_directory.path(), &TransferStop::default())
+            .expect("the create succeeds");
+    drop(session_claim);
+
+    assert_eq!(
+        router_thread.join().expect("the stand-in router exits"),
+        build_expected_claimed_create_requests(runtime_directory.path(), Vec::new())
+    );
+}
+
+#[test]
+fn a_claimed_create_to_a_router_speaking_only_3_asks_for_4_and_names_restart_servers() {
+    let runtime_directory = build_test_runtime_directory();
+    let router_thread = spawn_router_answering_create(
+        runtime_directory.path(),
+        RouterResult::Error(IpcErrorPayload {
+            code: IpcErrorCode::UnsupportedVersion,
+            message: VERSION_REFUSAL_SENTENCE.to_string(),
+        }),
+        SessionId::new(),
+    );
+
+    let Err(claim_error) =
+        request_claimed_session(runtime_directory.path(), &TransferStop::default())
+    else {
+        panic!("the router refuses the Hello");
+    };
+
+    let CliError::ProtocolVersionRefused { detail } = claim_error else {
+        panic!("expected ProtocolVersionRefused, got {claim_error:?}");
+    };
+    assert_eq!(
+        detail,
+        format!(
+            "{VERSION_REFUSAL_SENTENCE}. It runs a koshi older than {} that cannot restart into it. To recover, run: koshi restart-servers",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_eq!(
+        router_thread.join().expect("the stand-in router exits"),
+        build_expected_claimed_create_requests(runtime_directory.path(), Vec::new())
     );
 }
 
@@ -1372,7 +1681,12 @@ fn a_refused_create_sends_its_profile_and_other_users_answer_and_reports_the_rea
     );
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
-        build_expected_create_session_request(Some("desk"), Some(true))
+        build_expected_create_session_request(
+            runtime_directory.path(),
+            Some("desk"),
+            Some(true),
+            None
+        )
     );
 }
 
@@ -1401,7 +1715,7 @@ fn a_reply_that_creates_nothing_names_what_the_router_answered() {
     );
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
-        build_expected_create_session_request(None, None)
+        build_expected_create_session_request(runtime_directory.path(), None, None, None)
     );
 }
 
@@ -1421,6 +1735,7 @@ fn wait_for_router_restart_ends_on_a_router_advertising_another_token() {
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     ));
 }
 
@@ -1435,6 +1750,7 @@ fn wait_for_router_restart_ends_on_a_router_file_this_build_cannot_read() {
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     ));
 }
 
@@ -1446,12 +1762,14 @@ fn wait_for_router_restart_gives_up_at_the_deadline_on_the_same_token_or_no_file
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     ));
     write_router_endpoint_file(runtime_directory.path(), OLD_CONNECTION_TOKEN);
     assert!(!wait_for_router_restart(
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     ));
 }
 
@@ -1473,6 +1791,7 @@ fn wait_for_router_restart_outlasts_its_deadline_while_an_update_holds_the_lock(
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     );
     let wait_duration = wait_started_at.elapsed();
 
@@ -1501,12 +1820,83 @@ fn wait_for_router_restart_gives_up_past_its_deadline_once_the_update_releases_t
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     );
     let wait_duration = wait_started_at.elapsed();
 
     finishing_update.join().expect("the update thread ends");
     assert!(!has_router_restarted);
     assert!(wait_duration >= Duration::from_millis(200));
+}
+
+#[test]
+fn wait_for_router_restart_ends_at_once_on_a_set_stop_flag_before_its_deadline() {
+    let runtime_directory = build_test_runtime_directory();
+    write_router_endpoint_file(runtime_directory.path(), OLD_CONNECTION_TOKEN);
+    let stop_flag = AtomicBool::new(true);
+    let wait_started_at = Instant::now();
+
+    let has_router_restarted = wait_for_router_restart(
+        runtime_directory.path(),
+        &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
+        wait_started_at + RESTART_WINDOW_DURATION,
+        Some(&stop_flag),
+    );
+
+    assert!(!has_router_restarted);
+    assert!(wait_started_at.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn wait_for_router_restart_ends_at_once_on_a_set_stop_flag_while_an_update_holds_the_lock() {
+    // The deadline has passed and the router keeps its token. The update lock
+    // is released 2 s after the wait starts.
+    let runtime_directory = build_test_runtime_directory();
+    write_router_endpoint_file(runtime_directory.path(), OLD_CONNECTION_TOKEN);
+    let update_lock_file = hold_update_lock(runtime_directory.path());
+    let stop_flag = AtomicBool::new(true);
+    let wait_started_at = Instant::now();
+    let finishing_update = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        drop(update_lock_file);
+    });
+
+    let has_router_restarted = wait_for_router_restart(
+        runtime_directory.path(),
+        &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
+        wait_started_at,
+        Some(&stop_flag),
+    );
+    let wait_duration = wait_started_at.elapsed();
+
+    finishing_update.join().expect("the update thread ends");
+    assert!(!has_router_restarted);
+    assert!(wait_duration < Duration::from_secs(1));
+}
+
+#[test]
+fn a_router_refusing_as_restarting_is_not_waited_for_once_the_stop_flag_is_set() {
+    let runtime_directory = build_test_runtime_directory();
+    write_router_endpoint_file(runtime_directory.path(), OLD_CONNECTION_TOKEN);
+    let router_endpoint =
+        EndpointFile::load_from_path(&resolve_router_endpoint_path(runtime_directory.path()))
+            .expect("read the router endpoint file");
+    let restarting_refusal = Ok(RouterResult::Error(IpcErrorPayload {
+        code: IpcErrorCode::RequestFailed,
+        message: ROUTER_RESTARTING_MESSAGE.to_string(),
+    }));
+    let stop_flag = AtomicBool::new(true);
+    let wait_started_at = Instant::now();
+
+    let should_ask_again = wait_for_refusing_router(
+        runtime_directory.path(),
+        &router_endpoint,
+        &restarting_refusal,
+        Some(&stop_flag),
+    );
+
+    assert!(should_ask_again);
+    assert!(wait_started_at.elapsed() < Duration::from_secs(1));
 }
 
 /// The sentence a stand-in router refuses this build's protocol version with.
@@ -1590,8 +1980,7 @@ fn a_router_refusing_this_builds_protocol_version_that_wrote_no_program_file_nam
     assert_eq!(
         detail,
         format!(
-            "{VERSION_REFUSAL_SENTENCE}; it runs a koshi older than {} that cannot restart into \
-             it; run: koshi restart-servers",
+            "{VERSION_REFUSAL_SENTENCE}. It runs a koshi older than {} that cannot restart into it. To recover, run: koshi restart-servers",
             env!("CARGO_PKG_VERSION")
         )
     );
@@ -1623,8 +2012,7 @@ fn a_newer_router_refusing_this_builds_protocol_version_is_named_at_once() {
     assert_eq!(
         detail,
         format!(
-            "{VERSION_REFUSAL_SENTENCE}; it runs koshi 999.0.0 from /opt/koshi/999.0.0/koshi, \
-             which is newer than this koshi {}; use /opt/koshi/999.0.0/koshi for it",
+            "{VERSION_REFUSAL_SENTENCE}. It runs koshi 999.0.0 from /opt/koshi/999.0.0/koshi, which is newer than this koshi {}. Use /opt/koshi/999.0.0/koshi for it.",
             env!("CARGO_PKG_VERSION")
         )
     );
@@ -1700,8 +2088,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             "0.0.1",
             &other_program_path,
             format!(
-                "it runs koshi 0.0.1 from {}, a program file this koshi does not replace; use \
-                 that koshi for it, or run: koshi restart-servers",
+                "It runs koshi 0.0.1 from {}, a program file this koshi does not replace. Use that koshi for it, or run: koshi restart-servers",
                 other_program_path.display()
             ),
         ),
@@ -1709,7 +2096,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             this_version,
             &other_program_path,
             format!(
-                "it runs koshi {this_version} from {}; use that koshi for it, or run: koshi restart-servers",
+                "It runs koshi {this_version} from {}. Use that koshi for it, or run: koshi restart-servers",
                 other_program_path.display()
             ),
         ),
@@ -1717,7 +2104,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             this_version,
             &missing_program_path,
             format!(
-                "it runs koshi {this_version} from {}, which no longer exists; run: koshi restart-servers",
+                "It runs koshi {this_version} from {}, which no longer exists. To recover, run: koshi restart-servers",
                 missing_program_path.display()
             ),
         ),
@@ -1725,8 +2112,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             this_version,
             &current_program_path,
             format!(
-                "it runs another build of koshi {this_version} from {}, the program file of this \
-                 koshi; run: koshi restart-servers",
+                "It runs another build of koshi {this_version} from {}, the program file of this koshi. To recover, run: koshi restart-servers",
                 current_program_path.display()
             ),
         ),
@@ -1734,8 +2120,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             "999.0.0",
             &other_program_path,
             format!(
-                "it runs koshi 999.0.0 from {path}, which is newer than this koshi \
-                 {this_version}; use {path} for it",
+                "It runs koshi 999.0.0 from {path}, which is newer than this koshi {this_version}. Use {path} for it.",
                 path = other_program_path.display()
             ),
         ),
@@ -1754,7 +2139,7 @@ fn a_router_that_does_not_restart_for_an_unknown_request_kind_is_named_with_the_
             router_result,
             RouterResult::Error(IpcErrorPayload {
                 code: IpcErrorCode::UnsupportedKind,
-                message: format!("{UNKNOWN_KIND_REFUSAL_SENTENCE}; {expected_hint}"),
+                message: format!("{UNKNOWN_KIND_REFUSAL_SENTENCE}. {expected_hint}"),
             })
         );
         assert!(request_started_at.elapsed() < REFUSED_SERVER_RESTART_START_WAIT_DURATION);
@@ -1777,8 +2162,7 @@ fn a_router_with_no_program_file_and_no_such_request_kind_is_named_with_restart_
         RouterResult::Error(IpcErrorPayload {
             code: IpcErrorCode::UnsupportedKind,
             message: format!(
-                "{UNKNOWN_KIND_REFUSAL_SENTENCE}; it runs a koshi older than {} that cannot \
-                 restart into it; run: koshi restart-servers",
+                "{UNKNOWN_KIND_REFUSAL_SENTENCE}. It runs a koshi older than {} that cannot restart into it. To recover, run: koshi restart-servers",
                 env!("CARGO_PKG_VERSION")
             ),
         })
@@ -1818,14 +2202,12 @@ fn the_step_that_ends_a_router_names_a_command_that_ends_no_session() {
     assert_eq!(
         format_router_end_step(Some(5000)),
         format!(
-            "end the router with: {kill_command}; every session keeps running, and a session or \
-             the next koshi command starts a router"
+            "end the router with: {kill_command}. Every session keeps running, and a session or the next koshi command starts a router."
         )
     );
     assert_eq!(
         format_router_end_step(None),
-        "end the koshi router process; every session keeps running, and a session or the next \
-         koshi command starts a router"
+        "end the koshi router process. Every session keeps running, and a session or the next koshi command starts a router."
     );
 }
 
@@ -1846,6 +2228,7 @@ fn wait_for_router_endpoint_change_gives_up_at_its_deadline_while_an_update_hold
         runtime_directory.path(),
         &ConnectionToken::from_secret(OLD_CONNECTION_TOKEN),
         Instant::now(),
+        None,
     );
     let wait_duration = wait_started_at.elapsed();
 

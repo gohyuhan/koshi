@@ -18,14 +18,20 @@ pub enum DialStage<'a> {
     Authenticating,
     /// The session joins this machine as a client.
     Attaching,
+    /// The server starts a session.
+    StartingSession {
+        /// The server's saved name, or its address when it holds none.
+        server_label: &'a str,
+    },
 }
 
 /// The text a progress line draws for `dial_stage`.
 ///
 /// `FindingTailscaleDevice { server_reference: "desk" }` gives `looking for desk
 /// in Tailscale…`, `Connecting { server_label: "desk" }` gives `connecting to desk…`,
-/// `Authenticating` gives `authenticating…`, and `Attaching` gives
-/// `attaching…`.
+/// `Authenticating` gives `authenticating…`, `Attaching` gives `attaching…`, and
+/// `StartingSession { server_label: "desk" }` gives `Starting a session on
+/// desk…`.
 #[must_use]
 pub fn format_dial_stage_text(dial_stage: DialStage<'_>) -> String {
     match dial_stage {
@@ -35,6 +41,9 @@ pub fn format_dial_stage_text(dial_stage: DialStage<'_>) -> String {
         DialStage::Connecting { server_label } => format!("connecting to {server_label}…"),
         DialStage::Authenticating => "authenticating…".to_string(),
         DialStage::Attaching => "attaching…".to_string(),
+        DialStage::StartingSession { server_label } => {
+            format!("Starting a session on {server_label}…")
+        }
     }
 }
 

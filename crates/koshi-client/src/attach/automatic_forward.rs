@@ -1,5 +1,6 @@
 //! The automatic forwards of one attached terminal: which pane listening
-//! ports it forwards from this machine's localhost, which ports it leaves
+//! ports it forwards from this machine's localhost, on which localhost port
+//! each one listens, which ports it leaves
 //! out, and the notices each change posts. The forward worker thread owns
 //! the book and runs the carrier calls that each plan names.
 
@@ -21,6 +22,13 @@ pub(super) const MAX_AUTOMATIC_FORWARD_COUNT: usize = 64;
 /// plus as many starts that do not stand.
 pub(super) const MAX_AUTOMATIC_START_COUNT_PER_WALK: usize = 2 * MAX_AUTOMATIC_FORWARD_COUNT;
 
+/// How many localhost ports in a row a forward tries, its own number first: 20.
+pub(super) const MOVED_PORT_CANDIDATE_COUNT: u16 = 20;
+
+/// What a privileged port is moved up by when this account cannot listen on
+/// it: port 80 tries 8080 next.
+const UNPRIVILEGED_PORT_OFFSET: u16 = 8000;
+
 /// The event that makes the worker reconcile the automatic forwards. Each
 /// trigger names the left-out ports that the reconcile starts again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,9 +48,6 @@ pub(super) enum AutomaticForwardTrigger {
     /// The wait after a transport failure ran out while the attach link
     /// stands. Ports that failed on the link start again.
     LinkRetryDue,
-    /// Another koshi forward on this machine let go of a port this
-    /// terminal was refused. That port starts again.
-    PortReleased,
 }
 
 impl AutomaticForwardTrigger {
@@ -82,6 +87,16 @@ pub(super) enum AutomaticStartStep {
     },
 }
 
+/// One automatic forward that stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StartedForward {
+    /// The listening port it forwards. Its connect host is the one the
+    /// forward dials; the pane and the program follow the desired set.
+    listening_port: PaneListeningPort,
+    /// The localhost port of this machine that it listens on.
+    viewer_port: u16,
+}
+
 /// The automatic forwards of one attached terminal, and the ports it
 /// leaves out.
 #[derive(Debug)]
@@ -93,10 +108,12 @@ pub(super) struct AutomaticForwardBook {
     /// port: the session's last set while the consent allows automatic
     /// forwards, else none.
     desired_port_by_port: BTreeMap<u16, PaneListeningPort>,
-    /// The automatic forwards this terminal started and holds, by viewer
-    /// port. Each connect host is the one its forward dials; the pane and
-    /// the program follow the desired set.
-    started_port_by_port: BTreeMap<u16, PaneListeningPort>,
+    /// The automatic forwards this terminal started and holds, by the
+    /// session machine's port.
+    started_port_by_port: BTreeMap<u16, StartedForward>,
+    /// The localhost port the last automatic forward of each desired port
+    /// listened on. The next start of that port tries it first.
+    viewer_port_by_port: BTreeMap<u16, u16>,
     /// Desired ports whose last start was refused. Each one's notice
     /// stands posted until the port starts or leaves the desired set.
     refused_ports: BTreeSet<u16>,
@@ -106,9 +123,6 @@ pub(super) struct AutomaticForwardBook {
     /// Desired ports whose automatic forward the router ended. Each one
     /// starts again only after it leaves the desired set and comes back.
     ended_ports: BTreeSet<u16>,
-    /// Refused ports whose holder let go since the last plan. The next
-    /// plan starts each one again, whatever its trigger.
-    released_refused_ports: BTreeSet<u16>,
     /// The ports the last plan starts that the start walk did not take
     /// yet, in port order.
     queued_start_ports: VecDeque<PaneListeningPort>,
@@ -127,10 +141,10 @@ impl AutomaticForwardBook {
             server_label,
             desired_port_by_port: BTreeMap::new(),
             started_port_by_port: BTreeMap::new(),
+            viewer_port_by_port: BTreeMap::new(),
             refused_ports: BTreeSet::new(),
             link_failed_ports: BTreeSet::new(),
             ended_ports: BTreeSet::new(),
-            released_refused_ports: BTreeSet::new(),
             queued_start_ports: VecDeque::new(),
             walk_start_count: 0,
             has_posted_cap_notice: false,
@@ -157,6 +171,19 @@ impl AutomaticForwardBook {
             .retain(|port| desired_port_by_port.contains_key(port));
         self.ended_ports
             .retain(|port| desired_port_by_port.contains_key(port));
+        self.viewer_port_by_port
+            .retain(|port, _| desired_port_by_port.contains_key(port));
+    }
+
+    /// The localhost port the last automatic forward of `port` listened on,
+    /// while the port stays desired.
+    pub(super) fn find_last_viewer_port(&self, port: u16) -> Option<u16> {
+        self.viewer_port_by_port.get(&port).copied()
+    }
+
+    /// Whether `port` is a desired port of the session's machine.
+    pub(super) fn is_desired_port(&self, port: u16) -> bool {
+        self.desired_port_by_port.contains_key(&port)
     }
 
     /// Note that the router ended the forward that listened on
@@ -178,17 +205,25 @@ impl AutomaticForwardBook {
         else {
             return;
         };
-        if self.started_port_by_port.remove(port).is_some()
-            && self.desired_port_by_port.contains_key(port)
-        {
-            self.ended_ports.insert(*port);
+        let Some(ended_port) = self
+            .started_port_by_port
+            .iter()
+            .find(|(_, started_forward)| started_forward.viewer_port == *port)
+            .map(|(&remote_port, _)| remote_port)
+        else {
+            return;
+        };
+        self.started_port_by_port.remove(&ended_port);
+        if self.desired_port_by_port.contains_key(&ended_port) {
+            self.ended_ports.insert(ended_port);
         }
     }
 
     /// Plan one reconcile of the started forwards with the desired set, and
-    /// return the viewer ports whose automatic forwards stop, in port
-    /// order. `held_listen_ends` are the viewer listen ends the carrier
-    /// holds.
+    /// return the localhost ports whose automatic forwards stop, in the order
+    /// of the ports they forward. `held_listen_ends` are the viewer listen
+    /// ends the carrier holds, and `localhost_routes` the localhost port and
+    /// the session machine's port of each viewer forward `localhost` reaches.
     ///
     /// 1. A started port whose automatic listen end the carrier no longer
     ///    holds leaves the book.
@@ -196,53 +231,53 @@ impl AutomaticForwardBook {
     ///    holds it under another connect host. A started port whose pane
     ///    or program changed takes the new labels.
     /// 3. Each desired port is queued for the start walk, in port order,
-    ///    unless a held listen end other than a closing one listens on its
-    ///    port, it is marked ended, it is refused and neither `trigger` nor
-    ///    a release of its holder starts it again, or it is link-failed and
-    ///    `trigger` does not start it again. The queue replaces the one
-    ///    before, and the releases are forgotten.
+    ///    unless it stands started, a viewer forward other than a closing one
+    ///    reaches it, it is marked ended, it is refused and `trigger` does
+    ///    not start it again, or it is link-failed and `trigger` does not
+    ///    start it again. The queue replaces the one before.
     pub(super) fn plan_reconcile(
         &mut self,
         held_listen_ends: &[ForwardListenEnd],
+        localhost_routes: &[(u16, u16)],
         trigger: AutomaticForwardTrigger,
     ) -> Vec<u16> {
-        self.started_port_by_port
-            .retain(|port, _| held_listen_ends.contains(&build_automatic_listen_end(*port)));
+        self.started_port_by_port.retain(|_, started_forward| {
+            held_listen_ends.contains(&build_automatic_listen_end(started_forward.viewer_port))
+        });
         let mut closing_ports: Vec<u16> = Vec::new();
-        for (port, started_port) in &mut self.started_port_by_port {
+        let mut closing_viewer_ports: Vec<u16> = Vec::new();
+        for (port, started_forward) in &mut self.started_port_by_port {
             match self.desired_port_by_port.get(port) {
-                Some(desired_port) if desired_port.connect_host == started_port.connect_host => {
-                    *started_port = desired_port.clone();
+                Some(desired_port)
+                    if desired_port.connect_host == started_forward.listening_port.connect_host =>
+                {
+                    started_forward.listening_port = desired_port.clone();
                 }
-                _ => closing_ports.push(*port),
+                _ => {
+                    closing_ports.push(*port);
+                    closing_viewer_ports.push(started_forward.viewer_port);
+                }
             }
         }
         for closing_port in &closing_ports {
             self.started_port_by_port.remove(closing_port);
         }
-        let closing_listen_ends: Vec<ForwardListenEnd> = closing_ports
+        let reached_ports: BTreeSet<u16> = localhost_routes
             .iter()
-            .map(|closing_port| build_automatic_listen_end(*closing_port))
-            .collect();
-        let held_ports: BTreeSet<u16> = held_listen_ends
-            .iter()
-            .filter(|held_listen_end| !closing_listen_ends.contains(held_listen_end))
-            .filter_map(|held_listen_end| match held_listen_end {
-                ForwardListenEnd::Tcp { port, .. } => Some(*port),
-                _ => None,
-            })
+            .filter(|(viewer_port, _)| !closing_viewer_ports.contains(viewer_port))
+            .map(|&(_, port)| port)
             .collect();
         let should_retry_refused = trigger == AutomaticForwardTrigger::ReceivedPorts;
         let should_retry_link_failed = trigger.should_retry_link_failed();
         self.queued_start_ports.clear();
         for (port, desired_port) in &self.desired_port_by_port {
-            if held_ports.contains(port) || self.ended_ports.contains(port) {
+            if self.started_port_by_port.contains_key(port)
+                || reached_ports.contains(port)
+                || self.ended_ports.contains(port)
+            {
                 continue;
             }
-            if self.refused_ports.contains(port)
-                && !should_retry_refused
-                && !self.released_refused_ports.contains(port)
-            {
+            if self.refused_ports.contains(port) && !should_retry_refused {
                 continue;
             }
             if self.link_failed_ports.contains(port) && !should_retry_link_failed {
@@ -250,18 +285,8 @@ impl AutomaticForwardBook {
             }
             self.queued_start_ports.push_back(desired_port.clone());
         }
-        self.released_refused_ports.clear();
         self.walk_start_count = 0;
-        closing_ports
-    }
-
-    /// Note that another koshi forward on this machine let go of `port`.
-    /// A refused port starts again at the next plan; any other port changes
-    /// nothing.
-    pub(super) fn note_forward_port_released(&mut self, port: u16) {
-        if self.refused_ports.contains(&port) {
-            self.released_refused_ports.insert(port);
-        }
+        closing_viewer_ports
     }
 
     /// Take the next step of the start walk. The walk takes the queued
@@ -306,29 +331,37 @@ impl AutomaticForwardBook {
         Some(ForwardNotice {
             severity: NotificationSeverity::Warning,
             text: format!(
-                "{} listens on more ports than koshi forwards by itself \
-                 ({MAX_AUTOMATIC_FORWARD_COUNT}); koshi forward -L <port>",
+                "{} listens on more ports than koshi forwards by itself ({MAX_AUTOMATIC_FORWARD_COUNT}). For each other port, run `koshi forward -L <port>`.",
                 self.server_label
             ),
         })
     }
 
-    /// Note that the automatic forward of `started_port` started, and
-    /// return its notice. Example: `localhost:5173 → desk (pane …a1b2,
-    /// node)`.
+    /// Note that the automatic forward of `started_port` started on the
+    /// localhost port `viewer_port`, and return its notice. Examples:
+    /// `localhost:5173 → desk (pane …a1b2, node)`, and
+    /// `localhost:5174 → desk port 5173 (pane …a1b2, node)`.
     pub(super) fn note_forward_started(
         &mut self,
         started_port: PaneListeningPort,
+        viewer_port: u16,
     ) -> ForwardNotice {
         let port = started_port.port;
         self.refused_ports.remove(&port);
         self.link_failed_ports.remove(&port);
         let text = format!(
-            "localhost:{port} \u{2192} {} ({})",
-            self.server_label,
+            "{} ({})",
+            format_forward_route(viewer_port, &self.server_label, port),
             format_pane_program_label(started_port.pane_id, &started_port.program_name),
         );
-        self.started_port_by_port.insert(port, started_port);
+        self.viewer_port_by_port.insert(port, viewer_port);
+        self.started_port_by_port.insert(
+            port,
+            StartedForward {
+                listening_port: started_port,
+                viewer_port,
+            },
+        );
         ForwardNotice {
             severity: NotificationSeverity::Info,
             text,
@@ -355,15 +388,12 @@ impl AutomaticForwardBook {
         }
         let text = match refusal {
             ForwardRegisterRefusal::ListenPortTaken { .. } => format!(
-                "localhost:{port} is in use on this machine, so {}'s {port} ({}) is not \
-                 forwarded; koshi forward -L {}:{port}",
+                "{}'s port {port} ({}) is not forwarded. localhost:{port} and the ports after it are in use on this machine. Run `koshi forward -L <free port>:{port}`.",
                 self.server_label,
                 format_pane_program_label(refused_port.pane_id, &refused_port.program_name),
-                compute_suggested_port_after_taken(port),
             ),
             ForwardRegisterRefusal::ListenPermissionDenied { .. } => format!(
-                "this account cannot listen on port {port}; koshi forward -L {}:{port}",
-                compute_suggested_port_after_permission_denied(port),
+                "Port {port} is not forwarded. This account cannot listen on it or on the ports after it. Run `koshi forward -L <free port>:{port}`."
             ),
             other_refusal => format_forward_register_refusal(
                 other_refusal,
@@ -378,11 +408,11 @@ impl AutomaticForwardBook {
         })
     }
 
-    /// Note that the lock of `refused_port`'s loopback port could not be
-    /// taken, with `failure_text`: the port is marked refused. Returns the
-    /// notice when the port is not marked refused yet, and `None` when it
-    /// is. Example: `desk's port 5173 is not forwarded: the lock of
-    /// localhost:5173 could not be taken: Permission denied (os error 13)`.
+    /// Note that the lock of `refused_port`'s loopback port could not be taken,
+    /// with `failure_text`: the port is marked refused. Returns the notice when
+    /// the port is not marked refused yet, and `None` when it is. Example:
+    /// `desk's port 5173 is not forwarded: the lock of localhost:5173 could
+    /// not be taken: Permission denied (os error 13)`.
     pub(super) fn note_forward_lock_failed(
         &mut self,
         refused_port: &PaneListeningPort,
@@ -396,7 +426,7 @@ impl AutomaticForwardBook {
         Some(ForwardNotice {
             severity: NotificationSeverity::Warning,
             text: format!(
-                "{}'s port {port} is not forwarded: {failure_text}",
+                "{}'s port {port} is not forwarded: {failure_text}.",
                 self.server_label
             ),
         })
@@ -409,12 +439,12 @@ impl AutomaticForwardBook {
         self.ended_ports.insert(port);
     }
 
-    /// Note that the start of `failed_port` failed on the link: it and
-    /// every port still queued for the start walk are marked link-failed,
-    /// and the queue empties. Returns the notice that names them with
-    /// `failure_text` when at least one of them was not marked link-failed
-    /// yet, and `None` when every one was. Example: `desk's ports 5173,
-    /// 8000 are not forwarded: the forward link dropped`.
+    /// Note that the start of `failed_port` failed on the link: it and every
+    /// port still queued for the start walk are marked link-failed, and the
+    /// queue empties. Returns the notice that names them with `failure_text`
+    /// when at least one of them was not marked link-failed yet, and `None`
+    /// when every one was. Example: `desk's ports 5173, 8000 are not forwarded:
+    /// the forward link dropped`.
     pub(super) fn note_starts_failed_on_link(
         &mut self,
         failed_port: PaneListeningPort,
@@ -438,12 +468,12 @@ impl AutomaticForwardBook {
             .join(", ");
         let text = if failed_ports.len() == 1 {
             format!(
-                "{}'s port {port_list_text} is not forwarded: {failure_text}",
+                "{}'s port {port_list_text} is not forwarded: {failure_text}.",
                 self.server_label
             )
         } else {
             format!(
-                "{}'s ports {port_list_text} are not forwarded: {failure_text}",
+                "{}'s ports {port_list_text} are not forwarded: {failure_text}.",
                 self.server_label
             )
         };
@@ -463,27 +493,47 @@ pub(super) fn build_automatic_listen_end(port: u16) -> ForwardListenEnd {
     }
 }
 
-/// The listen port a taken-port notice suggests instead of `port`:
-/// `port + 1`, and `port - 1` for 65535. Example: 5173 gives 5174.
-fn compute_suggested_port_after_taken(port: u16) -> u16 {
-    if port == u16::MAX {
-        port - 1
+/// The words for a forward from `localhost:<viewer_port>` to `port` of the
+/// machine `server_label`: `localhost:5173 → desk`, and
+/// `localhost:5174 → desk port 5173` when the two ports differ.
+pub(super) fn format_forward_route(viewer_port: u16, server_label: &str, port: u16) -> String {
+    if viewer_port == port {
+        format!("localhost:{viewer_port} \u{2192} {server_label}")
     } else {
-        port + 1
+        format!("localhost:{viewer_port} \u{2192} {server_label} port {port}")
     }
 }
 
-/// The listen port a permission notice suggests instead of `port`:
-/// `port + 8000` below 1024, else `port + 1`, and `port - 1` for
-/// 65535. Example: 80 gives 8080.
-fn compute_suggested_port_after_permission_denied(port: u16) -> u16 {
-    if port < 1024 {
-        port + 8000
-    } else if port == u16::MAX {
-        port - 1
-    } else {
-        port + 1
-    }
+/// The `MOVED_PORT_CANDIDATE_COUNT` ports from `first_port` up, stopping at
+/// 65535.
+fn list_ports_from(first_port: u16) -> impl Iterator<Item = u16> {
+    (first_port..=u16::MAX).take(usize::from(MOVED_PORT_CANDIDATE_COUNT))
+}
+
+/// The localhost ports a forward of `port` tries, in order: `remembered_port`,
+/// then `port` and the ports after it, without the ones `is_avoided` names
+/// besides `port` itself.
+pub(super) fn list_viewer_port_candidates(
+    port: u16,
+    remembered_port: Option<u16>,
+    is_avoided: impl Fn(u16) -> bool,
+) -> VecDeque<u16> {
+    let moved_ports = list_ports_from(port).filter(|&candidate_port| {
+        Some(candidate_port) != remembered_port
+            && (candidate_port == port || !is_avoided(candidate_port))
+    });
+    remembered_port.into_iter().chain(moved_ports).collect()
+}
+
+/// The localhost ports a forward of the privileged `port` tries after this
+/// account could not listen on it: from `port` plus 8000 up.
+pub(super) fn list_unprivileged_port_candidates(
+    port: u16,
+    is_avoided: impl Fn(u16) -> bool,
+) -> VecDeque<u16> {
+    list_ports_from(port + UNPRIVILEGED_PORT_OFFSET)
+        .filter(|&candidate_port| !is_avoided(candidate_port))
+        .collect()
 }
 
 /// The pane-and-program label a forward notice names: the pane's short

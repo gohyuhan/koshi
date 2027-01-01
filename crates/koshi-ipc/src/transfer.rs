@@ -43,7 +43,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use koshi_core::constant::compute_heartbeat_interval;
 use koshi_core::text::is_refused_character;
@@ -806,7 +806,7 @@ pub enum DownloadRefusal {
     /// pasted text, and a key binding that writes to the pane count as
     /// typing. A mouse report or a scroll does not count.
     #[error(
-        "{client_label} {receive_block} and cannot receive files; name a terminal with --client"
+        "{client_label} {receive_block} and cannot receive files. Name a terminal with --client."
     )]
     LastTypistCannotReceive {
         /// The label of the terminal that typed last.
@@ -825,14 +825,14 @@ pub enum DownloadRefusal {
     NoClientCanReceive,
     /// More than one attached terminal can receive files, and none typed in
     /// the pane.
-    #[error("several terminals can receive files: {}; name one with --client", client_labels.join(", "))]
+    #[error("Several terminals can receive files: {}. Name one with --client.", client_labels.join(", "))]
     SeveralClientsCanReceive {
         /// The labels of the terminals that can receive, in attach order.
         client_labels: Vec<String>,
     },
     /// The receiving client has no remote attachment record, no subscriber,
     /// or a subscriber whose receiver is gone, so the offer cannot reach it.
-    #[error("client {client_id} is not reading the session; nothing was sent")]
+    #[error("Client {client_id} is not reading the session. Nothing was sent.")]
     ClientNotReading {
         /// The receiving client's id.
         client_id: String,
@@ -979,7 +979,7 @@ pub enum TransferFailure {
         needed_byte_count: u64,
     },
     /// The `download-folder` of the receiving terminal does not exist.
-    #[error("download-folder {folder_path} does not exist; create it or change download-folder")]
+    #[error("download-folder {folder_path} does not exist. Create it or change download-folder.")]
     DownloadFolderMissing {
         /// The folder, filtered by
         /// [`sanitize_reported_text`](koshi_core::text::sanitize_reported_text).
@@ -987,7 +987,7 @@ pub enum TransferFailure {
     },
     /// The receiving terminal sets no `download-folder`, and its OS names no
     /// download folder.
-    #[error("this machine names no download folder; set download-folder in the file-transfer block of koshi.kdl")]
+    #[error("This machine names no download folder. Set download-folder in the file-transfer block of koshi.kdl.")]
     NoDownloadFolder,
     /// The receiving terminal could not open or keep a transfer connection to
     /// the session.
@@ -1242,6 +1242,8 @@ pub struct TransferStop {
     /// The handle on the running attempt's connection, or `None` while no
     /// attempt holds one.
     attempt_connection: Mutex<Option<AttemptConnection>>,
+    /// Set by [`TransferStop::keep_attempt_connection`].
+    is_attempt_connection_kept: AtomicBool,
 }
 
 /// The handle a [`TransferStop`] keeps on the connection of a running attempt.
@@ -1251,6 +1253,8 @@ enum AttemptConnection {
     RemoteSocket(TcpStream),
     /// Both directions of a local connection.
     LocalConnection(ConnectionCloser),
+    /// The dials of the several addresses of one server, one stop each.
+    AddressDials(Vec<Arc<TransferStop>>),
 }
 
 impl AttemptConnection {
@@ -1263,16 +1267,36 @@ impl AttemptConnection {
                 crate::tls::shut_down_tcp_stream(attempt_socket);
             }
             AttemptConnection::LocalConnection(connection_closer) => connection_closer.close(),
+            AttemptConnection::AddressDials(dial_stops) => {
+                dial_stops.iter().for_each(|dial_stop| dial_stop.stop());
+            }
         }
     }
 }
 
 impl TransferStop {
     /// Set the stop flag, then end the connection an attempt registered, as
-    /// [`TransferStop::end_attempt_connection`] states.
+    /// [`TransferStop::end_attempt_connection`] states, unless
+    /// [`TransferStop::keep_attempt_connection`] ran.
     pub fn stop(&self) {
+        let kept_connection = self.lock_attempt_connection();
         self.is_stopped.store(true, Ordering::SeqCst);
-        self.end_attempt_connection();
+        if self.is_attempt_connection_kept.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(attempt_connection) = &*kept_connection {
+            attempt_connection.end_connection();
+        }
+    }
+
+    /// Leave the registered connection open at each [`TransferStop::stop`]
+    /// that runs after this call: the attempt ends it itself, or with
+    /// [`TransferStop::end_attempt_connection`]. A stop that ran before this
+    /// call already ended the connection.
+    pub fn keep_attempt_connection(&self) {
+        let _kept_connection = self.lock_attempt_connection();
+        self.is_attempt_connection_kept
+            .store(true, Ordering::SeqCst);
     }
 
     /// End the connection an attempt registered in both directions, and
@@ -1306,6 +1330,13 @@ impl TransferStop {
         self.register_attempt_connection(AttemptConnection::LocalConnection(connection_closer));
     }
 
+    /// Keep `dial_stops`, the stop of each dial of one server with several
+    /// addresses, in place of the handle kept before. A stop of `self` stops
+    /// each of them. After a stop, each is stopped at once.
+    pub(crate) fn register_attempt_address_dials(&self, dial_stops: Vec<Arc<TransferStop>>) {
+        self.register_attempt_connection(AttemptConnection::AddressDials(dial_stops));
+    }
+
     /// Keep `attempt_connection` in place of the handle kept before, and end
     /// it at once after a stop.
     fn register_attempt_connection(&self, attempt_connection: AttemptConnection) {
@@ -1314,6 +1345,34 @@ impl TransferStop {
             attempt_connection.end_connection();
         }
         *kept_connection = Some(attempt_connection);
+    }
+
+    /// Run [`TransferStop::keep_attempt_connection`] unless a stop already
+    /// ran. Returns `false` after a stop: that stop ended the connection. A
+    /// stop and this call never interleave.
+    pub fn keep_attempt_connection_unless_stopped(&self) -> bool {
+        let _kept_connection = self.lock_attempt_connection();
+        if self.is_stopped.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.is_attempt_connection_kept
+            .store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Undo [`TransferStop::keep_attempt_connection`]: each later
+    /// [`TransferStop::stop`] ends the registered connection again, and after
+    /// a stop that already ran, the connection ends now.
+    pub fn clear_attempt_connection_keep(&self) {
+        let kept_connection = self.lock_attempt_connection();
+        self.is_attempt_connection_kept
+            .store(false, Ordering::SeqCst);
+        if !self.is_stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(attempt_connection) = &*kept_connection {
+            attempt_connection.end_connection();
+        }
     }
 
     /// Drop the kept handle of the attempt that ended. The connection closes

@@ -3,8 +3,13 @@
 //! permission that ends, and a link that drops.
 
 use std::fs;
+use std::io::{Read, Write};
 use std::sync::mpsc::Receiver;
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
+use koshi_core::action::ClientActionKind;
 use koshi_core::notification::NotificationSubject;
 use koshi_ipc::protocol::{ConnectionToken, IpcRequest};
 
@@ -13,6 +18,12 @@ use crate::attach::forward_worker::ForwardWorkerJob;
 use crate::attach::tests::{
     build_local_home, build_saved_remote_home, build_test_uplink, TestRemoteHome,
 };
+#[cfg(unix)]
+use crate::input::tests::build_client_viewing;
+#[cfg(unix)]
+use crate::mouse::tests::{build_mouse_frame, build_plain_mouse_pane};
+#[cfg(unix)]
+use koshi_renderer::notification::QuestionKind;
 
 /// The longest a test waits for the config write.
 const SAVE_WAIT_DURATION: Duration = Duration::from_secs(5);
@@ -257,8 +268,7 @@ fn every_path_that_leads_to_the_ssh_agent_is_refused() {
         )
     };
     let agent_refusal = Some(
-        "a forward never connects to the ssh agent; run koshi forward ssh-agent --remote desk on \
-         the machine of that terminal to share it"
+        "A forward never connects to the ssh agent. To share it, run `koshi forward ssh-agent --remote desk` on the machine of that terminal."
             .to_string(),
     );
 
@@ -330,8 +340,7 @@ fn a_socket_path_resolves_to_the_file_its_links_lead_to_outside_every_session_fo
         assert_eq!(
             list_real_path_names(&refused_text, &session_folders_directory),
             Err(format!(
-                "{refused_text} is in a session folder; a forward connects only to a socket that \
-                 a program on the machine of that terminal made"
+                "{refused_text} is in a session folder. A forward connects only to a socket that a program on the machine of that terminal made."
             ))
         );
     }
@@ -350,8 +359,7 @@ fn every_name_of_an_ssh_agent_pipe_is_refused() {
         )
     };
     let agent_refusal = Some(
-        "a forward never connects to the ssh agent; run koshi forward ssh-agent --remote desk on \
-         the machine of that terminal to share it"
+        "A forward never connects to the ssh agent. To share it, run `koshi forward ssh-agent --remote desk` on the machine of that terminal."
             .to_string(),
     );
     assert_eq!(
@@ -475,6 +483,38 @@ impl TestForwardViewer {
             .collect()
     }
 
+    /// Wait for the next probe to end, and take its answer as the
+    /// attachment's loop does.
+    #[cfg(unix)]
+    fn settle_probe(&mut self) {
+        let Ok(Incoming::SshAgentProbeEnded) =
+            self.incoming_receiver.recv_timeout(SAVE_WAIT_DURATION)
+        else {
+            panic!("a probe ends");
+        };
+        self.forward_start_requests.take_ssh_agent_probe_answers(
+            &mut self.uplink,
+            &mut self.client,
+            &self.remote_home.home,
+        );
+    }
+
+    /// Take a request to connect to the Unix socket at `socket_path`.
+    #[cfg(unix)]
+    fn take_socket_request(&mut self, forward_start_request_id: u64, socket_path: &str) {
+        self.forward_start_requests.take_forward_start_request(
+            &mut self.uplink,
+            &mut self.client,
+            &self.remote_home.home,
+            build_router_listen_forward(
+                forward_start_request_id,
+                ForwardConnectEnd::UnixSocket {
+                    socket_path_names: split_socket_path(socket_path),
+                },
+            ),
+        );
+    }
+
     /// The number and the connect end of each forward that started since the
     /// last call.
     fn take_started_forwards(&self) -> Vec<(u64, ForwardConnectEnd)> {
@@ -502,12 +542,12 @@ fn a_question_names_the_pane_the_server_and_the_target_and_starts_nothing() {
         viewer.list_questions(),
         vec![
             (
-                "pane …a1b2 on desk asks to connect to localhost:3000 from this machine"
+                "pane …a1b2 on desk asks to connect to localhost:3000 from this machine."
                     .to_string(),
                 7
             ),
             (
-                "pane …a1b2 on desk asks to connect to localhost:3001 from this machine"
+                "pane …a1b2 on desk asks to connect to localhost:3001 from this machine."
                     .to_string(),
                 8
             ),
@@ -541,9 +581,8 @@ fn a_link_that_changes_after_the_question_changes_nothing_and_a_socket_that_goes
     let app_path = real_directory.join("app.sock");
     let other_path = real_directory.join("other.sock");
     let link_path = real_directory.join("link.sock");
-    for socket_path in [&app_path, &other_path] {
-        fs::write(socket_path, "").expect("the file is made");
-    }
+    let _app_socket = TestSocket::bind(&app_path, b"HTTP/");
+    let _other_socket = TestSocket::bind(&other_path, b"HTTP/");
     std::os::unix::fs::symlink(&app_path, &link_path).expect("the link is made");
     let app_path_text = app_path.to_str().expect("the path is text");
     let build_link_forward = |forward_start_request_id| {
@@ -563,8 +602,9 @@ fn a_link_that_changes_after_the_question_changes_nothing_and_a_socket_that_goes
             build_link_forward(forward_start_request_id),
         );
     }
-    let question_text =
-        format!("pane …a1b2 on desk asks to connect to the socket {app_path_text} on this machine");
+    let question_text = format!(
+        "pane …a1b2 on desk asks to connect to the socket {app_path_text} on this machine."
+    );
     assert_eq!(
         viewer.list_questions(),
         vec![(question_text.clone(), 7), (question_text, 8)]
@@ -573,6 +613,7 @@ fn a_link_that_changes_after_the_question_changes_nothing_and_a_socket_that_goes
     fs::remove_file(&link_path).expect("the link goes");
     std::os::unix::fs::symlink(&other_path, &link_path).expect("the link leads elsewhere");
     viewer.answer(7, ForwardStartAnswer::AllowOnce);
+    viewer.settle_probe();
     assert_eq!(
         viewer.take_started_forwards(),
         vec![(
@@ -787,4 +828,448 @@ fn a_terminal_of_this_machine_carries_no_forward() {
         vec![(7, "the terminal has no server to forward to".to_string())]
     );
     assert_eq!(viewer.take_started_forwards(), vec![]);
+}
+
+/// A Unix socket that reads the key list request of each connection and sends
+/// its current answer, or nothing for an empty one, with the connection held
+/// open.
+#[cfg(unix)]
+struct TestSocket {
+    answer_bytes: Arc<Mutex<Vec<u8>>>,
+    /// The request each connection sent.
+    requests: Receiver<[u8; 5]>,
+}
+
+#[cfg(unix)]
+impl TestSocket {
+    fn bind(socket_path: &std::path::Path, answer_bytes: &[u8]) -> Self {
+        let listener =
+            std::os::unix::net::UnixListener::bind(socket_path).expect("the socket binds");
+        let answer_bytes = Arc::new(Mutex::new(answer_bytes.to_vec()));
+        let current_answer_bytes = Arc::clone(&answer_bytes);
+        let (request_sender, requests) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut silent_streams = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("a connection arrives");
+                let mut request_bytes = [0_u8; 5];
+                stream
+                    .read_exact(&mut request_bytes)
+                    .expect("the request arrives");
+                let _ = request_sender.send(request_bytes);
+                let answer_bytes = current_answer_bytes.lock().expect("the answer").clone();
+                if answer_bytes.is_empty() {
+                    silent_streams.push(stream);
+                } else {
+                    stream
+                        .write_all(&answer_bytes)
+                        .expect("the answer goes out");
+                }
+            }
+        });
+        TestSocket {
+            answer_bytes,
+            requests,
+        }
+    }
+}
+
+/// A folder for test sockets, with no link in its path.
+#[cfg(unix)]
+fn create_socket_folder() -> (tempfile::TempDir, std::path::PathBuf) {
+    let socket_directory = tempfile::tempdir().expect("create the socket folder");
+    let real_directory = fs::canonicalize(socket_directory.path()).expect("the folder resolves");
+    (socket_directory, real_directory)
+}
+
+/// The connect end of the Unix socket at `socket_path`.
+#[cfg(unix)]
+fn build_socket_connect_end(socket_path: &str) -> ForwardConnectEnd {
+    ForwardConnectEnd::UnixSocket {
+        socket_path_names: split_socket_path(socket_path),
+    }
+}
+
+/// The question about the socket at `socket_path`.
+#[cfg(unix)]
+fn build_socket_question_text(socket_path: &str) -> String {
+    format!("pane …a1b2 on desk asks to connect to the socket {socket_path} on this machine.")
+}
+
+#[cfg(unix)]
+#[test]
+fn nothing_reaches_a_socket_before_the_person_allows_its_forward() {
+    let (_socket_directory, real_directory) = create_socket_folder();
+    let socket_path = real_directory.join("agent.sock");
+    let test_socket = TestSocket::bind(&socket_path, &[0, 0, 0, 5, 12]);
+    let socket_path = socket_path.to_str().expect("text");
+    let mut viewer = TestForwardViewer::new();
+
+    viewer.take_socket_request(7, socket_path);
+    assert_eq!(
+        viewer.list_questions(),
+        vec![(build_socket_question_text(socket_path), 7)]
+    );
+    viewer.answer(7, ForwardStartAnswer::Deny);
+
+    assert!(viewer
+        .incoming_receiver
+        .recv_timeout(Duration::from_millis(200))
+        .is_err());
+    assert!(test_socket.requests.try_recv().is_err());
+    assert_eq!(
+        viewer.take_refusals(),
+        vec![(
+            7,
+            "the person at that terminal denied the forward".to_string()
+        )]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_allowed_socket_that_answers_as_an_ssh_agent_is_refused() {
+    let (_socket_directory, real_directory) = create_socket_folder();
+    // SSH_AGENT_IDENTITIES_ANSWER with no key, and SSH_AGENT_FAILURE.
+    for (forward_start_request_id, answer_bytes) in
+        [(7, &[0, 0, 0, 5, 12][..]), (8, &[0, 0, 0, 1, 5][..])]
+    {
+        let socket_path = real_directory.join(format!("agent-{forward_start_request_id}.sock"));
+        let test_socket = TestSocket::bind(&socket_path, answer_bytes);
+        let mut viewer = TestForwardViewer::new();
+        viewer.take_socket_request(
+            forward_start_request_id,
+            socket_path.to_str().expect("text"),
+        );
+        viewer.answer(forward_start_request_id, ForwardStartAnswer::AllowOnce);
+        viewer.settle_probe();
+
+        assert_eq!(test_socket.requests.try_recv(), Ok([0, 0, 0, 1, 11]));
+        assert_eq!(viewer.list_questions(), vec![]);
+        assert_eq!(viewer.take_started_forwards(), vec![]);
+        assert_eq!(
+            viewer.take_refusals(),
+            vec![(forward_start_request_id, format_ssh_agent_refusal("desk"))]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_allowed_socket_that_is_no_agent_starts() {
+    let (_socket_directory, real_directory) = create_socket_folder();
+    let socket_path = real_directory.join("app.sock");
+    let _test_socket = TestSocket::bind(&socket_path, b"HTTP/");
+    let socket_path = socket_path.to_str().expect("text");
+    let mut viewer = TestForwardViewer::new();
+
+    viewer.take_socket_request(7, socket_path);
+    viewer.answer(7, ForwardStartAnswer::AllowOnce);
+    viewer.settle_probe();
+
+    assert_eq!(
+        viewer.take_started_forwards(),
+        vec![(7, build_socket_connect_end(socket_path))]
+    );
+    assert_eq!(viewer.list_questions(), vec![]);
+    assert_eq!(viewer.take_refusals(), vec![]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_socket_that_is_not_proven_either_way_asks_again_and_then_starts() {
+    let (_socket_directory, real_directory) = create_socket_folder();
+    let silent_path = real_directory.join("silent.sock");
+    let _silent_socket = TestSocket::bind(&silent_path, b"");
+    // The file of a socket that nothing listens on.
+    let closed_path = real_directory.join("closed.sock");
+    drop(std::os::unix::net::UnixListener::bind(&closed_path).expect("the socket binds"));
+
+    for socket_path in [&silent_path, &closed_path] {
+        let socket_path = socket_path.to_str().expect("text");
+        let mut viewer = TestForwardViewer::new();
+        viewer.take_socket_request(7, socket_path);
+        viewer.answer(7, ForwardStartAnswer::AllowOnce);
+        viewer.settle_probe();
+        assert_eq!(
+            viewer.list_questions(),
+            vec![(
+                format!(
+                    "{} koshi could not tell whether this is an ssh agent.",
+                    build_socket_question_text(socket_path)
+                ),
+                7
+            )]
+        );
+        assert_eq!(viewer.take_started_forwards(), vec![]);
+
+        viewer.answer(7, ForwardStartAnswer::AllowOnce);
+        viewer.settle_probe();
+
+        assert_eq!(
+            viewer.take_started_forwards(),
+            vec![(7, build_socket_connect_end(socket_path))]
+        );
+        assert_eq!(viewer.list_questions(), vec![]);
+        assert_eq!(viewer.take_refusals(), vec![]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_socket_that_answers_as_an_agent_after_the_second_question_is_refused() {
+    let (_socket_directory, real_directory) = create_socket_folder();
+    let socket_path = real_directory.join("app.sock");
+    let test_socket = TestSocket::bind(&socket_path, b"");
+    let socket_path = socket_path.to_str().expect("text");
+    let mut viewer = TestForwardViewer::new();
+    viewer.take_socket_request(7, socket_path);
+    viewer.answer(7, ForwardStartAnswer::AllowOnce);
+    viewer.settle_probe();
+
+    *test_socket.answer_bytes.lock().expect("the answer") = vec![0, 0, 0, 5, 12];
+    viewer.answer(7, ForwardStartAnswer::AllowOnce);
+    viewer.settle_probe();
+
+    assert_eq!(viewer.take_started_forwards(), vec![]);
+    assert_eq!(
+        viewer.take_refusals(),
+        vec![(7, format_ssh_agent_refusal("desk"))]
+    );
+}
+
+/// Where a forward to a socket waits.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum HeldStage {
+    FirstQuestion,
+    RunningProbe,
+    SecondQuestion,
+}
+
+/// What ends a forward that waits, other than an answer of `Allow once`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum ForwardEnd {
+    Deny,
+    Expiry,
+    PermissionOff,
+    Withdrawal,
+    Resync,
+    LinkDrop,
+}
+
+#[cfg(unix)]
+#[test]
+fn a_forward_ends_the_same_way_at_every_stage_it_waits_at() {
+    let (_socket_directory, real_directory) = create_socket_folder();
+    let app_path = real_directory.join("app.sock");
+    let _app_socket = TestSocket::bind(&app_path, b"HTTP/");
+    // Nothing listens on this file: its probe asks the second question.
+    let closed_path = real_directory.join("closed.sock");
+    drop(std::os::unix::net::UnixListener::bind(&closed_path).expect("the socket binds"));
+
+    for held_stage in [
+        HeldStage::FirstQuestion,
+        HeldStage::RunningProbe,
+        HeldStage::SecondQuestion,
+    ] {
+        for forward_end in [
+            ForwardEnd::Deny,
+            ForwardEnd::Expiry,
+            ForwardEnd::PermissionOff,
+            ForwardEnd::Withdrawal,
+            ForwardEnd::Resync,
+            ForwardEnd::LinkDrop,
+        ] {
+            // A running probe has no question to deny.
+            if matches!(
+                (held_stage, forward_end),
+                (HeldStage::RunningProbe, ForwardEnd::Deny)
+            ) {
+                continue;
+            }
+            let socket_path = match held_stage {
+                HeldStage::SecondQuestion => &closed_path,
+                HeldStage::FirstQuestion | HeldStage::RunningProbe => &app_path,
+            };
+            let mut viewer = TestForwardViewer::new();
+            viewer.take_socket_request(7, socket_path.to_str().expect("text"));
+            if !matches!(held_stage, HeldStage::FirstQuestion) {
+                viewer.answer(7, ForwardStartAnswer::AllowOnce);
+            }
+            if matches!(held_stage, HeldStage::SecondQuestion) {
+                viewer.settle_probe();
+            }
+
+            let requests = &mut viewer.forward_start_requests;
+            let expected_refusal = match forward_end {
+                ForwardEnd::Deny => {
+                    viewer.answer(7, ForwardStartAnswer::Deny);
+                    Some("the person at that terminal denied the forward")
+                }
+                ForwardEnd::Expiry => {
+                    requests.expire_forward_start_questions(
+                        &mut viewer.uplink,
+                        &mut viewer.client,
+                        Instant::now() + FORWARD_START_ANSWER_TIMEOUT,
+                    );
+                    Some("nobody answered the question in 30 seconds")
+                }
+                ForwardEnd::PermissionOff => {
+                    viewer.uplink.sent_viewer_consent.can_server_act_on_viewer = false;
+                    requests.refuse_without_permission(&mut viewer.uplink, &mut viewer.client);
+                    Some(REMOTE_ACTIONS_OFF_TEXT)
+                }
+                ForwardEnd::Withdrawal => {
+                    requests.withdraw_forward_start(&mut viewer.client, 7);
+                    None
+                }
+                ForwardEnd::Resync => {
+                    requests.withdraw_unlisted_forward_starts(&mut viewer.client, &[]);
+                    None
+                }
+                ForwardEnd::LinkDrop => {
+                    requests.drop_forward_start_questions(&mut viewer.client);
+                    None
+                }
+            };
+            if matches!(held_stage, HeldStage::RunningProbe) {
+                viewer.settle_probe();
+            }
+
+            let stage = format!("{held_stage:?} {forward_end:?}");
+            let expected_refusals: Vec<(u64, String)> = expected_refusal
+                .map(|refusal| (7, refusal.to_string()))
+                .into_iter()
+                .collect();
+            assert_eq!(viewer.take_refusals(), expected_refusals, "{stage}");
+            assert_eq!(viewer.list_questions(), vec![], "{stage}");
+            assert_eq!(viewer.take_started_forwards(), vec![], "{stage}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_probe_of_a_request_that_is_gone_starts_no_newer_request_of_its_socket() {
+    let (_socket_directory, real_directory) = create_socket_folder();
+    let socket_path = real_directory.join("app.sock");
+    let _test_socket = TestSocket::bind(&socket_path, b"HTTP/");
+    let socket_path = socket_path.to_str().expect("text");
+    let mut viewer = TestForwardViewer::new();
+    viewer.take_socket_request(7, socket_path);
+    viewer.answer(7, ForwardStartAnswer::AllowOnce);
+    viewer
+        .forward_start_requests
+        .drop_forward_start_questions(&mut viewer.client);
+
+    // The restarted session numbers its requests from the start again.
+    viewer.take_socket_request(7, socket_path);
+    viewer.settle_probe();
+
+    assert_eq!(viewer.take_started_forwards(), vec![]);
+    assert_eq!(viewer.take_refusals(), vec![]);
+    assert_eq!(viewer.list_questions().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_second_question_shows_a_toast_after_the_center_of_the_first_one_closed() {
+    let (_socket_directory, real_directory) = create_socket_folder();
+    let closed_path = real_directory.join("closed.sock");
+    drop(std::os::unix::net::UnixListener::bind(&closed_path).expect("the socket binds"));
+    let pane_id = PaneId::new();
+    let mouse_frame = build_mouse_frame(&[build_plain_mouse_pane(pane_id)], Some(pane_id));
+    let mut viewer = TestForwardViewer::new();
+    viewer.client = build_client_viewing(&mouse_frame);
+    viewer.client.client_config.should_reduce_motion = true;
+    viewer.take_socket_request(7, closed_path.to_str().expect("text"));
+    viewer.client.apply_client_action(
+        ClientActionKind::ToggleNotificationCenter,
+        Some(&mouse_frame),
+    );
+
+    // The path of the socket makes the card's rows depend on the temporary
+    // directory: each `y` shows its next rows, and the one after its last row
+    // answers.
+    for _ in 0..8 {
+        let mouse_frame = crate::notification_center::tests::paint_center_frame(&mut viewer.client);
+        viewer
+            .client
+            .apply_client_action(ClientActionKind::AcceptSelectedQuestion, Some(&mouse_frame));
+    }
+    assert!(!viewer
+        .client
+        .get_notification_history()
+        .is_notification_center_open());
+    viewer.forward_start_requests.apply_forward_start_answers(
+        &mut viewer.uplink,
+        &mut viewer.client,
+        &viewer.remote_home.home,
+    );
+    viewer.settle_probe();
+
+    assert_eq!(
+        viewer
+            .client
+            .get_notification_history()
+            .find_toast_question_kind(),
+        Some(QuestionKind::ForwardStart)
+    );
+}
+
+/// What [`probe_ssh_agent`] gives for a local socket or pipe that reads the
+/// request, sends `answer_bytes` and closes.
+fn probe_answering_socket(answer_bytes: &'static [u8]) -> SshAgentProbeAnswer {
+    let socket_directory = tempfile::tempdir().expect("create the socket folder");
+    #[cfg(unix)]
+    let socket_address = socket_directory
+        .path()
+        .join("probe.sock")
+        .to_str()
+        .expect("the path is text")
+        .to_string();
+    #[cfg(windows)]
+    let socket_address = format!(
+        "koshi-probe-test-{}",
+        socket_directory
+            .path()
+            .file_name()
+            .expect("the folder has a name")
+            .to_string_lossy()
+    );
+    let listener = koshi_ipc::transport::Listener::bind(&socket_address).expect("it binds");
+    let server_thread = std::thread::spawn(move || {
+        let (mut reader, mut writer) = listener.accept().expect("the probe connects").split_raw();
+        let mut request_bytes = [0_u8; 5];
+        reader
+            .read_exact(&mut request_bytes)
+            .expect("the request arrives");
+        writer.write_all(answer_bytes).expect("the answer goes out");
+    });
+    let probe_answer = probe_ssh_agent(&socket_address);
+    server_thread.join().expect("the server ends");
+    probe_answer
+}
+
+#[test]
+fn only_an_answer_of_the_agent_protocol_with_its_length_is_an_agent() {
+    let answer_table: [(&'static [u8], SshAgentProbeAnswer); 8] = [
+        (&[0, 0, 0, 5, 12], SshAgentProbeAnswer::Agent),
+        (&[0, 0, 1, 0, 12], SshAgentProbeAnswer::Agent),
+        (&[0, 0, 0, 1, 5], SshAgentProbeAnswer::Agent),
+        (&[0, 0, 0, 4, 12], SshAgentProbeAnswer::NotAgent),
+        (&[0, 0, 0, 2, 5], SshAgentProbeAnswer::NotAgent),
+        (b"HTTP/1.1 400", SshAgentProbeAnswer::NotAgent),
+        (&[0, 0, 0], SshAgentProbeAnswer::NotAgent),
+        (&[], SshAgentProbeAnswer::NotAgent),
+    ];
+    for (answer_bytes, probe_answer) in answer_table {
+        assert_eq!(
+            probe_answering_socket(answer_bytes),
+            probe_answer,
+            "{answer_bytes:?}"
+        );
+    }
 }

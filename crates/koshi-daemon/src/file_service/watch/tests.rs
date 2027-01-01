@@ -13,8 +13,8 @@ use crate::file_service::tests::{connected_pair, path_names_of, read_answer_reco
 #[cfg(target_os = "macos")]
 use koshi_ipc::file_service::MAX_SUBFOLDER_ENTRY_COUNT;
 use koshi_ipc::file_service::{
-    read_file_service_record, write_file_service_record, EntryChangeKind, EntryTime, EntryTimes,
-    FileEntryKind, FileServiceAnswer, FileServiceCall, FileServiceRefusal, FileServiceWatchRecord,
+    read_file_service_record, EntryChangeKind, EntryTime, EntryTimes, FileEntryKind,
+    FileServiceAnswer, FileServiceCall, FileServiceRefusal, FileServiceWatchRecord,
     FolderWatchState, NumberedAnswer,
 };
 use koshi_test_support::timed_stream_socket::TimedStreamSocket;
@@ -27,6 +27,9 @@ fn create_watch_test_server(watch_limit: usize) -> Arc<FileServiceCallServer> {
     Arc::get_mut(&mut server)
         .expect("the fresh server is unique")
         .subtree_listing_window_duration = Duration::from_secs(3600);
+    Arc::get_mut(&mut server)
+        .expect("the fresh server is unique")
+        .subtree_walk_duration = Duration::from_secs(3600);
     server
 }
 
@@ -64,18 +67,14 @@ fn list_folder_watch_number(
     let (mut client_end, server_end) = connected_pair();
     let served_server = Arc::clone(server);
     let served_names = path_names.to_vec();
+    let served_call = FileServiceCall::ListFolder {
+        path_names: served_names,
+        maximum_entry_count: None,
+        should_include_subfolders: false,
+    };
     let server_thread = std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
+        serve_one_call(&served_server, &served_call, server_end);
     });
-    write_file_service_record(
-        &mut client_end,
-        &FileServiceCall::ListFolder {
-            path_names: served_names,
-            maximum_entry_count: None,
-            should_include_subfolders: false,
-        },
-    )
-    .expect("the listing call writes");
     let _ = client_end.shutdown_write();
     let mut found_number: Option<u64> = None;
     loop {
@@ -364,18 +363,14 @@ fn list_folder_watch_numbers(
     let (mut client_end, server_end) = connected_pair();
     let served_server = Arc::clone(server);
     let served_names = path_names.to_vec();
+    let served_call = FileServiceCall::ListFolder {
+        path_names: served_names,
+        maximum_entry_count: None,
+        should_include_subfolders: false,
+    };
     let server_thread = std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
+        serve_one_call(&served_server, &served_call, server_end);
     });
-    write_file_service_record(
-        &mut client_end,
-        &FileServiceCall::ListFolder {
-            path_names: served_names,
-            maximum_entry_count: None,
-            should_include_subfolders: false,
-        },
-    )
-    .expect("the listing writes");
     let _ = client_end.shutdown_write();
     let mut watch_numbers: Vec<Option<u64>> = Vec::new();
     loop {
@@ -669,13 +664,13 @@ fn deleted_folders_end_their_watches_with_one_update_for_the_events_that_wait() 
 #[test]
 fn a_flood_of_changes_on_a_real_watch_stream_answers_watches_lost_and_then_only_relisted_numbers() {
     const FLOOD_FILE_COUNT: usize = 2 * MAX_QUEUED_CHANGE_COUNT;
-    #[cfg(target_os = "macos")]
-    raise_open_file_soft_limit();
+    koshi_host::open_file_limit::raise_open_file_limit(None);
     let directory = TempDir::new().expect("the directory makes");
     let folder_names = path_names_of(directory.path(), &[]);
     let server = create_watch_test_server(128);
     let (mut watch_client, watch_thread) = start_watch_stream(&server);
-    let _watch_number = list_folder_watch_number(&server, &folder_names).expect("the watch number");
+    let flood_watch_number =
+        list_folder_watch_number(&server, &folder_names).expect("the watch number");
     // Nobody reads the watch stream while the folder floods.
     for file_index in 0..FLOOD_FILE_COUNT {
         std::fs::write(
@@ -694,12 +689,15 @@ fn a_flood_of_changes_on_a_real_watch_stream_answers_watches_lost_and_then_only_
         assert!(Instant::now() < deadline, "WatchesLost never arrived");
     }
     // Each WatchesLost ends every watch number. The test lists the folder
-    // again and writes a new marker file. Every change after that carries
-    // the relisted number, up to the marker's `Created` change.
+    // again and writes a new marker file. Every change after that carries a
+    // number that a relist answered, never the number of the flood, up to the
+    // marker's `Created` change. A WatchesLost that the stream held before a
+    // relist arrives after it, and the changes after that WatchesLost can carry
+    // the number of the earlier relist.
     std::fs::write(directory.path().join("after-lost.txt"), b"x").expect("the later file writes");
     let mut relist_count = 0;
-    let mut relisted_number =
-        list_folder_watch_number(&server, &folder_names).expect("the relist number");
+    let mut relisted_numbers =
+        vec![list_folder_watch_number(&server, &folder_names).expect("the relist number")];
     let mut marker_name = format!("marker{relist_count}.txt");
     std::fs::write(directory.path().join(&marker_name), b"x").expect("the marker writes");
     let marker_deadline = Instant::now() + Duration::from_secs(30);
@@ -709,8 +707,9 @@ fn a_flood_of_changes_on_a_real_watch_stream_answers_watches_lost_and_then_only_
         match &record {
             FileServiceWatchRecord::WatchesLost => {
                 relist_count += 1;
-                relisted_number =
-                    list_folder_watch_number(&server, &folder_names).expect("the relist number");
+                relisted_numbers.push(
+                    list_folder_watch_number(&server, &folder_names).expect("the relist number"),
+                );
                 marker_name = format!("marker{relist_count}.txt");
                 std::fs::write(directory.path().join(&marker_name), b"x")
                     .expect("the marker writes");
@@ -721,9 +720,9 @@ fn a_flood_of_changes_on_a_real_watch_stream_answers_watches_lost_and_then_only_
                 change_kind,
                 ..
             } => {
-                assert_eq!(
-                    *watch_number, relisted_number,
-                    "a change carried an ended watch number: {record:?}"
+                assert!(
+                    *watch_number != flood_watch_number && relisted_numbers.contains(watch_number),
+                    "a change carried a number that no relist answered: {record:?}"
                 );
                 if *entry_name == marker_name && *change_kind == EntryChangeKind::Created {
                     break;
@@ -1048,24 +1047,34 @@ fn unwatching_an_old_watch_keeps_a_newer_watch_of_the_same_folder() {
 }
 
 #[test]
-fn a_full_raw_event_queue_marks_every_connection_lost() {
-    let registry = watch::create_watch_registry_with_limit(4);
-    let connection = registry.register_connection();
-    let (raw_sender, _raw_receiver) =
-        std::sync::mpsc::sync_channel::<notify::Result<notify::Event>>(2);
-    let overflow_flag = std::sync::atomic::AtomicBool::new(false);
-    for _event_index in 0..3 {
-        enqueue_raw_event(
-            &raw_sender,
-            &overflow_flag,
-            Ok(notify::Event::new(notify::EventKind::Other)),
-        );
+fn a_full_raw_event_queue_reads_lost_with_no_further_event() {
+    let raw_event_queue = RawEventQueue::new();
+    for _event_index in 0..=MAX_RAW_EVENT_COUNT {
+        raw_event_queue.push_event(Ok(notify::Event::new(notify::EventKind::Other)));
     }
-    assert!(overflow_flag.load(std::sync::atomic::Ordering::SeqCst));
-    insert_connection_queue(&registry, &connection);
-    assert!(!connection.change_queue.lock_queue().has_lost_changes);
-    assert!(registry.handle_raw_event_queue_overflow(&overflow_flag));
-    assert!(connection.change_queue.lock_queue().has_lost_changes);
+    assert!(matches!(raw_event_queue.take_batch(), RawEventBatch::Lost));
+    raw_event_queue.push_event(Ok(notify::Event::new(notify::EventKind::Any)));
+    match raw_event_queue.take_batch() {
+        RawEventBatch::Events(event_results) => {
+            let event_kinds: Vec<notify::EventKind> = event_results
+                .into_iter()
+                .map(|event_result| event_result.expect("an event").kind)
+                .collect();
+            assert_eq!(event_kinds, [notify::EventKind::Any]);
+        }
+        other_batch => panic!("the batch is {other_batch:?}"),
+    }
+}
+
+#[test]
+fn a_waiting_drain_ends_when_the_registry_is_gone() {
+    let registry = watch::create_watch_registry_with_limit(4);
+    let raw_event_queue = Arc::clone(&registry.raw_event_queue);
+    drop(registry);
+    assert!(matches!(
+        raw_event_queue.take_batch(),
+        RawEventBatch::Closed
+    ));
 }
 
 #[test]
@@ -1112,16 +1121,12 @@ fn read_attributes_answer(
 ) -> FileServiceAnswer {
     let (mut client_end, server_end) = connected_pair();
     let served_server = Arc::clone(server);
+    let served_call = FileServiceCall::ReadAttributes {
+        path_names: path_names.to_vec(),
+    };
     let server_thread = std::thread::spawn(move || {
-        serve_one_call(&served_server, server_end);
+        serve_one_call(&served_server, &served_call, server_end);
     });
-    write_file_service_record(
-        &mut client_end,
-        &FileServiceCall::ReadAttributes {
-            path_names: path_names.to_vec(),
-        },
-    )
-    .expect("the attributes call writes");
     let _ = client_end.shutdown_write();
     let answer = read_answer_record(&mut client_end).expect("the answer reads");
     server_thread.join().expect("the call thread ends");
@@ -1238,18 +1243,14 @@ fn a_folder_with_more_entries_than_the_limit_is_refused_with_no_watch() {
     let list_with_limit = |maximum_entry_count| {
         let (mut client_end, server_end) = connected_pair();
         let served_server = Arc::clone(&server);
+        let served_call = FileServiceCall::ListFolder {
+            path_names: folder_names.clone(),
+            maximum_entry_count: Some(maximum_entry_count),
+            should_include_subfolders: false,
+        };
         let server_thread = std::thread::spawn(move || {
-            serve_one_call(&served_server, server_end);
+            serve_one_call(&served_server, &served_call, server_end);
         });
-        write_file_service_record(
-            &mut client_end,
-            &FileServiceCall::ListFolder {
-                path_names: folder_names.clone(),
-                maximum_entry_count: Some(maximum_entry_count),
-                should_include_subfolders: false,
-            },
-        )
-        .expect("the listing call writes");
         let _ = client_end.shutdown_write();
         let first_answer = read_answer_record(&mut client_end).expect("the first record reads");
         while read_answer_record(&mut client_end).is_ok() {}
@@ -1497,9 +1498,9 @@ fn an_attribute_answer_follows_its_entry_alone_and_a_listing_follows_every_entry
 #[cfg(target_os = "macos")]
 fn create_small_watcher_server(maximum_followed_count: usize) -> Arc<FileServiceCallServer> {
     let server = create_watch_test_server(128);
-    let event_sender = server.watch_registry.raw_event_sender.clone();
+    let raw_event_queue = Arc::clone(&server.watch_registry.raw_event_queue);
     let small_watcher = FolderWatcher::start(maximum_followed_count, move |event| {
-        let _ = event_sender.send(Ok(event));
+        raw_event_queue.push_event(Ok(event));
     })
     .expect("the watcher starts");
     assert!(server
@@ -1773,22 +1774,19 @@ fn each_record_of_a_file_with_new_attributes_names_the_answer_that_gave_them() {
     for change_number in 0..200_i64 {
         let (mut client_end, server_end) = connected_pair();
         let served_server = Arc::clone(&server);
-        let server_thread = std::thread::spawn(move || serve_one_call(&served_server, server_end));
-        write_file_service_record(
-            &mut client_end,
-            &FileServiceCall::SetAttributes {
-                path_names: file_names.clone(),
-                known_version: None,
-                unix_mode: cfg!(unix).then_some(if change_number % 2 == 0 { 0o600 } else { 0o640 }),
-                entry_times: EntryTimes {
-                    accessed_time: None,
-                    modified_time: Some(EntryTime::UnixNanoseconds(
-                        1_700_000_000_000_000_000 + change_number * 1_000_000_000,
-                    )),
-                },
+        let served_call = FileServiceCall::SetAttributes {
+            path_names: file_names.clone(),
+            known_version: None,
+            unix_mode: cfg!(unix).then_some(if change_number % 2 == 0 { 0o600 } else { 0o640 }),
+            entry_times: EntryTimes {
+                accessed_time: None,
+                modified_time: Some(EntryTime::UnixNanoseconds(
+                    1_700_000_000_000_000_000 + change_number * 1_000_000_000,
+                )),
             },
-        )
-        .expect("the call writes");
+        };
+        let server_thread =
+            std::thread::spawn(move || serve_one_call(&served_server, &served_call, server_end));
         let _ = client_end.shutdown_write();
         let numbered_answer: NumberedAnswer =
             read_file_service_record(&mut client_end).expect("the answer reads");

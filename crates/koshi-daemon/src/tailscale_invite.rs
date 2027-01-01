@@ -54,8 +54,7 @@ pub(crate) fn find_invited_device(
             let device_word = sanitize_reported_text(device_word);
             match lookup_error {
                 TailscaleDeviceLookupError::NotFound => build_code_refusal(format!(
-                    "no Tailscale device is named {device_word}; `tailscale status` lists the \
-                     devices"
+                    "No Tailscale device is named {device_word}. `tailscale status` lists the devices."
                 )),
                 TailscaleDeviceLookupError::ThisMachine => format!("{device_word} is this machine"),
                 TailscaleDeviceLookupError::NeedsWholeName { devices } => {

@@ -60,6 +60,13 @@ impl TerminalDevice {
         ))
     }
 
+    /// Whether the terminal input and the terminal output are both the
+    /// controlling terminal of this process: `tcgetsid` succeeds on each.
+    pub(crate) fn is_controlling_terminal(&self) -> bool {
+        termios::tcgetsid(&self.terminal_file).is_ok()
+            && termios::tcgetsid(self.terminal_output_writer.get_ref()).is_ok()
+    }
+
     /// Apply byte-at-a-time input without echo or signal processing, then set
     /// each of [`STOP_SIGNALS`] to `SIG_IGN` until [`Self::enter_cooked_mode`].
     /// A `kill -TSTP` sent to this process while the terminal is in raw mode

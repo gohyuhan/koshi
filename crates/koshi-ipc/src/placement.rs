@@ -76,7 +76,7 @@ pub struct PanePlacementSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PanePlacementSource {
     /// A leaf of this tab's layout: the source tab's tree and solved layout.
-    Tiled(PanePlacementTabSnapshot),
+    Tiled(Box<PanePlacementTabSnapshot>),
     /// A floating pane.
     Floating,
 }

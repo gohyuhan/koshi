@@ -333,21 +333,22 @@ fn parse_open_target(target_text: &str) -> Result<OpenTarget, CliError> {
             Some(port) => Ok(OpenTarget::Port(port)),
             None => Err(CliError::InvalidArgs {
                 detail: format!(
-                    "koshi forward open {target_text} needs a loopback URL \
-                     (localhost, 127.0.0.1 or [::1])"
+                    "`koshi forward open {target_text}` needs a loopback URL (localhost, 127.0.0.1 or [::1])"
                 ),
             }),
         };
     }
     match target_text.parse::<u16>() {
         Ok(0) => Err(CliError::InvalidArgs {
-            detail: "koshi forward open needs a port from 1 to 65535, a loopback URL, or a pane id"
-                .to_string(),
+            detail:
+                "`koshi forward open` needs a port from 1 to 65535, a loopback URL, or a pane id"
+                    .to_string(),
         }),
         Ok(port) => Ok(OpenTarget::Port(port)),
         Err(_) => Err(CliError::InvalidArgs {
-            detail: "koshi forward open needs a port from 1 to 65535, a loopback URL, or a pane id"
-                .to_string(),
+            detail:
+                "`koshi forward open` needs a port from 1 to 65535, a loopback URL, or a pane id"
+                    .to_string(),
         }),
     }
 }
@@ -378,20 +379,20 @@ pub fn run_forward_command(
     if command.is_some() && (!local_specs.is_empty() || !remote_specs.is_empty()) {
         return Err(CliError::InvalidArgs {
             detail:
-                "koshi forward takes -L/-R specs or a verb (list, close, open, ssh-agent), not both"
+                "`koshi forward` takes -L/-R specs or a verb (list, close, open, ssh-agent), not both"
                     .to_string(),
         });
     }
     if command.is_none() && local_specs.is_empty() && remote_specs.is_empty() {
         return Err(CliError::InvalidArgs {
-            detail: "koshi forward needs -L/-R specs, or a list, close, open or ssh-agent verb"
+            detail: "`koshi forward` needs -L/-R specs, or a list, close, open or ssh-agent verb"
                 .to_string(),
         });
     }
     if matches!(command, Some(ForwardCommand::SshAgent)) {
         let Some(server_reference_text) = server_reference else {
             return Err(CliError::InvalidArgs {
-                detail: "koshi forward ssh-agent runs on the viewer with --remote <server>"
+                detail: "`koshi forward ssh-agent` runs on the viewer with `--remote <server>`"
                     .to_string(),
             });
         };
@@ -406,12 +407,12 @@ pub fn run_forward_command(
     {
         if *should_close_all && forward_id.is_some() {
             return Err(CliError::InvalidArgs {
-                detail: "koshi forward close takes a forward id or --all, not both".to_string(),
+                detail: "`koshi forward close` takes a forward id or --all, not both".to_string(),
             });
         }
         if !*should_close_all && forward_id.is_none() {
             return Err(CliError::InvalidArgs {
-                detail: "koshi forward close needs a forward id or --all".to_string(),
+                detail: "`koshi forward close` needs a forward id or --all".to_string(),
             });
         }
     }
@@ -428,7 +429,7 @@ pub fn run_forward_command(
                 run_pane_forward_command(&in_session_context, local_specs, remote_specs, command)
             }
             None => Err(CliError::InvalidArgs {
-                detail: "koshi forward needs --remote <server> outside a pane".to_string(),
+                detail: "`koshi forward` needs `--remote <server>` outside a pane".to_string(),
             }),
         },
     }
@@ -639,7 +640,7 @@ fn run_pane_forward_command(
 /// Print forward rows, or the empty sentence.
 fn print_forward_rows(forward_rows: &[ForwardRecordRow], server_label: &str) {
     if forward_rows.is_empty() {
-        println!("no forwards");
+        println!("no forwards.");
         return;
     }
     for forward_row in forward_rows {
@@ -662,10 +663,10 @@ fn report_closed_forwards(
                 "no forward with id {asked_forward_id}"
             )))
         }
-        (None, []) => println!("no forwards closed"),
+        (None, []) => println!("no forwards closed."),
         (_, closed_forward_ids) => {
             for closed_forward_id in closed_forward_ids {
-                println!("closed forward {closed_forward_id}");
+                println!("closed forward {closed_forward_id}.");
             }
         }
     }
@@ -735,7 +736,7 @@ fn run_pane_forward_open(
                     start_forward_in_pane(in_session_context, &same_number_spec(*only_port))
                 }
                 several_ports => Err(forward_refusal_error(format!(
-                    "pane {pane_id} listens on {}; koshi forward open <port> forwards one",
+                    "pane {pane_id} listens on {}. `koshi forward open <port>` forwards one",
                     several_ports
                         .iter()
                         .map(|port| port.to_string())
@@ -802,7 +803,7 @@ fn run_viewer_ssh_agent(
         .map_err(|io_error| CliError::IpcUnavailable {
             detail: format!("cannot hold the ssh agent share marker: {io_error}"),
         })?;
-    println!("this machine's ssh agent is shared with {server_label} while this command runs");
+    println!("this machine's ssh agent is shared with {server_label} while this command runs.");
     CommandEndWatch::start()?.wait();
     drop(marker_file);
     Ok(())
@@ -1007,7 +1008,7 @@ fn run_viewer_forward_open(
                     Ok(())
                 }
                 several_ports => Err(forward_refusal_error(format!(
-                    "pane {pane_id} listens on {}; koshi forward open <port> forwards one",
+                    "pane {pane_id} listens on {}. `koshi forward open <port>` forwards one",
                     several_ports
                         .iter()
                         .map(|port| port.to_string())

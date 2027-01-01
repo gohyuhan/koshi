@@ -77,6 +77,13 @@ impl LinkRelay {
         self.is_dropping_bytes.store(true, Ordering::SeqCst);
     }
 
+    /// Pass bytes again after [`LinkRelay::drop_every_byte`], and shut every
+    /// connection the relay holds.
+    pub fn restore_every_byte(&self) {
+        self.is_dropping_bytes.store(false, Ordering::SeqCst);
+        self.cut_every_connection();
+    }
+
     /// Shut every connection the relay holds. The next connection a client opens
     /// passes.
     pub fn cut_every_connection(&self) {

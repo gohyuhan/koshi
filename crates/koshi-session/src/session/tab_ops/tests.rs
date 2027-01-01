@@ -412,6 +412,7 @@ fn commit_new_tab_records_the_new_pane_spec_on_the_root_pane() {
     let new_pane_spec = NewPaneSpec {
         working_directory: Some(PathBuf::from("/srv")),
         spawn_spec: None,
+        shell_program: None,
     };
 
     let _ = commit_new_tab(

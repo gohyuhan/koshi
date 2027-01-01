@@ -3,31 +3,39 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect as RatatuiRect;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 
 use koshi_core::geometry::Rect;
 
+use crate::floating_chrome::{
+    compute_floating_content_rect, compute_frame_close_control_rect,
+    compute_frame_focus_control_rect, FrameKey, NOTIFICATION_CENTER_FRAME_KEYS,
+};
 use crate::notification::{
     build_row_rect, compute_card_dismiss_button_column, compute_card_focus_pane_button_column,
-    compute_card_text_column_count, compute_toast_close_rect, compute_toast_focus_pane_rect,
-    format_notification_header, list_card_question_answer_columns, list_notification_center_rows,
-    list_toast_question_answer_rects, CardControl, NotificationCenterLayout, NotificationCenterRow,
-    NotificationToastLayout, NotificationToastView, NotificationView, ToastControl,
-    CARD_PANE_CLOSED_COLUMN_COUNT, CARD_PANE_CLOSED_TEXT, NOTIFICATION_CENTER_TITLE_TEXT,
-    NOTIFICATION_CLEAR_ALL_LABEL_TEXT, NOTIFICATION_TOAST_CLOSE_CONTROL_TEXT,
-    NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT,
+    compute_card_text_column_count, find_notification_card_row_range, format_notification_header,
+    list_card_question_answer_columns, list_notification_center_rows, list_toast_bottom_controls,
+    CardControl, NotificationCenterLayout, NotificationCenterRow, NotificationToastLayout,
+    NotificationToastView, NotificationView, ToastControl, CARD_PANE_CLOSED_COLUMN_COUNT,
+    CARD_PANE_CLOSED_TEXT, NOTIFICATION_CENTER_TITLE_TEXT, NOTIFICATION_CLEAR_ALL_LABEL_TEXT,
+    NOTIFICATION_CLEAR_LABEL_SEPARATOR_TEXT, NOTIFICATION_TOAST_CLOSE_CONTROL_TEXT,
+    NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT, NOTIFICATION_UNDO_CLEAR_LABEL_TEXT,
 };
-use crate::snapshot::NotificationCenter;
+use crate::snapshot::{KeymapHints, NotificationCenter};
 use crate::theme::Theme;
 
-use super::floating::{clear_overlay_area, draw_floating_frame, CLOSE_BUTTON_TEXT};
+use super::floating::{
+    clear_overlay_area, draw_floating_frame, draw_frame_keys, draw_frame_ring, write_frame_label,
+    CLOSE_BUTTON_TEXT,
+};
+use super::floating_pane_tray::SELECTED_MARK_TEXT;
 use super::style::{
     compute_focused_border_style, compute_hover_border_style, compute_notification_severity_style,
     compute_unfocused_border_style,
 };
 use super::{
-    compute_symbol_display_width, draw_pane_border, place_screen_rect, split_linked_cell_symbol,
-    write_text_clipped, write_text_ending_in_ellipsis, write_text_fitted, DrawnRows,
+    compute_symbol_display_width, place_screen_rect, split_linked_cell_symbol, write_text_clipped,
+    write_text_ending_in_ellipsis, write_text_fitted, DrawnRows,
 };
 
 /// Draw the center `center_layout` over every cell drawn before it, on the
@@ -43,6 +51,7 @@ pub(super) fn draw_notification_center(
     center_layout: &NotificationCenterLayout,
     notification_center: NotificationCenter,
     notification_view: NotificationView<'_>,
+    keymap_hints: &KeymapHints,
     theme: &Theme,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
@@ -56,6 +65,7 @@ pub(super) fn draw_notification_center(
             center_layout,
             notification_center,
             notification_view,
+            keymap_hints,
             theme,
             drawn_rows,
             screen_buffer,
@@ -67,6 +77,7 @@ pub(super) fn draw_notification_center(
         center_layout,
         notification_center,
         notification_view,
+        keymap_hints,
         theme,
         DrawnRows::Every,
         &mut box_buffer,
@@ -79,24 +90,27 @@ pub(super) fn draw_notification_center(
 ///
 /// 1. Draws the floating chrome ([`draw_floating_frame`]) in the focused
 ///    border style, and writes `Notifications`
-///    in the title cells ([`write_text_fitted`]).
+///    in the title cells ([`write_frame_label`]).
 /// 2. Writes `Clear all` in its cells on the last content row.
-/// 3. Writes the body rows ([`list_notification_center_rows`]) from where
+/// 3. Writes the keys on the bottom border ([`draw_frame_keys`]), with the
+///    selected card's place among the entries, such as `1/3`.
+/// 4. Writes the body rows ([`list_notification_center_rows`]) from where
 ///    the body starts at scroll `notification_center.scroll_row_offset`
 ///    ([`NotificationView::compute_center_body_rows`]), one per body row
-///    ([`draw_notification_center_row`]).
+///    ([`draw_notification_center_row`]). The selected card shows `▌` on its
+///    left border and bold text.
 ///
 /// Every step runs only over the rows `drawn_rows` draws.
 ///
-/// Example: a center whose newest entry is the `Error`
-/// `pane …a1b2 killed by signal 9` repeated twice, in a `22`-column body,
-/// reads `┌──────────────── ✕ ─┐`, `│ [Koshi] Error ×2   │`,
-/// `│ pane …a1b2 killed  │`, `│ by signal 9        │` and
-/// `└────────────────────┘` on its first five body rows.
+/// Example: a center whose newest entry is the `Error` `pane …a1b2 killed by
+/// signal 9.` repeated twice, in a `22`-column body, reads `╭──────────────── ✕
+/// ─╮`, `│ [Koshi] Error ×2   │`, `│ pane …a1b2 killed  │`, `│ by signal 9
+/// │` and `╰────────────────────╯` on its first five body rows.
 fn draw_notification_center_box(
     center_layout: &NotificationCenterLayout,
     notification_center: NotificationCenter,
     notification_view: NotificationView<'_>,
+    keymap_hints: &KeymapHints,
     theme: &Theme,
     drawn_rows: DrawnRows<'_>,
     screen_buffer: &mut Buffer,
@@ -105,12 +119,13 @@ fn draw_notification_center_box(
     draw_floating_frame(
         place_screen_rect(center_layout.center_rect),
         frame_style,
+        theme.border_glyph_set,
         drawn_rows,
         screen_buffer,
     );
     if let Some(title_rect) = center_layout.title_rect {
         if drawn_rows.is_row_drawn(title_rect.origin.row) {
-            write_text_fitted(
+            write_frame_label(
                 screen_buffer,
                 title_rect,
                 NOTIFICATION_CENTER_TITLE_TEXT,
@@ -118,17 +133,83 @@ fn draw_notification_center_box(
             );
         }
     }
-    let clear_all_rect = center_layout.clear_all_rect;
-    if drawn_rows.is_row_drawn(clear_all_rect.origin.row) {
-        write_text_clipped(
-            screen_buffer,
-            clear_all_rect,
+    for (label_rect, label_text) in [
+        (
+            center_layout.clear_all_rect,
             NOTIFICATION_CLEAR_ALL_LABEL_TEXT,
-            frame_style,
-        );
+        ),
+        (
+            center_layout.undo_clear_rect,
+            NOTIFICATION_UNDO_CLEAR_LABEL_TEXT,
+        ),
+    ] {
+        let Some(label_rect) = label_rect else {
+            continue;
+        };
+        if drawn_rows.is_row_drawn(label_rect.origin.row) {
+            write_text_clipped(screen_buffer, label_rect, label_text, frame_style);
+        }
+    }
+    // The separator sits between the two labels.
+    if let (Some(clear_all_rect), Some(undo_clear_rect)) =
+        (center_layout.clear_all_rect, center_layout.undo_clear_rect)
+    {
+        let separator_column = clear_all_rect.origin.column + clear_all_rect.size.column_count;
+        if drawn_rows.is_row_drawn(clear_all_rect.origin.row) {
+            write_text_clipped(
+                screen_buffer,
+                build_row_rect(
+                    separator_column,
+                    clear_all_rect.origin.row,
+                    undo_clear_rect.origin.column - separator_column,
+                ),
+                NOTIFICATION_CLEAR_LABEL_SEPARATOR_TEXT,
+                frame_style,
+            );
+        }
     }
 
+    let position_text = notification_center
+        .selected_notification_id
+        .and_then(|selected_notification_id| {
+            notification_view.find_entry_position(selected_notification_id)
+        })
+        .map(|(position, entry_count)| format!(" {position}/{entry_count} "));
+    // A key that acts on nothing does not show.
+    let entry_count = notification_view.center_entries.list_center_entries().len();
     let body_rect = center_layout.body_rect;
+    // The select keys also scroll through a card taller than the body.
+    let is_selected_card_tall = notification_center
+        .selected_notification_id
+        .and_then(|selected_notification_id| {
+            find_notification_card_row_range(
+                notification_view,
+                body_rect.size.column_count,
+                selected_notification_id,
+            )
+        })
+        .is_some_and(|card_row_range| card_row_range.len() > usize::from(body_rect.size.row_count));
+    let shown_frame_keys: Vec<FrameKey> = NOTIFICATION_CENTER_FRAME_KEYS
+        .iter()
+        .filter(|frame_key| match frame_key.action_names.first() {
+            Some(&"undo-notification-clear") => notification_center.has_cleared_entries,
+            Some(&"select-newer-notification") => entry_count > 1 || is_selected_card_tall,
+            Some(&"open-selected-notification") => entry_count > 0,
+            Some(&"clear-notifications") => notification_center.has_clearable_entries,
+            _ => true,
+        })
+        .copied()
+        .collect();
+    draw_frame_keys(
+        place_screen_rect(center_layout.center_rect),
+        &shown_frame_keys,
+        keymap_hints,
+        position_text.as_deref(),
+        frame_style,
+        drawn_rows,
+        screen_buffer,
+    );
+
     let row_start = notification_view
         .compute_center_body_rows(body_rect, notification_center.scroll_row_offset)
         .row_start;
@@ -156,16 +237,16 @@ fn draw_notification_center_box(
 /// Draw `center_row` on the one-row `row_rect`, which spans the center's
 /// body, at least 8 columns wide.
 ///
-/// - A card's top border reads `┌──── ✕ ─┐` with its dismiss button at
-///   [`compute_card_dismiss_button_column`], and its bottom border `└──────┘`.
+/// - A card's top border reads `╭──── ✕ ─╮` with its dismiss button at
+///   [`compute_card_dismiss_button_column`], and its bottom border `╰──────╯`.
 ///   The card of an entry about a pane the session holds reads
-///   `┌── ↗ ✕ ─┐`, with its focus button at
+///   `╭── ↗ ✕ ─╮`, with its focus button at
 ///   [`compute_card_focus_pane_button_column`]. The card of an entry about a
-///   pane that is gone reads `┌ pane closed ✕ ─┐` when `pane closed` fits
-///   after the corner and one `─`, and `┌──── ✕ ─┐` when it does not fit.
+///   pane that is gone reads `╭ pane closed ✕ ─╮` when `pane closed` fits
+///   after the corner and one `─`, and `╭──── ✕ ─╮` when it does not fit.
 ///   The card of a question has no dismiss button: it draws the word of
 ///   each answer at [`list_card_question_answer_columns`], such as
-///   `┌───── Save Decline ─┐` for a download offer, and `┌────────┐` on a
+///   `╭───── Save Deny ─╮` for a download offer, and `╭────────╮` on a
 ///   card too narrow for every word.
 /// - A card's header and text rows read `│ <text> │`: the header
 ///   ([`format_notification_header`]) fitted to the card's text cells
@@ -198,15 +279,18 @@ fn draw_notification_center_row(
             compute_unfocused_border_style(theme)
         }
     };
+    let is_selected =
+        |notification_id| notification_center.selected_notification_id == Some(notification_id);
     match center_row {
         NotificationCenterRow::CardTopBorder(center_entry) => {
             let border_style =
                 compute_card_border_style(center_entry.get_notification_entry().notification_id);
-            let dash_text = "─".repeat(usize::from(card_column_count - 2));
+            let glyphs = theme.border_glyph_set.get_border_glyphs();
+            let dash_text = glyphs.horizontal.repeat(usize::from(card_column_count - 2));
             write_text_clipped(
                 screen_buffer,
                 row_rect,
-                &format!("┌{dash_text}┐"),
+                &format!("{}{dash_text}{}", glyphs.top_left, glyphs.top_right),
                 border_style,
             );
             let dismiss_button_column = compute_card_dismiss_button_column(row_rect);
@@ -277,6 +361,9 @@ fn draw_notification_center_row(
                 &format_notification_header(notification_entry),
                 compute_notification_severity_style(theme, notification_entry.severity),
             );
+            if is_selected(notification_entry.notification_id) {
+                mark_selected_card_row(screen_buffer, row_rect, theme);
+            }
         }
         NotificationCenterRow::CardText {
             center_entry,
@@ -291,14 +378,18 @@ fn draw_notification_center_row(
             if let Some(text_row) = text_rows.get(*text_row_index) {
                 write_text_clipped(screen_buffer, text_rect, text_row, Style::default());
             }
+            if is_selected(center_entry.get_notification_entry().notification_id) {
+                mark_selected_card_row(screen_buffer, row_rect, theme);
+            }
         }
-        NotificationCenterRow::CardBottomBorder(notification_entry) => {
-            let dash_text = "─".repeat(usize::from(card_column_count - 2));
+        NotificationCenterRow::CardBottomBorder(center_entry) => {
+            let glyphs = theme.border_glyph_set.get_border_glyphs();
+            let dash_text = glyphs.horizontal.repeat(usize::from(card_column_count - 2));
             write_text_clipped(
                 screen_buffer,
                 row_rect,
-                &format!("└{dash_text}┘"),
-                compute_card_border_style(notification_entry.notification_id),
+                &format!("{}{dash_text}{}", glyphs.bottom_left, glyphs.bottom_right),
+                compute_card_border_style(center_entry.get_notification_entry().notification_id),
             );
         }
         NotificationCenterRow::StatusText(text_row) => {
@@ -314,6 +405,24 @@ fn draw_notification_center_row(
             );
         }
     }
+}
+
+/// Draw `▌` over the left border of the one-row `row_rect` of the selected
+/// card, in the hover border style, and set every cell between its borders to
+/// bold.
+fn mark_selected_card_row(screen_buffer: &mut Buffer, row_rect: Rect, theme: &Theme) {
+    let inner_area = place_screen_rect(build_row_rect(
+        row_rect.origin.column + 1,
+        row_rect.origin.row,
+        row_rect.size.column_count - 2,
+    ));
+    screen_buffer.set_style(inner_area, Style::default().add_modifier(Modifier::BOLD));
+    write_text_clipped(
+        screen_buffer,
+        build_row_rect(row_rect.origin.column, row_rect.origin.row, 1),
+        SELECTED_MARK_TEXT,
+        compute_hover_border_style(theme),
+    );
 }
 
 /// Write the side borders `│` of a card on the first and the last cell of
@@ -376,27 +485,29 @@ fn copy_slid_box(
 /// before it: the part of the box in `toast_layout.drawn_rect`, from box
 /// column `toast_layout.first_drawn_box_column`.
 ///
-/// The box has a border ring in the focused border style, and its top border
-/// holds ` ✕ ` in the close control's cells, ` ↗ ` in the focus control's
-/// cells ([`compute_toast_focus_pane_rect`]) for `toast_control`
-/// [`ToastControl::FocusPane`], and the text of each answer, such as ` Save`
-/// and ` Decline`, in the cells of [`list_toast_question_answer_rects`] for
-/// [`ToastControl::QuestionAnswers`]. Its first body row holds the
-/// header ([`NotificationToastContent::format_header`](crate::notification::NotificationToastContent::format_header)) in the header's
-/// severity style ([`compute_notification_severity_style`]), fitted to the
-/// body's columns ([`write_text_fitted`]). The rows under it hold the rows
-/// the text takes in a toast of the box's width
-/// ([`NotificationToastView::compute_toast_text_rows`]). Text that needs more
-/// rows than the box holds keeps the rows that fit, and its last row ends in
-/// `…`.
+/// The box has the frame's ring ([`draw_frame_ring`]) in the focused border
+/// style.
+///
+/// - The top border holds the header
+///   ([`NotificationToastContent::format_header`](crate::notification::NotificationToastContent::format_header))
+///   as the title, in the header's severity style
+///   ([`compute_notification_severity_style`]), ` ✕ ` in the close control's
+///   cells, and ` ↗ ` left of it for [`ToastControl::FocusPane`].
+/// - The bottom border holds the controls of
+///   [`list_toast_bottom_controls`] for [`ToastControl::QuestionAnswers`],
+///   such as ` Save` and ` Deny`, or ` Deny` and ` Read` for a text the box
+///   does not hold whole, with one blank column after the last one.
+/// - The rows between hold the rows the text takes in a toast of the box's
+///   width ([`NotificationToastView::compute_toast_text_rows`]). Text that
+///   needs more rows than the box holds keeps the rows that fit, and its last
+///   row ends in `…`.
 ///
 /// The box is drawn whole into a box of its own, and the drawn part is copied
 /// over the rows `drawn_rows` draws ([`copy_slid_box`]).
 ///
-/// Example: a `26`-column toast of the `Error` `pane …a1b2 killed by signal 9`
-/// reads `┌──────────────────── ✕ ─┐`, `│ [Koshi] Error          │`,
-/// `│ pane …a1b2 killed by   │`, `│ signal 9               │` and
-/// `└────────────────────────┘`.
+/// Example: a `26`-column toast of the `Error` `pane …a1b2 killed by signal 9.`
+/// reads `╭ [Koshi] Error ────── ✕ ╮`, `│ pane …a1b2 killed by   │`, `│ signal
+/// 9               │` and `╰────────────────────────╯`.
 pub(super) fn draw_notification_toast(
     toast_layout: &NotificationToastLayout,
     shown_toast: NotificationToastView<'_>,
@@ -414,48 +525,70 @@ pub(super) fn draw_notification_toast(
     let box_area = place_screen_rect(box_rect);
     let mut box_buffer = Buffer::empty(box_area);
     let border_style = compute_focused_border_style(theme);
-    draw_pane_border(box_area, border_style, DrawnRows::Every, &mut box_buffer);
+    draw_frame_ring(
+        box_area,
+        border_style,
+        theme.border_glyph_set,
+        DrawnRows::Every,
+        &mut box_buffer,
+    );
+    let close_rect = compute_frame_close_control_rect(box_rect);
     write_text_clipped(
         &mut box_buffer,
-        compute_toast_close_rect(box_rect),
+        close_rect,
         NOTIFICATION_TOAST_CLOSE_CONTROL_TEXT,
         border_style,
     );
+    let mut title_end_column = close_rect.origin.column;
     match toast_control {
-        Some(ToastControl::FocusPane) => write_text_clipped(
-            &mut box_buffer,
-            compute_toast_focus_pane_rect(box_rect),
-            NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT,
-            border_style,
-        ),
+        Some(ToastControl::FocusPane) => {
+            let focus_rect = compute_frame_focus_control_rect(box_rect);
+            title_end_column = focus_rect.origin.column;
+            write_text_clipped(
+                &mut box_buffer,
+                focus_rect,
+                NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT,
+                border_style,
+            );
+        }
         Some(ToastControl::QuestionAnswers(question_kind)) => {
-            for (_, answer_rect, answer_control_text) in
-                list_toast_question_answer_rects(box_rect, question_kind)
+            for (_, control_rect, control_text) in
+                list_toast_bottom_controls(box_rect, question_kind, toast_layout.is_text_whole)
             {
+                write_text_clipped(&mut box_buffer, control_rect, &control_text, border_style);
                 write_text_clipped(
                     &mut box_buffer,
-                    answer_rect,
-                    &answer_control_text,
+                    build_row_rect(
+                        control_rect.origin.column + control_rect.size.column_count,
+                        control_rect.origin.row,
+                        1,
+                    ),
+                    " ",
                     border_style,
                 );
             }
         }
         None => {}
     }
-    let body_column_count = box_size.column_count - 4;
     let toast_content = shown_toast.toast_content;
-    write_text_fitted(
+    write_frame_label(
         &mut box_buffer,
-        build_row_rect(2, 1, body_column_count),
+        build_row_rect(2, 0, title_end_column.saturating_sub(2)),
         &toast_content.format_header(),
         compute_notification_severity_style(theme, toast_content.get_severity()),
     );
-    let text_row_count = usize::from(box_size.row_count - 3);
+    let content_rect = compute_floating_content_rect(box_rect);
+    let body_column_count = content_rect.size.column_count - 2;
+    let text_row_count = usize::from(content_rect.size.row_count);
     let toast_text_rows = shown_toast.compute_toast_text_rows(box_size.column_count);
     let text_rows = &toast_text_rows.text_rows;
     let has_more_rows = toast_text_rows.has_more_rows || text_rows.len() > text_row_count;
     for (text_row_index, text_row) in text_rows.iter().take(text_row_count).enumerate() {
-        let row_rect = build_row_rect(2, 2 + text_row_index as u16, body_column_count);
+        let row_rect = build_row_rect(
+            content_rect.origin.column + 1,
+            content_rect.origin.row + text_row_index as u16,
+            body_column_count,
+        );
         let is_cut_row = text_row_index + 1 == text_row_count && has_more_rows;
         if is_cut_row {
             write_text_ending_in_ellipsis(&mut box_buffer, row_rect, text_row, Style::default());

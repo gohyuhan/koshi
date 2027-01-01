@@ -63,7 +63,8 @@ fn build_tooltip_frame_with_client_color_indexes(
             true,
         )],
         Some(pane_id),
-        LockMode::Normal,
+        // Locked: the row ends in the six cells of ` LOCK `.
+        LockMode::Locked,
         viewport_size,
     );
     render_snapshot.client_snapshot.color_index = viewer_color_index;
@@ -505,6 +506,7 @@ fn a_pane_chip_under_a_toast_opens_no_tooltip() {
             toast_control: None,
             toast_position: ToastPosition::TopRight,
             text_row_count: 3,
+            has_more_text_rows: false,
             hidden_per_mille: 0,
         }),
         ..ViewerChrome::default()
@@ -1291,7 +1293,7 @@ fn a_whole_frame_draws_the_open_box_over_the_tab_strip() {
     let title_row: String = (tooltip.rect.x..tooltip.rect.right())
         .map(|column_index| buffer[(column_index, tooltip.rect.y)].symbol())
         .collect();
-    assert_eq!(title_row, "┌ 2 bob ──┐");
+    assert_eq!(title_row, "╭ 2 bob ──╮");
     let origin_row: String = (tooltip.rect.x..tooltip.rect.right())
         .map(|column_index| buffer[(column_index, tooltip.rect.y + 1)].symbol())
         .collect();

@@ -997,8 +997,7 @@ impl std::fmt::Display for ServerNameTakenError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "the name {} already belongs to {}; run `koshi remote forget {}` first, \
-             or pick another name",
+            "The name {} already belongs to {}. Run `koshi remote forget {}` first, or pick another name.",
             self.server_name, self.server_addresses, self.server_name
         )
     }

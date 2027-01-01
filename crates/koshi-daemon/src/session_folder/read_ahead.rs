@@ -8,6 +8,12 @@
 //! ends the window. While one call to desk takes longer than
 //! [`SLOW_CALL_DURATION`], the window halves instead.
 //!
+//! One call for blocks or small files ahead brings as many blocks as the last
+//! such call moved in [`TARGET_CALL_DURATION`], from 1 to
+//! [`MAX_CALL_BLOCK_COUNT`]. Before the first call it brings 1 block. Example:
+//! a call that moved 256 KiB in 2 s gives calls of 1 block; a call that moved
+//! 1 MiB in 100 ms gives calls of 7 blocks.
+//!
 //! The module is pure: no I/O, no locks, no clock.
 
 use std::collections::HashMap;
@@ -40,6 +46,10 @@ const REORDERED_BLOCK_COUNT: u64 = 8;
 /// The call time above which a window gets smaller.
 const SLOW_CALL_DURATION: Duration = Duration::from_secs(1);
 
+/// The time that one call for blocks or small files ahead takes at the rate of
+/// the last such call: 500 ms.
+const TARGET_CALL_DURATION: Duration = Duration::from_millis(500);
+
 /// The most files whose reads are followed at one time.
 const MAX_FOLLOWED_FILE_COUNT: usize = 64;
 
@@ -57,11 +67,25 @@ struct FollowedFile {
 }
 
 /// The followed reads of one session folder.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ReadAhead {
     followed_file_by_path: HashMap<Vec<String>, FollowedFile>,
     next_stamp: u64,
     is_link_slow: bool,
+    /// The blocks that one call for blocks or small files ahead brings, from 1
+    /// to [`MAX_CALL_BLOCK_COUNT`].
+    call_block_count: u64,
+}
+
+impl Default for ReadAhead {
+    fn default() -> ReadAhead {
+        ReadAhead {
+            followed_file_by_path: HashMap::new(),
+            next_stamp: 0,
+            is_link_slow: false,
+            call_block_count: 1,
+        }
+    }
 }
 
 impl ReadAhead {
@@ -131,9 +155,23 @@ impl ReadAhead {
         window_start..window_end
     }
 
-    /// Note how long one call to desk for blocks ahead took.
-    pub(crate) fn note_call_duration(&mut self, call_duration: Duration) {
+    /// Note that one call to desk for blocks or small files ahead brought
+    /// `answer_byte_count` file bytes in `call_duration`, and size the next
+    /// calls to the bytes that rate moves in [`TARGET_CALL_DURATION`].
+    pub(crate) fn note_call(&mut self, answer_byte_count: u64, call_duration: Duration) {
         self.is_link_slow = call_duration > SLOW_CALL_DURATION;
+        let target_byte_count = u128::from(answer_byte_count) * TARGET_CALL_DURATION.as_micros()
+            / call_duration.as_micros().max(1);
+        let target_block_count = target_byte_count / u128::from(RANGE_CACHE_BLOCK_BYTE_COUNT);
+        self.call_block_count = u64::try_from(target_block_count)
+            .unwrap_or(MAX_CALL_BLOCK_COUNT)
+            .clamp(1, MAX_CALL_BLOCK_COUNT);
+    }
+
+    /// The blocks that one call for blocks or small files ahead brings, from 1
+    /// to [`MAX_CALL_BLOCK_COUNT`].
+    pub(crate) fn get_call_block_count(&self) -> u64 {
+        self.call_block_count
     }
 
     /// Whether the last call to desk for blocks ahead took longer than

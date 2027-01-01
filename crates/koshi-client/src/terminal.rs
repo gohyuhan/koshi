@@ -24,13 +24,16 @@ use ratatui::widgets::Widget;
 
 use crate::attach::ViewerPaint;
 use crate::input::{InputReadClock, InputReadStamp};
+use crate::motion::interpolate_rect;
 use crate::{is_focused_pane_floating, Client};
 use koshi_config::conflict::{ConflictReport, ConflictSeverity};
+use koshi_core::action::ActionReference;
 use koshi_core::command::{PanePlacementAnchor, TiledPlacementTarget};
 use koshi_core::constant::limit_viewport_size;
 use koshi_core::geometry::{PixelCellSize, Point, Rect as CoreRect, Size};
 use koshi_core::ids::{ClientId, PaneId};
 use koshi_core::key::KeySequence;
+use koshi_core::lock::LockMode;
 use koshi_core::notification::NotificationSeverity;
 use koshi_input::host::{Event, WindowSize};
 use koshi_input::keyboard::decode_key_event;
@@ -46,6 +49,7 @@ use koshi_kitty::{
 use koshi_observability::cleanup::TerminalCleanupGuard;
 use koshi_renderer::keybinding_hint_popup::KeybindingHintPopupContent;
 use koshi_renderer::notification::NotificationView;
+use koshi_renderer::pane_label::fit_pane_label;
 use koshi_renderer::snapshot::{
     CommittedRegions, CursorStyle, FloatingPaneSlot, KeymapHints, PanePlacementPresentation,
     PaneSnapshot, PlacementSnapshot, PlacementTabSnapshot, RenderSnapshot, TabSnapshot,
@@ -69,12 +73,14 @@ mod image_output;
 mod paint_driver;
 mod platform;
 mod reader;
+mod terminal_picture;
 
 pub(crate) use self::image_output::{ImageOutputKind, ImageOutputState};
 pub(crate) use self::paint_driver::{
     build_hyperlink_uri_by_written_id, get_drawn_glyph, PaintDriver, TerminalOutput,
     TerminalOutputBackend,
 };
+pub use self::terminal_picture::{probe_terminal_pictures, TerminalPictures};
 
 const TERMINAL_QUERY_TIMEOUT_DURATION: Duration = Duration::from_millis(300);
 
@@ -137,7 +143,7 @@ pub(crate) struct SnapshotWidget<'a> {
     /// The layouts of the placement preview the paint draws from.
     pub(crate) placement_snapshot: Option<&'a PlacementSnapshot>,
     /// The tab the placement preview shows, at the current animation time.
-    pub(crate) placement_display_tab_snapshot: Option<&'a PlacementTabSnapshot>,
+    pub(crate) placement_display_tab_snapshot: Option<&'a TabSnapshot>,
     /// The target selected by the viewer's placement interaction.
     pub(crate) placement_target: Option<&'a TiledPlacementTarget>,
     /// The whole-pane visual explanation for the viewer's placement.
@@ -147,8 +153,6 @@ pub(crate) struct SnapshotWidget<'a> {
     /// The rows of the open keybinding hint popup, or `None` while it is
     /// closed.
     pub(crate) keybinding_hint_popup_content: Option<&'a KeybindingHintPopupContent>,
-    /// The text of the prompt card, or `None` while no card shows.
-    pub(crate) prompt_card_text: Option<&'a str>,
     /// The rows of the buffer the frame draws.
     pub(crate) drawn_rows: DrawnRows<'a>,
 }
@@ -164,7 +168,6 @@ impl Widget for SnapshotWidget<'_> {
             self.placement_target,
             self.notification_view,
             self.keybinding_hint_popup_content,
-            self.prompt_card_text,
             self.drawn_rows,
             render_buffer,
         );
@@ -200,17 +203,16 @@ impl Widget for SnapshotWidget<'_> {
 /// holds them.
 pub(crate) fn build_placement_render_snapshot(
     render_snapshot: &RenderSnapshot,
-    displayed_tab_snapshot: &PlacementTabSnapshot,
+    displayed_tab_snapshot: &TabSnapshot,
     source_pane_id: PaneId,
 ) -> RenderSnapshot {
     let mut placement_render_snapshot = render_snapshot.clone();
-    let displayed_tab_id = displayed_tab_snapshot.tab_snapshot.tab_id;
+    let displayed_tab_id = displayed_tab_snapshot.tab_id;
     placement_render_snapshot
         .session_snapshot
-        .active_tab_snapshot = displayed_tab_snapshot.tab_snapshot.clone();
+        .active_tab_snapshot = displayed_tab_snapshot.clone();
     placement_render_snapshot.client_snapshot.active_tab_id = displayed_tab_id;
     placement_render_snapshot.client_snapshot.focused_pane_id = displayed_tab_snapshot
-        .tab_snapshot
         .layout_area
         .find_visible_pane_slot(source_pane_id)
         .map(|_| source_pane_id);
@@ -218,7 +220,6 @@ pub(crate) fn build_placement_render_snapshot(
         tab_metadata.is_active = tab_metadata.tab_id == displayed_tab_id;
     }
     let displayed_pane_ids = displayed_tab_snapshot
-        .tab_snapshot
         .layout_area
         .pane_slots
         .iter()
@@ -240,7 +241,7 @@ pub(crate) fn build_placement_render_snapshot(
         .iter()
         .map(|pane_snapshot| pane_snapshot.pane_id)
         .collect::<HashSet<_>>();
-    for pane_slot in &displayed_tab_snapshot.tab_snapshot.layout_area.pane_slots {
+    for pane_slot in &displayed_tab_snapshot.layout_area.pane_slots {
         if !content_pane_ids.contains(&pane_slot.pane_id) {
             placement_render_snapshot
                 .pane_snapshots
@@ -250,31 +251,28 @@ pub(crate) fn build_placement_render_snapshot(
     placement_render_snapshot
 }
 
-/// Build the frame shown while a committed placement or a floating pane
-/// slides: `render_snapshot` with `animated_tab_snapshot`, when `Some`, as its
+/// Build the frame shown while the tiled panes or floating panes slide:
+/// `render_snapshot` with `animated_tab_snapshot`, when `Some`, as its
 /// active tab, and with each of `animated_floating_pane_slots` in place of the
 /// floating pane slot of the same floating pane. A slot whose floating pane
 /// has no floating pane slot joins after every floating pane slot, on top.
-pub(crate) fn build_committed_placement_render_snapshot(
+pub(crate) fn build_slide_render_snapshot(
     render_snapshot: &RenderSnapshot,
     animated_tab_snapshot: Option<TabSnapshot>,
     animated_floating_pane_slots: &[FloatingPaneSlot],
 ) -> RenderSnapshot {
-    let mut committed_placement_render_snapshot = render_snapshot.clone();
+    let mut slide_render_snapshot = render_snapshot.clone();
     if let Some(animated_tab_snapshot) = animated_tab_snapshot {
-        committed_placement_render_snapshot
-            .session_snapshot
-            .active_tab_snapshot = animated_tab_snapshot;
+        slide_render_snapshot.session_snapshot.active_tab_snapshot = animated_tab_snapshot;
     }
-    committed_placement_render_snapshot
-        .session_snapshot
-        .floating_pane_slots = list_displayed_floating_pane_slots(
-        &render_snapshot.session_snapshot.floating_pane_slots,
-        animated_floating_pane_slots,
-    )
-    .cloned()
-    .collect();
-    committed_placement_render_snapshot
+    slide_render_snapshot.session_snapshot.floating_pane_slots =
+        list_displayed_floating_pane_slots(
+            &render_snapshot.session_snapshot.floating_pane_slots,
+            animated_floating_pane_slots,
+        )
+        .cloned()
+        .collect();
+    slide_render_snapshot
 }
 
 /// The floating pane slots a frame draws while floating panes slide, back to
@@ -353,7 +351,7 @@ pub(crate) fn find_tiled_pane_rect_in_pane_area(
 #[allow(clippy::too_many_arguments)]
 fn draw_placement_target_outline(
     placement_snapshot: &PlacementSnapshot,
-    placement_display_tab_snapshot: &PlacementTabSnapshot,
+    placement_display_tab_snapshot: &TabSnapshot,
     displayed_render_snapshot: &RenderSnapshot,
     placement_target: &TiledPlacementTarget,
     theme: &Theme,
@@ -372,10 +370,7 @@ fn draw_placement_target_outline(
     let Some(base_tab_snapshot) = placement_snapshot.find_displayed_tab_snapshot() else {
         return;
     };
-    let tab_size = placement_display_tab_snapshot
-        .tab_snapshot
-        .layout_area
-        .solved_size;
+    let tab_size = placement_display_tab_snapshot.layout_area.solved_size;
     let pane_area = koshi_renderer::compute_pane_area(committed_regions, render_area);
     let layout_rect = koshi_renderer::compute_content_rect(pane_area, tab_size);
     let base_tab_size = base_tab_snapshot.tab_snapshot.layout_area.solved_size;
@@ -432,126 +427,26 @@ fn is_point_on_rect_border(column_index: u16, row_index: u16, pane_rect: Rect) -
             || row_index + 1 == pane_rect.bottom())
 }
 
-/// Interpolate one placement tab at `progress`, clamped to `0.0..=1.0`.
-/// Progress `0.0` returns `from_tab_snapshot` and `1.0` returns
-/// `to_tab_snapshot`. Two tabs solved at different tab sizes give
-/// `to_tab_snapshot` unchanged.
+/// Interpolate the tab a viewer draws while its panes slide from
+/// `from_tab_snapshot` to `to_tab_snapshot`.
 ///
-/// - Every pane slot of either tab is kept, `to_tab_snapshot` order first. Its
-///   rectangles move from the `from_tab_snapshot` rect to the
-///   `to_tab_snapshot` rect. A pane in only one tab grows from, or shrinks to,
-///   zero size at its own origin.
-/// - `is_suppressed`, the stack headers, the layout mode, and
-///   `is_every_pane_suppressed` come from `from_tab_snapshot` below progress
-///   `0.5`, then from `to_tab_snapshot`. A pane in only one tab keeps its own
-///   `is_suppressed`.
-/// - The tree and the focus history come from `to_tab_snapshot`.
-pub(crate) fn interpolate_placement_tab_snapshot(
-    from_tab_snapshot: &PlacementTabSnapshot,
-    to_tab_snapshot: &PlacementTabSnapshot,
-    progress: f32,
-) -> PlacementTabSnapshot {
-    let progress = progress.clamp(0.0, 1.0);
-    if progress == 0.0 {
-        return from_tab_snapshot.clone();
-    }
-    if progress == 1.0
-        || from_tab_snapshot.tab_snapshot.layout_area.solved_size
-            != to_tab_snapshot.tab_snapshot.layout_area.solved_size
-    {
-        return to_tab_snapshot.clone();
-    }
-    let to_pane_ids = to_tab_snapshot
-        .tab_snapshot
-        .layout_area
-        .pane_slots
-        .iter()
-        .map(|pane_slot| pane_slot.pane_id)
-        .collect::<Vec<_>>();
-    let from_only_pane_ids = from_tab_snapshot
-        .tab_snapshot
-        .layout_area
-        .pane_slots
-        .iter()
-        .map(|pane_slot| pane_slot.pane_id)
-        .filter(|pane_id| !to_pane_ids.contains(pane_id));
-    let pane_slots = to_pane_ids
-        .iter()
-        .copied()
-        .chain(from_only_pane_ids)
-        .filter_map(|pane_id| {
-            let from_pane_slot = from_tab_snapshot
-                .tab_snapshot
-                .layout_area
-                .pane_slots
-                .iter()
-                .find(|pane_slot| pane_slot.pane_id == pane_id);
-            let to_pane_slot = to_tab_snapshot
-                .tab_snapshot
-                .layout_area
-                .pane_slots
-                .iter()
-                .find(|pane_slot| pane_slot.pane_id == pane_id);
-            let template_pane_slot = to_pane_slot.or(from_pane_slot)?;
-            let mut pane_slot = template_pane_slot.clone();
-            pane_slot.outer_rect = interpolate_optional_rect(
-                from_pane_slot.map(|pane_slot| pane_slot.outer_rect),
-                to_pane_slot.map(|pane_slot| pane_slot.outer_rect),
-                progress,
-            )?;
-            pane_slot.content_rect = interpolate_optional_rect(
-                from_pane_slot.and_then(|pane_slot| pane_slot.content_rect),
-                to_pane_slot.and_then(|pane_slot| pane_slot.content_rect),
-                progress,
-            );
-            pane_slot.is_visible = !pane_slot.outer_rect.is_empty()
-                && (from_pane_slot.is_some_and(|pane_slot| pane_slot.is_visible)
-                    || to_pane_slot.is_some_and(|pane_slot| pane_slot.is_visible));
-            pane_slot.is_suppressed = if progress < 0.5 {
-                from_pane_slot.map_or(pane_slot.is_suppressed, |pane_slot| pane_slot.is_suppressed)
-            } else {
-                to_pane_slot.map_or(pane_slot.is_suppressed, |pane_slot| pane_slot.is_suppressed)
-            };
-            Some(pane_slot)
-        })
-        .collect();
-    let nearer_tab_snapshot = if progress < 0.5 {
-        &from_tab_snapshot.tab_snapshot
-    } else {
-        &to_tab_snapshot.tab_snapshot
-    };
-    let mut animated_tab_snapshot = to_tab_snapshot.clone();
-    animated_tab_snapshot.tab_snapshot.layout_area.pane_slots = pane_slots;
-    animated_tab_snapshot
-        .tab_snapshot
-        .layout_area
-        .stack_headers
-        .clone_from(&nearer_tab_snapshot.layout_area.stack_headers);
-    animated_tab_snapshot.tab_snapshot.layout_area.layout_mode =
-        nearer_tab_snapshot.layout_area.layout_mode;
-    animated_tab_snapshot
-        .tab_snapshot
-        .layout_area
-        .is_every_pane_suppressed = nearer_tab_snapshot.layout_area.is_every_pane_suppressed;
-    animated_tab_snapshot
-}
-
-/// Interpolate the committed tab a viewer draws while a committed pane
-/// placement slides into place.
+/// A pane with a content rect in both tabs moves each edge of its box from its
+/// `from_tab_snapshot` place to its `to_tab_snapshot` place
+/// ([`interpolate_rect`]). Its content rect stands as far inside the moving
+/// box as its `to_tab_snapshot` content rect stands inside its
+/// `to_tab_snapshot` box. Every other pane keeps its `to_tab_snapshot` slot,
+/// and a pane only in `from_tab_snapshot` is not drawn.
 ///
-/// A pane with a content rect in both tabs moves from its `from_tab_snapshot`
-/// rects to its `to_tab_snapshot` rects. Every other pane keeps its
-/// `to_tab_snapshot` slot, and a pane only in `from_tab_snapshot` is not drawn.
 /// Stack headers come from `from_tab_snapshot` while `progress` is below `0.5`,
-/// then from `to_tab_snapshot`. `progress` is clamped to `0.0..=1.0`. A pane at
-/// columns `0..40` in `from_tab_snapshot` and `40..80` in `to_tab_snapshot`
-/// sits at columns `20..60` at progress `0.5`.
-pub(crate) fn interpolate_committed_placement_tab_snapshot(
+/// then from `to_tab_snapshot`. A header that both tabs hold moves like a pane
+/// box. `progress` is clamped to `0.0..=1.0`. A pane at columns `0..40` in
+/// `from_tab_snapshot` and `40..80` in `to_tab_snapshot` sits at columns
+/// `20..60` at progress `0.5`.
+pub(crate) fn interpolate_tab_snapshot(
     from_tab_snapshot: &TabSnapshot,
     to_tab_snapshot: &TabSnapshot,
     progress: f32,
 ) -> TabSnapshot {
-    let progress = progress.clamp(0.0, 1.0);
     let mut animated_tab_snapshot = to_tab_snapshot.clone();
     for pane_slot in &mut animated_tab_snapshot.layout_area.pane_slots {
         let Some(to_content_rect) = pane_slot.content_rect else {
@@ -565,15 +460,15 @@ pub(crate) fn interpolate_committed_placement_tab_snapshot(
         else {
             continue;
         };
-        let Some(from_content_rect) = from_pane_slot.content_rect else {
+        if from_pane_slot.content_rect.is_none() {
             continue;
-        };
-        pane_slot.outer_rect =
-            interpolate_rect(from_pane_slot.outer_rect, pane_slot.outer_rect, progress);
-        pane_slot.content_rect = Some(interpolate_rect(
-            from_content_rect,
+        }
+        let to_outer_rect = pane_slot.outer_rect;
+        pane_slot.outer_rect = interpolate_rect(from_pane_slot.outer_rect, to_outer_rect, progress);
+        pane_slot.content_rect = Some(place_content_rect(
+            pane_slot.outer_rect,
+            to_outer_rect,
             to_content_rect,
-            progress,
         ));
     }
     if progress < 0.5 {
@@ -582,76 +477,62 @@ pub(crate) fn interpolate_committed_placement_tab_snapshot(
             .stack_headers
             .clone_from(&from_tab_snapshot.layout_area.stack_headers);
     }
+    for stack_header in &mut animated_tab_snapshot.layout_area.stack_headers {
+        let find_header_rect = |tab_snapshot: &TabSnapshot| {
+            tab_snapshot
+                .layout_area
+                .stack_headers
+                .iter()
+                .find(|other_header| other_header.pane_id == stack_header.pane_id)
+                .map(|other_header| other_header.header_rect)
+        };
+        if let (Some(from_header_rect), Some(to_header_rect)) = (
+            find_header_rect(from_tab_snapshot),
+            find_header_rect(to_tab_snapshot),
+        ) {
+            stack_header.header_rect = interpolate_rect(from_header_rect, to_header_rect, progress);
+        }
+    }
     animated_tab_snapshot
 }
 
-/// Interpolate one pane rectangle without overshoot.
-fn interpolate_optional_rect(
-    from_rect: Option<CoreRect>,
-    to_rect: Option<CoreRect>,
-    progress: f32,
-) -> Option<CoreRect> {
-    match (from_rect, to_rect) {
-        (Some(from_rect), Some(to_rect)) => Some(interpolate_rect(from_rect, to_rect, progress)),
-        (Some(from_rect), None) if progress < 1.0 => Some(CoreRect::from_origin_and_size(
-            from_rect.origin,
-            interpolate_size(
-                from_rect.size,
-                Size {
-                    column_count: 0,
-                    row_count: 0,
-                },
-                progress,
-            ),
-        )),
-        (None, Some(to_rect)) if progress > 0.0 => Some(CoreRect::from_origin_and_size(
-            to_rect.origin,
-            interpolate_size(
-                Size {
-                    column_count: 0,
-                    row_count: 0,
-                },
-                to_rect.size,
-                progress,
-            ),
-        )),
-        _ => None,
-    }
-}
-
-/// Interpolate a rectangle drawn in both frames: origin and size each move
-/// `progress` of the way from `from_rect` to `to_rect`.
-pub(crate) fn interpolate_rect(from_rect: CoreRect, to_rect: CoreRect, progress: f32) -> CoreRect {
+/// The content rect of a pane box drawn at `outer_rect`, as far inside each
+/// of its edges as `to_content_rect` is inside the edges of `to_outer_rect`.
+/// A box with no room for that has a content rect of no cells.
+fn place_content_rect(
+    outer_rect: CoreRect,
+    to_outer_rect: CoreRect,
+    to_content_rect: CoreRect,
+) -> CoreRect {
+    let left_cell_count = to_content_rect
+        .origin
+        .column
+        .saturating_sub(to_outer_rect.origin.column);
+    let top_cell_count = to_content_rect
+        .origin
+        .row
+        .saturating_sub(to_outer_rect.origin.row);
+    let column_cell_count = to_outer_rect
+        .size
+        .column_count
+        .saturating_sub(to_content_rect.size.column_count);
+    let row_cell_count = to_outer_rect
+        .size
+        .row_count
+        .saturating_sub(to_content_rect.size.row_count);
     CoreRect::from_origin_and_size(
-        interpolate_point(from_rect.origin, to_rect.origin, progress),
-        interpolate_size(from_rect.size, to_rect.size, progress),
+        Point {
+            column: outer_rect.origin.column.saturating_add(left_cell_count),
+            row: outer_rect.origin.row.saturating_add(top_cell_count),
+        },
+        Size {
+            column_count: outer_rect
+                .size
+                .column_count
+                .saturating_sub(column_cell_count),
+            row_count: outer_rect.size.row_count.saturating_sub(row_cell_count),
+        },
     )
-}
-
-fn interpolate_point(from_point: Point, to_point: Point, progress: f32) -> Point {
-    Point {
-        column: interpolate_coordinate(from_point.column, to_point.column, progress),
-        row: interpolate_coordinate(from_point.row, to_point.row, progress),
-    }
-}
-
-fn interpolate_size(from_size: Size, to_size: Size, progress: f32) -> Size {
-    Size {
-        column_count: interpolate_coordinate(
-            from_size.column_count,
-            to_size.column_count,
-            progress,
-        ),
-        row_count: interpolate_coordinate(from_size.row_count, to_size.row_count, progress),
-    }
-}
-
-fn interpolate_coordinate(from_coordinate: u16, to_coordinate: u16, progress: f32) -> u16 {
-    let from_coordinate = f32::from(from_coordinate);
-    let to_coordinate = f32::from(to_coordinate);
-    (from_coordinate + (to_coordinate - from_coordinate) * progress)
-        .round()
-        .clamp(0.0, f32::from(u16::MAX)) as u16
 }
 
 /// Project a core cell rectangle into one ratatui screen rectangle.
@@ -1720,6 +1601,7 @@ fn build_resize_runtime_event(client_id: ClientId, window_size: WindowSize) -> R
         client_id,
         viewport_size,
         pane_area: Some(crate::compute_core_pane_area(viewport_size)),
+        can_pan_panes: false,
         cell_size: compute_pixel_cell_size(window_size),
     }
 }
@@ -1844,8 +1726,7 @@ pub(crate) fn post_config_findings(
             viewer_client.post_core_notification(
                 NotificationSeverity::Warning,
                 &format!(
-                    "keybinding.kdl was not applied: {fatal_diagnostic}; `koshi keys conflicts` \
-                     lists every finding"
+                    "keybinding.kdl was not applied: {fatal_diagnostic}. To see every finding, run `koshi keys conflicts`."
                 ),
                 NonZeroU32::MIN,
                 created_at,
@@ -1885,8 +1766,6 @@ pub(crate) struct FrameInputs {
     /// The rows of the open keybinding hint popup, or `None` while it is
     /// closed.
     keybinding_hint_popup_content: Option<Arc<KeybindingHintPopupContent>>,
-    /// The text of the prompt card, or `None` while no card shows.
-    prompt_card_text: Option<String>,
     /// The peer cursor markers of the frame drawn from these inputs
     /// ([`FrameGeometry::get_peer_cursor_markers`]).
     peer_cursor_markers: FramePeerCursorMarkers,
@@ -1932,7 +1811,6 @@ impl FrameInputs {
             has_placement_state,
             notification_revision,
             keybinding_hint_popup_content,
-            prompt_card_text,
             peer_cursor_markers: _,
             pane_chip_groups: _,
             tooltip: _,
@@ -1953,7 +1831,6 @@ impl FrameInputs {
             || self.terminal_size != *terminal_size
             || self.notification_revision != *notification_revision
             || self.keybinding_hint_popup_content != *keybinding_hint_popup_content
-            || self.prompt_card_text != *prompt_card_text
         {
             return None;
         }
@@ -1965,6 +1842,41 @@ impl FrameInputs {
             next_frame_geometry,
         )
     }
+}
+
+/// With `has_cleared_entries`, put the hint of
+/// `core:undo-notification-clear` ahead of the other hints of its modifier
+/// group in `keymap_hints`. Else remove that hint.
+fn show_undo_hint_while_a_clear_can_be_undone(
+    keymap_hints: &mut KeymapHints,
+    has_cleared_entries: bool,
+) {
+    let undo_action_reference = ActionReference::from_core_action_name("undo-notification-clear")
+        .expect("the name of the undo action is a valid action name");
+    let hint_bindings = Arc::make_mut(&mut keymap_hints.hint_bindings);
+    if has_cleared_entries {
+        for hint_binding in hint_bindings {
+            if hint_binding.action_reference == undo_action_reference {
+                hint_binding.is_pinned = true;
+            }
+        }
+    } else {
+        hint_bindings.retain(|hint_binding| hint_binding.action_reference != undo_action_reference);
+    }
+}
+
+/// Keep in `keymap_hints` only the keys that do what their label says while
+/// the session list's find runs: every letter goes to the filter, and `Esc`
+/// clears it.
+fn keep_hints_of_the_session_list_find(keymap_hints: &mut KeymapHints) {
+    Arc::make_mut(&mut keymap_hints.hint_bindings).retain(|hint_binding| {
+        matches!(
+            hint_binding.action_reference.action_name.get_name(),
+            "open-selected-session-list-row"
+                | "toggle-session-list"
+                | "toggle-keybinding-hint-popup"
+        )
+    });
 }
 
 /// Draw `displayed_snapshot`, the frame in the pane layout shown to the user,
@@ -2039,7 +1951,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
     last_window_title: &mut String,
     last_cursor_style: &mut Option<CursorStyle>,
     placement_snapshot: Option<&PlacementSnapshot>,
-    placement_display_tab_snapshot: Option<&PlacementTabSnapshot>,
+    placement_display_tab_snapshot: Option<&TabSnapshot>,
     client_chip_groups: &PaintedClientChipGroups,
 ) -> Result<(), PaintError<B::Error>> {
     let displayed_snapshot = Arc::new(displayed_snapshot);
@@ -2047,7 +1959,7 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
     let is_window_title_changed = window_title_text != *last_window_title;
     let cursor_style = get_cursor_style(&displayed_snapshot);
     let is_cursor_style_changed = cursor_style != *last_cursor_style;
-    let keymap_hints = client.keymap_catalog.build_frame_hints(
+    let mut keymap_hints = client.keymap_catalog.build_frame_hints(
         frame_paint.lock_mode,
         frame_paint.is_mouse_selection_enabled,
         is_focused_pane_floating(
@@ -2055,6 +1967,15 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
             &displayed_snapshot.client_snapshot,
         ),
     );
+    if frame_paint.lock_mode == LockMode::NotificationCenter {
+        show_undo_hint_while_a_clear_can_be_undone(
+            &mut keymap_hints,
+            client.notification_history.has_cleared_entries(),
+        );
+    }
+    if client.is_session_list_finding() {
+        keep_hints_of_the_session_list_find(&mut keymap_hints);
+    }
     let terminal_size = client.get_viewport_size();
     let render_area = Rect::new(0, 0, terminal_size.column_count, terminal_size.row_count);
     let frame_geometry = build_frame_geometry_with_client_chip_groups(
@@ -2139,7 +2060,6 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
             || frame_paint.placement_presentation.is_some(),
         notification_revision: frame_paint.notification_revision,
         keybinding_hint_popup_content: frame_paint.keybinding_hint_popup_content.clone(),
-        prompt_card_text: frame_paint.prompt_card_text.clone(),
         peer_cursor_markers: frame_geometry.get_peer_cursor_markers().clone(),
         pane_chip_groups: frame_geometry.get_pane_chip_groups().clone(),
         tooltip: frame_geometry.get_tooltip().cloned(),
@@ -2179,7 +2099,6 @@ pub(crate) fn paint_frame_with_writer<B: Backend, W: Write>(
                         keybinding_hint_popup_content: frame_inputs
                             .keybinding_hint_popup_content
                             .as_deref(),
-                        prompt_card_text: frame_inputs.prompt_card_text.as_deref(),
                         drawn_rows,
                     }
                     .render(render_area, frame_buffer);
@@ -2266,27 +2185,30 @@ pub(crate) fn resolve_cursor_style_command(cursor_style: CursorStyle) -> SetCurs
 }
 
 /// The outer emulator's window title for one frame: the session name, plus
-/// `" | "` and the focused pane's resolved title when that pane is in
-/// `render_snapshot.pane_snapshots` and its title is a non-empty string.
+/// `" | "` and the focused pane's name and folder when that pane is in
+/// `render_snapshot.pane_snapshots` and has either.
 ///
-/// Session `"quiet-lake"` with the focused pane titled `"htop"` results in
-/// `"quiet-lake | htop"`. No focused pane, a focused pane missing from
-/// `render_snapshot.pane_snapshots`, no title, or an empty title all result in
-/// `"quiet-lake"`.
+/// Session `"quiet-lake"` with the focused pane named `"zsh"` in `"~/api"`
+/// results in `"quiet-lake | zsh  ~/api"`. No focused pane, a focused pane
+/// missing from `render_snapshot.pane_snapshots`, or a pane with no name and
+/// no folder all result in `"quiet-lake"`.
 pub(crate) fn build_window_title(render_snapshot: &RenderSnapshot) -> String {
-    let focused_pane_title = render_snapshot
+    let session_name = &render_snapshot.session_snapshot.session_name;
+    let pane_label = render_snapshot
         .client_snapshot
         .focused_pane_id
         .and_then(|focused_pane_id| render_snapshot.find_pane_snapshot(focused_pane_id))
-        .and_then(|pane_snapshot| pane_snapshot.pane_title.as_deref());
-    match focused_pane_title {
-        Some(pane_title) if !pane_title.is_empty() => {
-            format!(
-                "{} | {pane_title}",
-                render_snapshot.session_snapshot.session_name
+        .map(|pane_snapshot| {
+            fit_pane_label(
+                pane_snapshot.pane_name.as_deref(),
+                pane_snapshot.pane_folder.as_deref(),
+                u16::MAX,
             )
-        }
-        _ => render_snapshot.session_snapshot.session_name.clone(),
+            .into_text()
+        });
+    match pane_label {
+        Some(pane_label) if !pane_label.is_empty() => format!("{session_name} | {pane_label}"),
+        _ => session_name.clone(),
     }
 }
 

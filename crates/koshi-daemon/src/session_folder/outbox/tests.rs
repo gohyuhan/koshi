@@ -217,6 +217,8 @@ fn open_deletes_an_unreadable_meta_with_no_data() {
         new_unix_mode: None,
         moved_from: None,
         replaced_entry_number: None,
+        desk_may_hold: None,
+        desk_may_lack: false,
         path_names: vec!["notes.txt".to_string()],
         base_version: "version-1".to_string(),
         base_file_length_bytes: 10,
@@ -283,6 +285,8 @@ fn adopt_writes_the_outbox_meta_before_it_moves_the_data() {
             new_unix_mode: None,
             moved_from: None,
             replaced_entry_number: None,
+            desk_may_hold: None,
+            desk_may_lack: false,
             path_names: Vec::new(),
             base_version: String::new(),
             base_file_length_bytes: 0,
@@ -380,6 +384,8 @@ fn adopt_moves_an_unreadable_spool_file_into_an_unreadable_entry() {
             new_unix_mode: None,
             moved_from: None,
             replaced_entry_number: None,
+            desk_may_hold: None,
+            desk_may_lack: false,
             path_names: path_names.clone(),
             base_version: "version-1".to_string(),
             base_file_length_bytes: 10,
@@ -1267,6 +1273,7 @@ fn rename_draft_over_notes(outbox: &Outbox, source_folder: &Path, draft_length_b
                 uncovered_write: &uncovered_write,
             }),
             7,
+            false,
         )
         .expect("the rename is stored");
 }
@@ -1432,6 +1439,7 @@ fn a_rename_that_cannot_be_stored_changes_no_name() {
             uncovered_write: &uncovered_write,
         }),
         7,
+        false,
     );
 
     assert!(
@@ -1482,6 +1490,7 @@ fn a_deletion_of_a_moved_file_waits_to_be_sent_only_while_the_moved_file_does() 
             &make_file_attributes("version-1"),
             None,
             7,
+            false,
         )
         .expect("the rename is stored");
     assert!(outbox.has_entry_to_send_under(&["home".to_string()]));

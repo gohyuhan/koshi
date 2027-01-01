@@ -42,7 +42,8 @@ fn build_engine_pane_snapshot(
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: None,
+        pane_name: None,
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index,
             column_index,
@@ -534,7 +535,7 @@ fn the_structure_travels_again_only_after_it_changes() {
     )
     .expect("a first update is sent");
 
-    render_snapshot.pane_snapshots[0].pane_title = Some(String::from("~/work"));
+    render_snapshot.pane_snapshots[0].pane_name = Some(String::from("~/work"));
     let (painted_update_parts, received_painted_frame) = carry_painted_update(
         &mut painted_update_sender,
         &mut painted_update_receiver,

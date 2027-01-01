@@ -15,7 +15,7 @@
 use std::fmt::Display;
 use std::path::Path;
 
-use kdl::KdlDocument;
+use kdl::{KdlDocument, KdlEntry, KdlNode};
 use miette::SourceSpan;
 use thiserror::Error;
 
@@ -115,9 +115,10 @@ pub enum MigrationError {
 /// Lists the schema problems of one file, given its path, its text, and the
 /// KDL document parsed from that text.
 type ListSchemaProblemsFunction = fn(ConfigFileKind, &Path, &str, &KdlDocument) -> Vec<String>;
-/// Migrates one file to the next schema version, given its path, its text, and
-/// the KDL document parsed from that text.
-type MigrateConfigFunction = fn(&Path, &str, &KdlDocument) -> Result<String, MigrationError>;
+/// Migrates one file to the next schema version, given its kind, its path, its
+/// text, and the KDL document parsed from that text.
+type MigrateConfigFunction =
+    fn(ConfigFileKind, &Path, &str, &KdlDocument) -> Result<String, MigrationError>;
 
 #[derive(Clone, Copy)]
 struct ConfigSchema {
@@ -134,6 +135,11 @@ const CONFIG_SCHEMAS: &[ConfigSchema] = &[
     },
     ConfigSchema {
         schema_version: 2,
+        list_schema_problems,
+        migrate_to_next_schema: Some(migrate_schema_two_to_three),
+    },
+    ConfigSchema {
+        schema_version: 3,
         list_schema_problems,
         migrate_to_next_schema: None,
     },
@@ -327,8 +333,12 @@ fn migrate_with_registry(
             }
             None => (config_source_text, source_document),
         };
-        let migrated_source =
-            migrate_to_next_schema(config_path, step_source_text, step_source_document)?;
+        let migrated_source = migrate_to_next_schema(
+            config_file_kind,
+            config_path,
+            step_source_text,
+            step_source_document,
+        )?;
         let (migrated_document, declared_schema_version) =
             parse_versioned_config_document(config_path, &migrated_source, current_schema_version)?;
         if declared_schema_version != next_schema_version {
@@ -537,11 +547,129 @@ fn build_version_error(
     }
 }
 
+/// The action reference that schema 2 names the refusal of a download offer
+/// with.
+const DECLINE_DOWNLOAD_ACTION_REFERENCE: &str = "core:decline-selected-download";
+
+/// The action reference of schema 3 for the refusal of a download offer, as a
+/// quoted KDL string.
+const DENY_DOWNLOAD_ACTION_REFERENCE_KDL_TEXT: &str = "\"core:deny-selected-download\"";
+
+/// `config_source_text` as version 2: the version number.
 fn migrate_schema_one_to_two(
+    _config_file_kind: ConfigFileKind,
     config_path: &Path,
     config_source_text: &str,
     config_document: &KdlDocument,
 ) -> Result<String, MigrationError> {
+    let version_span = find_schema_version_span(config_path, config_source_text, config_document)?;
+    Ok(replace_source_spans(
+        config_source_text,
+        &mut [(version_span, "2")],
+    ))
+}
+
+/// `config_source_text` as version 3: the version number, and, in a
+/// keybinding file, the action argument of each `bind` node in a `mode`
+/// block that names `core:decline-selected-download`, in any KDL string form,
+/// as `"core:deny-selected-download"`. Every other byte stays.
+///
+/// Example: `mode "normal" { bind "x" #"core:decline-selected-download"# }`
+/// becomes `mode "normal" { bind "x" "core:deny-selected-download" }`. The
+/// profile line `env "LABEL" "core:decline-selected-download"` stays.
+fn migrate_schema_two_to_three(
+    config_file_kind: ConfigFileKind,
+    config_path: &Path,
+    config_source_text: &str,
+    config_document: &KdlDocument,
+) -> Result<String, MigrationError> {
+    let version_span = find_schema_version_span(config_path, config_source_text, config_document)?;
+    let mut source_replacements = vec![(version_span, "3")];
+    if config_file_kind == ConfigFileKind::Keybinding {
+        source_replacements.extend(
+            list_decline_download_action_spans(config_document)
+                .map(|action_span| (action_span, DENY_DOWNLOAD_ACTION_REFERENCE_KDL_TEXT)),
+        );
+    }
+    Ok(replace_source_spans(
+        config_source_text,
+        &mut source_replacements,
+    ))
+}
+
+/// The span of the value of the action argument of each `bind` node in a
+/// `mode` block of `keybinding_document` that names
+/// `core:decline-selected-download`. A `bind` node counts when it holds two
+/// unnamed arguments, as the keybinding parser reads it.
+fn list_decline_download_action_spans(
+    keybinding_document: &KdlDocument,
+) -> impl Iterator<Item = SourceSpan> + '_ {
+    keybinding_document
+        .nodes()
+        .iter()
+        .filter(|kdl_node| kdl_node.name().value() == "mode")
+        .filter_map(KdlNode::children)
+        .flat_map(KdlDocument::nodes)
+        .filter(|mode_block_child| mode_block_child.name().value() == "bind")
+        .filter_map(|bind_node| match bind_node.entries() {
+            [key_entry, action_entry]
+                if key_entry.name().is_none()
+                    && action_entry.name().is_none()
+                    && action_entry.value().as_string()
+                        == Some(DECLINE_DOWNLOAD_ACTION_REFERENCE) =>
+            {
+                Some(find_entry_value_span(action_entry))
+            }
+            _ => None,
+        })
+}
+
+/// The span of the value text of `kdl_entry`, after its type annotation: the
+/// last bytes of the entry's span, as many as the value's source text holds.
+///
+/// Example: the entry `(action)"core:quit"` at offset `10` gives the span
+/// of `"core:quit"`, offset `18` and length `11`.
+fn find_entry_value_span(kdl_entry: &KdlEntry) -> SourceSpan {
+    let entry_span = kdl_entry.span();
+    let value_byte_count = kdl_entry.format().map_or(entry_span.len(), |entry_format| {
+        entry_format.value_repr.len()
+    });
+    SourceSpan::new(
+        (entry_span.offset() + entry_span.len() - value_byte_count).into(),
+        value_byte_count,
+    )
+}
+
+/// `source_text` with the text of each of `source_replacements` in the place
+/// of its span. The spans do not overlap.
+fn replace_source_spans(
+    source_text: &str,
+    source_replacements: &mut [(SourceSpan, &str)],
+) -> String {
+    source_replacements.sort_by_key(|(replaced_span, _)| replaced_span.offset());
+    let mut replaced_source = String::with_capacity(source_text.len());
+    let mut copied_byte_count = 0;
+    for (replaced_span, replacement_text) in source_replacements.iter() {
+        replaced_source.push_str(&source_text[copied_byte_count..replaced_span.offset()]);
+        replaced_source.push_str(replacement_text);
+        copied_byte_count = replaced_span.offset() + replaced_span.len();
+    }
+    replaced_source.push_str(&source_text[copied_byte_count..]);
+    replaced_source
+}
+
+/// The span of the number the `version` node of `config_document` declares.
+/// `config_document` is parsed from `config_source_text`, the text of the
+/// file at `config_path`.
+///
+/// # Errors
+/// [`MigrationError::Version`] when no `version` node exists or it holds no
+/// argument.
+fn find_schema_version_span(
+    config_path: &Path,
+    config_source_text: &str,
+    config_document: &KdlDocument,
+) -> Result<SourceSpan, MigrationError> {
     let version_node = config_document
         .nodes()
         .iter()
@@ -562,14 +690,7 @@ fn migrate_schema_one_to_two(
             "`version` takes exactly one integer argument",
         )
     })?;
-    let version_span = version_entry.span();
-    let version_start = version_span.offset();
-    let version_end = version_start + version_span.len();
-    let mut migrated_source = String::with_capacity(config_source_text.len() + 1);
-    migrated_source.push_str(&config_source_text[..version_start]);
-    migrated_source.push('2');
-    migrated_source.push_str(&config_source_text[version_end..]);
-    Ok(migrated_source)
+    Ok(version_entry.span())
 }
 
 fn find_schema_by_version(

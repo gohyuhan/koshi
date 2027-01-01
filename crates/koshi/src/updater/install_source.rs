@@ -73,6 +73,41 @@ pub(super) fn resolve_install_source(program_path: &Path, is_release_build: bool
     InstallSource::Release(ReleaseInstall::Standalone)
 }
 
+/// The path that runs the program at `program_path` also after an update of
+/// it.
+///
+/// - A Homebrew keg: `<prefix>/opt/<formula>/bin/koshi`, the link that
+///   Homebrew points at the newest keg of the formula.
+/// - A Scoop version folder: `<root>\apps\koshi\current\koshi.exe`.
+/// - Every other program, and a keg or a Scoop folder with no such file:
+///   `program_path`.
+///
+/// Example: `/opt/homebrew/Cellar/koshi/0.8.0/bin/koshi` gives
+/// `/opt/homebrew/opt/koshi/bin/koshi`.
+pub(crate) fn find_update_surviving_path(program_path: &Path) -> PathBuf {
+    let surviving_path = std::fs::canonicalize(program_path)
+        .ok()
+        .and_then(|program_file_path| {
+            if let Some(ReleaseInstall::Homebrew {
+                brew_path,
+                formula_name,
+            }) = find_homebrew_install(&program_file_path)
+            {
+                let prefix = brew_path.parent()?.parent()?;
+                return Some(prefix.join("opt").join(formula_name).join("bin/koshi"));
+            }
+            if is_scoop_install(&program_file_path) {
+                // Built from the given path. A canonical Windows path starts `\\?`.
+                let app_directory = program_path.parent()?.parent()?;
+                return Some(app_directory.join("current").join("koshi.exe"));
+            }
+            None
+        });
+    surviving_path
+        .filter(|surviving_path| surviving_path.is_file())
+        .unwrap_or_else(|| program_path.to_path_buf())
+}
+
 /// The Homebrew keg the program file at `program_file_path` sits in, as
 /// [`resolve_install_source`] states, or `None` when it sits in none.
 fn find_homebrew_install(program_file_path: &Path) -> Option<ReleaseInstall> {

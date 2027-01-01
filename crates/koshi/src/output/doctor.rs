@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::doctor::{DoctorCheckRow, Verdict};
+use koshi_core::notification::end_sentence;
 
 /// Render a `doctor` answer.
 #[must_use]
@@ -41,8 +42,8 @@ fn build_doctor_row(check_row: &DoctorCheckRow) -> DoctorRow {
     DoctorRow {
         check_name: check_row.check_name,
         verdict: format_verdict_cell(check_row.outcome.verdict),
-        reason: check_row.outcome.reason.clone(),
-        help: check_row.outcome.help.clone(),
+        reason: end_sentence(&check_row.outcome.reason),
+        help: check_row.outcome.help.as_deref().map(end_sentence),
         detail: check_row.outcome.detail.clone(),
     }
 }

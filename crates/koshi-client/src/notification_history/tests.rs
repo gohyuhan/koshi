@@ -716,7 +716,7 @@ fn a_repeat_of_a_held_entry_that_a_resync_carries_moves_to_the_newest_place_as_u
 fn a_post_that_takes_the_place_of_a_held_entry_replaces_its_text_in_one_card() {
     let mut notification_history = NotificationHistory::from_client_id(ClientId::new());
     let (session_id, mut session_queue) = create_session_queue();
-    post_to_session(&mut session_queue, "pane …a1b2 killed by signal 9");
+    post_to_session(&mut session_queue, "pane …a1b2 killed by signal 9.");
     let disconnected_entry = session_queue
         .post_core_entry(
             NotificationSeverity::Info,
@@ -756,7 +756,7 @@ fn a_post_that_takes_the_place_of_a_held_entry_replaces_its_text_in_one_card() {
     assert_eq!(
         list_merged_texts_with_repeat_counts(&notification_history),
         vec![
-            ("pane …a1b2 killed by signal 9".to_string(), 1),
+            ("pane …a1b2 killed by signal 9.".to_string(), 1),
             ("bob (2) reconnected".to_string(), 2),
         ]
     );
@@ -832,6 +832,8 @@ fn a_repeat_of_a_held_entry_that_a_resync_carries_while_the_center_is_open_moves
         Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: Some(get_entry_id_by_text(&notification_history, "own")),
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille: 0,
         })
     );
@@ -1303,6 +1305,8 @@ fn entries_that_arrive_while_the_center_is_closed_count_as_unread() {
         Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: Some(get_entry_id_by_text(&notification_history, "b")),
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille: 0,
         })
     );
@@ -1459,6 +1463,8 @@ fn clearing_removes_every_entry_and_count_and_keeps_the_open_center_at_its_top_w
         Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: false,
+            has_cleared_entries: true,
             hidden_per_mille: 0,
         })
     );
@@ -1468,7 +1474,7 @@ fn clearing_removes_every_entry_and_count_and_keeps_the_open_center_at_its_top_w
 fn a_resync_after_a_clear_brings_back_no_cleared_entry() {
     let mut notification_history = NotificationHistory::from_client_id(ClientId::new());
     let (session_id, mut session_queue) = create_session_queue();
-    post_to_session(&mut session_queue, "pane …a1b2 killed by signal 9");
+    post_to_session(&mut session_queue, "pane …a1b2 killed by signal 9.");
     let older_queue = session_queue.clone();
     post_to_session(&mut session_queue, "pane …c3d4 exited 101");
     notification_history
@@ -1869,6 +1875,8 @@ fn opening_the_center_selects_the_newest_entry_and_an_empty_center_selects_none(
         Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: false,
+            has_cleared_entries: false,
             hidden_per_mille: 0,
         })
     );
@@ -2446,7 +2454,7 @@ fn a_waiting_preview_goes_at_its_turn_when_the_viewer_switched_to_its_pane() {
     let pane_id = PaneId::new();
     let (mut notification_history, _, mut session_queue) = build_history_with_session_queue();
     for (text, subject) in [
-        ("pane …77c0 killed by signal 9", None),
+        ("pane …77c0 killed by signal 9.", None),
         (
             "agents › pane …a1b2 · codex: blocked",
             build_blocked_pane_subject(pane_id),
@@ -2479,7 +2487,7 @@ fn a_waiting_preview_goes_at_its_turn_when_the_viewer_switched_to_its_pane() {
     assert_eq!(
         list_merged_texts(&notification_history),
         vec![
-            "pane …77c0 killed by signal 9".to_owned(),
+            "pane …77c0 killed by signal 9.".to_owned(),
             "agents › pane …a1b2 · codex: blocked".to_owned(),
         ]
     );
@@ -2531,7 +2539,7 @@ fn a_pane_that_stops_waiting_or_closes_withdraws_its_toast_and_keeps_its_entry()
     let newest_entry = get_newest_entry(&notification_history);
     assert_eq!(
         find_shown_toast_content(&notification_history),
-        Some((NotificationToastContent::Entry(&newest_entry), 500))
+        Some((NotificationToastContent::Entry(&newest_entry), 875))
     );
     notification_history.advance_notification_clocks(
         start + Duration::from_millis(2500),
@@ -2609,7 +2617,7 @@ fn a_pane_that_waits_again_while_its_toast_withdraws_turns_the_toast_back_unless
         assert_eq!(newest_entry.repeat_count, 2);
         assert_eq!(
             find_shown_toast_content(&notification_history),
-            (!is_pane_drawn).then_some((NotificationToastContent::Entry(&newest_entry), 500)),
+            (!is_pane_drawn).then_some((NotificationToastContent::Entry(&newest_entry), 875)),
             "the frame draws the pane: {is_pane_drawn}"
         );
         assert_eq!(
@@ -3078,7 +3086,7 @@ fn a_toast_about_no_pane_and_an_entry_the_history_does_not_hold_name_no_focus_pa
     post_and_take_about_subject(
         &mut notification_history,
         &mut session_queue,
-        "pane …77c0 killed by signal 9",
+        "pane …77c0 killed by signal 9.",
         None,
     );
     assert_eq!(notification_history.find_toast_focus_pane_id(), None);

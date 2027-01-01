@@ -831,7 +831,7 @@ fn step_four_turns_a_shown_recovery_notice_into_one_session_not_restored_error()
     assert_eq!(notification_entry.severity, NotificationSeverity::Error);
     assert_eq!(
         notification_entry.text,
-        "the session could not be restored after the restart; a new shell started"
+        "The session could not be restored after the restart. A new shell started."
     );
     assert_eq!(notification_entry.repeat_count, 1);
     assert!(notification_entry.created_at >= migrated_at);
@@ -1068,7 +1068,7 @@ fn step_five_converts_every_session_client_queued_entry_and_saved_view_record_to
                     "P0": {"pane_id": "P0", "spawn_spec": null, "working_directory": null}
                 }},
                 "notification_queue": {"queued_entries": [
-                    {"severity": "Error", "text": "pane …a1b2 killed by signal 9"},
+                    {"severity": "Error", "text": "pane …a1b2 killed by signal 9."},
                     {"severity": "Warning", "text": "koshi.kdl: unknown key `tab-bar`"}
                 ]}
             }
@@ -1185,7 +1185,7 @@ fn step_five_converts_every_session_client_queued_entry_and_saved_view_record_to
                     "notification_queue": {"queued_entries": [
                         {
                             "severity": "Error",
-                            "text": "pane …a1b2 killed by signal 9",
+                            "text": "pane …a1b2 killed by signal 9.",
                             "subject": null
                         },
                         {

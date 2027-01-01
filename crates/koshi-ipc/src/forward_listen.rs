@@ -666,7 +666,9 @@ impl Default for ForwardListenerSignal {
 
 /// Bind `listen_end` on this machine.
 ///
-/// With no bind address a TCP end binds `127.0.0.1` and `::1`. With
+/// With no bind address a TCP end binds `127.0.0.1` and `::1`, and a port
+/// other than 0 that another socket holds on `0.0.0.0` or `::` refuses as
+/// taken. With
 /// `\"*\"` it binds `0.0.0.0` and `::`. With another address it binds
 /// each address the name resolves to. Port 0 binds the first address
 /// to a free port and the rest to that port, reallocating when the
@@ -1098,26 +1100,35 @@ fn is_address_family_unavailable(bind_error: &io::Error) -> bool {
 /// changes nothing). IPv4 binds through std.
 fn bind_tcp_listener(socket_address: std::net::SocketAddr) -> io::Result<TcpListener> {
     match socket_address {
-        std::net::SocketAddr::V6(address_v6) => bind_ipv6_tcp_listener(address_v6),
+        std::net::SocketAddr::V6(_) => bind_tcp_socket(socket_address, true),
         std::net::SocketAddr::V4(_) => TcpListener::bind(socket_address),
     }
 }
 
-/// Bind one IPv6 TCP listener with `IPV6_V6ONLY` set before the bind.
-/// The socket closes on exec: Linux creates it with `SOCK_CLOEXEC`, and
-/// every other Unix system sets `FD_CLOEXEC` on it right after
-/// `socket` returns. Unix only.
+/// Bind one TCP socket on `socket_address`, and listen on it when
+/// `should_listen` is `true`. An IPv6 socket gets `IPV6_V6ONLY` before the
+/// bind. The socket closes on exec: Linux creates it with `SOCK_CLOEXEC`, and
+/// every other Unix system sets `FD_CLOEXEC` on it right after `socket`
+/// returns. Unix only.
 #[cfg(unix)]
-fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpListener> {
+fn bind_tcp_socket(
+    socket_address: std::net::SocketAddr,
+    should_listen: bool,
+) -> io::Result<TcpListener> {
     use std::os::unix::io::FromRawFd;
 
     #[cfg(target_os = "linux")]
     let socket_type_flags = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
     let socket_type_flags = libc::SOCK_STREAM;
+    let address_family = if socket_address.is_ipv6() {
+        libc::AF_INET6
+    } else {
+        libc::AF_INET
+    };
     // SAFETY: `socket` creates a stream socket or returns -1; no
     // pointers are involved.
-    let socket_fd = unsafe { libc::socket(libc::AF_INET6, socket_type_flags, libc::IPPROTO_TCP) };
+    let socket_fd = unsafe { libc::socket(address_family, socket_type_flags, libc::IPPROTO_TCP) };
     if socket_fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1136,16 +1147,19 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
         return Err(close_on_exec_error);
     }
     let only_ipv6: libc::c_int = 1;
-    // SAFETY: `only_ipv6` outlives the call and the length names its
-    // size; the level and option name the IPv6-only flag.
-    let v6only_result = unsafe {
-        libc::setsockopt(
-            socket_fd,
-            libc::IPPROTO_IPV6,
-            libc::IPV6_V6ONLY,
-            (&only_ipv6 as *const libc::c_int).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
+    let v6only_result = if socket_address.is_ipv6() {
+        // SAFETY: `only_ipv6` outlives the call and the length names its size.
+        unsafe {
+            libc::setsockopt(
+                socket_fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                (&only_ipv6 as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        }
+    } else {
+        0
     };
     if v6only_result != 0 {
         let set_error = io::Error::last_os_error();
@@ -1165,34 +1179,59 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         )
     };
-    // SAFETY: an all-zero `sockaddr_in6` is valid; every field this
-    // bind reads is written below before the call.
-    let mut socket_address_in6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-    socket_address_in6.sin6_family =
-        libc::sa_family_t::try_from(libc::AF_INET6).expect("AF_INET6 fits a sa_family_t");
-    socket_address_in6.sin6_port = address_v6.port().to_be();
-    socket_address_in6.sin6_flowinfo = address_v6.flowinfo();
-    socket_address_in6.sin6_addr = libc::in6_addr {
-        s6_addr: address_v6.ip().octets(),
-    };
-    socket_address_in6.sin6_scope_id = address_v6.scope_id();
-    // SAFETY: `socket_address_in6` is fully written above and outlives
-    // the call; its size is the bind length.
-    let bind_result = unsafe {
-        libc::bind(
-            socket_fd,
-            (&socket_address_in6 as *const libc::sockaddr_in6).cast::<libc::sockaddr>(),
-            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-        )
+    let bind_result = match socket_address {
+        std::net::SocketAddr::V4(address_v4) => {
+            // SAFETY: an all-zero `sockaddr_in` is valid; every field this
+            // bind reads is written below before the call.
+            let mut socket_address_in: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            socket_address_in.sin_family =
+                libc::sa_family_t::try_from(libc::AF_INET).expect("AF_INET fits a sa_family_t");
+            socket_address_in.sin_port = address_v4.port().to_be();
+            socket_address_in.sin_addr.s_addr = u32::from_ne_bytes(address_v4.ip().octets());
+            // SAFETY: `socket_address_in` is fully written above and outlives
+            // the call; its size is the bind length.
+            unsafe {
+                libc::bind(
+                    socket_fd,
+                    (&socket_address_in as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+        }
+        std::net::SocketAddr::V6(address_v6) => {
+            // SAFETY: an all-zero `sockaddr_in6` is valid; every field this
+            // bind reads is written below before the call.
+            let mut socket_address_in6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            socket_address_in6.sin6_family =
+                libc::sa_family_t::try_from(libc::AF_INET6).expect("AF_INET6 fits a sa_family_t");
+            socket_address_in6.sin6_port = address_v6.port().to_be();
+            socket_address_in6.sin6_flowinfo = address_v6.flowinfo();
+            socket_address_in6.sin6_addr = libc::in6_addr {
+                s6_addr: address_v6.ip().octets(),
+            };
+            socket_address_in6.sin6_scope_id = address_v6.scope_id();
+            // SAFETY: `socket_address_in6` is fully written above and outlives
+            // the call; its size is the bind length.
+            unsafe {
+                libc::bind(
+                    socket_fd,
+                    (&socket_address_in6 as *const libc::sockaddr_in6).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        }
     };
     if bind_result != 0 {
         let bind_error = io::Error::last_os_error();
         close_on_error(socket_fd);
         return Err(bind_error);
     }
-    // SAFETY: `socket` returned `socket_fd` and the bind above left it
-    // listening-ready; `listen` takes only the fd and a backlog.
-    let listen_result = unsafe { libc::listen(socket_fd, 128) };
+    let listen_result = if should_listen {
+        // SAFETY: `listen` takes only the socket and a backlog.
+        unsafe { libc::listen(socket_fd, 128) }
+    } else {
+        0
+    };
     if listen_result != 0 {
         let listen_error = io::Error::last_os_error();
         close_on_error(socket_fd);
@@ -1203,17 +1242,26 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
     Ok(unsafe { TcpListener::from_raw_fd(socket_fd) })
 }
 
-/// Bind one IPv6 TCP listener with `IPV6_V6ONLY` set before the bind.
-/// Windows defaults the flag on; setting it changes nothing there and
-/// keeps one rule for every OS. The socket is overlapped, and child
-/// processes do not inherit its handle.
+/// Bind one TCP socket on `socket_address`, and listen on it when
+/// `should_listen` is `true`. An IPv6 socket gets `IPV6_V6ONLY` before the
+/// bind. The socket is overlapped, and child processes do not inherit its
+/// handle.
 #[cfg(windows)]
-fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpListener> {
+fn bind_tcp_socket(
+    socket_address: std::net::SocketAddr,
+    should_listen: bool,
+) -> io::Result<TcpListener> {
     use std::os::windows::io::FromRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
-        bind, closesocket, listen, setsockopt, WSASocketW, WSAStartup, AF_INET6, IN6_ADDR,
-        IN6_ADDR_0, INVALID_SOCKET, IPPROTO_IPV6, IPPROTO_TCP, IPV6_V6ONLY, SOCKADDR_IN6,
-        SOCKADDR_IN6_0, SOCK_STREAM, WSADATA, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED,
+        bind, closesocket, listen, setsockopt, WSASocketW, WSAStartup, AF_INET, AF_INET6, IN6_ADDR,
+        IN6_ADDR_0, INVALID_SOCKET, IPPROTO_IPV6, IPPROTO_TCP, IPV6_V6ONLY, SOCKADDR, SOCKADDR_IN,
+        SOCKADDR_IN6, SOCKADDR_IN6_0, SOCK_STREAM, WSADATA, WSA_FLAG_NO_HANDLE_INHERIT,
+        WSA_FLAG_OVERLAPPED,
+    };
+    let address_family = if socket_address.is_ipv6() {
+        AF_INET6
+    } else {
+        AF_INET
     };
 
     // Winsock stands initialized before the first raw `socket` call:
@@ -1235,7 +1283,7 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
     // accepts.
     let socket_handle = unsafe {
         WSASocketW(
-            AF_INET6 as i32,
+            i32::from(address_family),
             SOCK_STREAM,
             IPPROTO_TCP,
             std::ptr::null(),
@@ -1247,16 +1295,19 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
         return Err(io::Error::last_os_error());
     }
     let only_ipv6: i32 = 1;
-    // SAFETY: `only_ipv6` outlives the call and the length names its
-    // size; the level and option name the IPv6-only flag.
-    let v6only_result = unsafe {
-        setsockopt(
-            socket_handle,
-            IPPROTO_IPV6,
-            IPV6_V6ONLY,
-            (&only_ipv6 as *const i32).cast::<u8>(),
-            std::mem::size_of::<i32>() as i32,
-        )
+    let v6only_result = if socket_address.is_ipv6() {
+        // SAFETY: `only_ipv6` outlives the call and the length names its size.
+        unsafe {
+            setsockopt(
+                socket_handle,
+                IPPROTO_IPV6,
+                IPV6_V6ONLY,
+                (&only_ipv6 as *const i32).cast::<u8>(),
+                std::mem::size_of::<i32>() as i32,
+            )
+        }
+    } else {
+        0
     };
     if v6only_result != 0 {
         let set_error = io::Error::last_os_error();
@@ -1266,28 +1317,48 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
         }
         return Err(set_error);
     }
-    let socket_address_in6 = SOCKADDR_IN6 {
-        sin6_family: AF_INET6,
-        sin6_port: address_v6.port().to_be(),
-        sin6_flowinfo: address_v6.flowinfo(),
-        sin6_addr: IN6_ADDR {
-            u: IN6_ADDR_0 {
-                Byte: address_v6.ip().octets(),
-            },
-        },
-        Anonymous: SOCKADDR_IN6_0 {
-            sin6_scope_id: address_v6.scope_id(),
-        },
-    };
-    // SAFETY: `socket_address_in6` is fully written above and outlives
-    // the call; its size is the bind length.
-    let bind_result = unsafe {
-        bind(
-            socket_handle,
-            (&socket_address_in6 as *const SOCKADDR_IN6)
-                .cast::<windows_sys::Win32::Networking::WinSock::SOCKADDR>(),
-            std::mem::size_of::<SOCKADDR_IN6>() as i32,
-        )
+    let bind_result = match socket_address {
+        std::net::SocketAddr::V4(address_v4) => {
+            // SAFETY: an all-zero `SOCKADDR_IN` is valid; every field this
+            // bind reads is written below before the call.
+            let mut socket_address_in: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+            socket_address_in.sin_family = AF_INET;
+            socket_address_in.sin_port = address_v4.port().to_be();
+            socket_address_in.sin_addr.S_un.S_addr = u32::from_ne_bytes(address_v4.ip().octets());
+            // SAFETY: `socket_address_in` is fully written above and outlives
+            // the call; its size is the bind length.
+            unsafe {
+                bind(
+                    socket_handle,
+                    (&socket_address_in as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+                    std::mem::size_of::<SOCKADDR_IN>() as i32,
+                )
+            }
+        }
+        std::net::SocketAddr::V6(address_v6) => {
+            let socket_address_in6 = SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_port: address_v6.port().to_be(),
+                sin6_flowinfo: address_v6.flowinfo(),
+                sin6_addr: IN6_ADDR {
+                    u: IN6_ADDR_0 {
+                        Byte: address_v6.ip().octets(),
+                    },
+                },
+                Anonymous: SOCKADDR_IN6_0 {
+                    sin6_scope_id: address_v6.scope_id(),
+                },
+            };
+            // SAFETY: `socket_address_in6` is fully written above and outlives
+            // the call; its size is the bind length.
+            unsafe {
+                bind(
+                    socket_handle,
+                    (&socket_address_in6 as *const SOCKADDR_IN6).cast::<SOCKADDR>(),
+                    std::mem::size_of::<SOCKADDR_IN6>() as i32,
+                )
+            }
+        }
     };
     if bind_result != 0 {
         let bind_error = io::Error::last_os_error();
@@ -1297,9 +1368,12 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
         }
         return Err(bind_error);
     }
-    // SAFETY: `WSASocketW` returned `socket_handle`; `listen` takes only
-    // the handle and a backlog.
-    let listen_result = unsafe { listen(socket_handle, 128) };
+    let listen_result = if should_listen {
+        // SAFETY: `listen` takes only the socket and a backlog.
+        unsafe { listen(socket_handle, 128) }
+    } else {
+        0
+    };
     if listen_result != 0 {
         let listen_error = io::Error::last_os_error();
         // SAFETY: `socket_handle` is the socket `WSASocketW` returned above.
@@ -1316,11 +1390,31 @@ fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpL
     Ok(unsafe { TcpListener::from_raw_socket(socket_handle as std::os::windows::io::RawSocket) })
 }
 
-/// Bind one IPv6 TCP listener where no socket API sets the flag
-/// before bind; std's bind stands.
+/// Bind one TCP socket where no socket API sets a flag before the bind:
+/// std's bind, which also listens.
 #[cfg(not(any(unix, windows)))]
-fn bind_ipv6_tcp_listener(address_v6: std::net::SocketAddrV6) -> io::Result<TcpListener> {
-    TcpListener::bind(std::net::SocketAddr::V6(address_v6))
+fn bind_tcp_socket(
+    socket_address: std::net::SocketAddr,
+    _should_listen: bool,
+) -> io::Result<TcpListener> {
+    TcpListener::bind(socket_address)
+}
+
+/// Whether another socket holds `0.0.0.0` or `::` on `port`. macOS and
+/// Windows let a loopback bind succeed beside such a socket, and the loopback
+/// socket then takes its `localhost` connections. Linux refuses that
+/// loopback bind itself.
+#[cfg(not(target_os = "linux"))]
+fn is_wildcard_port_held(port: u16) -> bool {
+    [
+        std::net::SocketAddr::from(([0, 0, 0, 0], port)),
+        std::net::SocketAddr::from(([0; 8], port)),
+    ]
+    .into_iter()
+    .any(|wildcard_address| {
+        bind_tcp_socket(wildcard_address, false)
+            .is_err_and(|bind_error| bind_error.kind() == io::ErrorKind::AddrInUse)
+    })
 }
 
 /// Bind a TCP listen end. With port 0 the first address allocated a
@@ -1374,6 +1468,12 @@ fn bind_tcp_listen_end(
         }
         if let Some(bind_refusal) = bind_refusal {
             return Err(bind_refusal);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if bind_address.is_none() && requested_port != 0 && is_wildcard_port_held(requested_port) {
+            return Err(ForwardRegisterRefusal::ListenPortTaken {
+                port: requested_port,
+            });
         }
         if has_allocation_collided {
             continue;

@@ -147,8 +147,7 @@ fn an_unknown_word_and_this_machine_are_refused() {
     assert_eq!(
         find_device_on_desk(&build_status_json(), "lap\u{1b}[2Jtop"),
         Err(format!(
-            "no Tailscale device is named lap[2Jtop; `tailscale status` lists the devices\
-             {CODE_STEP}"
+            "No Tailscale device is named lap[2Jtop. `tailscale status` lists the devices.{CODE_STEP}"
         ))
     );
     for device_word in ["desk", "100.101.102.103"] {

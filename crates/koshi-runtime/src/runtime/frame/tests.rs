@@ -124,7 +124,8 @@ fn build_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: Some(String::from("~/work")),
+        pane_name: Some(String::from("~/work")),
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
             column_index: 2,
@@ -212,6 +213,7 @@ pub(crate) fn build_render_snapshot(
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tabs_metadata: vec![
                 TabMetadata {
@@ -220,6 +222,8 @@ pub(crate) fn build_render_snapshot(
                     tab_index: 0,
                     is_active: true,
                     has_waiting_pane: false,
+                    pane_name: None,
+                    pane_folder: None,
                 },
                 TabMetadata {
                     tab_id: other_tab_id,
@@ -227,6 +231,8 @@ pub(crate) fn build_render_snapshot(
                     tab_index: 1,
                     is_active: false,
                     has_waiting_pane: false,
+                    pane_name: None,
+                    pane_folder: None,
                 },
             ],
             floating_pane_slots: Vec::new(),
@@ -352,6 +358,7 @@ fn a_placement_preview_travels_field_for_field() {
             LayoutMode::Tiled,
             pane_sizing.gap_cell_count,
         ),
+        last_pane_placement: None,
     };
     let insertion_tab_sizes = PlacementTabSizes {
         destination_tab_size: Some(tab_size),
@@ -359,11 +366,11 @@ fn a_placement_preview_travels_field_for_field() {
     };
     let placement_preview = PlacementPreview::Available(Box::new(PlacementSnapshot {
         source_pane_id,
-        source: PlacementSource::Tiled(PlacementTabSnapshot {
+        source: PlacementSource::Tiled(Box::new(PlacementTabSnapshot {
             layout_tree: layout_tree.clone(),
             focus_history: vec![source_pane_id],
             tab_snapshot: tab_snapshot.clone(),
-        }),
+        })),
         destination_tab_id: tab_id,
         destination_tab_snapshot: None,
         pane_sizing,
@@ -375,11 +382,11 @@ fn a_placement_preview_travels_field_for_field() {
 
     let expected_wire_placement_snapshot = WirePlacementSnapshot {
         source_pane_id,
-        source: WirePlacementSource::Tiled(WirePlacementTabSnapshot {
+        source: WirePlacementSource::Tiled(Box::new(WirePlacementTabSnapshot {
             layout_tree,
             focus_history: vec![source_pane_id],
             tab_snapshot: build_wire_tab(&tab_snapshot),
-        }),
+        })),
         destination_tab_id: tab_id,
         destination_tab_snapshot: None,
         pane_sizing: WirePlacementSizing::from(pane_sizing),
@@ -410,7 +417,7 @@ fn a_pane_with_no_grid_travels_with_its_remaining_fields_at_rest() {
 
     let pane_snapshot = &painted_frame.pane_snapshots[1];
     assert_eq!(pane_snapshot.pane_id, empty_pane_id);
-    assert_eq!(pane_snapshot.pane_title, None);
+    assert_eq!(pane_snapshot.pane_name, None);
     assert_eq!(pane_snapshot.image_placement_snapshots, Vec::new());
     assert_eq!(pane_snapshot.mouse_tracking, MouseTracking::Off);
     assert!(!pane_snapshot.is_reverse_video);
@@ -430,7 +437,7 @@ fn the_title_mode_and_selection_scalars_come_through_unchanged() {
     let pane_snapshot = &painted_frame.pane_snapshots[0];
     assert_eq!(pane_snapshot.pane_id, source_pane_id);
     assert_eq!(pane_snapshot.mouse_tracking, MouseTracking::AnyMotion);
-    assert_eq!(pane_snapshot.pane_title, Some(String::from("~/work")));
+    assert_eq!(pane_snapshot.pane_name, Some(String::from("~/work")));
     assert!(pane_snapshot.is_reverse_video);
     assert!(pane_snapshot.is_alternate_scroll_enabled);
     assert!(!pane_snapshot.is_on_alt_screen);
@@ -647,7 +654,8 @@ fn floating_pane_slots_copy_straight_across_back_to_front() {
         FloatingPane::Minimized {
             floating_pane_id: build_floating_pane_id(minimized_pane_id),
             pane_id: minimized_pane_id,
-            pane_title: Some("htop".to_string()),
+            pane_name: Some("htop".to_string()),
+            pane_folder: None,
             pane_count: NonZeroUsize::new(3).expect("3 is above 0"),
             is_waiting: true,
         },
@@ -658,7 +666,8 @@ fn floating_pane_slots_copy_straight_across_back_to_front() {
         FloatingPane::Minimized {
             floating_pane_id: build_floating_pane_id(untitled_minimized_pane_id),
             pane_id: untitled_minimized_pane_id,
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         },
@@ -735,7 +744,8 @@ fn floating_pane_slots_copy_straight_across_back_to_front() {
             FrameFloatingPane::Minimized {
                 floating_pane_id: build_floating_pane_id(minimized_pane_id),
                 pane_id: minimized_pane_id,
-                pane_title: Some("htop".to_string()),
+                pane_name: Some("htop".to_string()),
+                pane_folder: None,
                 pane_count: NonZeroUsize::new(3).expect("3 is above 0"),
                 is_waiting: true,
             },
@@ -746,7 +756,8 @@ fn floating_pane_slots_copy_straight_across_back_to_front() {
             FrameFloatingPane::Minimized {
                 floating_pane_id: build_floating_pane_id(untitled_minimized_pane_id),
                 pane_id: untitled_minimized_pane_id,
-                pane_title: None,
+                pane_name: None,
+                pane_folder: None,
                 pane_count: NonZeroUsize::MIN,
                 is_waiting: false,
             },
@@ -875,6 +886,8 @@ fn the_session_tab_slot_and_client_fields_copy_straight_across() {
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: false,
+                pane_name: None,
+                pane_folder: None,
             },
             FrameTabMetadata {
                 tab_id: render_snapshot.session_snapshot.tabs_metadata[1].tab_id,
@@ -882,6 +895,8 @@ fn the_session_tab_slot_and_client_fields_copy_straight_across() {
                 tab_index: 1,
                 is_active: false,
                 has_waiting_pane: true,
+                pane_name: None,
+                pane_folder: None,
             },
         ]
     );

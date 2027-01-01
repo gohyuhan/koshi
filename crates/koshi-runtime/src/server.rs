@@ -25,13 +25,14 @@ use std::{
 use koshi_config::layer::PartialKoshiConfig;
 use koshi_config::types::{ClientConfig, ServerConfig};
 use koshi_core::action::ActionReference;
-use koshi_core::command::{CommandEnvelope, CommandResult};
+use koshi_core::command::{CommandEnvelope, CommandResult, SwitchTarget};
 use koshi_core::constant::compute_frame_interval;
 use koshi_core::event::{Event, QuitCause, RejectReason};
 use koshi_core::geometry::Size;
 use koshi_core::ids::{ClientId, CommandId, PaneId, SessionId, SubscriberId, TabId};
 use koshi_core::notification::{NotificationSeverity, NotificationSubject};
 use koshi_core::process::{ExitStatus, KillPolicy, PtySize};
+use koshi_core::session_start::SessionStartRecord;
 use koshi_ipc::protocol::{PaintedInputView, ViewerConsent};
 use koshi_layout::solver::{PaneSizing, MIN_PANE_SIZE};
 use koshi_observability::logging::event_log::log_event;
@@ -40,8 +41,11 @@ use koshi_observability::repeated_warning::WarningRateLimiter;
 use koshi_pty::backend::state::{CarriedPtyPane, PtyBackend, UNOBSERVED_EXIT};
 use koshi_session::client::Client;
 use koshi_session::session::state::{Session, SessionViewChanges};
+use koshi_session::session::tab_ops::find_landing_pane;
 use koshi_terminal::engine::TerminalEngine;
 
+use crate::runtime::command::port_detection::port_hint::PortHints;
+use crate::runtime::pane_label::ProcessFolder;
 use crate::{
     ipc_server::IpcServer,
     resume::{
@@ -321,6 +325,11 @@ pub struct Server {
     /// Each pane's synchronized-output end, updated as
     /// `pane_animation_deadlines` is.
     pub(crate) pane_synchronized_output_deadlines: PaneRenderDeadlines,
+    /// The last read of the folder of each pane process
+    /// ([`refresh_process_folder`](Self::refresh_process_folder)).
+    pub(crate) process_folder_by_pane_id: HashMap<PaneId, ProcessFolder>,
+    /// Each pane whose next folder read waits for its time.
+    pub(crate) pane_folder_read_deadlines: PaneRenderDeadlines,
     /// Receiving end of the single runtime event inbox; the loop drains it.
     inbox_receiver: Receiver<RuntimeEvent>,
     /// True when a quit asked for zero-grace process teardown, in this process
@@ -440,6 +449,9 @@ pub struct Server {
     /// Whether a scan order waits on the scan thread or its finished
     /// event waits in the inbox.
     pub(crate) is_port_scan_in_flight: bool,
+    /// The ports panes printed with a loopback address, which every scan
+    /// looks for. Empty while no scan runs.
+    pub(crate) port_hints: PortHints,
 }
 
 impl Server {
@@ -475,6 +487,8 @@ impl Server {
             ipc_server: None,
             pane_animation_deadlines: PaneRenderDeadlines::default(),
             pane_synchronized_output_deadlines: PaneRenderDeadlines::default(),
+            process_folder_by_pane_id: HashMap::new(),
+            pane_folder_read_deadlines: PaneRenderDeadlines::default(),
             inbox_receiver,
             should_shutdown_immediately: false,
             is_quit_requested: false,
@@ -500,6 +514,7 @@ impl Server {
             pane_listening_ports: None,
             next_port_scan_deadline: None,
             is_port_scan_in_flight: false,
+            port_hints: PortHints::default(),
             app_layer,
             config,
             client_config,
@@ -544,11 +559,12 @@ impl Server {
     ///
     /// 1. A driven pane that a session holds and the body carries a state for comes back with
     ///    that screen.
-    /// 2. A driven pane that a session holds and the body carries no state for comes back with a
-    ///    blank screen showing [`SCREEN_NOT_RESTORED_NOTICE_BYTES`]. Its child keeps running, and
-    ///    that session posts the `Warning` notification
-    ///    `pane …a1b2: its screen could not be restored after the restart; its program is still
-    ///    running`.
+    /// 2. A driven pane that a session holds and the body carries no state for
+    ///    comes back with a blank screen showing
+    ///    [`SCREEN_NOT_RESTORED_NOTICE_BYTES`]. Its child keeps running, and
+    ///    that session posts the `Warning` notification `The screen of pane
+    ///    …a1b2 could not be restored after the restart. Its program is still
+    ///    running.`
     /// 3. A driven pane that no session holds has its child ended with [`KillPolicy::Tree`] and
     ///    is not recorded.
     /// 4. A pane a session holds that the backend does not drive is closed with
@@ -650,6 +666,8 @@ impl Server {
                 let _ = server.pty_backend.kill_pane(pane_id, KillPolicy::Tree);
                 continue;
             };
+            // A pane that writes nothing after the restart shows its folder.
+            server.refresh_process_folder(pane_id, restored_at);
             let Some(carried_pane_state) = carried_pane_state_by_pane_id.remove(&pane_id) else {
                 tracing::warn!(%pane_id, "a carried pane has no screen to restore; it comes back blank");
                 server.park_pane_pty(pane_id, pty_size);
@@ -663,7 +681,7 @@ impl Server {
                     session_id,
                     NotificationSeverity::Warning,
                     &format!(
-                        "{}: its screen could not be restored after the restart; its program is still running",
+                        "The screen of {} could not be restored after the restart. Its program is still running.",
                         pane_id.format_short_label()
                     ),
                     None,
@@ -1181,9 +1199,8 @@ impl Server {
     /// Whether `view_changes_by_session_id` lists a state that a frame of
     /// `client_id` shows: the tab bar, the floating panes, the pane sizing or
     /// the panes that wait for a person of the client's session, the client's
-    /// own view, the peer entry of another
-    /// client of the session, or the layout of its active tab. `false` for a
-    /// client attached to no session.
+    /// own view, the peer entry of another client of the session, or the layout
+    /// of its active tab. `false` for a client attached to no session.
     fn is_client_frame_changed(
         &self,
         client_id: ClientId,
@@ -1237,24 +1254,36 @@ impl Server {
         }
     }
 
-    /// Mark the view changed of every subscriber whose client is attached to
-    /// the session that holds the floating pane `pane_id`, whether the client
-    /// shows the pane or minimized it. A pane that floats in no session marks
-    /// nothing.
-    pub(crate) fn mark_views_listing_floating_pane(&mut self, pane_id: PaneId) {
+    /// Mark the view changed of every subscriber whose client's frame names
+    /// `pane_id` outside the pane itself. A floating pane: every client attached
+    /// to its session, whether the client shows the pane or minimized it. A
+    /// tiled pane: every client attached to its session whose tab entry of the
+    /// pane's tab reads this pane ([`find_landing_pane`]). A pane in no session
+    /// marks nothing.
+    pub(crate) fn mark_views_naming_pane(&mut self, pane_id: PaneId) {
         let Some(session) = self
             .session_by_id
             .values()
-            .find(|session| session.floating_set.has_pane(pane_id))
+            .find(|session| session.panes.get_pane_record_by_id(pane_id).is_some())
         else {
             return;
         };
+        let is_floating = session.floating_set.has_pane(pane_id);
+        let tab_id = session
+            .find_tab_by_pane_id(pane_id)
+            .map(|tab| tab.get_tab_id());
         for frame_subscription in &mut self.subscriptions {
-            if session
+            let Some(client) = session
                 .clients
                 .get_client_by_id(frame_subscription.client_id)
-                .is_some()
-            {
+            else {
+                continue;
+            };
+            let is_pane_named = is_floating
+                || tab_id.is_some_and(|tab_id| {
+                    find_landing_pane(session, client, tab_id) == Some(pane_id)
+                });
+            if is_pane_named {
                 frame_subscription.frame_pace.mark_view_changed();
             }
         }
@@ -1313,11 +1342,10 @@ impl Server {
             .retain(|frame_subscription| bus.has_subscriber(frame_subscription.subscriber_id));
     }
 
-    /// Put the session `client_id` moves to on the queue of every subscriber
+    /// Put the move of `client_id` to `target` on the queue of every subscriber
     /// that views that client, after the bytes waiting for the client's own
-    /// terminal. `owner_user_id` is the user id whose folder of the shared
-    /// directory advertises `session_id`, or `None` for a lookup by id alone.
-    /// The move is queued as
+    /// terminal. `pane_id` is the pane whose program asked for it. The move is
+    /// queued as
     /// [`EventBus::try_send_switch`](crate::runtime::bus::EventBus::try_send_switch)
     /// states.
     ///
@@ -1327,16 +1355,16 @@ impl Server {
     pub(crate) fn send_switch(
         &mut self,
         client_id: ClientId,
-        session_id: SessionId,
-        owner_user_id: Option<u32>,
+        target: &SwitchTarget,
+        pane_id: Option<PaneId>,
     ) -> bool {
         let mut has_sent_switch = false;
         for frame_subscription in &self.subscriptions {
             if frame_subscription.client_id == client_id {
                 has_sent_switch |= self.event_bus.try_send_switch(
                     frame_subscription.subscriber_id,
-                    session_id,
-                    owner_user_id,
+                    target.clone(),
+                    pane_id,
                 );
             }
         }
@@ -1394,7 +1422,7 @@ impl Server {
     /// answer.
     /// Does nothing when this process holds no session `session_id`.
     ///
-    /// Example: posting `pane …a1b2 killed by signal 9` as an `Error` gives
+    /// Example: posting `pane …a1b2 killed by signal 9.` as an `Error` gives
     /// each attached client one `NotificationPosted` carrying that entry.
     pub fn post_session_notification(
         &mut self,
@@ -1597,9 +1625,9 @@ impl Server {
     }
 
     /// Tell every attached client that this session ended, and return once
-    /// every one of them holds that frame. Each client then says the session
-    /// ended. Every viewer action request that waits for an answer is
-    /// answered first
+    /// every one of them holds that frame. Each client then says `The session
+    /// ended.` Every viewer action request that waits for an answer is answered
+    /// first
     /// ([`answer_client_actions_at_session_ending`](Self::answer_client_actions_at_session_ending)).
     ///
     /// [`Event::Quit`] is the stream's last frame for the clients that receive
@@ -1816,6 +1844,14 @@ impl Server {
     /// withdraws its endpoint file with the rest of teardown.
     pub fn attach_ipc_server(&mut self, ipc_server: IpcServer) {
         self.ipc_server = Some(ipc_server);
+    }
+
+    /// Record that a command from another machine started the session
+    /// `session_id`. A server that holds no such session records nothing.
+    pub fn set_session_start(&mut self, session_id: SessionId, session_start: SessionStartRecord) {
+        if let Some(session) = self.session_by_id.get_mut(&session_id) {
+            session.session_start = Some(session_start);
+        }
     }
 
     /// Attach the sender end of this server's runtime inbox, which

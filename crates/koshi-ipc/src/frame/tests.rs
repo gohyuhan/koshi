@@ -99,6 +99,10 @@ pub(crate) fn build_painted_frame() -> PaintedFrame {
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: Some(LastPanePlacement {
+                    command_id: CommandId::from_uuid(Uuid::from_u128(12)),
+                    source_pane_ids: vec![PaneId::from_uuid(Uuid::from_u128(13))],
+                }),
             },
             tab_snapshots: vec![FrameTabMetadata {
                 tab_id,
@@ -106,6 +110,8 @@ pub(crate) fn build_painted_frame() -> PaintedFrame {
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: true,
+                pane_name: None,
+                pane_folder: None,
             }],
             floating_pane_slots: vec![FrameFloatingPaneSlot {
                 floating_pane_id: build_floating_pane_id(9),
@@ -124,7 +130,8 @@ pub(crate) fn build_painted_frame() -> PaintedFrame {
                 FrameFloatingPane::Minimized {
                     floating_pane_id: build_floating_pane_id(10),
                     pane_id: PaneId::from_uuid(Uuid::from_u128(6)),
-                    pane_title: Some("htop".to_string()),
+                    pane_name: Some("htop".to_string()),
+                    pane_folder: None,
                     pane_count: NonZeroUsize::new(3).expect("3 is not zero"),
                     is_waiting: true,
                 },
@@ -135,7 +142,8 @@ pub(crate) fn build_painted_frame() -> PaintedFrame {
                 FrameFloatingPane::Minimized {
                     floating_pane_id: build_floating_pane_id(11),
                     pane_id: PaneId::from_uuid(Uuid::from_u128(8)),
-                    pane_title: None,
+                    pane_name: None,
+                    pane_folder: None,
                     pane_count: NonZeroUsize::MIN,
                     is_waiting: false,
                 },
@@ -164,7 +172,8 @@ pub(crate) fn build_painted_frame() -> PaintedFrame {
         },
         pane_snapshots: vec![FramePane {
             pane_id,
-            pane_title: Some("vim".to_string()),
+            pane_name: Some("vim".to_string()),
+            pane_folder: None,
             image_placement_snapshots: vec![FrameImagePlacement {
                 cell_geometry: None,
                 image_record: None,
@@ -330,7 +339,8 @@ fn the_active_tab_focus_travels_under_its_own_name_and_null_means_none() {
                 "Minimized": {
                     "floating_pane_id": Uuid::from_u128(10).to_string(),
                     "pane_id": Uuid::from_u128(6).to_string(),
-                    "pane_title": "htop",
+                    "pane_name": "htop",
+                    "pane_folder": null,
                     "pane_count": 3,
                     "is_waiting": true
                 }
@@ -345,7 +355,8 @@ fn the_active_tab_focus_travels_under_its_own_name_and_null_means_none() {
                 "Minimized": {
                     "floating_pane_id": Uuid::from_u128(11).to_string(),
                     "pane_id": Uuid::from_u128(8).to_string(),
-                    "pane_title": null,
+                    "pane_name": null,
+                    "pane_folder": null,
                     "pane_count": 1,
                     "is_waiting": false
                 }
@@ -555,6 +566,10 @@ fn a_frame_encodes_to_the_shape_a_client_decodes() {
                         "layout_mode": "Tiled",
                         "is_every_pane_suppressed": false,
                         "gap_cell_count": 0
+                    },
+                    "last_pane_placement": {
+                        "command_id": "00000000-0000-0000-0000-00000000000c",
+                        "source_pane_ids": ["00000000-0000-0000-0000-00000000000d"]
                     }
                 },
                 "tab_snapshots": [{
@@ -562,7 +577,9 @@ fn a_frame_encodes_to_the_shape_a_client_decodes() {
                     "tab_name": "edit",
                     "tab_index": 0,
                     "is_active": true,
-                    "has_waiting_pane": true
+                    "has_waiting_pane": true,
+                    "pane_name": null,
+                    "pane_folder": null
                 }],
                 "floating_pane_slots": [{
                     "floating_pane_id": "00000000-0000-0000-0000-000000000009",
@@ -598,7 +615,8 @@ fn a_frame_encodes_to_the_shape_a_client_decodes() {
                         "Minimized": {
                             "floating_pane_id": "00000000-0000-0000-0000-00000000000a",
                             "pane_id": "00000000-0000-0000-0000-000000000006",
-                            "pane_title": "htop",
+                            "pane_name": "htop",
+                            "pane_folder": null,
                             "pane_count": 3,
                             "is_waiting": true
                         }
@@ -613,7 +631,8 @@ fn a_frame_encodes_to_the_shape_a_client_decodes() {
                         "Minimized": {
                             "floating_pane_id": "00000000-0000-0000-0000-00000000000b",
                             "pane_id": "00000000-0000-0000-0000-000000000008",
-                            "pane_title": null,
+                            "pane_name": null,
+                            "pane_folder": null,
                             "pane_count": 1,
                             "is_waiting": false
                         }
@@ -641,7 +660,8 @@ fn a_frame_encodes_to_the_shape_a_client_decodes() {
             },
             "pane_snapshots": [{
                 "pane_id": "00000000-0000-0000-0000-000000000004",
-                "pane_title": "vim",
+                "pane_name": "vim",
+                "pane_folder": null,
                 "image_placement_snapshots": [{
                     "placement_id": 7,
                     "image_content_id": 11,
@@ -823,7 +843,7 @@ fn absent_optional_values_encode_as_null() {
         .layout_area
         .pane_slots[0]
         .content_rect = None;
-    bare_frame.pane_snapshots[0].pane_title = None;
+    bare_frame.pane_snapshots[0].pane_name = None;
     bare_frame.pane_snapshots[0].selection_spans = None;
     bare_frame.client_snapshot.focused_pane_id = None;
 
@@ -835,7 +855,7 @@ fn absent_optional_values_encode_as_null() {
         serde_json::Value::Null
     );
     assert_eq!(
-        encoded_frame_json["pane_snapshots"][0]["pane_title"],
+        encoded_frame_json["pane_snapshots"][0]["pane_name"],
         serde_json::Value::Null
     );
     assert_eq!(

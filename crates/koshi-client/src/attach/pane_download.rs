@@ -140,6 +140,18 @@ enum DownloadAttemptError {
 }
 
 impl PaneDownload {
+    /// Whether a download has started and not ended.
+    pub(super) fn is_receiving(&self) -> bool {
+        self.offered_download_by_id
+            .values()
+            .any(|offered_download| {
+                matches!(
+                    offered_download.download_step,
+                    DownloadStep::Receiving | DownloadStep::WaitingForLink { .. }
+                )
+            })
+    }
+
     /// Pane downloads with no offer, from `remote_session`, whose workers
     /// report on `incoming_sender`.
     pub(super) fn from_remote_session(
@@ -257,13 +269,13 @@ impl Uplink {
         }
     }
 
-    /// End the offer `download_id`, which the session withdrew: the
-    /// `koshi download` that made it ended. An offer that asks loses its
-    /// entry, an offer that waits for the link deletes its partial files, and
-    /// either posts `desk stopped sending report.pdf`. An offer that a worker
-    /// receives posts the same notice, and the worker's end deletes its
-    /// partial files. An offer whose decline waits for the link goes with no
-    /// notice. An offer this viewer does not hold changes nothing.
+    /// End the offer `download_id`, which the session withdrew: the `koshi
+    /// download` that made it ended. An offer that asks loses its entry, an
+    /// offer that waits for the link deletes its partial files, and either
+    /// posts `desk stopped sending report.pdf.` An offer that a worker
+    /// receives posts the same notice, and the worker's end deletes its partial
+    /// files. An offer whose decline waits for the link goes with no notice. An
+    /// offer this viewer does not hold changes nothing.
     pub(super) fn withdraw_download_offer(&mut self, client: &mut Client, download_id: TransferId) {
         let Some(offered_download) = self
             .pane_download
@@ -284,7 +296,7 @@ impl Uplink {
         client.post_core_notification(
             NotificationSeverity::Info,
             &format!(
-                "{} stopped sending {}",
+                "{} stopped sending {}.",
                 self.get_session_place(),
                 offered_download.download_subject
             ),
@@ -331,7 +343,7 @@ impl Uplink {
 
     /// Apply every answer this viewer gave to an offer since the last call,
     /// oldest first ([`Client::take_download_answers`]): `Save` starts the
-    /// save of an offer that asks, and `Decline` sends a `DeclineDownload`
+    /// save of an offer that asks, and `Deny` sends a `DeclineDownload`
     /// with no failure and ends the offer. An answer to an offer that does
     /// not ask changes nothing.
     pub(super) fn apply_download_answers(&mut self, client: &mut Client) {
@@ -348,7 +360,7 @@ impl Uplink {
             }
             match download_answer {
                 DownloadAnswer::Save => self.save_download(client, download_id),
-                DownloadAnswer::Decline => {
+                DownloadAnswer::Deny => {
                     self.pane_download
                         .offered_download_by_id
                         .remove(&download_id);
@@ -418,7 +430,7 @@ impl Uplink {
                 client.post_core_notification(
                     NotificationSeverity::Info,
                     &format!(
-                        "Saved {saved_subject} ({}) to {saved_folder}",
+                        "Saved {saved_subject} ({}) to `{saved_folder}`.",
                         format_byte_count(offered_download.total_byte_count)
                     ),
                     NonZeroU32::MIN,
@@ -667,9 +679,9 @@ impl Uplink {
         );
     }
 
-    /// Fail the offer `download_id` with `transfer_failure`: delete the
-    /// partial files of `download_receiving` and post `report.pdf was not
-    /// saved: <transfer_failure>`. With a link, the offer ends with a
+    /// Fail the offer `download_id` with `transfer_failure`: delete the partial
+    /// files of `download_receiving` and post `report.pdf was not saved:
+    /// <transfer_failure>`. With a link, the offer ends with a
     /// `DeclineDownload` that carries `transfer_failure`. With no link, the
     /// decline waits for the next link
     /// ([`note_download_link_restored`](Self::note_download_link_restored)).
@@ -691,7 +703,7 @@ impl Uplink {
         client.post_core_notification(
             NotificationSeverity::Warning,
             &format!(
-                "{} was not saved: {transfer_failure}",
+                "{} was not saved: {transfer_failure}.",
                 offered_download.download_subject
             ),
             NonZeroU32::MIN,
@@ -717,8 +729,8 @@ impl Uplink {
 ///
 /// - `desk`, `report.pdf`, 1500 bytes, `/home/user/Downloads` →
 ///   `desk sends report.pdf (1.5 kB) to /home/user/Downloads`
-/// - the same with no folder → `desk sends report.pdf (1.5 kB), and no
-///   download folder is known: set download-folder in koshi.kdl`
+/// - the same with no folder → `desk sends report.pdf (1.5 kB). No download
+///   folder is known. Set download-folder in koshi.kdl.`
 fn format_download_question_text(
     session_place: &str,
     download_subject: &str,
@@ -728,12 +740,11 @@ fn format_download_question_text(
     let byte_count_text = format_byte_count(total_byte_count);
     match download_directory {
         Some(download_directory) => format!(
-            "{session_place} sends {download_subject} ({byte_count_text}) to {}",
+            "{session_place} sends {download_subject} ({byte_count_text}) to {}.",
             sanitize_reported_text(&download_directory.display().to_string())
         ),
         None => format!(
-            "{session_place} sends {download_subject} ({byte_count_text}), and no download folder \
-             is known: set download-folder in koshi.kdl"
+            "{session_place} sends {download_subject} ({byte_count_text}). No download folder is known. Set download-folder in koshi.kdl."
         ),
     }
 }

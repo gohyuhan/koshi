@@ -11,6 +11,36 @@ use crate::grid::state::RowMetadata;
 use crate::scrollback::ScrollbackLimit;
 use crate::style::Style;
 
+impl TextView<'_> {
+    /// The text of row `row_index`: the character and the combining characters
+    /// of each cell in column order, without the blank right half of a wide
+    /// glyph, the spacer of [`is_wide_wrap_spacer`](Self::is_wide_wrap_spacer)
+    /// and the blanks at the end. Empty when the row is gone.
+    ///
+    /// Example: a row that shows `ok 漢` and then blanks gives `ok 漢`.
+    fn read_row_text(&self, row_index: u64) -> String {
+        let column_count = usize::from(self.get_column_count());
+        self.read_row(row_index, |row_cells, row_end| {
+            let text_cell_count = if row_end == RowEnd::SoftWide {
+                column_count.saturating_sub(1)
+            } else {
+                column_count
+            };
+            let mut row_text = String::new();
+            for cell in row_cells.iter().take(text_cell_count) {
+                if cell.get_display_width() == 0 {
+                    continue;
+                }
+                row_text.push(cell.get_character());
+                row_text.extend(cell.list_combining_characters());
+            }
+            row_text.truncate(row_text.trim_end_matches(' ').len());
+            row_text
+        })
+        .unwrap_or_default()
+    }
+}
+
 /// A grid holding `row_texts`, each padded to `column_count` with blanks.
 fn build_grid(row_texts: &[&str], column_count: u16) -> Grid {
     let cells: Vec<Vec<Cell>> = row_texts
@@ -31,20 +61,6 @@ fn build_scrollback(lines: &[&str], maximum_line_count: usize) -> Scrollback {
     scrollback
 }
 
-/// Read a row back as a trimmed string, for asserting which line a number names.
-fn get_row_text(text_view: &TextView<'_>, row_index: u64) -> String {
-    text_view
-        .read_row(row_index, |row_cells, _| {
-            row_cells
-                .iter()
-                .map(Cell::get_character)
-                .collect::<String>()
-                .trim_end()
-                .to_string()
-        })
-        .expect("row is readable")
-}
-
 /// The cells of a row and how it ended, copied out of the view.
 fn list_row_cells_and_end(text_view: &TextView<'_>, row_index: u64) -> Option<(Vec<Cell>, RowEnd)> {
     text_view.read_row(row_index, |row_cells, row_end| {
@@ -61,10 +77,10 @@ fn the_live_screens_top_row_is_the_lines_pushed_so_far() {
     // Three lines pushed, so the screen's top row is line 3 and history is 0..=2.
     assert_eq!(text_view.get_first_row_index(), 0);
     assert_eq!(text_view.get_last_row_index(), 4);
-    assert_eq!(get_row_text(&text_view, 0), "old0");
-    assert_eq!(get_row_text(&text_view, 2), "old2");
-    assert_eq!(get_row_text(&text_view, 3), "live0");
-    assert_eq!(get_row_text(&text_view, 4), "live1");
+    assert_eq!(text_view.read_row_text(0), "old0");
+    assert_eq!(text_view.read_row_text(2), "old2");
+    assert_eq!(text_view.read_row_text(3), "live0");
+    assert_eq!(text_view.read_row_text(4), "live1");
 }
 
 #[test]
@@ -73,8 +89,8 @@ fn a_row_number_still_names_the_same_line_after_more_output() {
     {
         let grid = build_grid(&["live0", "live1"], 10);
         let text_view = TextView::from_scrollback_and_grid(&scrollback, &grid);
-        assert_eq!(get_row_text(&text_view, 2), "old2");
-        assert_eq!(get_row_text(&text_view, 3), "live0");
+        assert_eq!(text_view.read_row_text(2), "old2");
+        assert_eq!(text_view.read_row_text(3), "live0");
     }
 
     // `live0` and `live1` scroll off into history; two fresh lines take their place.
@@ -84,10 +100,10 @@ fn a_row_number_still_names_the_same_line_after_more_output() {
     let text_view = TextView::from_scrollback_and_grid(&scrollback, &grid);
 
     // Every line kept its number: row 3 is still `live0`, now in history.
-    assert_eq!(get_row_text(&text_view, 2), "old2");
-    assert_eq!(get_row_text(&text_view, 3), "live0");
-    assert_eq!(get_row_text(&text_view, 4), "live1");
-    assert_eq!(get_row_text(&text_view, 5), "new0");
+    assert_eq!(text_view.read_row_text(2), "old2");
+    assert_eq!(text_view.read_row_text(3), "live0");
+    assert_eq!(text_view.read_row_text(4), "live1");
+    assert_eq!(text_view.read_row_text(5), "new0");
 }
 
 #[test]
@@ -108,13 +124,9 @@ fn a_row_number_still_names_the_same_line_after_the_cap_drops_history() {
         2,
         "rows 0 and 1 are gone; 2 is the oldest"
     );
-    assert_eq!(
-        get_row_text(&text_view, 2),
-        "old2",
-        "row 2 still names old2"
-    );
-    assert_eq!(get_row_text(&text_view, 3), "old3");
-    assert_eq!(get_row_text(&text_view, 4), "live0");
+    assert_eq!(text_view.read_row_text(2), "old2", "row 2 still names old2");
+    assert_eq!(text_view.read_row_text(3), "old3");
+    assert_eq!(text_view.read_row_text(4), "live0");
     assert_eq!(
         text_view.get_row_end(1),
         None,
@@ -143,8 +155,8 @@ fn erasing_saved_lines_leaves_surviving_rows_their_numbers() {
         3,
         "only the line pushed after the erase is left"
     );
-    assert_eq!(get_row_text(&text_view, 3), "after");
-    assert_eq!(get_row_text(&text_view, 4), "live0");
+    assert_eq!(text_view.read_row_text(3), "after");
+    assert_eq!(text_view.read_row_text(4), "live0");
     assert_eq!(text_view.get_row_end(0), None, "the erased lines are gone");
 }
 
@@ -317,11 +329,28 @@ fn a_live_autowrap_keeps_one_word_across_history_and_screen() {
     let _ = terminal_engine.process_pty_output(b"abcdefg");
     let text_view = terminal_engine.get_terminal_state().get_text_view();
 
-    assert_eq!(get_row_text(&text_view, 0), "abc");
-    assert_eq!(get_row_text(&text_view, 1), "def");
-    assert_eq!(get_row_text(&text_view, 2), "g");
+    assert_eq!(text_view.read_row_text(0), "abc");
+    assert_eq!(text_view.read_row_text(1), "def");
+    assert_eq!(text_view.read_row_text(2), "g");
     assert_eq!(text_view.get_word_start_position(2, 0), (0, 0));
     assert_eq!(text_view.get_word_end_position(0, 0), (2, 0));
+}
+
+#[test]
+fn a_row_reads_as_its_text_without_wide_glyph_halves_wrap_spacers_or_end_blanks() {
+    let mut terminal_engine = TerminalEngine::from_pty_size(PtySize {
+        column_count: 3,
+        row_count: 2,
+    });
+    let _ = terminal_engine.process_pty_output("abcde世".as_bytes());
+    let text_view = terminal_engine.get_terminal_state().get_text_view();
+
+    // Row 0 is history; row 1 holds `de` and a wrap spacer, row 2 `世` and
+    // its right half, and row 3 is past the screen.
+    assert_eq!(
+        [0, 1, 2, 3].map(|row_index| text_view.read_row_text(row_index)),
+        ["abc", "de", "世", ""]
+    );
 }
 
 #[test]
@@ -479,7 +508,7 @@ fn a_screen_with_no_history_cannot_read_the_rows_below_it() {
         "the primary's newest history row"
     );
     assert_eq!(text_view.get_row_end(0), None, "and the one before it");
-    assert_eq!(get_row_text(&text_view, 2), "alt0");
+    assert_eq!(text_view.read_row_text(2), "alt0");
 }
 
 #[test]

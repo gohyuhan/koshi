@@ -104,13 +104,15 @@ pub(crate) fn build_wire_frame_with_content_ids(
                     FloatingPane::Minimized {
                         floating_pane_id,
                         pane_id,
-                        pane_title,
+                        pane_name,
+                        pane_folder,
                         pane_count,
                         is_waiting,
                     } => FrameFloatingPane::Minimized {
                         floating_pane_id: *floating_pane_id,
                         pane_id: *pane_id,
-                        pane_title: pane_title.clone(),
+                        pane_name: pane_name.clone(),
+                        pane_folder: pane_folder.clone(),
                         pane_count: *pane_count,
                         is_waiting: *is_waiting,
                     },
@@ -175,9 +177,9 @@ pub(crate) fn build_wire_placement_preview(
             WirePlacementPreview::Available(Box::new(WirePlacementSnapshot {
                 source_pane_id: placement_snapshot.source_pane_id,
                 source: match &placement_snapshot.source {
-                    PlacementSource::Tiled(source_tab_snapshot) => {
-                        WirePlacementSource::Tiled(build_wire_placement_tab(source_tab_snapshot))
-                    }
+                    PlacementSource::Tiled(source_tab_snapshot) => WirePlacementSource::Tiled(
+                        Box::new(build_wire_placement_tab(source_tab_snapshot)),
+                    ),
                     PlacementSource::Floating => WirePlacementSource::Floating,
                 },
                 destination_tab_id: placement_snapshot.destination_tab_id,
@@ -263,6 +265,7 @@ fn build_wire_tab(tab_snapshot: &TabSnapshot) -> FrameTab {
         tab_id: tab_snapshot.tab_id,
         tab_name: tab_snapshot.tab_name.clone(),
         layout_area: build_wire_layout_area(&tab_snapshot.layout_area),
+        last_pane_placement: tab_snapshot.last_pane_placement.clone(),
     }
 }
 
@@ -297,6 +300,8 @@ fn build_wire_tab_metadata(tab_metadata: &TabMetadata) -> FrameTabMetadata {
         tab_index: tab_metadata.tab_index,
         is_active: tab_metadata.is_active,
         has_waiting_pane: tab_metadata.has_waiting_pane,
+        pane_name: tab_metadata.pane_name.clone(),
+        pane_folder: tab_metadata.pane_folder.clone(),
     }
 }
 
@@ -323,7 +328,8 @@ fn build_wire_pane(
     }
     FramePane {
         pane_id: pane_snapshot.pane_id,
-        pane_title: pane_snapshot.pane_title.clone(),
+        pane_name: pane_snapshot.pane_name.clone(),
+        pane_folder: pane_snapshot.pane_folder.clone(),
         image_placement_snapshots: pane_snapshot
             .image_placement_snapshots
             .iter()

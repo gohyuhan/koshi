@@ -1,10 +1,12 @@
 //! The `koshi` binary entrypoint.
 
+use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use clap::Parser;
+use koshi::autostart;
 use koshi::cli::{
     self, parse_session_reference, ActionsCommand, Cli, CliCommand, DebugCommand, InspectTarget,
     KeysCommand, OutputFormat,
@@ -28,6 +30,8 @@ use koshi_config::conflict::KeymapVerdict;
 use koshi_config::layer::PartialKoshiConfig;
 use koshi_core::command::{CliExitCode, Command, CommandResult, DetachArgs};
 use koshi_core::command_target::{DetachTarget, SessionRequest, TabReference};
+use koshi_core::notification::end_sentence;
+use koshi_daemon::login_environment;
 use koshi_daemon::pty_supervisor;
 use koshi_daemon::router;
 use koshi_daemon::session_server::{self, ResumeSupport};
@@ -74,13 +78,12 @@ fn main() -> ExitCode {
     let cli_exit_code = match run_cli_invocation(&cli) {
         Ok(()) => CliExitCode::Success,
         Err(cli_error) => {
-            eprintln!("koshi: {cli_error}");
+            eprintln!("koshi: {}", end_sentence(&cli_error.to_string()));
             CliExitCode::from(&cli_error)
         }
     };
 
-    // Exit codes are 0..=4 and 130, always in u8 range.
-    ExitCode::from(cli_exit_code.get_exit_code() as u8)
+    koshi_host::process_end::end_process(cli_exit_code.get_exit_code())
 }
 
 /// Parse command-line arguments on a dedicated stack and return the typed CLI.
@@ -93,7 +96,7 @@ fn parse_cli_arguments() -> Cli {
     {
         Ok(parser_thread) => parser_thread,
         Err(spawn_error) => {
-            eprintln!("koshi: failed to start CLI parser: {spawn_error}");
+            eprintln!("koshi: failed to start CLI parser: {spawn_error}.");
             std::process::exit(CliExitCode::RuntimeAction.get_exit_code());
         }
     };
@@ -101,7 +104,7 @@ fn parse_cli_arguments() -> Cli {
     match parser_thread.join() {
         Ok(cli) => cli,
         Err(_) => {
-            eprintln!("koshi: CLI parser thread failed");
+            eprintln!("koshi: CLI parser thread failed.");
             std::process::exit(CliExitCode::RuntimeAction.get_exit_code());
         }
     }
@@ -119,6 +122,14 @@ fn parse_cli_arguments() -> Cli {
 /// the only running session. `--remote` names another machine and picks the
 /// target from that machine's sessions instead, by the same rules.
 fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
+    // Read by the router from a login shell: nothing else runs first.
+    if let Some(CliCommand::PrintEnvironment) = &cli.command {
+        return login_environment::write_environment(&mut io::stdout().lock(), std::env::vars_os())
+            .map_err(|write_error| CliError::Runtime {
+                detail: format!("the environment could not be written: {write_error}"),
+            });
+    }
+
     // `koshi.kdl` is read here once for every command. A service command
     // migrates the config files first, and its `koshi.kdl` and the profile a
     // seeded session opens come from the text that migration read or wrote. A
@@ -135,7 +146,10 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         app_config_file_for_migration,
     } = config_command::load_config_for_command(cli.command.as_ref(), config_directory.as_deref());
     if let Some(config_migration_error) = &config_migration_error {
-        eprintln!("koshi: {config_migration_error}; starting with the config files as they are");
+        eprintln!(
+            "koshi: {} koshi starts with the config files as they are.",
+            end_sentence(&config_migration_error.to_string())
+        );
     }
 
     // `apply_beta_gate` sets the process-wide flag every `#[beta_feature]`
@@ -146,20 +160,20 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     config::apply_beta_gate(loaded_app_config.find_app_config_layer().cloned());
 
     // `--remote` runs with every command [`CliCommand::can_run_on_server`]
-    // accepts. Every other verb, `--headless`, and a bare
-    // `koshi --remote <server>` are refused.
+    // accepts, and with no command, which starts a session on that machine.
+    // Every other verb is refused.
     if cli.remote_server_reference.is_some()
         && !cli
             .command
             .as_ref()
-            .is_some_and(CliCommand::can_run_on_server)
+            .is_none_or(CliCommand::can_run_on_server)
     {
         let detail = if matches!(cli.command, Some(CliCommand::Doctor { .. })) {
-            "`koshi doctor` checks the machine it runs on; to check another machine, run it there"
+            "`koshi doctor` checks the machine it runs on. To check another machine, run it there"
         } else {
             "--remote works with `join`, the `list-*` commands, `inspect`, `detach`, \
-             `kill-session`, `server-version`, `download`, `upload`, `forward`, and the action \
-             verbs, such as `koshi join --remote <server>`"
+             `kill-session`, `server-version`, `download`, `upload`, `forward`, the action \
+             verbs, and alone to start a session, such as `koshi --remote <server>`"
         };
         return Err(CliError::InvalidArgs {
             detail: detail.to_string(),
@@ -186,12 +200,20 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         }
     }
 
+    // Only the server decides which accounts of it reach a session.
+    if cli.remote_server_reference.is_some() && cli.should_allow_other_users {
+        return Err(CliError::InvalidArgs {
+            detail: "--allow-other-users does not work with --remote: only the other machine \
+                     decides which of its accounts reach a session"
+                .to_string(),
+        });
+    }
+
     // `--allow-other-users` is refused on Windows, where only the user who
     // started a session reaches it.
     if cfg!(windows) && cli.should_allow_other_users {
         return Err(CliError::InvalidArgs {
-            detail: "--allow-other-users works on macOS and Linux only; on Windows only you \
-                     reach your sessions"
+            detail: "--allow-other-users works on macOS and Linux only. On Windows only you reach your sessions"
                 .to_string(),
         });
     }
@@ -219,11 +241,16 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         );
     }
 
+    if let Some(CliCommand::Autostart { command }) = &cli.command {
+        return autostart::run_autostart_command(command, InSessionContext::from_env()?.as_ref());
+    }
+
     if let Some(CliCommand::Invite {
         invited_identity,
         session_reference,
         grant_expiry,
         tailscale_device_word,
+        should_draw_qr,
         should_cancel,
         should_list,
         revoked_identity,
@@ -264,6 +291,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             invited_identity.as_deref(),
             session_reference.as_ref(),
             *grant_expiry,
+            *should_draw_qr,
             in_session_context.as_ref(),
             config_directory.as_deref(),
         );
@@ -326,9 +354,15 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     if let Some(CliCommand::Folder {
         server_reference,
         should_close,
+        keep_directory,
     }) = &cli.command
     {
-        return folder_cmd::run_folder_command(server_reference, *should_close);
+        return match keep_directory {
+            Some(keep_directory) => {
+                folder_cmd::run_keep_copies_command(server_reference, keep_directory)
+            }
+            None => folder_cmd::run_folder_command(server_reference, *should_close),
+        };
     }
 
     if let Some(CliCommand::Open { targets, client_id }) = &cli.command {
@@ -368,8 +402,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     if let Some(CliCommand::Upload { local_paths }) = &cli.command {
         let Some(server_reference) = cli.remote_server_reference.as_deref() else {
             return Err(CliError::InvalidArgs {
-                detail: "koshi upload needs --remote; to send a file into a pane, drop it on the \
-                         window"
+                detail: "`koshi upload` needs `--remote`. To send a file into a pane, drop it on the window"
                     .to_string(),
             });
         };
@@ -395,6 +428,8 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
     if let Some(CliCommand::ServeRouter {
         runtime_directory,
         should_wait_for_lock,
+        is_autostarted,
+        registration_file,
         original_soft_open_file_limit,
     }) = &cli.command
     {
@@ -404,20 +439,32 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             Some(runtime_directory_path) => runtime_directory_path.clone(),
             None => ipc_client::resolve_runtime_directory()?,
         };
-        return router::run_router(
-            &runtime_directory,
-            config_directory.as_deref(),
-            loaded_app_config.into_app_config_layer(),
-            *should_wait_for_lock,
-            config_migration_error.as_ref(),
-            *original_soft_open_file_limit,
-        )
-        .map_err(|runtime_error| {
-            tracing::error!(%runtime_error, "the router ends");
-            CliError::Runtime {
-                detail: runtime_error.to_string(),
-            }
-        });
+        let app_config_layer = loaded_app_config.into_app_config_layer();
+        let serve_router = || {
+            router::run_router(
+                &runtime_directory,
+                config_directory.as_deref(),
+                app_config_layer.clone(),
+                *should_wait_for_lock,
+                config_migration_error.as_ref(),
+                *original_soft_open_file_limit,
+            )
+            .map_err(|runtime_error| {
+                tracing::error!(%runtime_error, "the router ends");
+                runtime_error.to_string()
+            })
+        };
+        let router_outcome = if *is_autostarted {
+            autostart::run_autostarted_program(
+                &runtime_directory,
+                registration_file.as_deref(),
+                app_config_layer.as_ref(),
+                serve_router,
+            )
+        } else {
+            serve_router()
+        };
+        return router_outcome.map_err(|detail| CliError::Runtime { detail });
     }
 
     if let Some(CliCommand::ServeSession {
@@ -429,8 +476,15 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         resume_state_path,
         supervisor_token,
         supervisor_pid,
+        should_read_start_details,
     }) = &cli.command
     {
+        let start_details = should_read_start_details
+            .then(session_server::read_start_details)
+            .transpose()
+            .map_err(|read_error| CliError::Runtime {
+                detail: format!("the start details could not be read: {read_error}"),
+            })?;
         // This process becomes one session's server: the router started it
         // and gave it the identity to seed the session under, or the image it
         // replaces started it and gave it the state to come up from.
@@ -450,6 +504,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             supervisor_token.as_ref(),
             *supervisor_pid,
             config_migration_error.as_ref(),
+            start_details,
         )
         .map_err(|runtime_error| {
             tracing::error!(%runtime_error, "the session server ends");
@@ -606,6 +661,19 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
         return Ok(());
     }
 
+    // `koshi --remote <server>`, with `--headless` or without, starts a session
+    // on that machine.
+    if cli.command.is_none() {
+        if let Some(server_reference) = &cli.remote_server_reference {
+            return join::run_start_with_remote(
+                server_reference,
+                cli.profile_name.as_deref(),
+                cli.is_headless,
+                loaded_app_config,
+            );
+        }
+    }
+
     if cli.is_headless {
         // The session is created and left running with nothing attached. Its
         // id prints as `[SESSION ID]: <id>` on standard output.
@@ -636,20 +704,30 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
 
     // Join is not an action verb: it dispatches here, outside the routing
     // layer. Typed inside a pane it moves that pane's client to
-    // the named session; typed outside one it joins that session in this
-    // terminal.
+    // the named session, on this machine or on a saved server; typed outside
+    // one it joins that session in this terminal.
     if let Some(CliCommand::Join {
         session_argument, ..
     }) = &cli.command
     {
-        // With `--remote` the session is resolved and joined on the named
-        // machine; a pane identity on this one is not read.
+        // With `--remote` the session is one of the named server. Typed outside
+        // a pane, it is resolved and joined from this terminal.
         if let Some(server_reference) = &cli.remote_server_reference {
-            return join::run_join_with_remote(
-                server_reference,
-                session_argument.as_deref(),
-                loaded_app_config,
-            );
+            return match in_session_context.as_ref() {
+                Some(in_session_context) => render_command_result(
+                    attach::switch_in_session_to_saved_server(
+                        in_session_context,
+                        server_reference,
+                        session_argument.as_deref(),
+                    )?,
+                    None,
+                ),
+                None => join::run_join_with_remote(
+                    server_reference,
+                    session_argument.as_deref(),
+                    loaded_app_config,
+                ),
+            };
         }
         return match in_session_context.as_ref() {
             Some(in_session_context) => render_command_result(
@@ -696,8 +774,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
             (None, Some(server_reference)) => {
                 return Err(CliError::InvalidArgs {
                     detail: format!(
-                        "koshi detach --remote needs an id; \
-                         `koshi list-clients --remote {server_reference}` prints them"
+                        "`koshi detach --remote` needs an id. `koshi list-clients --remote {server_reference}` prints them"
                     ),
                 });
             }
@@ -716,8 +793,7 @@ fn run_cli_invocation(cli: &Cli) -> Result<(), CliError> {
                         .as_ref()
                         .ok_or_else(|| CliError::InvalidArgs {
                             detail: format!(
-                                "bare {command_words} only works inside a koshi session; \
-                                 outside one use {command_words} {id_words}"
+                                "bare {command_words} only works inside a koshi session. Outside one, use {command_words} {id_words}"
                             ),
                         })?;
                 ipc_client::submit_in_session_command(in_session_context, detach_command)?
@@ -866,9 +942,14 @@ fn start_missing_router(
         return;
     }
     match router_client::start_router(runtime_directory) {
-        Ok(_) => eprintln!("koshi: no router was running; koshi started one"),
+        Ok(_) => eprintln!("koshi: no router was running, so koshi started one."),
         Err(router_start_error) => {
-            eprintln!("koshi: no router runs, and koshi could not start one: {router_start_error}")
+            eprintln!(
+                "{}",
+                end_sentence(&format!(
+                    "koshi: no router runs, and koshi could not start one: {router_start_error}"
+                ))
+            )
         }
     }
 }
@@ -918,17 +999,16 @@ fn run_discovery(
             &server_label,
             remote_session_listing.unanswered_session_count,
         ) {
-            eprintln!("koshi: {unanswered_session_note}");
+            eprintln!(
+                "{}",
+                end_sentence(&format!("koshi: {unanswered_session_note}"))
+            );
         }
         let session_rows: Vec<SessionRow> = remote_session_listing
             .session_rows
             .into_iter()
             .map(|remote_session_row| {
-                SessionRow::from_session(
-                    remote_session_row.session_id,
-                    &remote_session_row.session_name,
-                    Some(server_label.clone()),
-                )
+                SessionRow::from_remote_row(&remote_session_row, server_label.clone())
             })
             .collect();
         print!("{}", output::render_sessions(&session_rows, *output_format));
@@ -961,13 +1041,13 @@ fn run_discovery(
                     &previous_release_runtime_directory,
                     server_count.session_count,
                 ) {
-                    eprintln!("koshi: {session_note}");
+                    eprintln!("{}", end_sentence(&format!("koshi: {session_note}")));
                 }
                 if let Some(window_note) = updater::format_koshi_0_1_0_window_note(
                     &previous_release_runtime_directory,
                     server_count.open_window_count,
                 ) {
-                    eprintln!("koshi: {window_note}");
+                    eprintln!("{}", end_sentence(&format!("koshi: {window_note}")));
                 }
             }
             start_missing_router(
@@ -978,13 +1058,10 @@ fn run_discovery(
             let mut session_rows = discovery::build_session_rows(&discovered_sessions);
             session_rows.extend(
                 remote_client::list_saved_server_session_rows()
+                    .session_rows
                     .into_iter()
                     .map(|(server_label, remote_session_row)| {
-                        SessionRow::from_session(
-                            remote_session_row.session_id,
-                            &remote_session_row.session_name,
-                            Some(server_label),
-                        )
+                        SessionRow::from_remote_row(&remote_session_row, server_label)
                     }),
             );
             output::render_sessions(&session_rows, *output_format)
@@ -1338,13 +1415,15 @@ fn warn_keymap_reverted(keymap_view: &KeymapView) {
         &keymap_view.keybinding_file_error_message,
     ) {
         eprintln!(
-            "koshi: keybinding file {} ignored: {keybinding_file_error_message}",
-            user_keybinding_file_path.display()
+            "{}",
+            end_sentence(&format!(
+                "koshi: keybinding file {} ignored: {keybinding_file_error_message}",
+                user_keybinding_file_path.display()
+            ))
         );
     } else if keymap_view.keymap_verdict != KeymapVerdict::Apply {
         eprintln!(
-            "koshi: keybinding file not applied (conflicts); showing built-in defaults — \
-             run `koshi keys conflicts` for details"
+            "koshi: the keybinding file is not applied, because its bindings conflict. The built-in bindings show. Run `koshi keys conflicts` to see each conflict."
         );
     }
 }

@@ -5,15 +5,15 @@
 //! (`--format table`, the default) or JSON (`--format json`).
 //!
 //! List queries render every item as one table row; `inspect`, `actions
-//! explain`, and `keys describe` render a single item as `field: value`
-//! lines; `debug dump-state` renders one named table per record kind; `debug
+//! explain`, and `keys describe` render a single item as `field: value` lines;
+//! `debug dump-state` renders one named table per record kind; `debug
 //! dump-layout` renders an indented tree, two spaces per level; `debug events`
-//! renders one table row per remembered event. `version`
-//! prints the one line `--version` prints, and `server-version` renders one
-//! table row per koshi server. `invite --list` renders one table row per
-//! grant and `remote list` one per saved server; every other `invite` and
-//! `remote` answer, and `join`, reports one outcome as plain lines. `kill-session` prints one line on how the
-//! session ended, and nothing for a session that quit and left no process
+//! renders one table row per remembered event. `version` prints the one line
+//! `--version` prints, and `server-version` renders one table row per koshi
+//! server. `invite --list` renders one table row per grant and `remote list`
+//! one per saved server; every other `invite` and `remote` answer, and `join`,
+//! reports one outcome as plain lines. `kill-session` prints one line on how
+//! the session ended, and nothing for a session that quit and left no process
 //! running. `doctor` renders one table row per check.
 //!
 //! Each answer is built once into this module's own rows and reports, and

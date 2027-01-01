@@ -3,20 +3,19 @@
 //!
 //! The center is docked on the right side of the pane area, as tall as the
 //! pane area. It draws the floating chrome ([`crate::floating_chrome`]) with
-//! the close button only, titled `Notifications`. Its body lists one card per
-//! entry, newest first, and its last content row holds the label
-//! `Clear all`. Each card's top border holds its dismiss button `✕`, and
+//! the close button, titled `Notifications`. Its body lists one card per
+//! entry, newest first, and its last content row holds the labels `Clear all`,
+//! while a clear removes an entry, and `Undo clear`, while there is a clear to
+//! undo. Each card's top border holds its dismiss button `✕`, and
 //! the card of an entry about a pane holds `↗` left of it while the session
 //! holds the pane, or `pane closed` once it is gone. The card of a question
 //! holds the controls of its answers in place of `✕`
 //! ([`QuestionKind::list_answers`]), drawn only when they fit after the
 //! corner and one `─`: a 22-column download offer reads
-//! `┌───── Save Decline ─┐`. A `24`-column center:
+//! `┌──────── Save Deny ─┐`. A `24`-column center:
 //!
 //! ```text
-//! ┌──────────────────────┐   top border
-//! │ Notifications     ✕  │   titlebar: title and close button
-//! ├──────────────────────┤   separator
+//! ┌ Notifications ──── ✕ ┐   top border: title and close button
 //! │┌──────────────── ✕ ─┐│   a card's top border and its dismiss button
 //! ││ [Koshi] Error ×2   ││   the card's header
 //! ││ pane …a1b2 killed  ││   the entry's text, wrapped
@@ -25,25 +24,23 @@
 //! │ 3 older              │   the dropped-entries text
 //! │ notifications were   │
 //! │ dropped              │
-//! │      Clear all       │   the clear-all label
-//! └──────────────────────┘   bottom border
+//! │      Clear all       │   the clear labels
+//! └ Esc close ───── 1/3 ─┘   bottom border: keys and selected card
 //! ```
 //!
 //! The center slides in from past the pane area's right edge when it opens,
 //! and slides out again when it closes.
 //!
 //! The toast is a box of the same width in one corner of the pane area. Its
-//! top border holds the close control, with the focus control ` ↗ ` left of
-//! it for an entry about a pane the session holds, or the controls of a
-//! question's answers, such as ` Save` and ` Decline` for a download offer.
-//! Its first body row holds
-//! the entry's header, and up to [`MAX_TOAST_TEXT_ROW_COUNT`] rows of its
-//! text sit under that row, or up to [`MAX_QUESTION_TOAST_TEXT_ROW_COUNT`]
-//! rows for a question:
+//! top border holds the entry's header as its title and the close control, with the focus control ` ↗ ` left of
+//! it for an entry about a pane the session holds. Its bottom border holds the
+//! controls of a question's answers, such as ` Save` and ` Deny` for a
+//! download offer. Its body holds up to [`MAX_TOAST_TEXT_ROW_COUNT`] rows of
+//! the entry's text, or up to [`MAX_QUESTION_TOAST_TEXT_ROW_COUNT`] rows for a
+//! question:
 //!
 //! ```text
-//! ┌─────────────────────── ✕ ─┐
-//! │ [Koshi] Error ×2          │
+//! ┌ [Koshi] Error ×2 ────── ✕ ┐
 //! │ pane …a1b2 killed by      │
 //! │ signal 9                  │
 //! └───────────────────────────┘
@@ -69,8 +66,13 @@ use ratatui::layout::Rect as RatatuiRect;
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-use crate::floating_chrome::{compute_floating_content_rect, compute_floating_titlebar};
+use crate::floating_chrome::{
+    compute_floating_content_rect, compute_floating_frame_top, compute_frame_close_control_rect,
+    compute_frame_focus_control_rect,
+};
 use crate::hit_test::{compute_frame_pane_area, compute_viewport_area};
+use crate::keybinding_hint_popup::find_keybinding_hint_popup_layout;
+use crate::prompt_card::find_prompt_card_layout;
 use crate::render::{compute_symbol_display_width, get_text_width};
 use crate::snapshot::{FrameLayout, NotificationButton};
 
@@ -96,16 +98,15 @@ const MINIMUM_NOTIFICATION_CENTER_SIZE: Size = Size {
 /// The narrowest box the toast is drawn in: 10 columns.
 const MINIMUM_NOTIFICATION_TOAST_COLUMN_COUNT: u16 = 10;
 
-/// The most text rows a toast that asks no question holds under its header
-/// row: 2.
+/// The most text rows a toast that asks no question holds: 2.
 pub const MAX_TOAST_TEXT_ROW_COUNT: u16 = 2;
 
-/// The most text rows a question's toast holds under its header row: 12.
+/// The most text rows a question's toast holds: 12.
 pub const MAX_QUESTION_TOAST_TEXT_ROW_COUNT: u16 = 12;
 
-/// The rows of a toast that hold no text: its top border, its header row and
-/// its bottom border.
-const TOAST_FRAME_ROW_COUNT: u16 = 3;
+/// The rows of a toast that hold no text: its top border and its bottom
+/// border.
+const TOAST_FRAME_ROW_COUNT: u16 = 2;
 
 /// The border cells at each end of the toast's top border before its close
 /// control: a corner and one `─`.
@@ -123,21 +124,20 @@ const CARD_FRAME_ROW_COUNT: usize = 3;
 /// right edge: ` ✕ `, one `─` and the corner sit right of it.
 const CARD_DISMISS_BUTTON_RIGHT_COLUMN_OFFSET: u16 = 4;
 
-/// The center's title on its titlebar.
+/// The center's title on its top border.
 pub(crate) const NOTIFICATION_CENTER_TITLE_TEXT: &str = "Notifications";
 
 /// The close control on the top border of the toast.
 pub(crate) const NOTIFICATION_TOAST_CLOSE_CONTROL_TEXT: &str = " ✕ ";
 
-/// The cells [`NOTIFICATION_TOAST_CLOSE_CONTROL_TEXT`] takes.
-const NOTIFICATION_TOAST_CLOSE_CONTROL_COLUMN_COUNT: u16 = 3;
+/// The control on the bottom border of a question's toast whose text does
+/// not show whole. A press on it, as on every other cell of the toast, opens
+/// the center at the question's card.
+const NOTIFICATION_TOAST_READ_CONTROL_TEXT: &str = " Read";
 
 /// The focus control on the top border of a toast about a pane, left of the
 /// close control.
 pub(crate) const NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT: &str = " ↗ ";
-
-/// The cells [`NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_TEXT`] takes.
-const NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_COLUMN_COUNT: u16 = 3;
 
 /// The columns a card's focus button `↗` sits left of its dismiss button: 2,
 /// with one blank column between them.
@@ -151,8 +151,8 @@ pub const MAX_QUESTION_ANSWER_COUNT: usize = 3;
 pub enum QuestionAnswer {
     /// ` Save`: save the download offer.
     SaveDownload,
-    /// ` Decline`: decline the download offer.
-    DeclineDownload,
+    /// ` Deny`: decline the download offer.
+    DenyDownload,
     /// ` Open`: open the targets of the open request once.
     Open,
     /// ` Always`: open the targets of the open request, and trust their URL
@@ -180,8 +180,34 @@ pub enum QuestionAnswer {
     /// ` Deny`: keep the server of the attachment from acting on this
     /// machine.
     DenyRemoteActions,
+    /// `Deny`: this terminal stays in its session.
+    DenyMove,
     /// An answer to a waiting edit of the session folder.
     WaitingEdit(WaitingEditChoice),
+    /// ` Send all`: send every saved file that waits for an answer.
+    SendAllWaitingEdits,
+    /// ` Look at each` or ` Look`: ask about each saved file on its own card.
+    LookAtEachWaitingEdit,
+}
+
+impl QuestionAnswer {
+    /// Whether the answer is a `Deny`: it refuses what the question asks and
+    /// changes nothing. Every other answer lets something happen: a toast
+    /// offers it only with the whole text of its question, and the center
+    /// takes it only after every row of its card was on the screen.
+    #[must_use]
+    pub fn is_refusal(self) -> bool {
+        matches!(
+            self,
+            QuestionAnswer::DenyDownload
+                | QuestionAnswer::DenyOpen
+                | QuestionAnswer::DenyShareSocket
+                | QuestionAnswer::DenyClipboardRead
+                | QuestionAnswer::DenyForwardStart
+                | QuestionAnswer::DenyRemoteActions
+                | QuestionAnswer::DenyMove
+        )
+    }
 }
 
 /// One answer to a waiting edit of a session folder.
@@ -189,7 +215,7 @@ pub enum QuestionAnswer {
 pub enum WaitingEditChoice {
     /// ` Send`: send the edit to the server.
     Send,
-    /// ` Discard`, ` Discard mine` or ` Drop`: delete the edit.
+    /// ` Discard` or ` Discard mine`: delete the edit.
     Discard,
     /// ` Show`: show the edit's details, and ask again.
     Show,
@@ -199,7 +225,7 @@ pub enum WaitingEditChoice {
     /// ` Save mine as <file>` or ` Both`: save the edit beside the server's
     /// file.
     SaveCopy,
-    /// ` Create it again` or ` Create`: create the server's file with the
+    /// ` Create it again` or ` Send`: create the server's file with the
     /// edit.
     CreateAgain,
     /// ` Keep it on this machine` or ` Keep`: save the edit in the download
@@ -214,15 +240,15 @@ pub enum WaitingEditChoice {
 
 impl WaitingEditChoice {
     /// The compact text of the choice's control, one blank column first. The
-    /// texts of one question fit in 17 columns.
+    /// texts of one question fit in 18 columns.
     fn get_compact_control_text(self) -> &'static str {
         match self {
             WaitingEditChoice::Send => " Send",
-            WaitingEditChoice::Discard => " Drop",
+            WaitingEditChoice::Discard => " Discard",
             WaitingEditChoice::Show => " Show",
             WaitingEditChoice::Overwrite => " Mine",
             WaitingEditChoice::SaveCopy => " Both",
-            WaitingEditChoice::CreateAgain => " Create",
+            WaitingEditChoice::CreateAgain => " Send",
             WaitingEditChoice::KeepOnViewer
             | WaitingEditChoice::KeepFile
             | WaitingEditChoice::Leave => " Keep",
@@ -232,13 +258,13 @@ impl WaitingEditChoice {
 
 impl QuestionAnswer {
     /// The text of the answer's control, one blank column first: ` Save`,
-    /// ` Decline`, ` Open`, ` Always`, ` Allow once`, ` Allow`, ` Deny`, or the
+    /// ` Deny`, ` Open`, ` Always`, ` Allow once`, ` Allow`, ` Deny`, or the
     /// compact text of a waiting edit choice.
     #[must_use]
     pub fn get_control_text(self) -> &'static str {
         match self {
             QuestionAnswer::SaveDownload => " Save",
-            QuestionAnswer::DeclineDownload => " Decline",
+            QuestionAnswer::DenyDownload => " Deny",
             QuestionAnswer::Open => " Open",
             QuestionAnswer::AlwaysOpen => " Always",
             QuestionAnswer::DenyOpen => " Deny",
@@ -249,10 +275,12 @@ impl QuestionAnswer {
             QuestionAnswer::AlwaysAllowForwardTarget => " Always",
             QuestionAnswer::DenyForwardStart => " Deny",
             QuestionAnswer::AllowRemoteActions => " Allow",
-            QuestionAnswer::DenyRemoteActions => " Deny",
+            QuestionAnswer::DenyRemoteActions | QuestionAnswer::DenyMove => " Deny",
             QuestionAnswer::WaitingEdit(waiting_edit_choice) => {
                 waiting_edit_choice.get_compact_control_text()
             }
+            QuestionAnswer::SendAllWaitingEdits => " Send all",
+            QuestionAnswer::LookAtEachWaitingEdit => " Look",
         }
     }
 }
@@ -262,7 +290,7 @@ impl QuestionAnswer {
 pub enum QuestionKind {
     /// A download offer.
     Download,
-    /// An open request, or a clicked file.
+    /// An open request, or a clicked target.
     Open,
     /// An open request whose targets this viewer can open once it trusts
     /// their one URL scheme.
@@ -281,8 +309,12 @@ pub enum QuestionKind {
     ForwardStartOrRememberTarget,
     /// Whether the server of the attachment may act on this machine.
     RemoteActions,
+    /// Whether this terminal moves to a saved server.
+    MoveTerminal,
     /// What becomes of an edit that waits in the session folder.
     WaitingEdit(WaitingEditQuestion),
+    /// Whether to send every saved file that waits, or to look at each one.
+    WaitingEditSummary,
 }
 
 impl QuestionKind {
@@ -327,6 +359,7 @@ impl QuestionKind {
                 QuestionKind::WaitingEdit(waiting_edit_question),
                 QuestionAnswer::WaitingEdit(waiting_edit_choice),
             ) => format_full_waiting_edit_choice_text(waiting_edit_question, waiting_edit_choice),
+            (_, QuestionAnswer::LookAtEachWaitingEdit) => Cow::Borrowed(" Look at each"),
             _ => Cow::Borrowed(question_answer.get_control_text()),
         }
     }
@@ -345,7 +378,7 @@ impl QuestionKind {
         }
     }
 
-    /// The answers, left to right: `SaveDownload` and `DeclineDownload` for
+    /// The answers, left to right: `SaveDownload` and `DenyDownload` for
     /// `Download`, `Open` and `DenyOpen` for `Open`, and `Open`,
     /// `AlwaysOpen` and `DenyOpen` for `OpenOrTrustScheme`. A viewer socket
     /// request offers `AllowOnce`, `AlwaysShareSocket` and `DenyShareSocket`.
@@ -355,15 +388,13 @@ impl QuestionKind {
     /// `ForwardStartOrRememberTarget`.
     /// `RemoteActions` offers `AllowRemoteActions` and `DenyRemoteActions`.
     /// `WaitingEdit` offers the choices that
-    /// `list_waiting_edit_answers` gives. The first answer never loses a file
+    /// `list_waiting_edit_answers` gives, and `WaitingEditSummary` offers
+    /// `SendAllWaitingEdits` and `LookAtEachWaitingEdit`. The first answer never loses a file
     /// or an edit.
     #[must_use]
     pub fn list_answers(&self) -> &'static [QuestionAnswer] {
         match self {
-            QuestionKind::Download => &[
-                QuestionAnswer::SaveDownload,
-                QuestionAnswer::DeclineDownload,
-            ],
+            QuestionKind::Download => &[QuestionAnswer::SaveDownload, QuestionAnswer::DenyDownload],
             QuestionKind::Open => &[QuestionAnswer::Open, QuestionAnswer::DenyOpen],
             QuestionKind::OpenOrTrustScheme => &[
                 QuestionAnswer::Open,
@@ -390,9 +421,14 @@ impl QuestionKind {
                 QuestionAnswer::AllowRemoteActions,
                 QuestionAnswer::DenyRemoteActions,
             ],
+            QuestionKind::MoveTerminal => &[QuestionAnswer::AllowOnce, QuestionAnswer::DenyMove],
             QuestionKind::WaitingEdit(waiting_edit_question) => {
                 list_waiting_edit_answers(waiting_edit_question)
             }
+            QuestionKind::WaitingEditSummary => &[
+                QuestionAnswer::SendAllWaitingEdits,
+                QuestionAnswer::LookAtEachWaitingEdit,
+            ],
         }
     }
 
@@ -427,17 +463,24 @@ impl QuestionKind {
     /// starts at and the text, left to right, for controls that sit side by
     /// side and end right before `controls_end_column` on the top border of
     /// a box whose left corner is at `box_start_column`. No item when the
-    /// first control would start before the corner and one `─`. A `Download`
+    /// first control would start before the corner and one `─`, or before the
+    /// corner for a `WaitingEdit`. A `Download`
     /// in a box at `57`, ending before column `76`, gives `SaveDownload` at
-    /// `63` and `DeclineDownload` at `68`.
+    /// `63` and `DenyDownload` at `68`.
     pub(crate) fn list_answer_controls(
         &self,
         box_start_column: u16,
         controls_end_column: u16,
     ) -> Vec<(QuestionAnswer, u16, Cow<'static, str>)> {
-        let available_column_count =
-            controls_end_column.saturating_sub(box_start_column.saturating_add(2));
-        let labels: Vec<_> = self
+        // The corner and one `─`; a waiting edit's words may start right after
+        // the corner.
+        let leading_border_column_count = match self {
+            QuestionKind::WaitingEdit(_) => 1,
+            _ => 2,
+        };
+        let least_start_column = box_start_column.saturating_add(leading_border_column_count);
+        let available_column_count = controls_end_column.saturating_sub(least_start_column);
+        let labels = self
             .list_answers()
             .iter()
             .map(|question_answer| {
@@ -450,26 +493,33 @@ impl QuestionKind {
                 )
             })
             .collect();
-        let controls_column_count: u16 =
-            labels.iter().map(|(_, label)| get_text_width(label)).sum();
-        let first_start_column = controls_end_column.checked_sub(controls_column_count);
-        let is_visible = matches!(
-            first_start_column,
-            Some(first_start_column) if first_start_column >= box_start_column + 2
-        );
-        if !is_visible {
-            return Vec::new();
-        }
-        let mut next_start_column = first_start_column.unwrap_or(0);
-        labels
-            .into_iter()
-            .map(|(question_answer, label)| {
-                let start_column = next_start_column;
-                next_start_column += get_text_width(&label);
-                (question_answer, start_column, label)
-            })
-            .collect()
+        place_controls(labels, least_start_column, controls_end_column)
     }
+}
+
+/// Each of `labels` with the column it starts at, side by side and ending
+/// right before `controls_end_column`. No item when the first would start
+/// before `least_start_column`.
+fn place_controls<Control>(
+    labels: Vec<(Control, Cow<'static, str>)>,
+    least_start_column: u16,
+    controls_end_column: u16,
+) -> Vec<(Control, u16, Cow<'static, str>)> {
+    let controls_column_count: u16 = labels.iter().map(|(_, label)| get_text_width(label)).sum();
+    let Some(mut next_start_column) = controls_end_column
+        .checked_sub(controls_column_count)
+        .filter(|first_start_column| *first_start_column >= least_start_column)
+    else {
+        return Vec::new();
+    };
+    labels
+        .into_iter()
+        .map(|(control, label)| {
+            let start_column = next_start_column;
+            next_start_column += get_text_width(&label);
+            (control, start_column, label)
+        })
+        .collect()
 }
 
 /// The text on the top border of the card of an entry about a pane the
@@ -483,8 +533,14 @@ pub(crate) const CARD_PANE_CLOSED_COLUMN_COUNT: u16 = 12;
 /// The label on the center's last content row that clears the center.
 pub(crate) const NOTIFICATION_CLEAR_ALL_LABEL_TEXT: &str = "Clear all";
 
+/// The center's label that undoes the last clear.
+pub(crate) const NOTIFICATION_UNDO_CLEAR_LABEL_TEXT: &str = "Undo clear";
+
+/// The text between the two labels on the center's last content row.
+pub(crate) const NOTIFICATION_CLEAR_LABEL_SEPARATOR_TEXT: &str = " · ";
+
 /// The body row of an empty center.
-pub(crate) const NO_NOTIFICATIONS_TEXT: &str = "No notifications";
+pub(crate) const NO_NOTIFICATIONS_TEXT: &str = "Nothing needs you.";
 
 /// The columns of the center and the toast in a pane area
 /// `pane_area_column_count` columns wide: a tenth of it, from 24 to 48
@@ -515,15 +571,19 @@ pub struct NotificationCenterLayout {
     /// right by the columns the slide hides, cut at the pane area's right
     /// edge. Equal to `center_rect` while the center is in place.
     pub drawn_rect: Rect,
-    /// The titlebar cells the title `Notifications` may take. `None` when the
-    /// titlebar has no title cell.
+    /// The top border cells the title `Notifications` may take. `None` when
+    /// the top border has no title cell.
     pub title_rect: Option<Rect>,
     /// The cells the cards and the center's own text take: the content rows
     /// above the clear-all row, between the side borders.
     pub body_rect: Rect,
-    /// The label `Clear all`, centered on the last content row and cut to
-    /// it.
-    pub clear_all_rect: Rect,
+    /// The label `Clear all` on the last content row. `None` while a clear
+    /// removes nothing.
+    pub clear_all_rect: Option<Rect>,
+    /// The label `Undo clear` on the last content row. `None` with no clear
+    /// to undo. With both labels, the row reads `Clear all · Undo clear`. The
+    /// labels are centered together and cut to the row.
+    pub undo_clear_rect: Option<Rect>,
 }
 
 impl NotificationCenterLayout {
@@ -549,10 +609,10 @@ impl NotificationCenterLayout {
 ///
 /// The center rests on the right side of the pane area: it is
 /// [`compute_notification_panel_column_count`] of the pane area's width wide,
-/// and as tall as the pane area. Its titlebar holds the title cells and the
+/// and as tall as the pane area. Its top border holds the title cells and the
 /// close button of the floating chrome ([`crate::floating_chrome`]). Its
 /// content rows above the last one are the body, and the last content row
-/// holds `Clear all`. Of its width, `hidden_per_mille` thousandths, rounded to
+/// holds `Clear all` and `Undo clear`. Of its width, `hidden_per_mille` thousandths, rounded to
 /// the nearest column, lie past the pane area's right edge and are not drawn.
 ///
 /// `None` while the viewer's center is closed, when the viewport has no cell,
@@ -560,8 +620,8 @@ impl NotificationCenterLayout {
 /// shorter than 6 rows.
 ///
 /// An `80x24` viewport with a pane area at `(0, 1)` `80x22` gives the center
-/// at `(56, 1)` `24x22`, its title at `(58, 2)` `16x1`, its body at
-/// `(57, 4)` `22x17` and `Clear all` at `(63, 21)` `9x1`. Half hidden, it draws its 12 left columns at `(68, 1)`.
+/// at `(56, 1)` `24x22`, its title at `(58, 1)` `17x1`, its body at
+/// `(57, 2)` `22x19` and `Clear all` at `(63, 21)` `9x1`. Half hidden, it draws its 12 left columns at `(68, 1)`.
 #[must_use]
 pub fn find_drawn_notification_center_layout(
     frame_layout: FrameLayout<'_>,
@@ -596,15 +656,43 @@ pub fn find_drawn_notification_center_layout(
             row_count: center_rect.size.row_count,
         },
     );
-    let titlebar = compute_floating_titlebar(center_rect);
+    let frame_top = compute_floating_frame_top(center_rect);
     let content_rect = compute_floating_content_rect(center_rect);
-    let clear_all_row = content_rect.origin.row + content_rect.size.row_count - 1;
-    let clear_all_column_count =
-        get_text_width(NOTIFICATION_CLEAR_ALL_LABEL_TEXT).min(content_rect.size.column_count);
+    let clear_label_row = content_rect.origin.row + content_rect.size.row_count - 1;
+    let clear_all_column_count = if notification_center.has_clearable_entries {
+        get_text_width(NOTIFICATION_CLEAR_ALL_LABEL_TEXT)
+    } else {
+        0
+    };
+    let undo_clear_column_count = if notification_center.has_cleared_entries {
+        get_text_width(NOTIFICATION_UNDO_CLEAR_LABEL_TEXT)
+    } else {
+        0
+    };
+    let separator_column_count = if clear_all_column_count > 0 && undo_clear_column_count > 0 {
+        get_text_width(NOTIFICATION_CLEAR_LABEL_SEPARATOR_TEXT)
+    } else {
+        0
+    };
+    let labels_column_count =
+        clear_all_column_count + separator_column_count + undo_clear_column_count;
+    let content_end_column = content_rect.origin.column + content_rect.size.column_count;
+    let labels_start_column = content_rect.origin.column
+        + content_rect
+            .size
+            .column_count
+            .saturating_sub(labels_column_count)
+            / 2;
+    let build_label_rect = |start_column: u16, label_column_count: u16| {
+        let shown_column_count =
+            label_column_count.min(content_end_column.saturating_sub(start_column));
+        (shown_column_count > 0)
+            .then(|| build_row_rect(start_column, clear_label_row, shown_column_count))
+    };
     Some(NotificationCenterLayout {
         center_rect,
         drawn_rect,
-        title_rect: titlebar.title_rect,
+        title_rect: frame_top.title_rect,
         body_rect: Rect::from_origin_and_size(
             content_rect.origin,
             Size {
@@ -612,11 +700,10 @@ pub fn find_drawn_notification_center_layout(
                 row_count: content_rect.size.row_count - 1,
             },
         ),
-        clear_all_rect: build_row_rect(
-            content_rect.origin.column
-                + (content_rect.size.column_count - clear_all_column_count) / 2,
-            clear_all_row,
-            clear_all_column_count,
+        clear_all_rect: build_label_rect(labels_start_column, clear_all_column_count),
+        undo_clear_rect: build_label_rect(
+            labels_start_column + clear_all_column_count + separator_column_count,
+            undo_clear_column_count,
         ),
     })
 }
@@ -641,16 +728,22 @@ pub struct NotificationToastLayout {
     /// `None` for a toast whose control is not [`ToastControl::FocusPane`],
     /// and while any of its cells lies past the side edge.
     pub focus_pane_rect: Option<Rect>,
-    /// The answer controls on the top border, left to right, each where this
+    /// The answer controls on the bottom border, left to right, each where this
     /// frame draws it. Every item is `None` for a toast whose control is not
     /// [`ToastControl::QuestionAnswers`] and for a box too narrow for every
     /// control. One item is `None` while any cell of its control lies past
     /// the side edge, and the items past the question's answer count are
     /// `None`.
     pub question_answer_rects: [Option<(QuestionAnswer, Rect)>; MAX_QUESTION_ANSWER_COUNT],
+    /// Whether the box holds every row of the toast's text. A question whose
+    /// text it does not hold whole offers only its `Deny` answer and
+    /// the control ` Read`.
+    pub is_text_whole: bool,
 }
 
-/// What the top border of a toast holds left of its close control.
+/// What the borders of a toast hold besides its title and its close control:
+/// the focus control on the top border, or the answer controls on the bottom
+/// border.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToastControl {
     /// The focus control ` ↗ `: the toast shows an entry about a pane the
@@ -666,12 +759,12 @@ pub enum ToastControl {
 /// `frame_layout.viewer_chrome.notification_toast` in any slide position:
 /// the viewport has a cell, a pane shows, and the pane area holds a box
 /// [`compute_notification_panel_column_count`] columns wide, at least 10,
-/// and tall enough for the toast's border rows, its header row and the first
-/// row of its text. That is 4 rows for a toast with a text row, and 3 rows
-/// for a toast with none and while no toast shows. The toast's clock runs
+/// and tall enough for the toast's border rows and the first row of its text.
+/// That is 3 rows for a toast with a text row, and 2 rows for a toast with none
+/// and while no toast shows. The toast's clock runs
 /// only while this holds.
 ///
-/// Example: an `80x5` viewport, a pane area 3 rows tall, has room for a
+/// Example: an `80x4` viewport, a pane area 2 rows tall, has room for a
 /// toast of no text row and no room for a toast of 1 text row.
 #[must_use]
 pub fn has_notification_toast_room(frame_layout: FrameLayout<'_>) -> bool {
@@ -691,8 +784,8 @@ pub fn has_notification_toast_room(frame_layout: FrameLayout<'_>) -> bool {
 
 /// Where the toast of `frame_layout.viewer_chrome.notification_toast` sits.
 ///
-/// The box is as wide as the center, and as tall as its text rows, its header
-/// row and its two border rows. A pane area too short for every text row
+/// The box is as wide as the center, and as tall as its text rows and its two
+/// border rows. A pane area too short for every text row
 /// keeps the text rows that fit. The box sits in the corner of the pane area
 /// its `toast_position` names. Of its width, `hidden_per_mille` thousandths,
 /// rounded to the nearest column, lie past the side edge of that corner: past
@@ -704,12 +797,12 @@ pub fn has_notification_toast_room(frame_layout: FrameLayout<'_>) -> bool {
 /// past the edge.
 ///
 /// A toast of no text row at `top-right` over a pane area at `(0, 1)` `80x22`
-/// sits at `(56, 1)` `24x3`, with its close control at `(75, 1)` and, for a
-/// toast about a pane, its focus control at `(72, 1)`. A toast about a
-/// download offer has its save control at `(62, 1)` and its decline control at
-/// `(67, 1)`. Half hidden, it draws
-/// its 12 left columns at `(68, 1)`, and both answer controls lie past the edge. A toast of 2 text rows
-/// over a pane area 4 rows tall keeps 1 text row.
+/// sits at `(56, 1)` `24x2`, with its close control at `(76, 1)` and, for a
+/// toast about a pane, its focus control at `(73, 1)`. A toast about a
+/// download offer has its save control at `(68, 2)` and its deny control at
+/// `(73, 2)`. Half hidden, it draws its 12 left columns at `(68, 1)`, and both
+/// answer controls lie past the edge. A toast of 2 text rows over a pane area
+/// 3 rows tall keeps 1 text row.
 #[must_use]
 pub fn find_drawn_notification_toast_layout(
     frame_layout: FrameLayout<'_>,
@@ -724,10 +817,12 @@ pub fn find_drawn_notification_toast_layout(
     }
     let pane_area = find_notification_pane_area(frame_layout.clone())?;
     let toast_column_count = compute_notification_panel_column_count(pane_area.width);
-    let toast_row_count = notification_toast
+    let shown_text_row_count = notification_toast
         .text_row_count
-        .min(pane_area.height - TOAST_FRAME_ROW_COUNT)
-        + TOAST_FRAME_ROW_COUNT;
+        .min(pane_area.height - TOAST_FRAME_ROW_COUNT);
+    let toast_row_count = shown_text_row_count + TOAST_FRAME_ROW_COUNT;
+    let is_text_whole = !notification_toast.has_more_text_rows
+        && shown_text_row_count == notification_toast.text_row_count;
     let is_right_corner = matches!(
         notification_toast.toast_position,
         ToastPosition::TopRight | ToastPosition::BottomRight
@@ -784,7 +879,7 @@ pub fn find_drawn_notification_toast_layout(
         is_control_drawn.then(|| {
             build_row_rect(
                 drawn_start_column + box_control_start_column - first_drawn_box_column,
-                toast_rect.origin.row,
+                box_control_rect.origin.row,
                 control_column_count,
             )
         })
@@ -793,10 +888,16 @@ pub fn find_drawn_notification_toast_layout(
     if let Some(ToastControl::QuestionAnswers(question_kind)) =
         notification_toast.toast_control.as_ref()
     {
-        for (answer_index, (question_answer, answer_rect, _)) in
-            list_toast_question_answer_rects(toast_rect, question_kind).enumerate()
-        {
+        // An answer that lets something happen takes a press only while the
+        // whole box shows with nothing over it.
+        let is_in_the_open = hidden_column_count == 0
+            && !is_toast_covered(frame_layout.clone(), pane_area, toast_rect);
+        let answer_controls = list_toast_bottom_controls(toast_rect, question_kind, is_text_whole)
+            .into_iter()
+            .filter_map(|(question_answer, answer_rect, _)| Some((question_answer?, answer_rect)));
+        for (answer_index, (question_answer, answer_rect)) in answer_controls.enumerate() {
             question_answer_rects[answer_index] = find_drawn_control_rect(answer_rect)
+                .filter(|_| question_answer.is_refusal() || is_in_the_open)
                 .map(|drawn_answer_rect| (question_answer, drawn_answer_rect));
         }
     }
@@ -804,15 +905,61 @@ pub fn find_drawn_notification_toast_layout(
         toast_rect,
         drawn_rect,
         first_drawn_box_column,
-        close_rect: find_drawn_control_rect(compute_toast_close_rect(toast_rect)),
+        close_rect: find_drawn_control_rect(compute_frame_close_control_rect(toast_rect)),
         focus_pane_rect: match notification_toast.toast_control.as_ref() {
             Some(ToastControl::FocusPane) => {
-                find_drawn_control_rect(compute_toast_focus_pane_rect(toast_rect))
+                find_drawn_control_rect(compute_frame_focus_control_rect(toast_rect))
             }
             Some(ToastControl::QuestionAnswers(_)) | None => None,
         },
         question_answer_rects,
+        is_text_whole,
     })
+}
+
+/// Whether the prompt card or the keybinding hint popup draws over a cell of
+/// `toast_rect`.
+fn is_toast_covered(
+    frame_layout: FrameLayout<'_>,
+    pane_area: RatatuiRect,
+    toast_rect: Rect,
+) -> bool {
+    let viewport_area = compute_viewport_area(frame_layout.clone());
+    let viewer_chrome = &frame_layout.viewer_chrome;
+    let card_rect = viewer_chrome
+        .prompt_card
+        .as_ref()
+        .and_then(|prompt_card| find_prompt_card_layout(prompt_card, pane_area))
+        .map(|card_layout| card_layout.card_rect);
+    let popup_rect = viewer_chrome
+        .keybinding_hint_popup
+        .and_then(|keybinding_hint_popup| {
+            find_keybinding_hint_popup_layout(
+                Size {
+                    column_count: viewport_area.width,
+                    row_count: viewport_area.height,
+                },
+                keybinding_hint_popup.content_size,
+            )
+        })
+        .map(|popup_layout| popup_layout.popup_rect);
+    let toast_area = RatatuiRect::new(
+        toast_rect.origin.column,
+        toast_rect.origin.row,
+        toast_rect.size.column_count,
+        toast_rect.size.row_count,
+    );
+    [card_rect, popup_rect]
+        .into_iter()
+        .flatten()
+        .any(|cover_rect| {
+            toast_area.intersects(RatatuiRect::new(
+                cover_rect.origin.column,
+                cover_rect.origin.row,
+                cover_rect.size.column_count,
+                cover_rect.size.row_count,
+            ))
+        })
 }
 
 /// The columns of a box `box_column_count` columns wide that lie past its
@@ -837,22 +984,8 @@ pub fn format_notification_button_text(
     }
 }
 
-/// The label of the source that wrote an entry: `[Koshi]` for koshi itself,
-/// and the pane label with every `[` and `]` removed for a program:
-/// `[Koshi] build` gives `Koshi build`.
-#[must_use]
-pub fn format_notification_source_label(notification_source: &NotificationSource) -> Cow<'_, str> {
-    match notification_source {
-        NotificationSource::Core => Cow::Borrowed("[Koshi]"),
-        NotificationSource::Program { pane_label } => {
-            if pane_label.contains(['[', ']']) {
-                Cow::Owned(pane_label.replace(['[', ']'], ""))
-            } else {
-                Cow::Borrowed(pane_label)
-            }
-        }
-    }
-}
+/// The text every notification of koshi's own starts with.
+const CORE_SOURCE_LABEL_TEXT: &str = "[Koshi]";
 
 /// The word for a severity: `Info`, `Warning` or `Error`.
 #[must_use]
@@ -864,23 +997,27 @@ pub fn format_notification_severity(notification_severity: NotificationSeverity)
     }
 }
 
-/// An entry's header: its source label
-/// ([`format_notification_source_label`]) and severity, then `×N` when `N`
-/// posts merged into it. Koshi's own entry reads `[Koshi] Error` for one
-/// post and `[Koshi] Warning ×3` for three. A program's entry puts ` · `
-/// between the label and the severity: `cargo test · Info`.
+/// An entry's header. Koshi's own entry reads `[Koshi] Error` for one post and
+/// `[Koshi] Warning ×3` for three posts merged into it. A program's entry
+/// starts with the severity and the count, then ` · ` and the pane label as
+/// it is: `Info · cargo test`, and `Warning ×3 · cargo test`. No program's
+/// header starts with `[Koshi]`, and a header too wide for its row loses the
+/// end of the pane label first.
 #[must_use]
 pub fn format_notification_header(notification_entry: &NotificationEntry) -> String {
-    let source_label = format_notification_source_label(&notification_entry.source);
     let severity_word = format_notification_severity(notification_entry.severity);
-    let header_text = match notification_entry.source {
-        NotificationSource::Core => format!("{source_label} {severity_word}"),
-        NotificationSource::Program { .. } => format!("{source_label} · {severity_word}"),
-    };
-    if notification_entry.repeat_count > 1 {
-        format!("{header_text} ×{}", notification_entry.repeat_count)
+    let repeat_text = if notification_entry.repeat_count > 1 {
+        format!(" ×{}", notification_entry.repeat_count)
     } else {
-        header_text
+        String::new()
+    };
+    match &notification_entry.source {
+        NotificationSource::Core => {
+            format!("{CORE_SOURCE_LABEL_TEXT} {severity_word}{repeat_text}")
+        }
+        NotificationSource::Program { pane_label } => {
+            format!("{severity_word}{repeat_text} · {pane_label}")
+        }
     }
 }
 
@@ -917,10 +1054,9 @@ pub fn format_dropped_notifications_text(dropped_entry_count: u64) -> String {
 /// where the row is full, and a grapheme wider than a whole row takes a row
 /// alone. Text with no word takes no row.
 ///
-/// In 10 columns, `pane …a1b2 killed by signal 9` gives `pane …a1b2`,
-/// `killed by`, `signal 9`, and `abcdefghijkl` gives `abcdefghij`, `kl`. In 1
-/// column, `世界` gives `世`, `界`, and `e◌́x` (`e` `U+0301` `x`) gives `é`,
-/// `x`.
+/// In 10 columns, `pane …a1b2 killed by signal 9.` gives `pane …a1b2`, `killed
+/// by`, `signal 9`, and `abcdefghijkl` gives `abcdefghij`, `kl`. In 1 column,
+/// `世界` gives `世`, `界`, and `e◌́x` (`e` `U+0301` `x`) gives `é`, `x`.
 #[must_use]
 pub fn wrap_text_rows(text: &str, column_count: u16) -> Vec<String> {
     wrap_text_rows_up_to(text, column_count, usize::MAX)
@@ -929,7 +1065,7 @@ pub fn wrap_text_rows(text: &str, column_count: u16) -> Vec<String> {
 /// The first `max_row_count` rows [`wrap_text_rows`] gives for `text` in rows
 /// `column_count` cells wide. The wrap stops at the row `max_row_count` ends,
 /// and reads none of the text after it. With a `max_row_count` of 2, in 10
-/// columns, `pane …a1b2 killed by signal 9` gives `pane …a1b2`, `killed by`.
+/// columns, `pane …a1b2 killed by signal 9.` gives `pane …a1b2`, `killed by`.
 fn wrap_text_rows_up_to(text: &str, column_count: u16, max_row_count: usize) -> Vec<String> {
     let words = text
         .split(|character: char| character == ' ' || character.is_control())
@@ -1015,7 +1151,7 @@ impl ToastTextRows {
     /// of the row after the last row the toast holds.
     ///
     /// Example: in a `14`-column toast that holds `2` rows, `pane …a1b2 killed
-    /// by signal 9` gives `pane …a1b2`, `killed by` and more rows, and `pane
+    /// by signal 9.` gives `pane …a1b2`, `killed by` and more rows, and `pane
     /// …a1b2 exited 2` gives `pane …a1b2`, `exited 2` and no more row.
     #[must_use]
     pub fn from_text(text: &str, toast_column_count: u16, max_text_row_count: u16) -> Self {
@@ -1180,8 +1316,9 @@ impl NotificationCenterEntry {
             | NotificationSubject::ClipboardReadRequest { .. }
             | NotificationSubject::ForwardStartRequest { .. }
             | NotificationSubject::RemoteActionRequest
-            | NotificationSubject::ClickedFile
-            | NotificationSubject::WaitingEdit { .. } => {
+            | NotificationSubject::MoveRequest
+            | NotificationSubject::WaitingEdit { .. }
+            | NotificationSubject::WaitingEditSummary => {
                 find_question_kind(notification_subject).map(CardControl::QuestionAnswers)
             }
             NotificationSubject::Client(_) => None,
@@ -1204,10 +1341,9 @@ impl NotificationCenterEntry {
     /// wide ([`wrap_text_rows`]), top first. The text is wrapped only when the
     /// last rows were taken at another width or none were taken.
     ///
-    /// Example: `pane …a1b2 killed by signal 9` gives `pane …a1b2`,
-    /// `killed by` and `signal 9` at `10` columns. A second ask at `10` reads
-    /// those rows with no wrap, and an ask at `40` wraps again and gives one
-    /// row.
+    /// Example: `pane …a1b2 killed by signal 9.` gives `pane …a1b2`, `killed
+    /// by` and `signal 9` at `10` columns. A second ask at `10` reads those
+    /// rows with no wrap, and an ask at `40` wraps again and gives one row.
     #[must_use]
     pub fn list_text_rows(&self, text_column_count: u16) -> Ref<'_, [String]> {
         let is_wrapped = self
@@ -1233,7 +1369,7 @@ impl NotificationCenterEntry {
     /// The rows the entry's card takes in a body `body_column_count` columns
     /// wide: its top border, its header row, its text rows
     /// ([`list_text_rows`](Self::list_text_rows) in the card's text width) and
-    /// its bottom border. `pane …a1b2 killed by signal 9` gives `5` in a
+    /// its bottom border. `pane …a1b2 killed by signal 9.` gives `5` in a
     /// `22`-column body.
     #[must_use]
     pub fn count_card_rows(&self, body_column_count: u16) -> usize {
@@ -1541,6 +1677,24 @@ impl NotificationView<'_> {
         scroll_row_offset.min(center_row_count.saturating_sub(body_row_count))
     }
 
+    /// Where the card of `notification_id` stands among the cards, `1` for the
+    /// newest, and how many cards the center lists. `None` when no card holds
+    /// `notification_id`. With `a`, `b` and `c`, oldest first, `b` gives
+    /// `(2, 3)`.
+    pub(crate) fn find_entry_position(
+        &self,
+        notification_id: NotificationId,
+    ) -> Option<(usize, usize)> {
+        let card_index =
+            self.center_entries
+                .list_center_entries()
+                .rev()
+                .position(|center_entry| {
+                    center_entry.get_notification_entry().notification_id == notification_id
+                })?;
+        Some((card_index + 1, self.center_entries.count_center_entries()))
+    }
+
     /// The rows the center's own text ([`format_center_status_text`]) wraps to
     /// in a body `body_column_count` columns wide. The text is wrapped only
     /// when the last count had another body width or dropped count, or when
@@ -1602,26 +1756,44 @@ impl NotificationView<'_> {
             .compute_center_row_start(body_column_count, drawn_scroll_row_offset);
         let card_rows = list_notification_center_rows(*self, body_column_count, row_start)
             .take(usize::from(body_rect.size.row_count))
-            .map(|center_row| match center_row {
-                NotificationCenterRow::CardTopBorder(center_entry) => Some(NotificationCardRow {
-                    notification_id: center_entry.get_notification_entry().notification_id,
-                    is_top_border: true,
-                    card_control: center_entry.find_card_control(),
-                }),
-                NotificationCenterRow::CardHeader(notification_entry)
-                | NotificationCenterRow::CardBottomBorder(notification_entry) => {
-                    Some(NotificationCardRow {
-                        notification_id: notification_entry.notification_id,
-                        is_top_border: false,
-                        card_control: None,
-                    })
-                }
-                NotificationCenterRow::CardText { center_entry, .. } => Some(NotificationCardRow {
-                    notification_id: center_entry.get_notification_entry().notification_id,
-                    is_top_border: false,
-                    card_control: None,
-                }),
-                NotificationCenterRow::StatusText(_) => None,
+            .map(|center_row| {
+                let (notification_id, card_control, is_bottom_border, card_row_index) =
+                    match center_row {
+                        NotificationCenterRow::CardTopBorder(center_entry) => (
+                            center_entry.get_notification_entry().notification_id,
+                            center_entry.find_card_control(),
+                            false,
+                            0,
+                        ),
+                        NotificationCenterRow::CardHeader(notification_entry) => {
+                            (notification_entry.notification_id, None, false, 1)
+                        }
+                        // The two rows above the text are the top border and
+                        // the header.
+                        NotificationCenterRow::CardText {
+                            center_entry,
+                            text_row_index,
+                        } => (
+                            center_entry.get_notification_entry().notification_id,
+                            None,
+                            false,
+                            text_row_index + 2,
+                        ),
+                        NotificationCenterRow::CardBottomBorder(center_entry) => (
+                            center_entry.get_notification_entry().notification_id,
+                            None,
+                            true,
+                            center_entry.count_card_rows(body_column_count) - 1,
+                        ),
+                        NotificationCenterRow::StatusText(_) => return None,
+                    };
+                Some(NotificationCardRow {
+                    notification_id,
+                    is_top_border: card_row_index == 0,
+                    is_bottom_border,
+                    card_row_index,
+                    card_control,
+                })
             })
             .collect();
         let body_rows = NotificationCenterBodyRows {
@@ -1685,8 +1857,7 @@ impl NotificationToastContent<'_> {
         match self {
             NotificationToastContent::Entry(toast_entry) => format_notification_header(toast_entry),
             NotificationToastContent::Summary { severity, .. } => format!(
-                "{} {}",
-                format_notification_source_label(&NotificationSource::Core),
+                "{CORE_SOURCE_LABEL_TEXT} {}",
                 format_notification_severity(*severity)
             ),
         }
@@ -1768,10 +1939,10 @@ pub enum NotificationCenterRow<'a> {
         text_row_index: usize,
     },
     /// The bottom border of an entry's card.
-    CardBottomBorder(&'a NotificationEntry),
+    CardBottomBorder(&'a NotificationCenterEntry),
     /// One row of the center's own text, drawn dim: the count of the entries
     /// the viewer can no longer show ([`format_dropped_notifications_text`]),
-    /// or `No notifications` in a center with no entry and nothing dropped.
+    /// or `Nothing needs you.` in a center with no entry and nothing dropped.
     StatusText(String),
 }
 
@@ -1796,7 +1967,7 @@ pub struct NotificationCenterRowStart {
 /// border. The center's own text follows, wrapped in the body less one blank
 /// column on each side: the dropped-entries text
 /// ([`format_dropped_notifications_text`]) while the view counts a dropped
-/// entry, and `No notifications` with no entry and nothing dropped.
+/// entry, and `Nothing needs you.` with no entry and nothing dropped.
 ///
 /// The rows start after the `row_start` cards and rows. The center's own
 /// text is wrapped only when the iteration reaches it.
@@ -1833,7 +2004,7 @@ pub fn list_notification_center_rows<'a>(
                 }),
             )
             .chain(std::iter::once(NotificationCenterRow::CardBottomBorder(
-                notification_entry,
+                center_entry,
             )))
         });
     let status_rows = std::iter::once(()).flat_map(move |()| {
@@ -1848,7 +2019,7 @@ pub fn list_notification_center_rows<'a>(
 }
 
 /// The text under the center's cards: the dropped-entries text while
-/// `notification_view` counts a dropped entry, `No notifications` with no
+/// `notification_view` counts a dropped entry, `Nothing needs you.` with no
 /// entry and nothing dropped, and nothing otherwise.
 fn format_center_status_text(notification_view: NotificationView<'_>) -> String {
     if notification_view.dropped_entry_count > 0 {
@@ -1927,6 +2098,10 @@ pub struct NotificationCardRow {
     /// Whether the row is the card's top border, which holds its dismiss
     /// button `✕`.
     pub is_top_border: bool,
+    /// Whether the row is the card's bottom border.
+    pub is_bottom_border: bool,
+    /// The row's place among the card's rows, `0` for its top border.
+    pub card_row_index: usize,
     /// What this top border holds left of its dismiss button
     /// ([`NotificationCenterEntry::find_card_control`]), or `None` on every
     /// row but the top border.
@@ -1970,7 +2145,7 @@ pub struct NotificationCenterBodyRows {
 /// focus pane. On the top border of a question, the answer words sit one
 /// blank column apart and end before a blank column, the last `─` and the
 /// corner: on a download offer, `Save` takes columns `7` to `10` and
-/// `Decline` columns `12` to `18`.
+/// `Deny` columns `12` to `18`.
 #[must_use]
 pub fn find_notification_card_at(
     card_rows: &[Option<NotificationCardRow>],
@@ -2021,32 +2196,6 @@ pub(crate) fn compute_card_dismiss_button_column(body_rect: Rect) -> u16 {
         .saturating_sub(CARD_DISMISS_BUTTON_RIGHT_COLUMN_OFFSET)
 }
 
-/// The close control ` ✕ ` on the top border of the toast whose box is
-/// `toast_rect`, at least 10 columns wide: it ends before the last `─` and
-/// the corner. A `24`-column box at `(56, 1)` gives `(75, 1)` `3x1`.
-pub(crate) fn compute_toast_close_rect(toast_rect: Rect) -> Rect {
-    build_row_rect(
-        toast_rect.origin.column + toast_rect.size.column_count
-            - BORDER_END_COLUMN_COUNT
-            - NOTIFICATION_TOAST_CLOSE_CONTROL_COLUMN_COUNT,
-        toast_rect.origin.row,
-        NOTIFICATION_TOAST_CLOSE_CONTROL_COLUMN_COUNT,
-    )
-}
-
-/// The focus control ` ↗ ` on the top border of the toast whose box is
-/// `toast_rect`, at least 10 columns wide: it ends where the close control
-/// starts ([`compute_toast_close_rect`]). A `24`-column box at `(56, 1)`
-/// gives `(72, 1)` `3x1`.
-pub(crate) fn compute_toast_focus_pane_rect(toast_rect: Rect) -> Rect {
-    let close_rect = compute_toast_close_rect(toast_rect);
-    build_row_rect(
-        close_rect.origin.column - NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_COLUMN_COUNT,
-        toast_rect.origin.row,
-        NOTIFICATION_TOAST_FOCUS_PANE_CONTROL_COLUMN_COUNT,
-    )
-}
-
 /// The screen column of the focus button `↗` on the top border of a card
 /// that spans `body_rect`'s columns:
 /// [`CARD_FOCUS_PANE_BUTTON_DISMISS_COLUMN_OFFSET`] columns left of the
@@ -2060,13 +2209,14 @@ pub(crate) fn compute_card_focus_pane_button_column(body_rect: Rect) -> u16 {
 
 /// The question an entry about `notification_subject` asks: `Download` for a
 /// download offer, `OpenOrTrustScheme` for an open request that can trust its
-/// URL scheme, `Open` for every other open request and for a clicked file, `ViewerSocket` for a
+/// URL scheme, `Open` for every other open request, `ViewerSocket` for a
 /// viewer socket request, `ClipboardRead` for a clipboard read request,
 /// `ForwardStartOrRememberTarget` for a forward whose target can be remembered,
 /// `ForwardStart` for every other forward,
 /// `RemoteActions` for the question whether the server may act on this
-/// machine, `WaitingEdit` for a waiting edit of the session folder, and `None`
-/// for an entry that asks nothing.
+/// machine, `WaitingEdit` for a waiting edit of the session folder,
+/// `WaitingEditSummary` for the saved files that wait, and `None` for an entry
+/// that asks nothing.
 #[must_use]
 pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<QuestionKind> {
     match notification_subject {
@@ -2078,8 +2228,7 @@ pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<
         NotificationSubject::OpenRequest {
             can_trust_url_scheme: false,
             ..
-        }
-        | NotificationSubject::ClickedFile => Some(QuestionKind::Open),
+        } => Some(QuestionKind::Open),
         NotificationSubject::ViewerSocketRequest {
             server_reference, ..
         } => Some(QuestionKind::ViewerSocket {
@@ -2095,10 +2244,12 @@ pub fn find_question_kind(notification_subject: &NotificationSubject) -> Option<
             ..
         } => Some(QuestionKind::ForwardStart),
         NotificationSubject::RemoteActionRequest => Some(QuestionKind::RemoteActions),
+        NotificationSubject::MoveRequest => Some(QuestionKind::MoveTerminal),
         NotificationSubject::WaitingEdit {
             waiting_edit_question,
             ..
         } => Some(QuestionKind::WaitingEdit(waiting_edit_question.clone())),
+        NotificationSubject::WaitingEditSummary => Some(QuestionKind::WaitingEditSummary),
         NotificationSubject::Client(_) | NotificationSubject::Pane { .. } => None,
     }
 }
@@ -2176,13 +2327,13 @@ fn format_full_waiting_edit_choice_text(
 /// top border of a question's card that spans `body_rect`'s columns, left
 /// to right: the words sit one blank column apart, and the last one ends
 /// before a blank column, the last `─` and the corner. No item for a card
-/// whose first word would start before the corner and one `─`
+/// whose first word would start too near the corner
 /// ([`QuestionKind::list_answer_controls`]), whose top border draws no
 /// word.
 ///
-/// A body at `(57, 4)` `22x17` gives `SaveDownload` at `64..68` and
-/// `DeclineDownload` at `69..76` for a download offer, and the top border
-/// reads `┌───── Save Decline ─┐`. An open request that offers `Always`
+/// A body at `(57, 4)` `22x17` gives `SaveDownload` at `67..71` and
+/// `DenyDownload` at `72..76` for a download offer, and the top border
+/// reads `┌──────── Save Deny ─┐`. An open request that offers `Always`
 /// reads `┌─ Open Always Deny ─┐`.
 pub(crate) fn list_card_question_answer_columns(
     body_rect: Rect,
@@ -2203,31 +2354,65 @@ pub(crate) fn list_card_question_answer_columns(
         })
 }
 
-/// Each answer of `question_kind` with its control on the top border of the
-/// toast whose box is `toast_rect`, left to right: the controls sit side by
-/// side, and the last one ends where the close control starts
-/// ([`compute_toast_close_rect`]). No item for a box whose first control
-/// would start before the corner and one `─`
-/// ([`QuestionKind::list_answer_controls`]). A download offer's
-/// `24`-column box at `(56, 1)` gives `SaveDownload` at `(62, 1)` `5x1` and
-/// `DeclineDownload` at `(67, 1)` `8x1`, and its top border reads
-/// `┌───── Save Decline ✕ ─┐`.
-pub(crate) fn list_toast_question_answer_rects(
+/// The controls on the bottom border of the toast whose box is `toast_rect`,
+/// left to right, each with its cells and its text. They sit side by side, and
+/// one blank column, one `─` and the corner follow the last one. An item with
+/// `None` is [`NOTIFICATION_TOAST_READ_CONTROL_TEXT`].
+///
+/// With `is_text_whole`, the controls are the answers of `question_kind`.
+/// Else they are its `Deny` answer, where it has one
+/// ([`QuestionAnswer::is_refusal`]), and `Read`: a waiting edit has no
+/// `Deny`, and shows `Read` alone.
+///
+/// No item for a box whose first control would start before the corner and one
+/// `─`. A download offer's `24x4` box at `(56, 1)` gives `SaveDownload` at
+/// `(67, 4)` `5x1` and `DenyDownload` at `(72, 4)` `5x1`, and its bottom
+/// border reads `└────────── Save Deny ─┘`.
+pub(crate) fn list_toast_bottom_controls(
     toast_rect: Rect,
     question_kind: &QuestionKind,
-) -> impl Iterator<Item = (QuestionAnswer, Rect, Cow<'static, str>)> + '_ {
-    let close_rect = compute_toast_close_rect(toast_rect);
-    question_kind
-        .list_answer_controls(toast_rect.origin.column, close_rect.origin.column)
+    is_text_whole: bool,
+) -> Vec<(Option<QuestionAnswer>, Rect, Cow<'static, str>)> {
+    let bottom_row = toast_rect.origin.row + toast_rect.size.row_count - 1;
+    let controls_end_column = (toast_rect.origin.column + toast_rect.size.column_count)
+        .saturating_sub(BORDER_END_COLUMN_COUNT + 1);
+    let controls = if is_text_whole {
+        question_kind
+            .list_answer_controls(toast_rect.origin.column, controls_end_column)
+            .into_iter()
+            .map(|(question_answer, start_column, label)| {
+                (Some(question_answer), start_column, label)
+            })
+            .collect()
+    } else {
+        let labels = question_kind
+            .list_answers()
+            .iter()
+            .filter(|question_answer| question_answer.is_refusal())
+            .map(|question_answer| {
+                (
+                    Some(*question_answer),
+                    Cow::Borrowed(question_answer.get_control_text()),
+                )
+            })
+            .chain(std::iter::once((
+                None,
+                Cow::Borrowed(NOTIFICATION_TOAST_READ_CONTROL_TEXT),
+            )))
+            .collect();
+        place_controls(labels, toast_rect.origin.column + 2, controls_end_column)
+    };
+    controls
         .into_iter()
-        .map(move |(question_answer, start_column, label)| {
+        .map(|(question_answer, start_column, label)| {
             let column_count = get_text_width(&label);
             (
                 question_answer,
-                build_row_rect(start_column, toast_rect.origin.row, column_count),
+                build_row_rect(start_column, bottom_row, column_count),
                 label,
             )
         })
+        .collect()
 }
 
 /// A one-row rect at `(start_column, row)`, `column_count` columns wide.

@@ -26,6 +26,7 @@ use koshi_core::client::ClientOrigin;
 use koshi_core::discovery::{ClientDiscovery, SessionOverview};
 use koshi_core::event::RejectReason;
 use koshi_core::ids::SessionId;
+use koshi_core::notification::end_sentence;
 use koshi_core::text::sanitize_reported_text;
 use koshi_host::host_addresses;
 use koshi_ipc::invite_addresses::list_host_addresses_for_listen_address;
@@ -56,8 +57,8 @@ fn has_client_from_another_machine(client_discoveries: &[ClientDiscovery]) -> bo
         .any(|client_discovery| matches!(client_discovery.origin, ClientOrigin::Remote { .. }))
 }
 
-/// Refuse `koshi invite` run in a pane of a session that a client on another
-/// machine is attached to.
+/// Refuse the command `command_text`, such as `koshi invite`, run in a pane of
+/// a session that a client on another machine is attached to.
 ///
 /// `in_session_context` is the pane environment the calling CLI inherited.
 /// [`refuse_in_watched_pane`] calls this only when it has one; a run outside
@@ -71,6 +72,7 @@ fn has_client_from_another_machine(client_discoveries: &[ClientDiscovery]) -> bo
 /// `fetch_session_overview` fails, an answer that does not decode included.
 /// Nothing is read from or written to the token store.
 fn refuse_while_watched_from_another_machine(
+    command_text: &str,
     in_session_context: &InSessionContext,
     fetch_session_overview: impl FnOnce(SessionId) -> Result<SessionOverview, CliError>,
 ) -> Result<(), CliError> {
@@ -80,7 +82,7 @@ fn refuse_while_watched_from_another_machine(
                 reason: RejectReason::Unauthorized,
                 help: Some(format!(
             "this session could not say who is attached to it, so whether anyone sees this \
-             pane from another machine is unknown: {overview_error}. Run `koshi invite` from a \
+             pane from another machine is unknown: {overview_error}. Run `{command_text}` from a \
              terminal outside koshi."
         )),
             }
@@ -90,16 +92,15 @@ fn refuse_while_watched_from_another_machine(
     }
     Err(CliError::CommandRejected {
         reason: RejectReason::Unauthorized,
-        help: Some(
+        help: Some(format!(
             "someone is attached to this session from another machine, and they see this \
-             pane. Run `koshi invite` from a terminal outside koshi."
-                .to_string(),
-        ),
+             pane. Run `{command_text}` from a terminal outside koshi."
+        )),
     })
 }
 
-/// Refuse `koshi invite` when it runs in a pane that a client on another machine
-/// can see. `in_session_context` is `None` for a run outside every pane, which
+/// Refuse the command `command_text` when it runs in a pane that a client on
+/// another machine can see. `in_session_context` is `None` for a run outside every pane, which
 /// is never refused.
 ///
 /// # Errors
@@ -108,12 +109,13 @@ fn refuse_while_watched_from_another_machine(
 pub(crate) fn refuse_in_watched_pane(
     in_session_context: Option<&InSessionContext>,
     runtime_directory: &Path,
+    command_text: &str,
 ) -> Result<(), CliError> {
     let Some(in_session_context) = in_session_context else {
         return Ok(());
     };
     // The pane's own session advertises in this user's runtime directory.
-    refuse_while_watched_from_another_machine(in_session_context, |session_id| {
+    refuse_while_watched_from_another_machine(command_text, in_session_context, |session_id| {
         koshi_link::discovery::fetch_session_overview(
             runtime_directory,
             None,
@@ -139,7 +141,7 @@ pub(crate) fn open_remote_access(
     resolve_remote_access_ready(
         config_file_path.as_deref(),
         get_local_hostname(),
-        |router_file_fact| eprintln!("koshi: {router_file_fact}"),
+        |router_file_fact| eprintln!("{}", end_sentence(&format!("koshi: {router_file_fact}"))),
         prompt::read_default_yes_answer,
         |router_request_kind| {
             router_client::submit_router_request(runtime_directory, router_request_kind)

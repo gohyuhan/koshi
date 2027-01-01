@@ -5,9 +5,9 @@
 //! hint popup that closed before it, and the keys its keymap mode binds.
 //!
 //! Every frame here is `80x24`: the tray button ` ⧉ ` takes `(71, 0)` to
-//! `(73, 0)`, and the tray takes `(5, 1)` `69x10`, tile `i` at
-//! `(7 + 11 * (i % 6), 4 + 3 * (i / 6))` `10x3` and the header label from
-//! `(56, 2)`.
+//! `(73, 0)`, and the tray takes `(5, 1)` `69x8`, tile `i` at
+//! `(7 + 11 * (i % 6), 2 + 3 * (i / 6))` `10x3` and the header label from
+//! `(57, 1)`.
 
 use koshi_test_support::fixtures::build_floating_pane_id;
 
@@ -81,7 +81,8 @@ pub(crate) fn build_tray_mouse_frame(is_shown_by_tile: &[bool]) -> (MouseFrame, 
                 .push(FloatingPane::Minimized {
                     floating_pane_id: build_floating_pane_id(floating_slot_pane_id),
                     pane_id: floating_slot_pane_id,
-                    pane_title: None,
+                    pane_name: None,
+                    pane_folder: None,
                     pane_count: NonZeroUsize::MIN,
                     is_waiting: false,
                 });
@@ -392,7 +393,7 @@ fn a_frame_with_fewer_floating_panes_moves_the_selection_to_the_last_tile_and_ke
         Point { column: 5, row: 1 },
         Size {
             column_count: 69,
-            row_count: 10,
+            row_count: 8,
         },
     );
     let mut client = build_client_with_open_tray(&three_pane_mouse_frame);
@@ -463,7 +464,7 @@ fn a_click_on_the_new_pane_tile_closes_the_tray_and_sends_the_new_floating_pane_
     // Slot 2, the `+ new` tile, is screen columns 29 to 38 of rows 4 to 6.
     assert_eq!(
         client.handle_floating_pane_tray_mouse(
-            build_left_mouse_press(Point { column: 33, row: 5 }),
+            build_left_mouse_press(Point { column: 33, row: 3 }),
             &mouse_frame
         ),
         Some(vec![MouseAction::Command(Box::new(
@@ -482,7 +483,7 @@ fn the_pointer_over_the_new_pane_tile_hovers_it() {
         client.handle_floating_pane_tray_mouse(
             build_mouse_event(
                 MouseKind::Motion,
-                Point { column: 33, row: 5 },
+                Point { column: 33, row: 3 },
                 BindingModifierFlags::NONE
             ),
             &mouse_frame
@@ -542,7 +543,7 @@ fn a_frame_that_fills_the_last_slot_keeps_the_selected_new_pane_tile_index_on_th
             Point { column: 5, row: 1 },
             Size {
                 column_count: 69,
-                row_count: 10,
+                row_count: 8,
             },
         ))
     );
@@ -565,10 +566,10 @@ fn a_frame_that_fills_the_last_slot_keeps_the_selected_new_pane_tile_index_on_th
 fn a_frame_whose_pane_area_is_too_short_for_the_tray_closes_it() {
     let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
     let mut client = build_client_with_open_tray(&mouse_frame);
-    // A 9-row viewport leaves a 7-row pane area for an 8-row tray.
+    // A 6-row viewport leaves a 4-row pane area, and one row of slots takes 5.
     let short_viewport_size = Size {
         column_count: 80,
-        row_count: 9,
+        row_count: 6,
     };
     let mut short_render_snapshot = build_render_snapshot_from_mouse_frame(&mouse_frame);
     short_render_snapshot.client_snapshot.viewport_size = short_viewport_size;
@@ -597,7 +598,7 @@ fn a_left_click_on_the_button_opens_the_tray_and_drops_an_open_sequence() {
 
     assert_eq!(
         client.handle_mouse(
-            build_left_mouse_press(Point { column: 72, row: 0 }),
+            build_left_mouse_press(Point { column: 78, row: 0 }),
             &mouse_frame,
             Instant::now()
         ),
@@ -611,7 +612,7 @@ fn a_left_click_on_the_button_opens_the_tray_and_drops_an_open_sequence() {
 
     assert_eq!(
         client.handle_floating_pane_tray_mouse(
-            build_left_mouse_press(Point { column: 71, row: 0 }),
+            build_left_mouse_press(Point { column: 77, row: 0 }),
             &mouse_frame
         ),
         Some(Vec::new())
@@ -669,7 +670,7 @@ fn the_pointer_over_a_tile_hovers_it_and_no_pane() {
     client.pointer_hover.hovered_pane_id = Some(tiled_pane_id);
     let tile_motion = build_mouse_event(
         MouseKind::Motion,
-        Point { column: 20, row: 5 },
+        Point { column: 20, row: 3 },
         BindingModifierFlags::NONE,
     );
 
@@ -688,7 +689,7 @@ fn the_pointer_over_a_tile_hovers_it_and_no_pane() {
         client.handle_floating_pane_tray_mouse(
             build_mouse_event(
                 MouseKind::Motion,
-                Point { column: 60, row: 2 },
+                Point { column: 60, row: 1 },
                 BindingModifierFlags::NONE
             ),
             &mouse_frame
@@ -735,7 +736,7 @@ fn a_press_on_a_tile_under_a_painted_keybinding_hint_popup_that_closed_reaches_t
 
     assert_eq!(
         client.handle_floating_pane_tray_mouse(
-            build_left_mouse_press(Point { column: 20, row: 5 }),
+            build_left_mouse_press(Point { column: 20, row: 3 }),
             &mouse_frame
         ),
         Some(vec![MouseAction::Command(Box::new(
@@ -755,7 +756,7 @@ fn a_click_on_a_tile_selects_it_and_toggles_its_pane() {
 
     assert_eq!(
         client.handle_floating_pane_tray_mouse(
-            build_left_mouse_press(Point { column: 20, row: 5 }),
+            build_left_mouse_press(Point { column: 20, row: 3 }),
             &mouse_frame
         ),
         Some(vec![MouseAction::Command(Box::new(
@@ -769,7 +770,7 @@ fn a_click_on_a_tile_selects_it_and_toggles_its_pane() {
 
     assert_eq!(
         client.handle_floating_pane_tray_mouse(
-            build_left_mouse_press(Point { column: 10, row: 5 }),
+            build_left_mouse_press(Point { column: 10, row: 3 }),
             &mouse_frame
         ),
         Some(vec![MouseAction::Command(Box::new(
@@ -789,7 +790,7 @@ fn a_click_on_the_label_toggles_every_floating_pane() {
 
     assert_eq!(
         client.handle_floating_pane_tray_mouse(
-            build_left_mouse_press(Point { column: 60, row: 2 }),
+            build_left_mouse_press(Point { column: 60, row: 1 }),
             &mouse_frame
         ),
         Some(vec![MouseAction::Command(Box::new(
@@ -807,7 +808,7 @@ fn a_left_press_on_the_close_button_closes_the_tray_and_sends_nothing() {
     let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true, false]);
     let mut client = build_client_with_open_tray(&mouse_frame);
     // The tray's close button `✕` is screen cell (70, 2).
-    let close_button_cell = Point { column: 70, row: 2 };
+    let close_button_cell = Point { column: 71, row: 1 };
 
     assert_eq!(
         client.handle_floating_pane_tray_mouse(
@@ -842,27 +843,27 @@ fn every_other_event_on_the_open_tray_is_consumed_and_sends_nothing() {
 
     for mouse_input in [
         // Slot 3 shows no tile.
-        build_left_mouse_press(Point { column: 44, row: 5 }),
+        build_left_mouse_press(Point { column: 44, row: 3 }),
         // The tray's left border.
-        build_left_mouse_press(Point { column: 5, row: 4 }),
+        build_left_mouse_press(Point { column: 5, row: 2 }),
         build_mouse_event(
             MouseKind::Press(MouseButton::Right),
-            Point { column: 20, row: 5 },
+            Point { column: 20, row: 3 },
             BindingModifierFlags::NONE,
         ),
         build_mouse_event(
             MouseKind::Drag(MouseButton::Left),
-            Point { column: 20, row: 5 },
+            Point { column: 20, row: 3 },
             BindingModifierFlags::NONE,
         ),
         build_mouse_event(
             MouseKind::Release(MouseButton::Left),
-            Point { column: 20, row: 5 },
+            Point { column: 20, row: 3 },
             BindingModifierFlags::NONE,
         ),
         build_mouse_event(
             MouseKind::Scroll(ScrollDirection::Down),
-            Point { column: 20, row: 5 },
+            Point { column: 20, row: 3 },
             BindingModifierFlags::NONE,
         ),
     ] {
@@ -958,8 +959,8 @@ fn a_tray_closed_before_its_frame_repaints_leaves_its_cells_to_the_panes_under_t
     let mut client = build_client_with_open_tray(&mouse_frame);
     mouse_frame.viewer_chrome.floating_pane_tray = client.floating_pane_tray;
     client.close_floating_pane_tray();
-    // Tile 0 takes (7, 4) 10x3 in the painted frame, over the tiled pane.
-    let tile_cell = Point { column: 8, row: 5 };
+    // Tile 0 takes (13, 2) 10x3 in the painted frame, over the tiled pane.
+    let tile_cell = Point { column: 14, row: 3 };
     assert_eq!(
         resolve_hit_region(mouse_frame.build_frame_layout(), tile_cell),
         HitRegion::FloatingPaneTrayTile { tile_index: 0 }
@@ -1011,7 +1012,7 @@ fn a_tray_closed_before_its_frame_repaints_leaves_its_cells_to_the_panes_under_t
             pane_id: tiled_pane_id,
             mouse_kind: MouseKind::Press(MouseButton::Left),
             modifier_flags: BindingModifierFlags::NONE,
-            pane_local_cell: Point { column: 7, row: 3 },
+            pane_local_cell: Point { column: 13, row: 1 },
         }]
     );
 }
@@ -1087,7 +1088,8 @@ fn a_tray_opened_before_its_frame_repaints_leaves_the_cells_beside_it_to_the_pan
         .push(FloatingPane::Minimized {
             floating_pane_id: FloatingPaneId::new(),
             pane_id: PaneId::new(),
-            pane_title: None,
+            pane_name: None,
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         });
@@ -1261,7 +1263,7 @@ fn the_anchor_is_the_cell_under_the_closed_trays_glyph_or_the_open_trays_tile() 
     let render_snapshot = build_render_snapshot_from_mouse_frame(&mouse_frame);
     let mut client = build_client_viewing(&mouse_frame);
     let glyph_cell_rect = Rect::from_origin_and_size(
-        Point { column: 72, row: 0 },
+        Point { column: 78, row: 0 },
         Size {
             column_count: 1,
             row_count: 1,
@@ -1293,7 +1295,7 @@ fn the_anchor_is_the_cell_under_the_closed_trays_glyph_or_the_open_trays_tile() 
             Point { column: 5, row: 1 },
             Size {
                 column_count: 69,
-                row_count: 10,
+                row_count: 8,
             },
         )
     );
@@ -1317,7 +1319,7 @@ fn the_anchor_is_the_cell_under_the_closed_trays_glyph_or_the_open_trays_tile() 
             build_floating_pane_id(floating_slot_pane_ids[1]),
         ),
         Some(Rect::from_origin_and_size(
-            Point { column: 18, row: 3 },
+            Point { column: 18, row: 1 },
             Size {
                 column_count: 10,
                 row_count: 3,

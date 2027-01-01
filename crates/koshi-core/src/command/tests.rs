@@ -30,7 +30,9 @@ fn unit_command_variants_round_trip_through_json() {
     assert_json_roundtrip(&Command::ToggleLockMode(ToggleLockModeArgs {
         client_id: Some(ClientId::new()),
     }));
-    assert_json_roundtrip(&Command::TogglePaneFullscreen);
+    assert_json_roundtrip(&Command::TogglePaneFullscreen(
+        TogglePaneFullscreenArgs::default(),
+    ));
     assert_json_roundtrip(&Command::KillSession);
 }
 
@@ -433,7 +435,10 @@ fn command_variant_names_are_canonical() {
             })),
             "Visual",
         ),
-        (Command::TogglePaneFullscreen, "TogglePaneFullscreen"),
+        (
+            Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+            "TogglePaneFullscreen",
+        ),
         (
             Command::MoveTab(MoveTabArgs {
                 tab_reference: None,
@@ -499,8 +504,11 @@ fn command_variant_names_are_canonical() {
         (
             Command::SwitchSession(SwitchSessionArgs {
                 client_id: None,
-                session_id: SessionId::new(),
-                owner_user_id: None,
+                target: SwitchTarget::Session {
+                    session_id: SessionId::new(),
+                    owner_user_id: None,
+                    session_name: None,
+                },
             }),
             "SwitchSession",
         ),
@@ -601,14 +609,14 @@ fn command_envelope_client_id_matches_command_source() {
     let command_envelope_with_client = CommandEnvelope::from_parts(
         CommandId::new(),
         CommandSource::KeyBinding { client_id },
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(command_envelope_with_client.client_id, Some(client_id));
 
     let command_envelope_without_client = CommandEnvelope::from_parts(
         CommandId::new(),
         CommandSource::from_external_cli(None, None),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(command_envelope_without_client.client_id, None);
 }
@@ -876,7 +884,7 @@ fn the_target_client_is_never_the_acting_client() {
     let command_envelope = CommandEnvelope::from_parts(
         CommandId::new(),
         CommandSource::from_external_cli(Some(session_id), Some(client_id)),
-        Command::TogglePaneFullscreen,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     );
     assert_eq!(command_envelope.client_id, None);
     command_envelope
@@ -1008,7 +1016,7 @@ fn validate_command_envelope_returns_an_envelope_whose_client_matches_its_source
         command_id: CommandId::new(),
         command_source: CommandSource::from_mouse(client_id),
         client_id: Some(client_id),
-        command: Command::TogglePaneFullscreen,
+        command: Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     };
 
     assert_eq!(
@@ -1023,7 +1031,7 @@ fn validate_command_envelope_rejects_a_missing_client_when_the_source_names_one(
         command_id: CommandId::new(),
         command_source: CommandSource::from_mouse(ClientId::new()),
         client_id: None,
-        command: Command::TogglePaneFullscreen,
+        command: Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
     };
 
     assert_eq!(
@@ -1096,10 +1104,24 @@ fn an_envelope_written_without_its_command_is_rejected() {
 }
 
 #[test]
+fn a_zoom_command_round_trips_with_the_pane_it_names() {
+    let command = Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default());
+    let wire_text = r#"{"TogglePaneFullscreen":{"pane_id":null}}"#;
+
+    assert_eq!(
+        serde_json::to_string(&command).expect("serialize"),
+        wire_text
+    );
+    assert_eq!(
+        serde_json::from_str::<Command>(wire_text).expect("deserialize"),
+        command
+    );
+}
+
+#[test]
 fn every_payload_free_command_round_trips_as_a_bare_wire_string() {
     for (command, expected_wire_text) in [
         (Command::ToggleMouseSelect, "\"ToggleMouseSelect\""),
-        (Command::TogglePaneFullscreen, "\"TogglePaneFullscreen\""),
         (Command::KillSession, "\"KillSession\""),
         (Command::DetachAll, "\"DetachAll\""),
     ] {
@@ -1232,10 +1254,10 @@ fn a_command_written_in_the_protocol_four_shape_is_refused() {
         "missing field `placement`"
     );
     assert_eq!(
-        serde_json::from_value::<SwitchSessionArgs>(json!({
-            "client_id": null,
-            "session_id": "00000000-0000-0000-0000-000000000001"
-        }))
+        serde_json::from_value::<SwitchTarget>(json!({ "Session": {
+            "session_id": "00000000-0000-0000-0000-000000000001",
+            "session_name": null
+        } }))
         .expect_err("a switch without its user id is refused")
         .to_string(),
         "missing field `owner_user_id`"

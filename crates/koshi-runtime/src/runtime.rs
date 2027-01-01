@@ -28,6 +28,7 @@ pub mod layout;
 pub mod mouse;
 pub(crate) mod notification_relay;
 pub mod painted_update;
+pub(crate) mod pane_label;
 pub mod peer_input;
 pub(crate) mod placement_preview;
 pub(crate) mod presence_notice;

@@ -34,7 +34,7 @@ fn a_post_takes_the_next_sequence_under_the_queue_owner_and_epoch() {
     let first_entry = notification_queue
         .post_core_entry(
             NotificationSeverity::Error,
-            "pane …a1b2 killed by signal 9",
+            "pane …a1b2 killed by signal 9.",
             None,
             NonZeroU32::MIN,
             compute_time_after_unix_epoch(10),
@@ -60,7 +60,7 @@ fn a_post_takes_the_next_sequence_under_the_queue_owner_and_epoch() {
             },
             source: NotificationSource::Core,
             severity: NotificationSeverity::Error,
-            text: "pane …a1b2 killed by signal 9".to_string(),
+            text: "pane …a1b2 killed by signal 9.".to_string(),
             created_at: compute_time_after_unix_epoch(10),
             repeat_count: 1,
             subject: None,
@@ -479,33 +479,25 @@ fn a_queue_survives_a_serde_round_trip() {
 
 #[test]
 fn a_question_with_no_number_is_about_no_pane_and_survives_a_serde_round_trip() {
-    for (question_subject, subject_name) in [
-        (
-            NotificationSubject::RemoteActionRequest,
-            "RemoteActionRequest",
-        ),
-        (NotificationSubject::ClickedFile, "ClickedFile"),
-    ] {
-        let mut own_queue =
-            NotificationQueue::from_owner(NotificationQueueOwner::Client(ClientId::new()));
-        let question_entry = own_queue
-            .post_core_entry(
-                NotificationSeverity::Info,
-                "a",
-                Some(question_subject),
-                NonZeroU32::MIN,
-                compute_time_after_unix_epoch(1),
-            )
-            .clone();
+    let mut own_queue =
+        NotificationQueue::from_owner(NotificationQueueOwner::Client(ClientId::new()));
+    let question_entry = own_queue
+        .post_core_entry(
+            NotificationSeverity::Info,
+            "a",
+            Some(NotificationSubject::RemoteActionRequest),
+            NonZeroU32::MIN,
+            compute_time_after_unix_epoch(1),
+        )
+        .clone();
 
-        assert_eq!(question_entry.find_subject_pane_id(), None);
-        let question_json = serde_json::to_value(&question_entry).expect("the entry encodes");
-        assert_eq!(question_json["subject"], subject_name);
-        assert_eq!(
-            serde_json::from_value::<NotificationEntry>(question_json).expect("the entry decodes"),
-            question_entry
-        );
-    }
+    assert_eq!(question_entry.find_subject_pane_id(), None);
+    let question_json = serde_json::to_value(&question_entry).expect("the entry encodes");
+    assert_eq!(question_json["subject"], "RemoteActionRequest");
+    assert_eq!(
+        serde_json::from_value::<NotificationEntry>(question_json).expect("the entry decodes"),
+        question_entry
+    );
 }
 
 #[test]
@@ -762,4 +754,19 @@ fn a_replacing_post_of_the_newest_entrys_own_text_and_subject_merges_as_a_repeat
         (0, 2)
     );
     assert_eq!(notification_queue.list_queued_entries().count(), 1);
+}
+
+#[test]
+fn end_sentence_adds_a_period_only_to_a_text_with_no_sentence_end() {
+    for (message_text, ended_text) in [
+        ("no tab here", "no tab here."),
+        ("run `koshi join 1`", "run `koshi join 1`."),
+        ("No tab here.", "No tab here."),
+        ("Open a.png?", "Open a.png?"),
+        ("Moving…", "Moving…"),
+        ("a line\n", "a line\n"),
+        ("", ""),
+    ] {
+        assert_eq!(end_sentence(message_text), ended_text);
+    }
 }

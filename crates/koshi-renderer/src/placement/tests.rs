@@ -58,6 +58,7 @@ fn build_test_tab_snapshot(
                 LayoutMode::Tiled,
                 pane_sizing.gap_cell_count,
             ),
+            last_pane_placement: None,
         },
     }
 }
@@ -100,7 +101,7 @@ fn build_same_tab_placement_snapshot(
     );
     build_test_placement_snapshot(
         first_pane_id,
-        PlacementSource::Tiled(source_tab_snapshot),
+        PlacementSource::Tiled(Box::new(source_tab_snapshot)),
         tab_id,
         None,
         TEST_TAB_SIZE,
@@ -133,6 +134,7 @@ fn build_expected_placed_preview(
                         0,
                     )
                 },
+                last_pane_placement: None,
             },
         },
         placed_tab_layout: PlacedTabLayout {
@@ -180,12 +182,12 @@ fn build_cross_tab_placement_snapshot(
     let destination_pane_ids = destination_tree.list_leaf_pane_ids();
     let mut placement_snapshot = build_test_placement_snapshot(
         source_pane_id,
-        PlacementSource::Tiled(build_test_tab_snapshot(
+        PlacementSource::Tiled(Box::new(build_test_tab_snapshot(
             TabId::new(),
             build_side_by_side_tree(&[source_pane_id, PaneId::new()]),
             Vec::new(),
             LARGE_TEST_TAB_SIZE,
-        )),
+        ))),
         destination_tab_id,
         Some(build_test_tab_snapshot(
             destination_tab_id,
@@ -238,12 +240,12 @@ fn build_placed_preview_swaps_into_another_tab_at_the_swap_tab_size() {
     };
     let mut placement_snapshot = build_test_placement_snapshot(
         source_pane_id,
-        PlacementSource::Tiled(build_test_tab_snapshot(
+        PlacementSource::Tiled(Box::new(build_test_tab_snapshot(
             TabId::new(),
             build_side_by_side_tree(&[source_pane_id, source_neighbor_pane_id]),
             Vec::new(),
             TEST_TAB_SIZE,
-        )),
+        ))),
         destination_tab_id,
         Some(build_test_tab_snapshot(
             destination_tab_id,
@@ -295,12 +297,12 @@ fn build_placed_preview_splits_into_another_tab_at_the_insertion_tab_size() {
     let destination_tree = build_side_by_side_tree(&[first_pane_id, second_pane_id]);
     let mut placement_snapshot = build_test_placement_snapshot(
         source_pane_id,
-        PlacementSource::Tiled(build_test_tab_snapshot(
+        PlacementSource::Tiled(Box::new(build_test_tab_snapshot(
             TabId::new(),
             build_side_by_side_tree(&[source_pane_id, source_neighbor_pane_id]),
             Vec::new(),
             TEST_TAB_SIZE,
-        )),
+        ))),
         destination_tab_id,
         Some(build_test_tab_snapshot(
             destination_tab_id,
@@ -359,12 +361,12 @@ fn build_placed_preview_shows_each_stack_at_the_member_the_focus_history_gives()
     ));
     let placement_snapshot = build_test_placement_snapshot(
         first_pane_id,
-        PlacementSource::Tiled(build_test_tab_snapshot(
+        PlacementSource::Tiled(Box::new(build_test_tab_snapshot(
             tab_id,
             layout_tree,
             vec![first_pane_id, hidden_pane_id],
             LARGE_TEST_TAB_SIZE,
-        )),
+        ))),
         tab_id,
         None,
         LARGE_TEST_TAB_SIZE,
@@ -405,12 +407,12 @@ fn build_placed_preview_refuses_a_source_tab_too_small_for_what_stays() {
     let destination_tab_id = TabId::new();
     let mut placement_snapshot = build_test_placement_snapshot(
         source_pane_id,
-        PlacementSource::Tiled(build_test_tab_snapshot(
+        PlacementSource::Tiled(Box::new(build_test_tab_snapshot(
             source_tab_id,
             build_side_by_side_tree(&[source_pane_id, source_neighbor_pane_id]),
             Vec::new(),
             TEST_TAB_SIZE,
-        )),
+        ))),
         destination_tab_id,
         Some(build_test_tab_snapshot(
             destination_tab_id,
@@ -681,7 +683,7 @@ fn list_drawable_pane_ids_adds_a_stack_member_a_placement_opens() {
     let tab_id = TabId::new();
     let placement_snapshot = build_test_placement_snapshot(
         source_pane_id,
-        PlacementSource::Tiled(build_test_tab_snapshot(
+        PlacementSource::Tiled(Box::new(build_test_tab_snapshot(
             tab_id,
             LayoutNode::Split(SplitNode::with_equal_weights(
                 SplitDirection::Horizontal,
@@ -695,7 +697,7 @@ fn list_drawable_pane_ids_adds_a_stack_member_a_placement_opens() {
             )),
             vec![shown_stack_pane_id],
             LARGE_TEST_TAB_SIZE,
-        )),
+        ))),
         tab_id,
         None,
         LARGE_TEST_TAB_SIZE,

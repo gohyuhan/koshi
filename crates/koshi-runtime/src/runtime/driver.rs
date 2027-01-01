@@ -499,10 +499,16 @@ impl Server {
                 client_id,
                 viewport_size,
                 pane_area,
+                can_pan_panes,
                 cell_size,
             } => {
-                let resize_events =
-                    self.handle_client_resize(client_id, viewport_size, pane_area, cell_size);
+                let resize_events = self.handle_client_resize(
+                    client_id,
+                    viewport_size,
+                    pane_area,
+                    can_pan_panes,
+                    cell_size,
+                );
                 self.publish_events(&resize_events);
             }
             RuntimeEvent::CellSize {
@@ -597,6 +603,7 @@ impl Server {
                 resume_token,
                 viewport_size,
                 pane_area,
+                can_pan_panes,
                 cell_size,
                 supports_native_images,
                 attached_at,
@@ -618,6 +625,7 @@ impl Server {
                     resume_token,
                     viewport_size,
                     pane_area,
+                    can_pan_panes,
                     cell_size,
                     supports_native_images,
                     attached_at,
@@ -831,6 +839,8 @@ impl Server {
     ///    `current_time` (`PeerInputView::find_next_mark_expiry`). A mark has
     ///    an expiry once the writing thread of the subscriber's connection
     ///    took a frame that names it.
+    /// 5. The time until the earliest deferred read of a pane process's folder
+    ///    (`refresh_process_folder`).
     ///
     /// Reads no terminal engine.
     ///
@@ -853,6 +863,10 @@ impl Server {
                     .compute_frame_wait(current_time)
             })
             .min();
+        let folder_read_wakeup = self
+            .pane_folder_read_deadlines
+            .find_earliest_render_deadline()
+            .map(|read_deadline| read_deadline.saturating_duration_since(current_time));
         let synchronized_output_wakeup = self
             .pane_synchronized_output_deadlines
             .find_earliest_render_deadline()
@@ -891,6 +905,7 @@ impl Server {
             peer_input_mark_wakeup,
             input_sequence_wakeup,
             input_report_wakeup,
+            folder_read_wakeup,
         ]
         .into_iter()
         .flatten()
@@ -978,6 +993,15 @@ impl Server {
                 self.mark_views_showing_pane(pane_id);
             }
             self.refresh_pane_render_deadlines(pane_id, current_time);
+        }
+        for pane_id in self
+            .pane_folder_read_deadlines
+            .take_due_pane_ids(current_time)
+        {
+            if self.refresh_process_folder(pane_id, current_time) {
+                self.mark_views_naming_pane(pane_id);
+                self.mark_views_showing_pane(pane_id);
+            }
         }
     }
 

@@ -101,7 +101,7 @@ fn build_image_placement_snapshot() -> ImagePlacementSnapshot {
 }
 
 /// The transfer metadata for [`build_image_placement_snapshot`].
-fn build_image_transfer(image_content_id: u64) -> FrameImageTransfer {
+pub(crate) fn build_image_transfer(image_content_id: u64) -> FrameImageTransfer {
     FrameImageTransfer {
         image_content_id,
         image_record: FrameImageRecordHeader {
@@ -144,7 +144,7 @@ fn build_image_transfer(image_content_id: u64) -> FrameImageTransfer {
 const TEST_IMAGE_RGBA_BYTES: [u8; 8] = [255, 0, 0, 255, 0, 255, 0, 255];
 
 /// All RGBA bytes for [`build_image_transfer`] in one final chunk.
-fn build_image_chunk(image_transfer_id: u64) -> ImageChunkFrame {
+pub(crate) fn build_image_chunk(image_transfer_id: u64) -> ImageChunkFrame {
     build_image_chunk_frame(image_transfer_id, 0, true, &TEST_IMAGE_RGBA_BYTES)
 }
 
@@ -278,7 +278,8 @@ fn build_content_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: Some(String::from("~/work")),
+        pane_name: Some(String::from("~/work")),
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
             column_index: 2,
@@ -306,7 +307,7 @@ fn build_content_pane_snapshot(pane_id: PaneId) -> PaneSnapshot {
 }
 
 /// The content pane with one image placement included.
-fn build_content_pane_snapshot_with_image(pane_id: PaneId) -> PaneSnapshot {
+pub(crate) fn build_content_pane_snapshot_with_image(pane_id: PaneId) -> PaneSnapshot {
     let mut pane_snapshot = build_content_pane_snapshot(pane_id);
     pane_snapshot
         .image_placement_snapshots
@@ -315,7 +316,9 @@ fn build_content_pane_snapshot_with_image(pane_id: PaneId) -> PaneSnapshot {
 }
 
 /// A frame with one tab, two slots, and the two panes handed in.
-fn build_two_pane_render_snapshot(mut pane_snapshots: Vec<PaneSnapshot>) -> RenderSnapshot {
+pub(crate) fn build_two_pane_render_snapshot(
+    mut pane_snapshots: Vec<PaneSnapshot>,
+) -> RenderSnapshot {
     // The frame carries the panes in this order, and the client numbers them by
     // the order it reads them in.
     for (pane_index, pane_snapshot) in pane_snapshots.iter_mut().enumerate() {
@@ -379,6 +382,7 @@ fn build_two_pane_render_snapshot(mut pane_snapshots: Vec<PaneSnapshot>) -> Rend
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tabs_metadata: vec![
                 TabMetadata {
@@ -387,6 +391,8 @@ fn build_two_pane_render_snapshot(mut pane_snapshots: Vec<PaneSnapshot>) -> Rend
                     tab_index: 0,
                     is_active: true,
                     has_waiting_pane: false,
+                    pane_name: None,
+                    pane_folder: None,
                 },
                 TabMetadata {
                     tab_id: secondary_tab_id,
@@ -394,6 +400,8 @@ fn build_two_pane_render_snapshot(mut pane_snapshots: Vec<PaneSnapshot>) -> Rend
                     tab_index: 1,
                     is_active: false,
                     has_waiting_pane: false,
+                    pane_name: None,
+                    pane_folder: None,
                 },
             ],
             floating_pane_slots: Vec::new(),
@@ -553,7 +561,8 @@ fn a_frame_that_travels_and_is_read_back_is_the_frame_that_was_sent() {
         FloatingPane::Minimized {
             floating_pane_id: FloatingPaneId::new(),
             pane_id: PaneId::new(),
-            pane_title: Some("htop".to_string()),
+            pane_name: Some("htop".to_string()),
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: true,
         },
@@ -1926,13 +1935,14 @@ fn every_name_the_answering_session_chose_reads_back_filtered() {
         String::from("build\u{9b}2J");
     expected_render_snapshot.session_snapshot.tabs_metadata[1].tab_name =
         String::from("\u{202e}gpj.exe");
-    expected_render_snapshot.pane_snapshots[0].pane_title =
+    expected_render_snapshot.pane_snapshots[0].pane_name =
         Some(String::from("~/work\u{7}\u{1b}]0;owned\u{7}"));
     let minimized_floating_slot_pane_id = PaneId::new();
     expected_render_snapshot.session_snapshot.floating_panes = vec![FloatingPane::Minimized {
         floating_pane_id: build_floating_pane_id(minimized_floating_slot_pane_id),
         pane_id: minimized_floating_slot_pane_id,
-        pane_title: Some(String::from("htop\u{1b}[2J")),
+        pane_name: Some(String::from("htop\u{1b}[2J")),
+        pane_folder: None,
         pane_count: NonZeroUsize::MIN,
         is_waiting: false,
     }];
@@ -1976,7 +1986,7 @@ fn every_name_the_answering_session_chose_reads_back_filtered() {
         "gpj.exe"
     );
     assert_eq!(
-        received_snapshot.pane_snapshots[0].pane_title.as_deref(),
+        received_snapshot.pane_snapshots[0].pane_name.as_deref(),
         Some("~/work]0;owned"),
         "the pane title reaches the window title"
     );
@@ -1985,7 +1995,8 @@ fn every_name_the_answering_session_chose_reads_back_filtered() {
         [FloatingPane::Minimized {
             floating_pane_id: build_floating_pane_id(minimized_floating_slot_pane_id),
             pane_id: minimized_floating_slot_pane_id,
-            pane_title: Some(String::from("htop[2J")),
+            pane_name: Some(String::from("htop[2J")),
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         }],
@@ -2309,7 +2320,6 @@ fn two_panes_of_different_tabs_draw_their_own_uri() {
                             shown_toast: None,
                         },
                         None,
-                        None,
                         drawn_rows,
                         frame_buffer,
                     );
@@ -2445,4 +2455,21 @@ fn a_pane_keeps_its_hyperlink_pane_number_across_frames_and_takes_a_new_one_when
         first_read_snapshot_again.pane_snapshots[1].hyperlink_pane_number,
         NonZeroU32::new(6)
     );
+}
+
+#[test]
+fn a_tab_entry_is_filtered_before_it_is_drawn() {
+    let tab_metadata = build_tab_metadata(&FrameTabMetadata {
+        tab_id: TabId::new(),
+        tab_name: "quiet\u{1b}-lake".to_string(),
+        tab_index: 0,
+        is_active: true,
+        has_waiting_pane: false,
+        pane_name: Some("vim\u{1b}[2J\u{202e}".to_string()),
+        pane_folder: Some("~/api\u{7}".to_string()),
+    });
+
+    assert_eq!(tab_metadata.tab_name, "quiet-lake");
+    assert_eq!(tab_metadata.pane_name.as_deref(), Some("vim[2J"));
+    assert_eq!(tab_metadata.pane_folder.as_deref(), Some("~/api"));
 }

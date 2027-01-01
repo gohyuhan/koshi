@@ -1130,8 +1130,9 @@ fn receive_changes(edited_folder: &EditedFolder) -> Receiver<SessionMachineChang
 /// Wait for one change for each of `expected_changes`, a path and what changed
 /// there, in that order. Skips the changes outside the home of the edited
 /// file's machine, a change that repeats the one before it, a removal, and a
-/// change of the attributes of the folder that holds the edited file. Desk reports the last
-/// one at any time after an entry of that folder comes or goes.
+/// change of the attributes of an entry that is not in the folder of the edited
+/// file. Desk reports the last one at any time after an entry of a folder comes
+/// or goes.
 fn assert_next_changes(
     edited_folder: &EditedFolder,
     change_receiver: &Receiver<SessionMachineChange>,
@@ -1145,13 +1146,15 @@ fn assert_next_changes(
             let change = change_receiver
                 .recv_timeout(WAIT_DURATION)
                 .expect("the folder sends the change");
-            let is_subject_attributes_change = change.change_kind
+            let is_in_subject_folder = change.path_names.starts_with(&subject_path_names)
+                && change.path_names != subject_path_names;
+            let is_attributes_change_elsewhere = change.change_kind
                 == SessionMachineChangeKind::AttributesChanged
-                && change.path_names == subject_path_names;
+                && !is_in_subject_folder;
             if change.path_names.starts_with(&home_path_names)
                 && change.path_names != home_path_names
                 && previous_change.as_ref() != Some(&change)
-                && !is_subject_attributes_change
+                && !is_attributes_change_elsewhere
                 && !matches!(change.change_kind, SessionMachineChangeKind::Removed { .. })
             {
                 break change;
@@ -1259,29 +1262,37 @@ fn an_answer_that_the_state_does_not_offer_changes_nothing() {
 }
 
 #[test]
-fn an_answer_that_names_another_edit_or_file_finds_no_entry() {
+fn an_answer_that_names_another_edit_or_file_changes_nothing() {
     let edited_folder = EditedFolder::build_changed(true);
     let WaitingEdit {
         entry_number,
         edit_revision,
         ..
     } = edited_folder.get_waiting_edit();
-    for (answered_number, answered_path_names) in [
-        (entry_number + 1, edited_folder.path_names.clone()),
-        (entry_number, vec!["other.txt".to_string()]),
-    ] {
-        let answer_result = edited_folder.folder.answer_waiting_edit(
+    let answer = |answered_number, answered_path_names: &[String]| {
+        edited_folder.folder.answer_waiting_edit(
             answered_number,
-            &answered_path_names,
+            answered_path_names,
             edit_revision,
             &WaitingEditAnswer::Discard,
             "laptop",
-        );
-        assert!(
-            matches!(answer_result, Err(SessionFolderError::OutboxEntryNotFound)),
-            "{answer_result:?}"
-        );
-    }
+        )
+    };
+
+    let ended_answer = answer(entry_number + 1, &edited_folder.path_names);
+    assert!(
+        matches!(ended_answer, Ok(WaitingEditOutcome::AnsweredElsewhere)),
+        "{ended_answer:?}"
+    );
+    let other_file_answer = answer(entry_number, &["other.txt".to_string()]);
+    assert!(
+        matches!(
+            other_file_answer,
+            Err(SessionFolderError::OutboxEntryNotFound)
+        ),
+        "{other_file_answer:?}"
+    );
+
     edited_folder.wait_for_state(&OutboxEntryState::ChangedOnDesk);
     edited_folder.folder.close();
 }

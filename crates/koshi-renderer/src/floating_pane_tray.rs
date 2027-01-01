@@ -3,23 +3,21 @@
 //! The tabline draws the tray button ` ⧉ ` left of the mode tag. The tray
 //! hangs from the top row of the pane area, and its right border sits under
 //! the button's last cell. It draws the floating chrome
-//! ([`crate::floating_chrome`]) with the close button only. Its titlebar holds
-//! the title of the hovered or selected tile and, while the session holds a
+//! ([`crate::floating_chrome`]) with the close button only. Its top border
+//! holds the title of the hovered or selected tile and, while the session holds a
 //! floating pane, the label `minimize all` or `restore all`. The slot right
 //! after the last floating pane shows the `+ new` tile. A tray of six slots
 //! per row, with three floating panes and tile `0` selected:
 //!
 //! ```text
-//! ┌───────────────────────────────────────────────────────────────────┐   row 0: top border
-//! │ htop                                             minimize all  ✕  │   row 1: titlebar
-//! ├───────────────────────────────────────────────────────────────────┤   row 2: separator
-//! │ ┌ 1 ─────┐ ┌ 2 ─────┐ ┌ 3 ─────┐ ┌────────┐ ┌────────┐ ┌────────┐ │   rows 3 to 5: slots 0 to 5
+//! ┌ htop ──────────────────────────────────────────── minimize all  ✕ ┐   row 0: top border
+//! │ ┌ 1 ─────┐ ┌ 2 ─────┐ ┌ 3 ─────┐ ┌────────┐ ┌────────┐ ┌────────┐ │   rows 1 to 3: slots 0 to 5
 //! │ │ htop   │ │ logs   │ │ vim    │ │ + new  │ │        │ │        │ │
 //! │ └────────┘ └────────┘ └────────┘ └────────┘ └────────┘ └────────┘ │
-//! │ ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐ │   rows 6 to 8: slots 6 to 11
+//! │ ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐ │   rows 4 to 6: slots 6 to 11
 //! │ │        │ │        │ │        │ │        │ │        │ │        │ │
 //! │ └────────┘ └────────┘ └────────┘ └────────┘ └────────┘ └────────┘ │
-//! └───────────────────────────────────────────────────────────────────┘   row 9: bottom border
+//! └ ←↓↑→ move · Enter open · a minimize all · ? keys · Esc close ─────┘   row 7: keys
 //! ```
 //!
 //! Every rect here is in screen cells, `(0, 0)` at the viewport's top-left
@@ -28,7 +26,7 @@
 use koshi_core::constant::MAX_FLOATING_PANES_PER_SESSION;
 use koshi_core::geometry::{Point, Rect, Size};
 
-use crate::floating_chrome::{compute_floating_titlebar, FLOATING_CHROME_SIZE};
+use crate::floating_chrome::{compute_floating_frame_top, FLOATING_CHROME_SIZE};
 use crate::hit_test::{compute_frame_pane_area, compute_tabline_area, compute_viewport_area};
 use crate::render::{
     compute_right_block_start_column, find_floating_pane_tray_button_column, get_text_width,
@@ -39,13 +37,13 @@ use crate::snapshot::{FrameLayout, SessionSnapshot};
 /// The slots a tray holds: one per floating pane a session can hold.
 pub const FLOATING_PANE_TRAY_SLOT_COUNT: usize = MAX_FLOATING_PANES_PER_SESSION;
 
-/// The titlebar label while the viewer shows a floating pane.
+/// The top border label while the viewer shows a floating pane.
 const MINIMIZE_ALL_LABEL_TEXT: &str = "minimize all";
 
-/// The titlebar label while the viewer shows no floating pane.
+/// The top border label while the viewer shows no floating pane.
 const RESTORE_ALL_LABEL_TEXT: &str = "restore all";
 
-/// The blank cells between the tile title and the titlebar label.
+/// The blank cells between the tile title and the top border label.
 const TITLE_LABEL_GAP_COLUMN_COUNT: u16 = 2;
 
 /// The columns one slot takes: its border ring and eight cells inside it.
@@ -71,18 +69,18 @@ pub struct FloatingPaneTrayLayout {
     /// The tray's box, its floating chrome included.
     pub tray_rect: Rect,
     /// The box of each slot, slot `0` first: left to right, then top to
-    /// bottom. Slot `i` shows the session's floating pane `i` while the
+    /// bottom. A slot whose row does not show has no cell. Slot `i` shows the session's floating pane `i` while the
     /// session holds one, and the slot right after the last floating pane
     /// shows the `+ new` tile.
     pub slot_rects: [Rect; FLOATING_PANE_TRAY_SLOT_COUNT],
     /// The slots in each row: `6`, or fewer when the pane area left of the
     /// tray's right border is narrower than a six-slot tray (`69` columns).
     pub slots_per_row: u16,
-    /// The titlebar cells that the hovered or selected tile's title may take.
-    /// `None` when the titlebar has no title cell.
+    /// The top border cells that the hovered or selected tile's title may take.
+    /// `None` when the top border has no title cell.
     pub tile_title_rect: Option<Rect>,
-    /// The titlebar label `minimize all` or `restore all`, right-aligned in
-    /// the titlebar's title cells. `None` while the session holds no floating
+    /// The top border label `minimize all` or `restore all`, right-aligned in
+    /// its title cells. `None` while the session holds no floating
     /// pane, and when the label and the two blank cells before it leave no
     /// title cell.
     pub toggle_minimize_all_rect: Option<Rect>,
@@ -93,7 +91,7 @@ pub struct FloatingPaneTrayLayout {
 /// tabline region, or every pane suppressed), or the row leaves fewer than
 /// three cells left of the mode tag.
 ///
-/// An `80`-column viewport whose mode tag ` BASE ` starts at column `74` gives
+/// An `80`-column viewport whose mode tag ` LOCK ` starts at column `74` gives
 /// `(71, 0)` `3x1`.
 #[must_use]
 pub fn find_floating_pane_tray_button_rect(frame_layout: FrameLayout<'_>) -> Option<Rect> {
@@ -142,14 +140,20 @@ pub fn find_floating_pane_tray_glyph_cell(frame_layout: FrameLayout<'_>) -> Opti
 
 /// Where the tray sits under the tray button in `frame_layout`, open or not.
 ///
+/// A pane area too short for every row of slots shows the rows that fit. The
+/// selected tile's row is one of them: the last of them once it lies past the
+/// first ones. A slot whose row does not
+/// show has a rect of no cell. Example: two rows of six slots in
+/// a pane area of `7` rows show the second row while tile `7` is selected.
+///
 /// The tray's right border is the button's last column, and its top border is
 /// the pane area's top row. Its row holds the most slots, at most `6`, that
 /// fit between the pane area's left edge and that border, and its rows hold
 /// all [`FLOATING_PANE_TRAY_SLOT_COUNT`] slots. A row of `n` slots is
-/// `3 + 11n` columns wide, and `r` rows of slots, under the titlebar and the
-/// separator, are `4 + 3r` rows tall.
+/// `3 + 11n` columns wide, and `r` rows of slots with the border are
+/// `2 + 3r` rows tall.
 ///
-/// The titlebar holds the title cells and the close button of the floating
+/// The top border holds the title cells and the close button of the floating
 /// chrome ([`crate::floating_chrome`]). The label is right-aligned in the
 /// title cells, and the tile title takes the title cells left of it, less two
 /// blank cells. The label is `restore all` while the viewer minimized every
@@ -160,12 +164,12 @@ pub fn find_floating_pane_tray_glyph_cell(frame_layout: FrameLayout<'_>) -> Opti
 /// `None` when the button is not drawn
 /// ([`find_floating_pane_tray_button_rect`]), the pane area left of the border
 /// is narrower than a one-slot tray (`14` columns), or the pane area is
-/// shorter than the tray.
+/// shorter than one row of slots and the border (`5` rows).
 ///
 /// A button at `(71, 0)` over a pane area at `(0, 1)` `80x22` gives a six-slot
-/// tray at `(5, 1)` `69x10`, slot `0` at `(7, 4)` `10x3`, slot `7` at
-/// `(18, 7)`, the tile title at `(7, 2)` `47x1` and the label `minimize all`
-/// at `(56, 2)` `12x1`.
+/// tray at `(5, 1)` `69x8`, slot `0` at `(7, 2)` `10x3`, slot `7` at
+/// `(18, 5)`, the tile title at `(7, 1)` `48x1` and the label `minimize all`
+/// at `(57, 1)` `12x1`.
 #[must_use]
 pub fn compute_floating_pane_tray_layout(
     frame_layout: FrameLayout<'_>,
@@ -184,13 +188,31 @@ pub fn compute_floating_pane_tray_layout(
         compute_tray_column_count(slots_per_row) <= tray_room_column_count
     })?;
     let slot_row_count = FLOATING_PANE_TRAY_SLOT_COUNT.div_ceil(usize::from(slots_per_row)) as u16;
-    let tray_size = Size {
-        column_count: compute_tray_column_count(slots_per_row),
-        row_count: FLOATING_CHROME_SIZE.row_count + slot_row_count * SLOT_ROW_COUNT,
-    };
-    if tray_size.row_count > pane_area.height {
+    let shown_slot_row_count = slot_row_count.min(
+        pane_area
+            .height
+            .saturating_sub(FLOATING_CHROME_SIZE.row_count)
+            / SLOT_ROW_COUNT,
+    );
+    if shown_slot_row_count == 0 {
         return None;
     }
+    // The rows of slots scroll to show the selected tile's row.
+    let selected_tile_index = frame_layout
+        .viewer_chrome
+        .floating_pane_tray
+        .map_or(0, |floating_pane_tray| {
+            floating_pane_tray.selected_tile_index
+        });
+    let selected_slot_row_index = (selected_tile_index / usize::from(slots_per_row)) as u16;
+    let first_shown_slot_row_index =
+        (selected_slot_row_index + 1).saturating_sub(shown_slot_row_count);
+    let shown_slot_row_indices =
+        first_shown_slot_row_index..first_shown_slot_row_index + shown_slot_row_count;
+    let tray_size = Size {
+        column_count: compute_tray_column_count(slots_per_row),
+        row_count: FLOATING_CHROME_SIZE.row_count + shown_slot_row_count * SLOT_ROW_COUNT,
+    };
     let tray_rect = Rect::from_origin_and_size(
         Point {
             column: tray_end_column - tray_size.column_count,
@@ -203,14 +225,23 @@ pub fn compute_floating_pane_tray_layout(
         let slot_index = slot_index as u16;
         let slot_column_index = slot_index % slots_per_row;
         let slot_row_index = slot_index / slots_per_row;
+        if !shown_slot_row_indices.contains(&slot_row_index) {
+            return Rect::from_origin_and_size(
+                tray_rect.origin,
+                Size {
+                    column_count: 0,
+                    row_count: 0,
+                },
+            );
+        }
         Rect::from_origin_and_size(
             Point {
                 column: tray_rect.origin.column
                     + TRAY_SIDE_COLUMN_COUNT
                     + slot_column_index * (SLOT_COLUMN_COUNT + SLOT_GAP_COLUMN_COUNT),
                 row: tray_rect.origin.row
-                    + (FLOATING_CHROME_SIZE.row_count - 1)
-                    + slot_row_index * SLOT_ROW_COUNT,
+                    + 1
+                    + (slot_row_index - first_shown_slot_row_index) * SLOT_ROW_COUNT,
             },
             Size {
                 column_count: SLOT_COLUMN_COUNT,
@@ -219,11 +250,11 @@ pub fn compute_floating_pane_tray_layout(
         )
     });
 
-    let titlebar = compute_floating_titlebar(tray_rect);
+    let frame_top = compute_floating_frame_top(tray_rect);
     let label_column_count =
         select_toggle_minimize_all_label_text(frame_layout.session_snapshot).map(get_text_width);
     let (tile_title_rect, toggle_minimize_all_rect) =
-        match (titlebar.title_rect, label_column_count) {
+        match (frame_top.title_rect, label_column_count) {
             (Some(title_rect), Some(label_column_count))
                 if title_rect.size.column_count
                     > label_column_count + TITLE_LABEL_GAP_COLUMN_COUNT =>
@@ -274,7 +305,7 @@ pub fn find_drawn_floating_pane_tray_layout(
     compute_floating_pane_tray_layout(frame_layout)
 }
 
-/// The tray's titlebar label: `restore all` while the viewer minimized every
+/// The tray's top border label: `restore all` while the viewer minimized every
 /// floating pane of `session_snapshot`
 /// ([`SessionSnapshot::is_every_floating_pane_minimized`]), and
 /// `minimize all` otherwise. `None` while the session holds no floating pane.

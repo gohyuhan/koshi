@@ -11,7 +11,8 @@
 //! each mouse event and each painted frame find at the pointer cell; and the
 //! gestures a new frame ends. For floating panes: the grab-handle move, the
 //! pin toggle, minimize and close buttons, a corner resize, and floating pane
-//! move mode.
+//! move mode; and the press and release of the buttons on a tiled pane's top
+//! border.
 //!
 //! Each test builds a frame by hand: one tab, its tiled panes and its floating
 //! panes, and no chrome beyond the tabline and hint bar.
@@ -24,6 +25,10 @@ use koshi_config::layer::{PartialKoshiConfig, PartialMouseConfig};
 use koshi_config::types::WheelScroll;
 use koshi_core::action::ClientActionKind;
 use koshi_core::client::ClientOrigin;
+use koshi_core::command::{
+    ClosePaneArgs, NewPaneArgs, NewPanePlacement, PanePlacementTarget, PlacePaneArgs,
+    TogglePaneFullscreenArgs,
+};
 use koshi_core::geometry::{Point, Rect, Size, SplitDirection};
 use koshi_core::ids::{ClientId, CommandId, PaneId, SessionId, TabId};
 use koshi_core::key::{BindingModifierFlags, Key, KeyChord, NamedKey};
@@ -152,6 +157,7 @@ pub(crate) fn build_mouse_frame(
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tabs_metadata: vec![TabMetadata {
                 tab_id,
@@ -159,6 +165,8 @@ pub(crate) fn build_mouse_frame(
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: false,
+                pane_name: None,
+                pane_folder: None,
             }],
             floating_pane_slots: Vec::new(),
             floating_panes: Vec::new(),
@@ -194,7 +202,7 @@ pub(crate) fn build_mouse_frame(
 
 /// `mouse_frame` painted again with the chrome `client` builds for it now, as
 /// the attach loop paints at the end of each pass.
-fn repaint_mouse_frame(client: &Client, mouse_frame: &MouseFrame) -> MouseFrame {
+fn repaint_mouse_frame(client: &mut Client, mouse_frame: &MouseFrame) -> MouseFrame {
     let mut painted_mouse_frame = MouseFrame {
         viewer_chrome: client.build_viewer_chrome(
             mouse_frame.client_snapshot.active_tab_id,
@@ -326,6 +334,7 @@ fn build_cross_tab_mouse_placement_snapshot(
                 is_every_pane_suppressed: frame_tab_snapshot.layout_area.is_every_pane_suppressed,
                 gap_cell_count: frame_tab_snapshot.layout_area.gap_cell_count,
             },
+            last_pane_placement: None,
         },
     };
     placement_snapshot.destination_tab_id = destination_tab_id;
@@ -670,8 +679,8 @@ fn a_tick_over_the_tabline_steps_the_viewers_own_strip() {
 }
 
 /// A one-pane frame whose tab strip holds the frame's own tab and seven more
-/// named `long tab name number 1` to `long tab name number 7`. The 22-cell
-/// names overflow the 80-column strip, so it scrolls.
+/// whose panes are named `long tab name number 1` to `long tab name number 7`.
+/// The names overflow the 80-column strip also at 8 cells each, so it scrolls.
 fn build_overflowing_tab_strip_mouse_frame() -> MouseFrame {
     let mut mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(PaneId::new()));
     for tab_index in 1..8 {
@@ -684,6 +693,8 @@ fn build_overflowing_tab_strip_mouse_frame() -> MouseFrame {
                 tab_index,
                 is_active: false,
                 has_waiting_pane: false,
+                pane_name: Some(format!("long tab name number {tab_index}")),
+                pane_folder: None,
             });
     }
     mouse_frame
@@ -730,15 +741,32 @@ fn a_tab_strip_drag_before_a_repaint_steps_from_the_strip_the_ticks_scrolled_to(
     let current_time = Instant::now();
     scroll_tab_strip_down_twice(&mut client, &mouse_frame);
 
-    // Screen (0, 0) is the session block, which hit-tests as the bare tab strip.
+    let frame_layout = client.build_frame_layout_with_current_chrome(&mouse_frame);
+    let anchor_column = (0..TEST_VIEWPORT_SIZE.column_count)
+        .find(|column| {
+            resolve_hit_region(
+                frame_layout.clone(),
+                Point {
+                    column: *column,
+                    row: 0,
+                },
+            ) == HitRegion::Tabline
+        })
+        .expect("the strip has a cell of its own");
     client.handle_mouse(
-        build_left_mouse_press(Point { column: 0, row: 0 }),
+        build_left_mouse_press(Point {
+            column: anchor_column,
+            row: 0,
+        }),
         &mouse_frame,
         current_time,
     );
     // Six cells right of the anchor is one step toward the first tab.
     client.handle_mouse(
-        build_left_mouse_drag(Point { column: 6, row: 0 }),
+        build_left_mouse_drag(Point {
+            column: anchor_column + 6,
+            row: 0,
+        }),
         &mouse_frame,
         advance_time_by_seconds(current_time, 1),
     );
@@ -3003,7 +3031,7 @@ fn shifted_handle_press_in_normal_mode_does_not_start_pane_placement() {
     );
     client.pointer_hover.placement_handle_hover =
         Some(PlacementHandleHover::TiledHandle { pane_id });
-    let mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+    let mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
     let handle_position = Point { column: 1, row: 1 };
     assert_eq!(
         resolve_hit_region(mouse_frame.build_frame_layout(), handle_position),
@@ -3052,7 +3080,7 @@ fn plain_handle_press_in_normal_mode_starts_pane_placement() {
     );
     client.pointer_hover.placement_handle_hover =
         Some(PlacementHandleHover::TiledHandle { pane_id });
-    let mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+    let mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
     let handle_position = Point { column: 1, row: 1 };
     assert_eq!(
         resolve_hit_region(mouse_frame.build_frame_layout(), handle_position),
@@ -3096,7 +3124,7 @@ fn a_tiled_handle_drag_while_locked_opens_pane_placement_and_keeps_the_client_lo
     client.set_lock_mode(LockMode::Locked);
     client.pointer_hover.placement_handle_hover =
         Some(PlacementHandleHover::TiledHandle { pane_id });
-    let mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+    let mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
     let handle_position = Point { column: 1, row: 1 };
     assert_eq!(
         resolve_hit_region(mouse_frame.build_frame_layout(), handle_position),
@@ -3225,7 +3253,7 @@ fn a_handle_drag_drop_the_session_accepts_leaves_the_client_in_its_base_mode() {
         client.pointer_hover.placement_handle_hover = Some(PlacementHandleHover::TiledHandle {
             pane_id: source_pane_id,
         });
-        let mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+        let mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
         let handle_position = Point { column: 1, row: 1 };
         assert_eq!(
             resolve_hit_region(mouse_frame.build_frame_layout(), handle_position),
@@ -4660,7 +4688,7 @@ fn a_handle_drag_dropped_on_a_pane_of_a_hovered_tab_returns_to_the_base_mode_onc
     client.pointer_hover.placement_handle_hover = Some(PlacementHandleHover::TiledHandle {
         pane_id: source_pane_id,
     });
-    let source_frame = repaint_mouse_frame(&client, &source_frame);
+    let source_frame = repaint_mouse_frame(&mut client, &source_frame);
     let handle_position = Point { column: 1, row: 1 };
     assert_eq!(
         resolve_hit_region(source_frame.build_frame_layout(), handle_position),
@@ -5389,7 +5417,7 @@ pub(crate) fn find_floating_pane_move_draft(
 /// paints `mouse_frame` again, in pane-area cells, or `None` when it draws no
 /// such pane.
 pub(crate) fn find_drawn_floating_pane_top_left_cell(
-    client: &Client,
+    client: &mut Client,
     mouse_frame: &MouseFrame,
     pane_id: PaneId,
 ) -> Option<Point> {
@@ -5808,7 +5836,7 @@ fn a_floating_pane_handle_drag_draws_and_sends_the_pane_inside_the_pane_area() {
         advance_time_by_seconds(current_time, 1),
     );
     assert_eq!(
-        find_drawn_floating_pane_top_left_cell(&client, &mouse_frame, floating_slot_pane_id),
+        find_drawn_floating_pane_top_left_cell(&mut client, &mouse_frame, floating_slot_pane_id),
         Some(Point {
             column: 40,
             row: 10
@@ -5820,7 +5848,7 @@ fn a_floating_pane_handle_drag_draws_and_sends_the_pane_inside_the_pane_area() {
         advance_time_by_seconds(current_time, 2),
     );
     assert_eq!(
-        find_drawn_floating_pane_top_left_cell(&client, &mouse_frame, floating_slot_pane_id),
+        find_drawn_floating_pane_top_left_cell(&mut client, &mouse_frame, floating_slot_pane_id),
         Some(Point { column: 0, row: 0 })
     );
     let release_actions = client.handle_mouse(
@@ -5885,7 +5913,7 @@ fn a_held_handle_draws_and_sends_the_pane_inside_a_pane_area_that_shrank() {
         advance_time_by_seconds(current_time, 1),
     );
     assert_eq!(
-        find_drawn_floating_pane_top_left_cell(&client, &mouse_frame, floating_slot_pane_id),
+        find_drawn_floating_pane_top_left_cell(&mut client, &mouse_frame, floating_slot_pane_id),
         Some(Point {
             column: 40,
             row: 10
@@ -5894,7 +5922,11 @@ fn a_held_handle_draws_and_sends_the_pane_inside_a_pane_area_that_shrank() {
 
     // The 40x12 pane in the 60x18 pane area is drawn at (20, 6) at most.
     assert_eq!(
-        find_drawn_floating_pane_top_left_cell(&client, &small_mouse_frame, floating_slot_pane_id),
+        find_drawn_floating_pane_top_left_cell(
+            &mut client,
+            &small_mouse_frame,
+            floating_slot_pane_id
+        ),
         Some(Point { column: 20, row: 6 })
     );
     let release_actions = client.handle_mouse(
@@ -5971,7 +6003,11 @@ fn a_handle_released_where_it_was_pressed_sends_no_move_after_the_pane_area_shri
     );
     // The 40x12 pane in the 45x18 pane area is drawn at (5, 4).
     assert_eq!(
-        find_drawn_floating_pane_top_left_cell(&client, &small_mouse_frame, floating_slot_pane_id),
+        find_drawn_floating_pane_top_left_cell(
+            &mut client,
+            &small_mouse_frame,
+            floating_slot_pane_id
+        ),
         Some(Point { column: 5, row: 4 })
     );
 
@@ -6068,7 +6104,7 @@ fn a_press_hits_a_moved_floating_pane_where_the_painted_frame_still_draws_it() {
     );
 
     // A paint draws the pane at (40, 4): screen (16, 10) shows the tiled pane.
-    let painted_mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
     assert_eq!(
         client.handle_mouse(
             build_left_mouse_press(Point {
@@ -6584,7 +6620,7 @@ fn a_chip_that_leaves_under_the_pointer_closes_the_tooltip() {
         .collect();
     let client_chip_groups = solve_mouse_frame_client_chip_groups(&mouse_frame);
     mouse_frame.client_chip_groups = client_chip_groups.clone();
-    let chip_pointer_position = Point { column: 53, row: 0 };
+    let chip_pointer_position = Point { column: 59, row: 0 };
     let mut client = build_test_client();
     handle_mouse_and_update_pointer_hover(
         &mut client,
@@ -6598,7 +6634,7 @@ fn a_chip_that_leaves_under_the_pointer_closes_the_tooltip() {
             ClientChipHover::TabStrip {
                 target: ClientChipHoverTarget::ViewerClient,
                 row_index: 0,
-                start_column: 53,
+                start_column: 59,
             }
         ))
     );
@@ -6919,7 +6955,7 @@ fn a_handle_press_while_a_sent_move_waits_only_focuses_and_keeps_the_sent_move_d
 
     // The repaint draws the pane at its draft, five columns right and one row
     // down, so its grab handle takes screen columns 16 and 17 on row 6.
-    let painted_mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
     assert_eq!(
         resolve_hit_region(
             painted_mouse_frame.build_frame_layout(),
@@ -8011,7 +8047,7 @@ fn the_move_chooser_shows_both_handles_and_a_press_on_either_starts_a_drag() {
             is_pinned: false,
         })
     );
-    let painted_mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
     assert_eq!(
         client.handle_placement_mouse(
             build_left_mouse_press(GRAB_HANDLE_POSITION),
@@ -8057,7 +8093,7 @@ fn a_viewer_with_no_link_shows_no_tiled_handle_until_it_is_linked_again() {
         }),
     ] {
         client.set_link_status(link_status);
-        let painted_mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+        let painted_mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
         assert_eq!(
             painted_mouse_frame.viewer_chrome.placement_handle_hover, None,
             "{link_status:?}"
@@ -8074,7 +8110,7 @@ fn a_viewer_with_no_link_shows_no_tiled_handle_until_it_is_linked_again() {
 
     client.set_link_status(LinkStatus::Linked);
     assert_eq!(
-        repaint_mouse_frame(&client, &mouse_frame)
+        repaint_mouse_frame(&mut client, &mouse_frame)
             .viewer_chrome
             .placement_handle_hover,
         Some(PlacementHandleHover::TiledHandle {
@@ -8120,7 +8156,7 @@ fn a_pinned_floating_pane_shows_no_grab_handle_hover_and_a_press_on_its_handle_o
     );
     let mut client = build_viewing_client(&mouse_frame);
     assert_eq!(find_grab_handle_hover(&mut client, &mouse_frame), None);
-    let painted_mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
     assert_eq!(
         client.handle_placement_mouse(
             build_left_mouse_press(GRAB_HANDLE_POSITION),
@@ -8166,7 +8202,7 @@ fn a_sent_floating_pane_move_hides_the_grab_handle_hover_until_the_session_answe
         command_id: CommandId::new(),
     });
     assert_eq!(find_grab_handle_hover(&mut client, &mouse_frame), None);
-    let painted_mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
     handle_mouse_and_update_pointer_hover(
         &mut client,
         build_left_mouse_press(GRAB_HANDLE_POSITION),
@@ -8177,7 +8213,7 @@ fn a_sent_floating_pane_move_hides_the_grab_handle_hover_until_the_session_answe
 
     client.sent_floating_pane_move = None;
     assert_eq!(
-        repaint_mouse_frame(&client, &mouse_frame)
+        repaint_mouse_frame(&mut client, &mouse_frame)
             .viewer_chrome
             .placement_handle_hover,
         unpinned_grab_handle_hover
@@ -8207,9 +8243,10 @@ fn floating_pane_move_mode_shows_the_grab_handle_hover_until_its_move_waits() {
     client.pane_move_mode =
         build_floating_pane_move_mode(floating_slot_pane_id, None, Some(CommandId::new()));
     assert_eq!(find_grab_handle_hover(&mut client, &mouse_frame), None);
+    let painted_mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
     client.handle_mouse(
         build_left_mouse_press(GRAB_HANDLE_POSITION),
-        &repaint_mouse_frame(&client, &mouse_frame),
+        &painted_mouse_frame,
         Instant::now(),
     );
     assert_eq!(client.left_button_gesture, None);
@@ -8243,7 +8280,7 @@ fn a_link_drop_hides_the_grab_handle_hover() {
         );
         client.set_link_status(link_status);
         assert_eq!(
-            repaint_mouse_frame(&client, &mouse_frame)
+            repaint_mouse_frame(&mut client, &mouse_frame)
                 .viewer_chrome
                 .placement_handle_hover,
             None,
@@ -8292,7 +8329,7 @@ fn a_locked_viewer_moves_and_pins_a_floating_pane_the_same_way() {
         drag_floating_pane_handle_by_five_and_one(&mut client, &mouse_frame, current_time);
     // The repaint draws the pane at its draft, five columns right and one row
     // down, so its pin toggle starts at screen (45, 6).
-    let painted_mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+    let painted_mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
     let pin_actions = client.handle_mouse(
         build_left_mouse_press(Point { column: 45, row: 6 }),
         &painted_mouse_frame,
@@ -8534,7 +8571,7 @@ fn floating_pane_move_mode_drags_any_unpinned_floating_pane_by_its_content() {
         );
         assert_eq!(
             find_drawn_floating_pane_top_left_cell(
-                &client,
+                &mut client,
                 &mouse_frame,
                 small_floating_slot_pane_id
             ),
@@ -8701,7 +8738,7 @@ fn floating_pane_move_mode_drags_a_floating_pane_by_a_pane_that_does_not_take_th
         Vec::new()
     );
     assert_eq!(
-        find_drawn_floating_pane_top_left_cell(&client, &mouse_frame, htop_pane_id),
+        find_drawn_floating_pane_top_left_cell(&mut client, &mouse_frame, htop_pane_id),
         Some(Point { column: 15, row: 6 })
     );
 
@@ -8921,7 +8958,7 @@ fn a_press_and_release_on_the_selected_pane_keeps_the_arrow_keys_draft() {
         )
     );
     assert_eq!(
-        find_drawn_floating_pane_top_left_cell(&client, &mouse_frame, floating_slot_pane_id),
+        find_drawn_floating_pane_top_left_cell(&mut client, &mouse_frame, floating_slot_pane_id),
         Some(Point { column: 11, row: 4 })
     );
 }
@@ -8941,7 +8978,7 @@ fn floating_pane_move_mode_shows_no_tiled_handle_and_a_press_on_its_cells_opens_
         list_tiled_top_border_hovers_and_handle_cell_region(&mut client, &mouse_frame),
         build_hidden_tiled_handle_answer(tiled_pane_id)
     );
-    let mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+    let mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
     let handle_position = Point { column: 2, row: 1 };
 
     assert_eq!(
@@ -8980,7 +9017,7 @@ fn a_tiled_placement_handle_press_in_the_move_chooser_opens_pane_placement() {
     client.pointer_hover.placement_handle_hover = Some(PlacementHandleHover::TiledHandle {
         pane_id: tiled_pane_id,
     });
-    let mouse_frame = repaint_mouse_frame(&client, &mouse_frame);
+    let mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
 
     assert_eq!(
         client.handle_placement_mouse(
@@ -9144,7 +9181,7 @@ pub(crate) fn build_mouse_frame_on_tab_of(
 /// A frame of one focused plain pane `pane_id` on a `viewport_size`
 /// viewport: the tabline on row 0, the hint bar on the last row, and the pane
 /// box between them.
-fn build_one_pane_mouse_frame_with_viewport_size(
+pub(crate) fn build_one_pane_mouse_frame_with_viewport_size(
     pane_id: PaneId,
     viewport_size: Size,
 ) -> MouseFrame {
@@ -9623,5 +9660,224 @@ fn a_grab_handle_drag_keeps_the_handle_hover_on_the_moving_handle() {
     assert_eq!(
         pointer_hovers,
         [grab_handle_hover, grab_handle_hover, grab_handle_hover]
+    );
+}
+
+/// The screen column of the mark of button `button_index` on a full-width pane
+/// of the test viewport: the strip starts at column 68.
+fn get_pane_button_column(button_index: u16) -> u16 {
+    69 + 2 * button_index
+}
+
+/// The mouse input of `mouse_kind` at `column` of the first pane's top border.
+fn build_top_border_input(mouse_kind: MouseKind, column: u16) -> MouseInput {
+    MouseInput {
+        mouse_kind,
+        modifier_flags: BindingModifierFlags::default(),
+        position: Point { column, row: 1 },
+    }
+}
+
+/// A client whose pointer rests on `column` of the first pane's top border, and
+/// the frame painted with the buttons that hover shows.
+fn hover_top_border(mouse_frame: &MouseFrame, column: u16) -> (Client, MouseFrame) {
+    let mut client = build_test_client();
+    handle_mouse_and_update_pointer_hover(
+        &mut client,
+        build_top_border_input(MouseKind::Motion, column),
+        mouse_frame,
+        Instant::now(),
+    );
+    let painted_mouse_frame = repaint_mouse_frame(&mut client, mouse_frame);
+    (client, painted_mouse_frame)
+}
+
+/// Press the left button at `press_column` of the top border, then release it at
+/// `release_column`, painting after each event. Returns the actions of both.
+fn click_top_border(
+    client: &mut Client,
+    mouse_frame: &MouseFrame,
+    press_column: u16,
+    release_column: u16,
+) -> Vec<MouseAction> {
+    let current_time = Instant::now();
+    let mut mouse_actions = handle_mouse_and_update_pointer_hover(
+        client,
+        build_top_border_input(MouseKind::Press(MouseButton::Left), press_column),
+        mouse_frame,
+        current_time,
+    );
+    let pressed_mouse_frame = repaint_mouse_frame(client, mouse_frame);
+    mouse_actions.extend(handle_mouse_and_update_pointer_hover(
+        client,
+        build_top_border_input(MouseKind::Release(MouseButton::Left), release_column),
+        &pressed_mouse_frame,
+        current_time,
+    ));
+    mouse_actions
+}
+
+#[test]
+fn a_click_on_each_pane_button_runs_its_command_on_that_pane() {
+    let pane_id = PaneId::new();
+    let other_pane_id = PaneId::new();
+    // The pane's program asks for every mouse event, and gets none of these.
+    let mouse_frame = build_mouse_frame(
+        &[
+            MousePane {
+                mouse_tracking: MouseTracking::AnyMotion,
+                ..build_plain_mouse_pane(pane_id)
+            },
+            build_plain_mouse_pane(other_pane_id),
+        ],
+        Some(other_pane_id),
+    );
+    let build_split_command = |direction| {
+        Command::NewPane(NewPaneArgs {
+            placement: NewPanePlacement::Split {
+                source_pane_id: Some(pane_id),
+                tab_reference: None,
+                direction,
+            },
+            working_directory: None,
+            spawn_spec: None,
+            client_id: None,
+        })
+    };
+    let expected_commands = [
+        build_split_command(Direction::Right),
+        build_split_command(Direction::Down),
+        Command::PlacePane(PlacePaneArgs {
+            source_pane_id: Some(pane_id),
+            placement_target: PanePlacementTarget::Floating {
+                top_left_cell: None,
+            },
+        }),
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs {
+            pane_id: Some(pane_id),
+        }),
+        Command::ClosePane(ClosePaneArgs {
+            pane_id: Some(pane_id),
+            should_force_close: false,
+            should_kill_process_tree: false,
+        }),
+    ];
+    for (button_index, expected_command) in (0..).zip(expected_commands) {
+        let mark_column = get_pane_button_column(button_index);
+        // The mark's cell and the blank cell after it are one button.
+        for release_column in [mark_column, mark_column + 1] {
+            let (mut client, painted_mouse_frame) = hover_top_border(&mouse_frame, mark_column);
+            assert_eq!(
+                click_top_border(
+                    &mut client,
+                    &painted_mouse_frame,
+                    mark_column,
+                    release_column
+                ),
+                vec![MouseAction::Command(Box::new(expected_command.clone()))]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_release_off_the_pressed_pane_button_runs_nothing() {
+    let pane_id = PaneId::new();
+    let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
+    let close_column = get_pane_button_column(4);
+    for release_column in [get_pane_button_column(3), 30] {
+        let (mut client, painted_mouse_frame) = hover_top_border(&mouse_frame, close_column);
+        assert_eq!(
+            click_top_border(
+                &mut client,
+                &painted_mouse_frame,
+                close_column,
+                release_column
+            ),
+            Vec::new()
+        );
+    }
+}
+
+#[test]
+fn a_held_pane_button_stays_drawn_and_drags_no_border() {
+    let pane_id = PaneId::new();
+    let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
+    let close_column = get_pane_button_column(4);
+    let (mut client, mut painted_mouse_frame) = hover_top_border(&mouse_frame, close_column);
+    let current_time = Instant::now();
+    for (mouse_kind, column) in [
+        (MouseKind::Press(MouseButton::Left), close_column),
+        (MouseKind::Drag(MouseButton::Left), 30),
+        (MouseKind::Drag(MouseButton::Left), close_column),
+    ] {
+        assert_eq!(
+            handle_mouse_and_update_pointer_hover(
+                &mut client,
+                build_top_border_input(mouse_kind, column),
+                &painted_mouse_frame,
+                current_time,
+            ),
+            Vec::new()
+        );
+        painted_mouse_frame = repaint_mouse_frame(&mut client, &mouse_frame);
+        assert_eq!(
+            painted_mouse_frame.viewer_chrome.placement_handle_hover,
+            Some(PlacementHandleHover::TiledTopBorder { pane_id })
+        );
+    }
+    assert_eq!(
+        handle_mouse_and_update_pointer_hover(
+            &mut client,
+            build_top_border_input(MouseKind::Release(MouseButton::Left), close_column),
+            &painted_mouse_frame,
+            current_time,
+        ),
+        vec![MouseAction::Command(Box::new(Command::ClosePane(
+            ClosePaneArgs {
+                pane_id: Some(pane_id),
+                should_force_close: false,
+                should_kill_process_tree: false,
+            }
+        )))]
+    );
+}
+
+#[test]
+fn a_pane_that_closes_under_a_held_button_gets_no_command() {
+    let pane_id = PaneId::new();
+    let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
+    let close_column = get_pane_button_column(4);
+    let (mut client, painted_mouse_frame) = hover_top_border(&mouse_frame, close_column);
+    client.handle_mouse(
+        build_top_border_input(MouseKind::Press(MouseButton::Left), close_column),
+        &painted_mouse_frame,
+        Instant::now(),
+    );
+    // Another client closed the pane, and a new one took its cells.
+    let next_mouse_frame = repaint_mouse_frame(
+        &mut client,
+        &build_one_pane_mouse_frame(build_plain_mouse_pane(PaneId::new())),
+    );
+    client.drop_gestures_the_frame_ended(&next_mouse_frame);
+    assert_eq!(
+        client.handle_mouse(
+            build_top_border_input(MouseKind::Release(MouseButton::Left), close_column),
+            &next_mouse_frame,
+            Instant::now(),
+        ),
+        Vec::new()
+    );
+}
+
+#[test]
+fn a_press_on_a_top_border_that_shows_no_button_runs_none() {
+    let pane_id = PaneId::new();
+    let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
+    let close_column = get_pane_button_column(4);
+    let mut client = build_test_client();
+    assert_eq!(
+        click_top_border(&mut client, &mouse_frame, close_column, close_column),
+        Vec::new()
     );
 }

@@ -103,7 +103,7 @@ pub enum DownloadReceiveError {
     },
     /// The saved name of a top-level entry is taken, and `--replace` is not
     /// set.
-    #[error("{destination_path} exists; add --replace to replace it")]
+    #[error("{destination_path} exists. Add --replace to replace it.")]
     DestinationExists {
         /// The taken path, filtered by [`sanitize_reported_text`].
         destination_path: String,
@@ -118,7 +118,7 @@ pub enum DownloadReceiveError {
     /// A top-level entry has the partial name or the replaced name of
     /// another top-level entry of the same run.
     #[error(
-        "{entry_name} is the name koshi gives the copy of {owner_name} while it downloads; download them in two runs"
+        "{entry_name} is the name koshi gives the copy of {owner_name} while it downloads. Download them in two runs."
     )]
     NameOfPartialEntry {
         /// The entry whose name is taken, filtered by

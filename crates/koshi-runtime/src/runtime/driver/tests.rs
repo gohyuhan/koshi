@@ -38,7 +38,7 @@ use koshi_terminal::engine::TerminalEngine;
 use koshi_test_support::fake_pty::FakePtyBackend;
 use koshi_test_support::fixtures::build_key_input_for_chord;
 
-use crate::runtime::bus::tests::{build_test_placement_delivery, build_test_placement_event};
+use crate::runtime::bus::tests::{build_test_removal_delivery, build_test_removal_event};
 use crate::runtime::command::tests::{
     attach_client_through_server, attach_second_client, build_floating_new_pane_args,
     create_floating_pane, create_session_with_attached_client,
@@ -540,6 +540,7 @@ fn an_attach_paces_its_client_at_the_frame_rate_the_attach_names() {
             row_count: 24,
         },
         pane_area: None,
+        can_pan_panes: false,
         cell_size: None,
         supports_native_images: true,
         attached_at: SystemTime::UNIX_EPOCH,
@@ -636,6 +637,7 @@ fn after_each_pass_every_clients_last_frame_is_its_current_frame() {
                         row_count: 20 + (random_state >> 48) as u16 % 10,
                     },
                     None,
+                    false,
                     None,
                 );
             }
@@ -1404,6 +1406,7 @@ fn build_resize_event(client_id: ClientId, column_count: u16, row_count: u16) ->
             row_count,
         },
         pane_area: None,
+        can_pan_panes: false,
         cell_size: None,
     }
 }
@@ -1510,6 +1513,7 @@ fn a_resize_then_another_event_then_a_resize_applies_both_resizes_in_order() {
             row_count: 30,
         },
         None,
+        false,
         None,
     );
     expected_pane_sizes.push(first_resize_server.pty_size_by_pane_id[&first_resize_pane_id]);
@@ -1553,6 +1557,7 @@ fn the_resize_runs_of_two_clients_in_one_batch_each_apply_their_last_size() {
             row_count: 24,
         },
         None,
+        false,
         None,
     );
     expected_pane_sizes.push(reference_server.pty_size_by_pane_id[&reference_pane_id]);
@@ -1689,7 +1694,7 @@ fn a_refused_key_binding_command_goes_back_to_the_pressing_client_alone_with_its
             ),
             reject_reason: RejectReason::InvalidState,
             help: Some(format!(
-                "{pane_id} is tiled; only a floating pane moves this way"
+                "{pane_id} is tiled. Only a floating pane moves this way."
             )),
         }]
     );
@@ -2413,6 +2418,7 @@ fn attach_client_naming_painted_input_view(
             row_count: 24,
         },
         pane_area: None,
+        can_pan_panes: false,
         cell_size: None,
         supports_native_images: true,
         attached_at: SystemTime::UNIX_EPOCH,
@@ -3311,7 +3317,7 @@ fn a_recent_input_pane_leaves_two_seconds_after_the_take_of_the_first_frame_that
     let destination_tab_id = TabId::new();
     let _ = server
         .event_bus
-        .publish(&build_test_placement_event(destination_tab_id));
+        .publish(&build_test_removal_event(destination_tab_id));
     server.handle_pty_output(
         *left_pane_id,
         b"more output\r\n",
@@ -3331,6 +3337,8 @@ fn a_recent_input_pane_leaves_two_seconds_after_the_take_of_the_first_frame_that
     assert!(alice_delivery_receiver.take_frame_taken_notice());
     let take_seen_at = Instant::now().max(newer_frame_time);
     server.push_due_frames(take_seen_at);
+    // The second output of the left pane also waits for its folder read.
+    server.pane_folder_read_deadlines = Default::default();
     assert_eq!(
         server.compute_next_render_wakeup(take_seen_at),
         Some(PEER_INPUT_MARK_DURATION)
@@ -3339,7 +3347,7 @@ fn a_recent_input_pane_leaves_two_seconds_after_the_take_of_the_first_frame_that
 
     assert_eq!(
         alice_delivery_receiver.try_recv(),
-        Ok(build_test_placement_delivery(destination_tab_id))
+        Ok(build_test_removal_delivery(destination_tab_id))
     );
     assert_eq!(
         list_queued_frame_peers(alice_delivery_receiver),
@@ -3380,7 +3388,7 @@ fn one_pass_counts_the_recent_input_marks_of_every_frame_the_writing_thread_took
     server.push_due_frames(right_mark_frame_time);
     let _ = server
         .event_bus
-        .publish(&build_test_placement_event(TabId::new()));
+        .publish(&build_test_removal_event(TabId::new()));
     server.forward_mouse_to_pane_with_input_sequence(
         *bob_client_id,
         left_pane_id,
@@ -3450,7 +3458,7 @@ fn a_pass_that_counts_a_taken_frame_asks_to_hear_of_the_take_of_the_next_waiting
     let destination_tab_id = TabId::new();
     let _ = server
         .event_bus
-        .publish(&build_test_placement_event(destination_tab_id));
+        .publish(&build_test_removal_event(destination_tab_id));
     server.forward_mouse_to_pane_with_input_sequence(
         *bob_client_id,
         left_pane_id,
@@ -3475,7 +3483,7 @@ fn a_pass_that_counts_a_taken_frame_asks_to_hear_of_the_take_of_the_next_waiting
 
     assert_eq!(
         alice_delivery_receiver.try_recv(),
-        Ok(build_test_placement_delivery(destination_tab_id))
+        Ok(build_test_removal_delivery(destination_tab_id))
     );
     assert_eq!(
         list_queued_frame_peers(alice_delivery_receiver),
@@ -3942,6 +3950,7 @@ fn an_attach_from_a_viewer_in_a_local_input_mode_is_listed_as_typing_in_no_pane(
             None,
             TEST_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::UNIX_EPOCH,

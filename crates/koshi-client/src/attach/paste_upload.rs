@@ -413,6 +413,11 @@ impl PasteUpload {
         }
     }
 
+    /// Whether an upload runs.
+    pub(super) fn is_uploading(&self) -> bool {
+        self.upload_flow.is_some()
+    }
+
     /// Whether a flow holds every key, binding and paste.
     pub(super) fn is_holding_input(&self) -> bool {
         self.upload_flow.is_some()
@@ -558,8 +563,7 @@ impl Uplink {
         if has_prior_input_hold && upload_flow.input_hold.is_none() {
             client.post_core_notification(
                 NotificationSeverity::Warning,
-                "More was typed during the upload than koshi holds; everything typed after the \
-                 paste is dropped.",
+                "Everything typed after the paste was dropped. More was typed during the upload than koshi holds.",
                 NonZeroU32::MIN,
                 SystemTime::now(),
             );
@@ -650,7 +654,7 @@ impl Uplink {
                 if is_paste_over_frame_cap(&pasted_text) {
                     client.post_core_notification(
                         NotificationSeverity::Warning,
-                        "The paste is larger than 16 MiB. Nothing was pasted.",
+                        "The paste is larger than 16 MiB. Nothing was pasted. Paste it in smaller parts.",
                         NonZeroU32::MIN,
                         SystemTime::now(),
                     );
@@ -694,7 +698,7 @@ impl Uplink {
     /// - `UploadClipboardImage` starts a flow over the clipboard image, and
     ///   with no upload destination posts the `Warning`
     ///   `core:upload-clipboard-image uploads only to a session that another
-    ///   machine or another account runs`.
+    ///   machine or another account runs.`.
     ///
     /// An action whose card does not show changes nothing.
     pub(super) fn run_file_upload_action(
@@ -720,8 +724,7 @@ impl Uplink {
                 if self.paste_upload.upload_destination.is_none() {
                     client.post_core_notification(
                         NotificationSeverity::Warning,
-                        "core:upload-clipboard-image uploads only to a session that another \
-                         machine or another account runs",
+                        "core:upload-clipboard-image uploads only to a session that another machine or another account runs.",
                         NonZeroU32::MIN,
                         SystemTime::now(),
                     );
@@ -850,7 +853,8 @@ impl Uplink {
     /// End the flow over a clipboard image that could not be read, or a flow
     /// whose worker could not start, because of `error_detail`: the action
     /// posts the `Warning` `Could not read the clipboard image: <detail>`, and
-    /// the paste goes up as it was ([`end_flow_with_unchanged_paste`](Self::end_flow_with_unchanged_paste)).
+    /// the paste goes up as it was
+    /// ([`end_flow_with_unchanged_paste`](Self::end_flow_with_unchanged_paste)).
     fn end_flow_after_unknown_class(&mut self, client: &mut Client, error_detail: &str) {
         let is_image_action = matches!(
             self.paste_upload
@@ -863,7 +867,7 @@ impl Uplink {
             client.post_core_notification(
                 NotificationSeverity::Warning,
                 &format!(
-                    "Could not read the clipboard image: {}",
+                    "Could not read the clipboard image: {}.",
                     sanitize_reported_text(error_detail)
                 ),
                 NonZeroU32::MIN,
@@ -1122,7 +1126,7 @@ impl Uplink {
                 ) {
                     client.post_core_notification(
                         NotificationSeverity::Info,
-                        "The clipboard holds no image",
+                        "The clipboard holds no image. Copy an image, then try again.",
                         NonZeroU32::MIN,
                         SystemTime::now(),
                     );
@@ -1386,12 +1390,12 @@ impl Uplink {
         self.update_prompt_card(client);
     }
 
-    /// End the flow whose upload finished with `remote_paths`, the final path of
-    /// each top-level entry: take the card down, then send the paste with each
-    /// file word replaced by its remote path, under the move count of the
+    /// End the flow whose upload finished with `remote_paths`, the final path
+    /// of each top-level entry: take the card down, then send the paste with
+    /// each file word replaced by its remote path, under the move count of the
     /// original paste, then the held input in order. One `Info` notice names
-    /// the path: `Uploaded shot.png (2.4 MB) to desk: <path>`, or the folder that
-    /// holds several entries.
+    /// the path: `Uploaded shot.png (2.4 MB) to desk as `<path>`, or the
+    /// folder that holds several entries.
     ///
     /// A frame painted since the paste with a higher move count pastes nothing,
     /// and posts the `Warning` `Uploaded shot.png, but your view changed, so
@@ -1481,8 +1485,7 @@ impl Uplink {
             client.post_core_notification(
                 NotificationSeverity::Warning,
                 &format!(
-                    "Uploaded {}, but {refusal_reason}, so nothing was pasted{}: \
-                     {shown_remote_path}",
+                    "Nothing was pasted{}. Uploaded {}, but {refusal_reason}. The path is `{shown_remote_path}`.",
                     upload_flow.upload_subject,
                     format_dropped_input_clause(upload_flow.typed_input_count)
                 ),
@@ -1503,7 +1506,7 @@ impl Uplink {
         client.post_core_notification(
             NotificationSeverity::Info,
             &format!(
-                "Uploaded {} ({}) to {}: {shown_remote_path}",
+                "Uploaded {} ({}) to {} as `{shown_remote_path}`.",
                 upload_flow.upload_subject,
                 format_byte_count(total_byte_count),
                 self.get_session_place()
@@ -1708,9 +1711,9 @@ fn format_clipboard_image_file_name(read_at: SystemTime) -> String {
 
 /// The question card's text for `upload_subject` going to `session_place`:
 ///
-/// - before the count: `Upload My Docs (counting…) to desk?`, and
-///   `Upload My Docs (counting; uploads when counted) to desk?` once the
-///   person chose to upload;
+/// - before the count: `Upload My Docs (counting…) to desk?`, and `Upload My
+///   Docs (counting, uploads when counted) to desk?` once the person chose to
+///   upload;
 /// - files only: `Upload shot.png (2.4 MB) to desk and paste its path there?`,
 ///   `their paths there` for several;
 /// - with a folder: `Upload My Docs (34 files, 12.1 MB, 2 links or special
@@ -1724,7 +1727,7 @@ fn format_question_card_text(
 ) -> String {
     let Some(upload_inventory) = upload_inventory else {
         let count_note = if is_upload_chosen {
-            "counting; uploads when counted"
+            "counting, uploads when counted"
         } else {
             "counting…"
         };

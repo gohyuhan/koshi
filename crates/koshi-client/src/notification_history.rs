@@ -7,10 +7,10 @@
 //! and one post at a time in each `NotificationPosted`. The history holds each
 //! entry once, by its id, in the order the entries arrived, oldest first.
 //!
-//! Example: the session posts `pane …a1b2 killed by signal 9`, then this
+//! Example: the session posts `pane …a1b2 killed by signal 9.`, then this
 //! viewer posts `core:resize-pane-left: below minimum size`. The history holds
-//! both, the session's entry first. A `Resync` that carries the session's
-//! entry again adds nothing.
+//! both, the session's entry first. A `Resync` that carries the session's entry
+//! again adds nothing.
 //!
 //! A viewer of a session on its own machine holds one entry per notice. When
 //! the viewer and the session both post the `Warning`
@@ -59,7 +59,9 @@ use koshi_renderer::notification::{
 };
 use koshi_renderer::snapshot::NotificationCenter;
 
-use crate::attach::{compute_placement_animation_progress, PLACEMENT_ANIMATION_DURATION};
+use crate::motion::{
+    compute_motion_progress, compute_next_motion_wakeup, interpolate_coordinate, SLIDE_DURATION,
+};
 use crate::notification_toast::{NotificationToastQueue, ToastPreview, ToastTiming};
 
 /// The most entries one viewer's history holds: 256. The next entry evicts the
@@ -93,11 +95,24 @@ pub(crate) struct NotificationCenterState {
     selected_notification_id: Option<NotificationId>,
     /// Where the center's slide stands.
     slide: NotificationCenterSlide,
+    /// Whether the center closes when no entry asks a question: it opened
+    /// while an entry asked one, and the person did nothing else with it since.
+    is_open_for_question: bool,
+}
+
+/// What the last clear of the open center took.
+#[derive(Debug, Clone)]
+struct ClearedNotifications {
+    /// Every entry the history held right before the clear, oldest first, the
+    /// entries that ask a question included.
+    center_entries: NotificationCenterEntries,
+    /// The dropped count right before the clear.
+    dropped_entry_count: u64,
 }
 
 /// Where the center's slide in or out stands.
 ///
-/// A slide runs [`PLACEMENT_ANIMATION_DURATION`] with an ease-out, from
+/// A slide runs [`SLIDE_DURATION`] with an ease-out, from
 /// `start_hidden_per_mille` to `0` while the center opens and to `1000`
 /// while it closes. It starts at the first advance of the clock after it was
 /// asked for.
@@ -263,6 +278,9 @@ pub(crate) struct NotificationHistory {
     /// The notification center while it is open or slides out, or `None`
     /// while it is closed.
     notification_center: Option<NotificationCenterState>,
+    /// What the open center can put back, or `None` with nothing to undo. It
+    /// goes when the center closes.
+    cleared_notifications: Option<ClearedNotifications>,
     /// The toast and the previews that wait for it.
     notification_toast: NotificationToastQueue,
     /// The rows of the shown toast's text last asked for.
@@ -290,6 +308,7 @@ impl NotificationHistory {
             unread_entry_count: 0,
             is_session_local: false,
             notification_center: None,
+            cleared_notifications: None,
             notification_toast: NotificationToastQueue::default(),
             toast_text_row_cache: ToastTextRowCache::default(),
             revision: 0,
@@ -359,8 +378,11 @@ impl NotificationHistory {
     /// `None` while it is closed.
     #[must_use]
     pub(crate) fn get_notification_center(&self) -> Option<NotificationCenter> {
+        let has_clearable_entries = self.has_clearable_entries();
         self.notification_center
             .map(|center_state| NotificationCenter {
+                has_clearable_entries,
+                has_cleared_entries: self.has_cleared_entries(),
                 scroll_row_offset: center_state.scroll_row_offset,
                 selected_notification_id: center_state.selected_notification_id,
                 hidden_per_mille: center_state.slide.hidden_per_mille,
@@ -420,6 +442,7 @@ impl NotificationHistory {
             scroll_row_offset: 0,
             selected_notification_id: self.find_opening_notification_id(),
             slide: NotificationCenterSlide::from_start(false, slide_start_hidden_per_mille),
+            is_open_for_question: self.has_question_entry(),
         });
         self.unread_entry_count = 0;
         self.notification_toast.clear_previews();
@@ -453,6 +476,7 @@ impl NotificationHistory {
         if center_state.slide.is_closing {
             return;
         }
+        self.cleared_notifications = None;
         if should_reduce_motion {
             self.notification_center = None;
         } else {
@@ -465,8 +489,27 @@ impl NotificationHistory {
     /// Remove the center at once, with no slide, whether it is open or slides
     /// out. Does nothing while it is closed.
     pub(crate) fn remove_notification_center(&mut self) {
+        self.cleared_notifications = None;
         if self.notification_center.take().is_some() {
             self.revision += 1;
+        }
+    }
+
+    /// Whether the center is open, opened while an entry asked a question, and
+    /// the person did nothing else with it since
+    /// ([`make_notification_center_persons_own`](Self::make_notification_center_persons_own)).
+    #[must_use]
+    pub(crate) fn is_notification_center_open_for_question(&self) -> bool {
+        self.notification_center.is_some_and(|center_state| {
+            !center_state.slide.is_closing && center_state.is_open_for_question
+        })
+    }
+
+    /// Keep the open center open when no entry asks a question. Does nothing
+    /// while the center is not open.
+    pub(crate) fn make_notification_center_persons_own(&mut self) {
+        if let Some(center_state) = self.find_open_center_state() {
+            center_state.is_open_for_question = false;
         }
     }
 
@@ -533,6 +576,16 @@ impl NotificationHistory {
         self.list_merged_entries().any(is_question_entry)
     }
 
+    /// Whether an entry asks a question that the session or its server waits
+    /// on: every question but whether this terminal moves.
+    #[must_use]
+    pub(crate) fn has_session_question_entry(&self) -> bool {
+        self.list_merged_entries().any(|merged_entry| {
+            is_question_entry(merged_entry)
+                && merged_entry.subject != Some(NotificationSubject::MoveRequest)
+        })
+    }
+
     /// Remove the entry `notification_id` and its toast previews. The dropped
     /// count stays, and the marks on the queues stay: a queue or post that
     /// carries the entry again adds it only as a newer arrival, such as a
@@ -562,9 +615,18 @@ impl NotificationHistory {
     /// adds only entries newer than every entry taken before.
     ///
     /// Example: after a clear, a `Resync` that carries the session's entry
-    /// `pane …a1b2 killed by signal 9` again adds nothing, and the next new
+    /// `pane …a1b2 killed by signal 9.` again adds nothing, and the next new
     /// entry of the same queue is the only entry the center lists.
+    ///
+    /// A clear that removes an entry or a dropped count is the one that
+    /// [`restore_cleared_entries`](Self::restore_cleared_entries) undoes.
     pub(crate) fn clear_merged_entries(&mut self) {
+        if self.has_clearable_entries() {
+            self.cleared_notifications = Some(ClearedNotifications {
+                center_entries: self.merged_entries.clone(),
+                dropped_entry_count: self.dropped_entry_count,
+            });
+        }
         self.merged_entries.retain_center_entries(|center_entry| {
             is_question_entry(center_entry.get_notification_entry())
         });
@@ -576,6 +638,99 @@ impl NotificationHistory {
         }
         self.notification_toast.clear_previews();
         self.revision += 1;
+    }
+
+    /// Whether [`clear_merged_entries`](Self::clear_merged_entries) removes
+    /// anything: an entry that asks no question, or a dropped count.
+    #[must_use]
+    pub(crate) fn has_clearable_entries(&self) -> bool {
+        self.dropped_entry_count > 0
+            || self
+                .list_merged_entries()
+                .any(|merged_entry| !is_question_entry(merged_entry))
+    }
+
+    /// Whether [`restore_cleared_entries`](Self::restore_cleared_entries) has a
+    /// clear to undo.
+    #[must_use]
+    pub(crate) fn has_cleared_entries(&self) -> bool {
+        self.cleared_notifications.is_some()
+    }
+
+    /// Put back what the last clear took, each entry in the order it had, with
+    /// every entry that arrived since the clear after them, and add the dropped
+    /// count the clear removed. An entry that arrived again since the clear
+    /// keeps its newer place. A question that was answered or withdrawn stays
+    /// out. Past [`MAX_MERGED_NOTIFICATION_COUNT`] entries the oldest that ask
+    /// no question go to the dropped count. Does nothing with no clear to undo.
+    ///
+    /// Example: the center lists `a` and `b`, a clear takes both, `c` arrives,
+    /// and this gives `a`, `b`, `c`.
+    pub(crate) fn restore_cleared_entries(&mut self) {
+        let Some(cleared_notifications) = self.cleared_notifications.take() else {
+            return;
+        };
+        let mut restored_entries = NotificationCenterEntries::default();
+        for center_entry in cleared_notifications.center_entries.list_center_entries() {
+            let cleared_entry = center_entry.get_notification_entry();
+            let held_entry_index = self.find_merged_entry_index(cleared_entry.notification_id);
+            if is_question_entry(cleared_entry) {
+                if let Some(held_question) = held_entry_index.and_then(|held_entry_index| {
+                    self.merged_entries.remove_center_entry_at(held_entry_index)
+                }) {
+                    restored_entries.add_newest_center_entry(held_question);
+                }
+            } else if held_entry_index.is_none() && !self.has_session_copy(cleared_entry) {
+                restored_entries.add_newest_center_entry(center_entry.clone());
+            }
+        }
+        while let Some(held_entry) = self.merged_entries.remove_center_entry_at(0) {
+            restored_entries.add_newest_center_entry(held_entry);
+        }
+        self.merged_entries = restored_entries;
+        self.dropped_entry_count = self
+            .dropped_entry_count
+            .saturating_add(cleared_notifications.dropped_entry_count);
+        while self.merged_entries.count_center_entries() > MAX_MERGED_NOTIFICATION_COUNT {
+            self.evict_oldest_entry();
+        }
+        self.revision += 1;
+    }
+
+    /// Whether the history of a local session holds the session's copy of
+    /// `notification_entry`, an entry from koshi of the viewer's own queue.
+    fn has_session_copy(&self, notification_entry: &NotificationEntry) -> bool {
+        self.is_session_local
+            && matches!(
+                notification_entry.notification_id.owner,
+                NotificationQueueOwner::Client(_)
+            )
+            && notification_entry.source == NotificationSource::Core
+            && self.list_merged_entries().any(|merged_entry| {
+                matches!(
+                    merged_entry.notification_id.owner,
+                    NotificationQueueOwner::Session(_)
+                ) && is_core_notice(
+                    merged_entry,
+                    notification_entry.severity,
+                    &notification_entry.text,
+                )
+            })
+    }
+
+    /// Show `pane closed` on the card of every entry that `is_pane_gone` names,
+    /// the ones a clear can put back included. Returns whether a listed card
+    /// changed.
+    fn mark_subject_panes_closed(
+        &mut self,
+        is_pane_gone: impl Fn(&NotificationEntry, PaneId) -> bool,
+    ) -> bool {
+        if let Some(cleared_notifications) = &mut self.cleared_notifications {
+            cleared_notifications
+                .center_entries
+                .mark_subject_panes_closed(&is_pane_gone);
+        }
+        self.merged_entries.mark_subject_panes_closed(is_pane_gone)
     }
 
     /// What the center and the toast draw: every entry, the dropped count,
@@ -606,8 +761,7 @@ impl NotificationHistory {
     /// `current_time`.
     ///
     /// The slide starts at its first advance and eases out over
-    /// [`PLACEMENT_ANIMATION_DURATION`]
-    /// ([`compute_placement_animation_progress`]). With
+    /// [`SLIDE_DURATION`] ([`compute_motion_progress`]). With
     /// `toast_timing.should_reduce_motion`, it ends at once. A center whose
     /// slide out ends goes.
     ///
@@ -676,11 +830,11 @@ impl NotificationHistory {
             end_hidden_per_mille
         } else {
             let started_at = *slide.started_at.get_or_insert(current_time);
-            let progress = compute_placement_animation_progress(started_at, current_time);
-            let start_hidden_per_mille = f32::from(slide.start_hidden_per_mille);
-            (start_hidden_per_mille
-                + (f32::from(end_hidden_per_mille) - start_hidden_per_mille) * progress)
-                .round() as u16
+            interpolate_coordinate(
+                slide.start_hidden_per_mille,
+                end_hidden_per_mille,
+                compute_motion_progress(started_at, SLIDE_DURATION, current_time),
+            )
         };
         if slide.hidden_per_mille != hidden_per_mille {
             slide.hidden_per_mille = hidden_per_mille;
@@ -694,7 +848,7 @@ impl NotificationHistory {
     }
 
     /// How long from `current_time` until the toast's clock or the center's
-    /// slide next has something to move: the toast's next step
+    /// slide next has something to move: the toast's next draw
     /// ([`NotificationToastQueue::find_next_wakeup`]), and while the center
     /// slides, the shorter of `frame_interval` and the time its slide has
     /// left. A slide that has not started wakes at once. `None` while neither
@@ -706,9 +860,9 @@ impl NotificationHistory {
         toast_timing: ToastTiming,
         frame_interval: Duration,
     ) -> Option<Duration> {
-        let toast_wakeup = self
-            .notification_toast
-            .find_next_wakeup(current_time, toast_timing);
+        let toast_wakeup =
+            self.notification_toast
+                .find_next_wakeup(current_time, toast_timing, frame_interval);
         let center_wakeup = self.notification_center.and_then(|center_state| {
             let slide = center_state.slide;
             if slide.hidden_per_mille == slide.get_end_hidden_per_mille() && !slide.is_closing {
@@ -717,9 +871,12 @@ impl NotificationHistory {
             let Some(started_at) = slide.started_at else {
                 return Some(Duration::ZERO);
             };
-            let slide_remaining = PLACEMENT_ANIMATION_DURATION
-                .saturating_sub(current_time.saturating_duration_since(started_at));
-            Some(slide_remaining.min(frame_interval))
+            Some(compute_next_motion_wakeup(
+                started_at,
+                SLIDE_DURATION,
+                current_time,
+                frame_interval,
+            ))
         });
         match (toast_wakeup, center_wakeup) {
             (Some(toast_wakeup), Some(center_wakeup)) => Some(toast_wakeup.min(center_wakeup)),
@@ -820,6 +977,15 @@ impl NotificationHistory {
                 Some((replaced_id, self.find_merged_entry_index(replaced_id)?))
             });
         let mut is_replaced_entry_selected = false;
+        if let (Some(replaced_id), Some(cleared_notifications)) =
+            (replaced_notification_id, &mut self.cleared_notifications)
+        {
+            cleared_notifications
+                .center_entries
+                .retain_center_entries(|center_entry| {
+                    center_entry.get_notification_entry().notification_id != replaced_id
+                });
+        }
         if let Some((replaced_id, replaced_entry_index)) = replaced_entry {
             is_replaced_entry_selected = self.notification_center.is_some_and(|center_state| {
                 center_state.selected_notification_id == Some(replaced_id)
@@ -971,7 +1137,7 @@ impl NotificationHistory {
         let is_pane_gone = |merged_entry: &NotificationEntry, pane_id: PaneId| {
             merged_entry.notification_id.owner == owner && !held_pane_ids.contains(&pane_id)
         };
-        if self.merged_entries.mark_subject_panes_closed(is_pane_gone) {
+        if self.mark_subject_panes_closed(is_pane_gone) {
             self.revision += 1;
         }
         self.session_queue_mark = Some(SessionQueueMark {
@@ -1077,7 +1243,7 @@ impl NotificationHistory {
     pub(crate) fn apply_pane_removal(&mut self, pane_id: PaneId) {
         self.withdraw_pane_previews(pane_id);
         let is_pane_gone = |_: &NotificationEntry, entry_pane_id: PaneId| entry_pane_id == pane_id;
-        if self.merged_entries.mark_subject_panes_closed(is_pane_gone) {
+        if self.mark_subject_panes_closed(is_pane_gone) {
             self.revision += 1;
         }
     }
@@ -1236,43 +1402,33 @@ impl NotificationHistory {
     }
 
     /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
-    /// the viewer's own queue as the question whether to open the file the
-    /// person clicked. With `should_show_toasts`, the arrival queues a toast
-    /// preview while the center is closed.
+    /// the viewer's own queue as the question whether this terminal moves to a
+    /// saved server. It takes the place of an earlier one.
     ///
     /// Returns whether the entry was posted, as
     /// [`post_question_entry`](Self::post_question_entry) states.
     #[must_use]
-    pub(crate) fn post_clicked_file_entry(
+    pub(crate) fn post_move_request_entry(
         &mut self,
         text: &str,
         created_at: SystemTime,
         should_show_toasts: bool,
     ) -> bool {
+        self.remove_question_entry(|merged_entry| {
+            merged_entry.subject == Some(NotificationSubject::MoveRequest)
+        });
         self.post_question_entry(
             text,
-            NotificationSubject::ClickedFile,
+            NotificationSubject::MoveRequest,
             created_at,
             should_show_toasts,
         )
     }
 
-    /// Remove the entry that asks whether to open a clicked file. Does nothing
-    /// when no entry asks it.
-    pub(crate) fn remove_clicked_file_entry(&mut self) {
-        self.remove_question_entry(|merged_entry| {
-            merged_entry.subject == Some(NotificationSubject::ClickedFile)
-        });
-    }
-
-    /// Whether the entry `notification_id` asks whether to open a clicked
-    /// file.
-    #[must_use]
-    pub(crate) fn is_clicked_file_entry(&self, notification_id: NotificationId) -> bool {
-        self.list_merged_entries().any(|merged_entry| {
-            merged_entry.notification_id == notification_id
-                && merged_entry.subject == Some(NotificationSubject::ClickedFile)
-        })
+    /// Whether an entry asks whether this terminal moves.
+    pub(crate) fn has_move_request_entry(&self) -> bool {
+        self.list_merged_entries()
+            .any(|merged_entry| merged_entry.subject == Some(NotificationSubject::MoveRequest))
     }
 
     /// Post `text` from koshi at `Info` once, arriving at `created_at`, to
@@ -1308,6 +1464,105 @@ impl NotificationHistory {
         self.remove_question_entry(|merged_entry| {
             find_subject_waiting_edit_number(merged_entry) == Some(entry_number)
         });
+    }
+
+    /// Whether an entry asks about the waiting edit `entry_number`.
+    #[must_use]
+    pub(crate) fn has_waiting_edit_entry(&self, entry_number: u64) -> bool {
+        self.list_merged_entries().any(|merged_entry| {
+            find_subject_waiting_edit_number(merged_entry) == Some(entry_number)
+        })
+    }
+
+    /// Post `text` as the question about every saved file that waits, in the
+    /// place of the one that stands. A standing question with that text stays as
+    /// it is, and a selected one stays selected. With `should_show_toasts`, the
+    /// first post queues a toast preview while the center is closed.
+    ///
+    /// Returns whether the question stands, as
+    /// [`post_question_entry`](Self::post_question_entry) states.
+    #[must_use]
+    pub(crate) fn post_waiting_summary_entry(
+        &mut self,
+        text: &str,
+        created_at: SystemTime,
+        should_show_toasts: bool,
+    ) -> bool {
+        let standing_entry = self
+            .find_waiting_summary_entry()
+            .map(|summary_entry| (summary_entry.notification_id, summary_entry.text.clone()));
+        let mut is_selected = false;
+        if let Some((standing_id, standing_text)) = &standing_entry {
+            if standing_text == text {
+                return true;
+            }
+            is_selected = self.notification_center.is_some_and(|center_state| {
+                center_state.selected_notification_id == Some(*standing_id)
+            });
+            self.dismiss_merged_entry(*standing_id);
+        }
+        let is_posted = self.post_question_entry(
+            text,
+            NotificationSubject::WaitingEditSummary,
+            created_at,
+            should_show_toasts && standing_entry.is_none(),
+        );
+        if is_selected {
+            let posted_id = self
+                .find_waiting_summary_entry()
+                .map(|summary_entry| summary_entry.notification_id);
+            self.set_selected_notification_id(posted_id);
+        }
+        is_posted
+    }
+
+    /// The entry that asks about every saved file that waits.
+    fn find_waiting_summary_entry(&self) -> Option<&NotificationEntry> {
+        self.list_merged_entries().find(|merged_entry| {
+            merged_entry.subject == Some(NotificationSubject::WaitingEditSummary)
+        })
+    }
+
+    /// Remove the entry that asks about every saved file that waits, as
+    /// [`dismiss_answered_waiting_entry`](Self::dismiss_answered_waiting_entry)
+    /// states. Does nothing when no entry asks it.
+    pub(crate) fn remove_waiting_summary_entry(&mut self) {
+        if let Some(summary_id) = self
+            .find_waiting_summary_entry()
+            .map(|summary_entry| summary_entry.notification_id)
+        {
+            self.dismiss_answered_waiting_entry(summary_id);
+        }
+    }
+
+    /// Remove the entry `notification_id`, a question about waiting edits that
+    /// the person answered. When it was selected, the next card is selected if
+    /// it asks about waiting edits too, or asks nothing.
+    pub(crate) fn dismiss_answered_waiting_entry(&mut self, notification_id: NotificationId) {
+        let Some(merged_entry_index) = self.find_merged_entry_index(notification_id) else {
+            return;
+        };
+        let is_selected = self.notification_center.is_some_and(|center_state| {
+            center_state.selected_notification_id == Some(notification_id)
+        });
+        self.remove_merged_entry_at(merged_entry_index, true);
+        self.notification_toast.remove_previews(notification_id);
+        if !is_selected {
+            return;
+        }
+        let is_other_question_selected = self
+            .notification_center
+            .and_then(|center_state| center_state.selected_notification_id)
+            .and_then(|selected_id| self.find_entry_question_kind(selected_id))
+            .is_some_and(|question_kind| {
+                !matches!(
+                    question_kind,
+                    QuestionKind::WaitingEdit(_) | QuestionKind::WaitingEditSummary
+                )
+            });
+        if is_other_question_selected {
+            self.set_selected_notification_id(None);
+        }
     }
 
     /// The waiting edit the entry `notification_id` asks about, or `None` for
@@ -1835,8 +2090,9 @@ fn find_subject_download_id(notification_entry: &NotificationEntry) -> Option<Tr
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile
-        | NotificationSubject::WaitingEdit { .. } => None,
+        | NotificationSubject::MoveRequest
+        | NotificationSubject::WaitingEdit { .. }
+        | NotificationSubject::WaitingEditSummary => None,
     }
 }
 
@@ -1855,8 +2111,9 @@ fn find_subject_open_request_id(notification_entry: &NotificationEntry) -> Optio
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile
-        | NotificationSubject::WaitingEdit { .. } => None,
+        | NotificationSubject::MoveRequest
+        | NotificationSubject::WaitingEdit { .. }
+        | NotificationSubject::WaitingEditSummary => None,
     }
 }
 
@@ -1875,8 +2132,9 @@ fn find_subject_viewer_socket_request_id(notification_entry: &NotificationEntry)
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile
-        | NotificationSubject::WaitingEdit { .. } => None,
+        | NotificationSubject::MoveRequest
+        | NotificationSubject::WaitingEdit { .. }
+        | NotificationSubject::WaitingEditSummary => None,
     }
 }
 
@@ -1894,8 +2152,9 @@ fn find_subject_clipboard_read_request_id(notification_entry: &NotificationEntry
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile
-        | NotificationSubject::WaitingEdit { .. } => None,
+        | NotificationSubject::MoveRequest
+        | NotificationSubject::WaitingEdit { .. }
+        | NotificationSubject::WaitingEditSummary => None,
     }
 }
 
@@ -1914,8 +2173,9 @@ fn find_subject_forward_start_request_id(notification_entry: &NotificationEntry)
         | NotificationSubject::ViewerSocketRequest { .. }
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile
-        | NotificationSubject::WaitingEdit { .. } => None,
+        | NotificationSubject::MoveRequest
+        | NotificationSubject::WaitingEdit { .. }
+        | NotificationSubject::WaitingEditSummary => None,
     }
 }
 
@@ -1932,7 +2192,8 @@ fn find_subject_waiting_edit_number(notification_entry: &NotificationEntry) -> O
         | NotificationSubject::ClipboardReadRequest { .. }
         | NotificationSubject::ForwardStartRequest { .. }
         | NotificationSubject::RemoteActionRequest
-        | NotificationSubject::ClickedFile => None,
+        | NotificationSubject::MoveRequest
+        | NotificationSubject::WaitingEditSummary => None,
     }
 }
 

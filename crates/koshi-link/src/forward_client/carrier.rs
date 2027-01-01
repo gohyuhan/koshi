@@ -22,7 +22,7 @@
 
 use crate::error::CliError;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
@@ -697,15 +697,15 @@ pub struct ForwardedPortReader {
 }
 
 impl ForwardedPortReader {
-    /// Whether `localhost:<port>` on this machine reaches a viewer-side forward
-    /// of the carrier.
+    /// The `localhost` port of this machine that reaches `port` of the
+    /// session machine through a viewer-side forward of the carrier.
     #[must_use]
-    pub fn is_port_forwarded(&self, port: u16) -> bool {
-        self.listeners.upgrade().is_some_and(|listeners| {
+    pub fn find_localhost_port(&self, port: u16) -> Option<u16> {
+        self.listeners.upgrade().and_then(|listeners| {
             listeners
                 .lock()
                 .unwrap_or_else(|poison_error| poison_error.into_inner())
-                .is_localhost_port_held(port)
+                .find_localhost_port(port)
         })
     }
 }
@@ -743,13 +743,6 @@ impl AttachedForwardCarrier {
                 port_lock_directory,
             }),
         }
-    }
-
-    /// The folder that holds the loopback port locks of this carrier's
-    /// viewer listeners.
-    #[must_use]
-    pub fn get_port_lock_directory(&self) -> &Path {
-        &self.inner.port_lock_directory
     }
 
     /// Install the reporter of the forwards that the router's record-ended
@@ -881,6 +874,14 @@ impl AttachedForwardCarrier {
     #[must_use]
     pub fn list_viewer_listen_ends(&self) -> Vec<ForwardListenEnd> {
         self.inner.lock_listeners().list_viewer_listen_ends()
+    }
+
+    /// The `localhost` port and the session machine's port of each
+    /// viewer-side forward `localhost` reaches
+    /// ([`ActiveForwardListeners::list_localhost_routes`]).
+    #[must_use]
+    pub fn list_localhost_routes(&self) -> Vec<(u16, u16)> {
+        self.inner.lock_listeners().list_localhost_routes()
     }
 
     /// Stop every viewer-side forward whose bound listen end equals

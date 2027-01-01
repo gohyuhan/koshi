@@ -710,15 +710,10 @@ fn sample_supervisor_events() -> Vec<SupervisorEvent> {
 
 /// One value per [`SessionEvent`] variant.
 fn sample_events() -> Vec<SessionEvent> {
-    use koshi_core::command::{PanePlacementAnchor, PanePlacementTarget, TiledPlacementTarget};
-    use koshi_core::geometry::Direction;
-    use koshi_core::ids::{CommandId, PaneId, SessionId, TabId};
+    use koshi_core::ids::{PaneId, SessionId, TabId};
 
-    let source_pane_id = PaneId::new();
     let target_pane_id = PaneId::new();
     let source_tab_id = TabId::new();
-    let destination_tab_id = TabId::new();
-    let command_id = CommandId::new();
 
     vec![
         SessionEvent::ImageCacheReset,
@@ -738,17 +733,6 @@ fn sample_events() -> Vec<SessionEvent> {
         },
         SessionEvent::ImageContentReleased {
             image_content_ids: vec![1],
-        },
-        SessionEvent::PanePlacementCommitted {
-            command_id,
-            source_pane_ids: vec![source_pane_id],
-            source_tab_id: Some(source_tab_id),
-            destination_tab_id: Some(destination_tab_id),
-            placement_target: PanePlacementTarget::Tiled(TiledPlacementTarget::Split {
-                destination_tab_id,
-                anchor: PanePlacementAnchor::Pane(target_pane_id),
-                direction: Direction::Right,
-            }),
         },
         SessionEvent::PaneAttentionRaised {
             pane_id: target_pane_id,
@@ -798,8 +782,12 @@ fn sample_events() -> Vec<SessionEvent> {
             copied_bytes: Vec::new(),
         },
         SessionEvent::SwitchTo {
-            session_id: SessionId::new(),
-            owner_user_id: None,
+            target: koshi_core::command::SwitchTarget::Session {
+                session_id: SessionId::new(),
+                owner_user_id: None,
+                session_name: None,
+            },
+            pane_id: None,
         },
         SessionEvent::CommandRejected {
             command_id: koshi_core::ids::CommandId::new(),
@@ -896,6 +884,11 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
             profile: None,
             working_directory: None,
             is_other_user_access_allowed: None,
+            environment: None,
+            is_claim_required: None,
+        },
+        RouterRequestKind::ClaimSession {
+            session_id: koshi_core::ids::SessionId::new(),
         },
         RouterRequestKind::AttachLookup {
             session_selector: crate::router::SessionSelector::SessionName("quiet-lake".to_string()),
@@ -938,6 +931,10 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
             path_names: Vec::new(),
             waiting_edit_answer: crate::session_folder::WaitingEditAnswer::Send,
         },
+        RouterRequestKind::SendWaitingEdits {
+            server_reference: String::new(),
+            sent_edits: Vec::new(),
+        },
     ]
 }
 
@@ -956,6 +953,7 @@ fn sample_router_results() -> Vec<RouterResult> {
             process_image_id: None,
         },
         RouterResult::Created(session_address.clone()),
+        RouterResult::SessionClaimed,
         RouterResult::Found(session_address),
         RouterResult::Restarting,
         RouterResult::Revoked(Vec::new()),

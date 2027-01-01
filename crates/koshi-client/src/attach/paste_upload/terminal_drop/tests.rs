@@ -378,7 +378,7 @@ fn a_refused_request_posts_the_terminals_error_and_a_late_chunk_changes_nothing(
     assert_eq!(test_drop_uplink.take_sent_request_kinds(), Vec::new());
     assert_eq!(
         list_notification_texts(&client),
-        vec!["Your terminal could not hand over the drop: EPERM:not allowed".to_string()]
+        vec!["Your terminal could not hand over the drop: EPERM:not allowed.".to_string()]
     );
 }
 
@@ -405,7 +405,10 @@ fn data_past_the_cap_ends_the_drop_and_pastes_nothing() {
     );
     assert_eq!(
         list_notification_texts(&client),
-        vec!["The drop holds more than 1 MiB of names or text; nothing was pasted".to_string()]
+        vec![
+            "Nothing was pasted. The drop holds more than 1 MiB of names or text. Drop fewer files."
+                .to_string()
+        ]
     );
 }
 
@@ -426,7 +429,7 @@ fn data_that_is_not_base64_ends_the_drop_and_pastes_nothing() {
     assert_eq!(test_drop_uplink.take_sent_request_kinds(), Vec::new());
     assert_eq!(
         list_notification_texts(&client),
-        vec!["Your terminal handed over a drop that is not base64; nothing was pasted".to_string()]
+        vec!["Nothing was pasted. Your terminal handed over a drop that is not base64. Paste the path instead.".to_string()]
     );
 }
 

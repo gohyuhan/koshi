@@ -72,7 +72,7 @@ fn build_loopback_refusal(remote_listen_address: SocketAddr) -> String {
     format!(
         "koshi: the router listens on {remote_listen_address}, a loopback address, so no other \
          machine can use a code. Set remote-listen in koshi.kdl to an address of this machine, \
-         such as 0.0.0.0:{}, then run `koshi invite` again\n",
+         such as 0.0.0.0:{}, then run `koshi invite` again.\n",
         remote_listen_address.port()
     )
 }
@@ -240,7 +240,7 @@ fn an_invite_opens_the_port_of_the_routers_file_whatever_the_commands_file_says(
     };
     let other_file_line = format!(
         "koshi: the running router reads {}, not {}, and only the router's file sets the remote \
-         port\n",
+         port.\n",
         router_config_file_path.display(),
         command_config_file_path.display()
     );
@@ -307,7 +307,7 @@ fn an_invite_opens_the_port_of_the_routers_file_whatever_the_commands_file_says(
 fn an_invite_with_a_line_that_is_not_valid_names_the_line_and_opens_nothing() {
     let test_home_directory = build_short_test_directory();
     let runtime_directory = resolve_runtime_directory_under_home(test_home_directory.path());
-    let config_text = "version 2\nremote-listen \"desk:7654\"\n";
+    let config_text = "version 3\nremote-listen \"desk:7654\"\n";
     write_test_config(test_home_directory.path(), config_text);
     let config_file_path = resolve_config_file_path(test_home_directory.path());
 
@@ -317,10 +317,7 @@ fn an_invite_with_a_line_that_is_not_valid_names_the_line_and_opens_nothing() {
     let error_text = String::from_utf8_lossy(&open_output.stderr).into_owned();
     assert!(
         error_text.ends_with(&format!(
-            "koshi: remote access stays off, and the port did not open: {} gives no remote listen \
-             address that can be used: its `remote-listen` line is not valid: `desk:7654` is \
-             not an IP address and port, such as `192.0.2.20:7654`; fix or delete that line. Run \
-             `koshi invite` once that is fixed. No invite was made.\n",
+            "koshi: remote access stays off, and the port did not open: {} gives no remote listen address that can be used: Its `remote-listen` line is not valid: `desk:7654` is not an IP address and port, such as `192.0.2.20:7654`. Fix or delete that line. Run `koshi invite` once that is fixed. No invite was made.\n",
             config_file_path.display()
         )),
         "{error_text}"

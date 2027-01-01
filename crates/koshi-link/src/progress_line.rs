@@ -33,6 +33,15 @@ impl ProgressLine {
         }
     }
 
+    /// A line that draws nothing, for a program that owns the screen.
+    #[must_use]
+    pub fn silent() -> Self {
+        ProgressLine {
+            is_stderr_terminal: false,
+            is_line_drawn: false,
+        }
+    }
+
     /// Replace the line under the cursor with `progress_text`:
     /// [`ERASE_LINE_BYTES`], then the text. The cursor stays at the end of the
     /// text.

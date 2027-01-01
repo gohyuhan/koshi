@@ -600,3 +600,59 @@ fn watch_cost_of_the_root_and_of_a_large_folder() {
         read_process_time() - time_before
     );
 }
+
+#[test]
+fn the_wait_after_a_pass_and_between_checks_has_a_longest_value() {
+    let milliseconds = Duration::from_millis;
+    for (pass_duration, pass_wait) in [
+        (Duration::ZERO, milliseconds(100)),
+        (milliseconds(5), milliseconds(100)),
+        (milliseconds(30), milliseconds(600)),
+        (milliseconds(100), milliseconds(2000)),
+        (milliseconds(750), milliseconds(2000)),
+        (Duration::MAX, milliseconds(2000)),
+    ] {
+        assert_eq!(
+            compute_pass_wait(pass_duration),
+            pass_wait,
+            "{pass_duration:?}"
+        );
+    }
+    for (check_duration, check_wait) in [
+        (Duration::ZERO, milliseconds(1000)),
+        (milliseconds(50), milliseconds(5000)),
+        (milliseconds(750), milliseconds(10_000)),
+        (Duration::MAX, milliseconds(10_000)),
+    ] {
+        assert_eq!(
+            compute_check_wait(check_duration),
+            check_wait,
+            "{check_duration:?}"
+        );
+    }
+}
+
+#[test]
+fn one_wait_takes_every_event_that_waits_up_to_the_registered_count() {
+    let event_count = 3 * MAX_QUEUE_EVENT_COUNT + 1;
+    for (registered_count, taken_count) in [
+        (event_count, event_count),
+        (usize::MAX, event_count),
+        (MAX_QUEUE_EVENT_COUNT, MAX_QUEUE_EVENT_COUNT),
+    ] {
+        // SAFETY: `kqueue` takes no argument and gives a new descriptor, which
+        // nothing else owns.
+        let kernel_queue = unsafe { OwnedFd::from_raw_fd(libc::kqueue()) };
+        for event_number in 0..event_count {
+            for (flags, notes) in [(libc::EV_ADD | libc::EV_CLEAR, 0), (0, libc::NOTE_TRIGGER)] {
+                let mut user_event = build_wake_event(flags, notes);
+                user_event.ident = event_number;
+                add_queue_events(&kernel_queue, &[user_event]).expect("the event is added");
+            }
+        }
+        let queue_events =
+            wait_for_every_queue_event(&kernel_queue, Some(Duration::ZERO), || registered_count)
+                .expect("the queue gives its events");
+        assert_eq!(queue_events.len(), taken_count, "{registered_count}");
+    }
+}

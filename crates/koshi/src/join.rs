@@ -5,6 +5,9 @@
 //! more, the command collects the invite that waits there for this machine, and
 //! then joins with it as with a typed code.
 //!
+//! `koshi --remote desk` and a yes to the question of a join start a session on
+//! `desk` (`run_start_with_remote`).
+//!
 //! `koshi join --invite` takes the code that `koshi invite` printed on
 //! another machine, saves that machine as a server, and opens its sessions.
 //!
@@ -19,7 +22,7 @@
 use std::io::{self, IsTerminal};
 use std::time::SystemTime;
 
-use koshi_client::attach;
+use koshi_client::attach::{self, RemoteJoinEnd};
 use koshi_core::ids::{parse_owned_session_id, parse_prefixed_uuid};
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::invite_code::{InviteCode, INVITE_CODE_PREFIX};
@@ -33,12 +36,14 @@ use koshi_link::rejoin_claim::RejoinClaim;
 use koshi_link::remote_client::dial_stage::{format_dial_stage_text, DialStage};
 use koshi_link::remote_client::{
     collect_tailscale_invite, complete_pending_join, find_saved_server, find_tailscale_server,
-    find_tailscale_server_of_saved, format_saved_server_label, is_server_address,
-    prompt_invite_code, read_piped_invite_code, update_saved_server_store, DialError,
-    PendingJoinError, TailscaleServerMatch,
+    find_tailscale_server_of_saved, format_join_arguments, format_saved_server_label,
+    is_server_address, prompt_invite_code, read_piped_invite_code, start_remote_session,
+    update_saved_server_store, DialError, PendingJoinError, RemoteLink, RemoteSessionStart,
+    TailscaleServerMatch,
 };
 
 use crate::output::{self, JoinNextStep};
+use crate::prompt::read_default_yes_answer;
 
 #[cfg(test)]
 mod tests;
@@ -60,9 +65,7 @@ pub fn refuse_code_on_command_line(
         return Ok(());
     }
     Err(CliError::InvalidArgs {
-        detail: "a code is not given on the command line, where the other accounts of this \
-                 machine can read it; run `koshi join --invite` alone and paste the code when it \
-                 asks"
+        detail: "a code is not given on the command line, where the other accounts of this machine can read it. Run `koshi join --invite` alone and paste the code when it asks"
             .to_string(),
     })
 }
@@ -101,9 +104,9 @@ pub fn parse_previous_attach_arguments(
         _ => {}
     }
     Err(CliError::InvalidArgs {
-        detail: "`koshi attach` is now `koshi join`; it takes the same session and the same \
-                 `--remote`"
-            .to_string(),
+        detail:
+            "`koshi attach` is now `koshi join`. It takes the same session and the same `--remote`"
+                .to_string(),
     })
 }
 
@@ -121,6 +124,10 @@ pub fn parse_previous_attach_arguments(
 /// With `KOSHI_REJOIN_CLIENT_ID` and `KOSHI_REJOIN_TOKEN` set and a
 /// `session_argument`, the terminal comes back to its session
 /// ([`attach::return_to_remote_session`]), and none of these steps runs.
+///
+/// A join that names no session and meets a server that runs none asks `desk
+/// runs no session. Start one? [Y/n]`, and a pick of the new-session row of the
+/// list starts one too.
 ///
 /// # Errors
 /// [`CliError::AccessRefused`] for a server that lets this machine in no more and
@@ -143,31 +150,133 @@ pub fn run_join_with_remote(
         }
         (rejoin_claim_reading, _) => rejoin_claim_reading,
     };
+    reach_joined_server(
+        server_reference,
+        ServerAction::Join { session_argument },
+        loaded_app_config,
+        rejoin_claim_reading,
+    )
+}
+
+/// Start a session on the machine that `server_reference` names, found as
+/// [`run_join_with_remote`] finds it, and open it in this terminal. With
+/// `is_headless`, nothing is opened, and the session's id prints as `[SESSION
+/// ID]: <id>` on standard output. The session opens the profile `profile_name`
+/// of that machine.
+///
+/// # Errors
+/// [`CliError::InvalidArgs`] with no terminal and no `is_headless`, and nothing
+/// is sent. What [`run_join_with_remote`] gives for the server, and
+/// [`start_remote_session`] for the start.
+pub fn run_start_with_remote(
+    server_reference: &str,
+    profile_name: Option<&str>,
+    is_headless: bool,
+    loaded_app_config: LoadedAppConfig,
+) -> Result<(), CliError> {
+    if !is_headless {
+        require_terminal_for_start(server_reference)?;
+    }
+    reach_joined_server(
+        server_reference,
+        ServerAction::Start {
+            profile_name,
+            is_headless,
+        },
+        loaded_app_config,
+        Ok(None),
+    )
+}
+
+/// What a command does on the server it reaches.
+#[derive(Debug, Clone, Copy)]
+enum ServerAction<'command> {
+    /// Open the sessions of the server: the one `session_argument` names, or one
+    /// the person picks.
+    Join {
+        session_argument: Option<&'command str>,
+    },
+    /// Start a session.
+    Start {
+        profile_name: Option<&'command str>,
+        is_headless: bool,
+    },
+}
+
+impl<'command> ServerAction<'command> {
+    /// The session the person named.
+    fn find_session_argument(self) -> Option<&'command str> {
+        match self {
+            ServerAction::Join { session_argument } => session_argument,
+            ServerAction::Start { .. } => None,
+        }
+    }
+}
+
+/// An admitted server, ready for [`ServerAction`].
+enum ReachedServer {
+    /// A connection for a listing of the sessions.
+    Listing(RemoteLink, SavedServer),
+    /// A session the server started.
+    Started(RemoteSessionStart),
+}
+
+/// Dial `saved_server` as `server_action` needs it.
+fn dial_server(
+    saved_server: &SavedServer,
+    server_action: ServerAction<'_>,
+) -> Result<ReachedServer, DialError> {
+    match server_action {
+        ServerAction::Join { .. } => {
+            let (server_connection, saved_server) = attach::connect_for_listing(saved_server)?;
+            Ok(ReachedServer::Listing(server_connection, saved_server))
+        }
+        ServerAction::Start { profile_name, .. } => {
+            let mut progress_line = ProgressLine::from_stderr();
+            start_remote_session(saved_server, profile_name, &mut progress_line, None)
+                .map(ReachedServer::Started)
+        }
+    }
+}
+
+/// Find the server that `server_reference` names, as [`run_join_with_remote`]
+/// states, and run `server_action` on it.
+fn reach_joined_server(
+    server_reference: &str,
+    server_action: ServerAction<'_>,
+    loaded_app_config: LoadedAppConfig,
+    rejoin_claim_reading: Result<Option<RejoinClaim>, CliError>,
+) -> Result<(), CliError> {
+    let session_argument = server_action.find_session_argument();
     let saved_server = match find_saved_server(server_reference)? {
         Some(saved_server) => saved_server,
         None => match find_tailscale_server(server_reference, session_argument)? {
             TailscaleServerMatch::Saved(saved_server) => *saved_server,
             TailscaleServerMatch::NotSaved(tailscale_server) => {
                 let (invite_code, reached_address) = collect_tailscale_invite(&tailscale_server)?;
-                return join_and_open(
+                return join_and_run(
                     &invite_code,
                     Some(&reached_address),
-                    session_argument,
+                    server_action,
                     loaded_app_config,
                 );
             }
         },
     };
-    let access_refusal = match attach::connect_for_listing(&saved_server) {
-        Ok((server_connection, saved_server)) => {
-            return attach::attach_remote_session(
+    let access_refusal = match dial_server(&saved_server, server_action) {
+        Ok(ReachedServer::Listing(server_connection, saved_server)) => {
+            let join_end = attach::attach_remote_session(
                 server_connection,
-                saved_server,
+                saved_server.clone(),
                 server_reference,
                 session_argument,
                 loaded_app_config,
                 rejoin_claim_reading,
-            )
+            )?;
+            return finish_join(join_end, &saved_server, server_reference);
+        }
+        Ok(ReachedServer::Started(remote_session_start)) => {
+            return open_started_session(remote_session_start, server_action, loaded_app_config)
         }
         Err(DialError::Refused(access_refusal @ CliError::AccessRefused { .. })) => access_refusal,
         Err(dial_error) => return Err(dial_error.into()),
@@ -182,12 +291,102 @@ pub fn run_join_with_remote(
                 detail: format!("{access_refusal}\n  {collect_error}"),
             }
         })?;
-    join_and_open(
+    join_and_run(
         &invite_code,
         Some(&reached_address),
-        session_argument,
+        server_action,
         loaded_app_config,
     )
+}
+
+/// Open the session a server started in this terminal, or print its id for a
+/// headless start.
+fn open_started_session(
+    remote_session_start: RemoteSessionStart,
+    server_action: ServerAction<'_>,
+    loaded_app_config: LoadedAppConfig,
+) -> Result<(), CliError> {
+    let RemoteSessionStart {
+        remote_link,
+        saved_server,
+        started_session,
+    } = remote_session_start;
+    if matches!(
+        server_action,
+        ServerAction::Start {
+            is_headless: true,
+            ..
+        }
+    ) {
+        println!("[SESSION ID]: {}", started_session.session_id);
+        return Ok(());
+    }
+    attach::attach_started_session(
+        remote_link,
+        saved_server,
+        started_session.session_id,
+        loaded_app_config,
+    )
+}
+
+/// Start the session the person asked for after a join: the pick of the new
+/// row, or a yes to `<server> runs no session. Start one? [Y/n]`. With no
+/// terminal the question is not asked, and a server that runs none is an error
+/// that names `koshi --headless --remote <server>`.
+fn finish_join(
+    join_end: RemoteJoinEnd,
+    saved_server: &SavedServer,
+    server_label: &str,
+) -> Result<(), CliError> {
+    let loaded_app_config = match join_end {
+        RemoteJoinEnd::Left => return Ok(()),
+        RemoteJoinEnd::NewSessionPicked(loaded_app_config) => loaded_app_config,
+        RemoteJoinEnd::NoSessionRuns(loaded_app_config) => {
+            let question = format!("{server_label} runs no session. Start one? [Y/n] ");
+            // The session opens on standard output, so the question is asked
+            // only when that is a terminal too.
+            let start_answer = io::stdout()
+                .is_terminal()
+                .then(|| read_default_yes_answer(&question))
+                .flatten();
+            match start_answer {
+                Some(true) => loaded_app_config,
+                Some(false) => return Ok(()),
+                None => {
+                    return Err(CliError::RemoteSessionNotRunning {
+                        detail: format!(
+                        "{server_label} runs no session. `koshi --headless --remote {}` starts one",
+                        format_join_arguments(server_label, None)
+                    ),
+                    })
+                }
+            }
+        }
+    };
+    require_terminal_for_start(server_label)?;
+    let server_action = ServerAction::Start {
+        profile_name: None,
+        is_headless: false,
+    };
+    match dial_server(saved_server, server_action)? {
+        ReachedServer::Started(remote_session_start) => {
+            open_started_session(remote_session_start, server_action, loaded_app_config)
+        }
+        ReachedServer::Listing(..) => unreachable!("a start dial gives a started session"),
+    }
+}
+
+/// Refuse a start that would open a session with no terminal to open it in.
+fn require_terminal_for_start(server_label: &str) -> Result<(), CliError> {
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return Ok(());
+    }
+    Err(CliError::InvalidArgs {
+        detail: format!(
+            "this terminal cannot open a session. `koshi --headless --remote {}` starts one",
+            format_join_arguments(server_label, None)
+        ),
+    })
 }
 
 /// Join the machine whose invite code the person gives, then open its sessions
@@ -231,52 +430,79 @@ pub fn run_join_with_invite(
     };
     if is_code_of_this_machine(&invite_code) {
         return Err(CliError::Runtime {
-            detail: "this code is from this machine; run `koshi join` to open its sessions"
+            detail: "this code is from this machine. Run `koshi join` to open its sessions"
                 .to_string(),
         });
     }
-    join_and_open(&invite_code, typed_address, None, loaded_app_config)
+    join_and_run(
+        &invite_code,
+        typed_address,
+        ServerAction::Join {
+            session_argument: None,
+        },
+        loaded_app_config,
+    )
 }
 
-/// Join the server of `invite_code`, print what is saved, and open the session
-/// that `session_argument` names, or one that the person picks for `None`.
+/// Join the server of `invite_code`, print what is saved, and run
+/// `server_action` on it.
 ///
 /// `more_address` is an address of the server, as `host:port`, beside the ones the
-/// code holds. Without a terminal, nothing opens, and one line names the command
-/// that opens the sessions, or the session that `session_argument` names. With
-/// no `session_argument`, a server that runs no session is no failure: one line
-/// on standard output names the next command.
+/// code holds. Without a terminal, a join opens nothing, and one line names the
+/// command that opens the sessions, or the session that the action names. A
+/// join that names no session and meets a server that runs none asks to start
+/// one ([`finish_join`]).
 ///
 /// # Errors
-/// As [`run_join_with_invite`] states for the time after the code is read.
-fn join_and_open(
+/// As [`run_join_with_invite`] states for the time after the code is read, and
+/// [`run_start_with_remote`] for a start.
+fn join_and_run(
     invite_code: &InviteCode,
     more_address: Option<&str>,
-    session_argument: Option<&str>,
+    server_action: ServerAction<'_>,
     loaded_app_config: LoadedAppConfig,
 ) -> Result<(), CliError> {
+    let session_argument = server_action.find_session_argument();
     let (joined_server, held_server_name) =
         join_server(invite_code, more_address, session_argument)?;
     let server_label = format_saved_server_label(&joined_server);
     let is_terminal_present = io::stdin().is_terminal() && io::stdout().is_terminal();
-    let join_next_step = if is_terminal_present {
-        JoinNextStep::Opening
-    } else {
-        JoinNextStep::Attach { session_argument }
+    let join_next_step = match server_action {
+        ServerAction::Start { .. } => JoinNextStep::Starting,
+        ServerAction::Join { .. } if is_terminal_present => JoinNextStep::Opening,
+        ServerAction::Join { session_argument } => JoinNextStep::Attach { session_argument },
     };
-    print!(
-        "{}",
-        output::render_joined_server(&server_label, held_server_name.as_deref(), join_next_step)
-    );
-    if !is_terminal_present {
-        return Ok(());
+    let saved_line =
+        output::render_joined_server(&server_label, held_server_name.as_deref(), join_next_step);
+    match server_action {
+        // Standard output of a headless start holds the session id alone.
+        ServerAction::Start {
+            is_headless: true, ..
+        } => eprint!("{saved_line}"),
+        ServerAction::Start { .. } | ServerAction::Join { .. } => print!("{saved_line}"),
     }
-    match attach::attach_joined_server(joined_server, session_argument, loaded_app_config) {
-        Err(CliError::RemoteSessionNotRunning { detail }) if session_argument.is_none() => {
-            println!("{detail}");
-            Ok(())
+    match server_action {
+        ServerAction::Start { .. } => match dial_server(&joined_server, server_action)? {
+            ReachedServer::Started(remote_session_start) => {
+                open_started_session(remote_session_start, server_action, loaded_app_config)
+            }
+            ReachedServer::Listing(..) => unreachable!("a start dial gives a started session"),
+        },
+        ServerAction::Join { .. } if !is_terminal_present => Ok(()),
+        ServerAction::Join { session_argument } => {
+            match attach::attach_joined_server(
+                joined_server.clone(),
+                session_argument,
+                loaded_app_config,
+            ) {
+                Err(CliError::RemoteSessionNotRunning { detail }) if session_argument.is_none() => {
+                    println!("{detail}");
+                    Ok(())
+                }
+                Err(attach_error) => Err(attach_error),
+                Ok(join_end) => finish_join(join_end, &joined_server, &server_label),
+            }
         }
-        attach_result => attach_result,
     }
 }
 

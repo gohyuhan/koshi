@@ -164,6 +164,7 @@ fn migrate_format_four_then_an_attach_with_no_token_is_the_client_an_external_ne
             None,
             FIRST_CLIENT_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::UNIX_EPOCH,
@@ -263,7 +264,7 @@ fn migrate_format_four_with_a_shown_recovery_notice_restores_the_session_not_res
             .collect::<Vec<_>>(),
         vec![(
             NotificationSeverity::Error,
-            "the session could not be restored after the restart; a new shell started"
+            "The session could not be restored after the restart. A new shell started."
         )]
     );
 }
@@ -578,6 +579,7 @@ fn migrate_format_five_gives_a_client_sharing_an_index_a_free_one_that_its_recon
                 Some(resume_token),
                 FIRST_CLIENT_VIEWPORT_SIZE,
                 None,
+                false,
                 None,
                 true,
                 SystemTime::UNIX_EPOCH,
@@ -643,6 +645,7 @@ fn migrate_format_five_reads_each_local_client_as_another_account_until_its_clai
             )),
             FIRST_CLIENT_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::UNIX_EPOCH,
@@ -1853,6 +1856,7 @@ fn build_populated_server() -> PopulatedServer {
         second_client_id,
         SECOND_CLIENT_VIEWPORT_SIZE,
         None,
+        false,
         first_tab_id,
         None,
         true,
@@ -2243,14 +2247,14 @@ fn a_carried_session_reads_back_with_every_tab_pane_client_and_screen() {
         .notification_queue;
     notification_queue.post_core_entry(
         NotificationSeverity::Error,
-        "pane …a1b2 killed by signal 9",
+        "pane …a1b2 killed by signal 9.",
         None,
         NonZeroU32::MIN,
         SystemTime::UNIX_EPOCH,
     );
     notification_queue.post_core_entry(
         NotificationSeverity::Error,
-        "pane …a1b2 killed by signal 9",
+        "pane …a1b2 killed by signal 9.",
         None,
         NonZeroU32::MIN,
         SystemTime::UNIX_EPOCH,
@@ -3529,7 +3533,7 @@ fn a_driven_pane_whose_screen_did_not_read_comes_back_blank_and_posts_a_warning(
         vec![(
             NotificationSeverity::Warning,
             format!(
-                "{}: its screen could not be restored after the restart; its program is still running",
+                "The screen of {} could not be restored after the restart. Its program is still running.",
                 blank_pane_id.format_short_label()
             )
         )]
@@ -4215,6 +4219,7 @@ fn a_profile_session_carried_before_any_attach_keeps_its_starting_tab_and_pane()
             None,
             FIRST_CLIENT_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::UNIX_EPOCH,
@@ -4412,22 +4417,38 @@ fn list_pane_screen_texts(resume_body: &ResumeBody) -> Vec<(PaneId, String)> {
     pane_screen_texts
 }
 
-/// Remove `last_taken_request_id` from every object in `json_value`. Returns how
-/// many it removed.
-fn remove_last_taken_request_ids(json_value: &mut serde_json::Value) -> usize {
+/// Remove `field_name` from every object in `json_value`. Returns how many it
+/// removed.
+fn remove_json_field(json_value: &mut serde_json::Value, field_name: &str) -> usize {
     match json_value {
         serde_json::Value::Object(json_fields) => {
-            let removed_count = usize::from(json_fields.remove("last_taken_request_id").is_some());
+            let removed_count = usize::from(json_fields.remove(field_name).is_some());
             removed_count
                 + json_fields
                     .values_mut()
-                    .map(remove_last_taken_request_ids)
+                    .map(|json_field| remove_json_field(json_field, field_name))
                     .sum::<usize>()
         }
         serde_json::Value::Array(json_elements) => json_elements
             .iter_mut()
-            .map(remove_last_taken_request_ids)
+            .map(|json_element| remove_json_field(json_element, field_name))
             .sum(),
+        _ => 0,
+    }
+}
+
+/// Removes every `shell_program` key under `resume_json`, and returns how
+/// many it removed.
+fn remove_shell_programs(resume_json: &mut serde_json::Value) -> usize {
+    match resume_json {
+        serde_json::Value::Object(fields) => {
+            usize::from(fields.remove("shell_program").is_some())
+                + fields
+                    .values_mut()
+                    .map(remove_shell_programs)
+                    .sum::<usize>()
+        }
+        serde_json::Value::Array(values) => values.iter_mut().map(remove_shell_programs).sum(),
         _ => 0,
     }
 }
@@ -4477,10 +4498,18 @@ fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_typist_and_o
         .remove("last_pane_area")
         .expect("the session holds its last pane area");
     let removed_taken_input_count =
-        remove_last_taken_request_ids(&mut resume_file_json["raw_body"]);
+        remove_json_field(&mut resume_file_json["raw_body"], "last_taken_request_id");
+    assert_eq!(removed_taken_input_count, 2, "each of the two clients");
     assert_eq!(
-        removed_taken_input_count, 2,
-        "one client and one saved view"
+        remove_json_field(&mut resume_file_json["raw_body"], "can_pan_panes"),
+        2,
+        "each of the two clients"
+    );
+    let removed_shell_program_count = remove_shell_programs(&mut resume_file_json["raw_body"]);
+    assert_eq!(
+        removed_shell_program_count,
+        expected_pane_screen_texts.len(),
+        "one record for each pane"
     );
     std::fs::write(
         &resume_file_path,
@@ -4494,6 +4523,13 @@ fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_typist_and_o
     let read_body =
         read_resume_body(read_header.resume_format, &raw_body).expect("the format 6 body reads");
 
+    for pane_id in read_body.carried_pane_state_by_pane_id.keys() {
+        let pane_record = read_body.session_by_id[&session_id]
+            .panes
+            .get_pane_record_by_id(*pane_id)
+            .expect("the pane has a record");
+        assert_eq!(pane_record.shell_program, None);
+    }
     // Each pane comes back with its exact text and an empty link table, and
     // the body has empty typist and operator maps.
     assert_eq!(
@@ -4512,4 +4548,74 @@ fn a_format_six_resume_body_reads_back_with_its_text_and_empty_link_typist_and_o
             Vec::new()
         );
     }
+    assert_eq!(
+        read_body.session_by_id[&session_id]
+            .clients
+            .list_attached_clients()
+            .map(Client::can_pan_panes)
+            .collect::<Vec<bool>>(),
+        [false, false],
+        "a client of format 6 pans no pane"
+    );
+}
+
+#[test]
+fn a_restart_keeps_which_clients_pan_and_the_size_of_each_tab() {
+    let mut populated_server = build_populated_server();
+    let session_id = populated_server.session_id;
+    let first_tab_id = populated_server.first_tab_id;
+    let phone_client_id = ClientId::new();
+    let _ = populated_server.server.handle_client_attach(
+        session_id,
+        phone_client_id,
+        Size {
+            column_count: 40,
+            row_count: 20,
+        },
+        None,
+        true,
+        first_tab_id,
+        None,
+        true,
+        SystemTime::UNIX_EPOCH,
+        ClientOrigin::Local { is_same_user: true },
+        None,
+        None,
+    );
+    let read_tab_size =
+        |server: &Server| server.session_by_id[&session_id].get_tab_size(first_tab_id);
+    let tab_size_before = read_tab_size(&populated_server.server);
+    let carried_pty_panes = build_carried_pty_panes(&populated_server.server, session_id);
+    let (resume_header, resume_body) = populated_server
+        .server
+        .carry_out(&carried_pty_panes)
+        .expect("a session to carry");
+    let resume_test_directory = TempDir::new().expect("create temp dir");
+    let resume_file_path = resume_test_directory.path().join("session.resume");
+    write_resume_file(&resume_file_path, &resume_header, &resume_body)
+        .expect("write the resume file");
+    let (read_header, raw_body) = read_resume_header(&resume_file_path).expect("the header reads");
+    let read_body = read_resume_body(read_header.resume_format, &raw_body).expect("the body reads");
+
+    let (resumed_server, _inbox_sender) = build_resumed_server(&read_header, read_body);
+
+    let session = &resumed_server.session_by_id[&session_id];
+    let can_pan_panes = |client_id: ClientId| {
+        session
+            .clients
+            .get_client_by_id(client_id)
+            .expect("the carried client")
+            .can_pan_panes()
+    };
+    assert!(can_pan_panes(phone_client_id));
+    assert!(!can_pan_panes(populated_server.second_client_id));
+    assert_eq!(read_tab_size(&resumed_server), tab_size_before);
+    assert_ne!(
+        tab_size_before,
+        Some(Size {
+            column_count: 40,
+            row_count: 18,
+        }),
+        "test setup: the phone is the smaller client"
+    );
 }

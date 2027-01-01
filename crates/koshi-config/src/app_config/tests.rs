@@ -820,7 +820,7 @@ fn a_newer_schema_version_is_a_validation_error() {
         .expect_err("version newer than this build");
     assert_validation(
         validation_error,
-        &["line 1, column 1: config schema version 999 is newer than this koshi supports (2)"],
+        &["line 1, column 1: config schema version 999 is newer than this koshi supports (3)"],
     );
 }
 
@@ -1689,13 +1689,13 @@ fn the_largest_u32_interval_is_accepted_and_one_past_it_is_a_validation_error() 
 
 #[test]
 fn the_first_unsupported_schema_version_is_rejected_at_the_boundary() {
-    // The build supports schema version 2; version 3, one past the boundary,
+    // The build supports schema version 3; version 4, one past the boundary,
     // is the smallest rejected version, named in the exact detail.
-    let validation_error = parse_app_config(Path::new("koshi.kdl"), "version 3")
-        .expect_err("version 3 is newer than this build");
+    let validation_error = parse_app_config(Path::new("koshi.kdl"), "version 4")
+        .expect_err("version 4 is newer than this build");
     assert_validation(
         validation_error,
-        &["line 1, column 1: config schema version 3 is newer than this koshi supports (2)"],
+        &["line 1, column 1: config schema version 4 is newer than this koshi supports (3)"],
     );
 }
 

@@ -16,8 +16,7 @@ use std::process::{Output, Stdio};
 
 use common::{
     build_koshi_command_under_home, build_saved_server, build_short_test_directory,
-    list_saved_server_records, resolve_data_directory_under_home, spawn_stand_in_remote_server,
-    write_saved_server_store,
+    list_saved_server_records, resolve_data_directory_under_home, write_saved_server_store,
 };
 use koshi_core::command::CliExitCode;
 use koshi_ipc::protocol::ConnectionToken;
@@ -26,6 +25,7 @@ use koshi_ipc::remote_servers::{
     ServerStore,
 };
 use koshi_ipc::remote_wire::{RemoteServerFrame, REMOTE_PROTOCOL_VERSION};
+use koshi_test_support::stand_in_remote_server::spawn_stand_in_remote_server;
 
 /// The first line `koshi remote edit` prints on standard output.
 const EDIT_OPENING_LINE: &str =
@@ -198,7 +198,7 @@ fn remote_edit_asks_again_for_each_answer_it_cannot_take_and_never_prints_a_secr
     );
 
     let malformed_address_line =
-        "koshi: invalid arguments: an address is host:port, such as laptop.local:7654\n";
+        "koshi: invalid arguments: an address is host:port, such as laptop.local:7654.\n";
     let addresses_question = format!("addresses, separated by commas [{server_address}]: ");
     assert_eq!(
         String::from_utf8_lossy(&edit_output.stderr),
@@ -206,11 +206,11 @@ fn remote_edit_asks_again_for_each_answer_it_cannot_take_and_never_prints_a_secr
             "name [work]: koshi: invalid arguments: a saved name must not be 64 hex characters, \
              the shape of a secret. Pick a plain name.\n\
              name [work]: {addresses_question}{malformed_address_line}\
-             {addresses_question}koshi: invalid arguments: the address 127.0.0.1:1 is given twice\n\
+             {addresses_question}koshi: invalid arguments: the address 127.0.0.1:1 is given twice.\n\
              {addresses_question}{malformed_address_line}\
              {addresses_question}{malformed_address_line}\
              {addresses_question}koshi: invalid arguments: a server holds at most 16 addresses, \
-             and 17 were given\n\
+             and 17 were given.\n\
              {addresses_question}"
         )
     );
@@ -322,8 +322,7 @@ fn remote_edit_of_a_server_whose_join_is_pending_changes_the_addresses_and_dials
     assert_eq!(
         String::from_utf8_lossy(&edit_output.stdout),
         format!(
-            "{EDIT_OPENING_LINE}that machine has not answered the join yet; the next connection \
-             finishes it.\nupdated work at 127.0.0.1:2.\n"
+            "{EDIT_OPENING_LINE}that machine has not answered the join yet. The next connection finishes it.\nupdated work at 127.0.0.1:2.\n"
         )
     );
     assert_eq!(
@@ -350,8 +349,7 @@ fn remote_edit_of_a_server_with_no_fingerprint_asks_nothing_and_names_the_way_ba
     assert_eq!(String::from_utf8_lossy(&edit_output.stdout), "");
     assert_eq!(
         String::from_utf8_lossy(&edit_output.stderr),
-        "koshi: invalid arguments: work holds no certificate fingerprint, so it is not dialled; \
-         run `koshi invite` on that machine, then `koshi join --invite` on this one\n"
+        "koshi: invalid arguments: work holds no certificate fingerprint, so it is not dialled. Run `koshi invite` on that machine, then `koshi join --invite` on this one.\n"
     );
     assert_eq!(
         edit_output.status.code(),

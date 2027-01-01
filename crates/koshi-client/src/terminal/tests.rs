@@ -13,6 +13,7 @@
 //! step draws every row.
 
 use super::*;
+use koshi_core::command::TogglePaneFullscreenArgs;
 use koshi_renderer::build_frame_geometry;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -66,7 +67,7 @@ fn paint_frame_with_solved_chips<B: Backend, W: Write>(
     last_window_title: &mut String,
     last_cursor_style: &mut Option<CursorStyle>,
     placement_snapshot: Option<&PlacementSnapshot>,
-    placement_display_tab_snapshot: Option<&PlacementTabSnapshot>,
+    placement_display_tab_snapshot: Option<&TabSnapshot>,
 ) -> Result<(), PaintError<B::Error>> {
     let viewport_size = client.get_viewport_size();
     let client_chip_groups = koshi_renderer::solve_painted_client_chip_groups(
@@ -402,7 +403,12 @@ impl Write for FailInsideSequence {
 
 /// The frame this client is owed, as the session composes it.
 fn build_render_snapshot(server: &Server, client_id: ClientId) -> RenderSnapshot {
-    server.build_snapshot(client_id).expect("snapshot")
+    let mut render_snapshot = server.build_snapshot(client_id).expect("snapshot");
+    // A shell pane takes its name from the shell of the machine the test runs on.
+    for pane_snapshot in &mut render_snapshot.pane_snapshots {
+        pane_snapshot.pane_name = None;
+    }
+    render_snapshot
 }
 
 #[derive(Clone, Default)]
@@ -1088,7 +1094,7 @@ fn assert_pi_scrollbar_output(has_scrollbar: bool) {
 
 #[test]
 fn utf8_border_before_kitty_upload_preserves_pixels() {
-    for border_prefix in ["", "┐"] {
+    for border_prefix in ["", "╮"] {
         let mut terminal = TerminalEngine::from_pty_size(PtySize {
             column_count: 20,
             row_count: 10,
@@ -2117,7 +2123,7 @@ fn each_warning_of_the_viewers_config_load_posts_one_warning_to_that_viewer() {
     let (_server, client_id, _pane_id) = build_test_server_with_pane();
     let config_warnings = [
         "koshi.kdl: line 3, column 1: unknown key `frobnicate`".to_owned(),
-        "no config directory found; using built-in defaults".to_owned(),
+        "No config directory found. koshi uses the built-in defaults.".to_owned(),
     ];
 
     let client = build_launch_client_with_config(
@@ -2140,7 +2146,7 @@ fn each_warning_of_the_viewers_config_load_posts_one_warning_to_that_viewer() {
             (
                 client_owner,
                 NotificationSeverity::Warning,
-                "no config directory found; using built-in defaults".to_owned()
+                "No config directory found. koshi uses the built-in defaults.".to_owned()
             ),
         ]
     );
@@ -2165,9 +2171,7 @@ fn a_keymap_with_a_fatal_finding_posts_one_warning_naming_that_finding() {
         vec![(
             NotificationQueueOwner::Client(client_id),
             NotificationSeverity::Warning,
-            "keybinding.kdl was not applied: locked mode has no binding from `<C-l>` to \
-             `core:unlock`; the unlock escape would be unreachable; `koshi keys conflicts` lists \
-             every finding"
+            "keybinding.kdl was not applied: locked mode has no binding from `<C-l>` to `core:unlock`; the unlock escape would be unreachable. To see every finding, run `koshi keys conflicts`."
                 .to_owned()
         )]
     );
@@ -2362,7 +2366,7 @@ fn painting_records_the_window_title_it_sent() {
     render_snapshot.session_snapshot.session_name = "quiet-lake".to_string();
     render_snapshot.client_snapshot.focused_pane_id = Some(pane_id);
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = Some("htop".to_string());
+    render_snapshot.pane_snapshots[0].pane_name = Some("htop".to_string());
     let mut last_window_title = String::new();
 
     paint_frame(
@@ -2489,7 +2493,7 @@ fn window_title_with_a_titled_focused_pane_joins_session_and_title() {
     render_snapshot.session_snapshot.session_name = "quiet-lake".to_string();
     render_snapshot.client_snapshot.focused_pane_id = Some(pane_id);
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = Some("htop".to_string());
+    render_snapshot.pane_snapshots[0].pane_name = Some("htop".to_string());
 
     assert_eq!(build_window_title(&render_snapshot), "quiet-lake | htop");
 }
@@ -2503,9 +2507,9 @@ fn window_title_reads_the_focused_pane_not_the_first_one_listed() {
     let focused_pane_id = PaneId::new();
     let mut second_pane_snapshot = render_snapshot.pane_snapshots[0].clone();
     second_pane_snapshot.pane_id = focused_pane_id;
-    second_pane_snapshot.pane_title = Some("htop".to_string());
+    second_pane_snapshot.pane_name = Some("htop".to_string());
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = Some("bash".to_string());
+    render_snapshot.pane_snapshots[0].pane_name = Some("bash".to_string());
     render_snapshot.pane_snapshots.push(second_pane_snapshot);
     render_snapshot.client_snapshot.focused_pane_id = Some(focused_pane_id);
 
@@ -2518,7 +2522,7 @@ fn window_title_reads_a_focused_floating_panes_title() {
     let mut render_snapshot = build_render_snapshot(&server, client_id);
     render_snapshot.session_snapshot.session_name = "quiet-lake".to_string();
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = Some("bash".to_string());
+    render_snapshot.pane_snapshots[0].pane_name = Some("bash".to_string());
     let floating_slot_pane_id = PaneId::new();
     let floating_outer_rect = CoreRect::from_origin_and_size(
         Point { column: 4, row: 2 },
@@ -2537,7 +2541,7 @@ fn window_title_reads_a_focused_floating_panes_title() {
         ));
     let mut floating_pane_snapshot = render_snapshot.pane_snapshots[0].clone();
     floating_pane_snapshot.pane_id = floating_slot_pane_id;
-    floating_pane_snapshot.pane_title = Some("htop".to_string());
+    floating_pane_snapshot.pane_name = Some("htop".to_string());
     render_snapshot.pane_snapshots.push(floating_pane_snapshot);
     render_snapshot.client_snapshot.focused_pane_id = Some(floating_slot_pane_id);
 
@@ -2551,7 +2555,7 @@ fn window_title_with_an_untitled_focused_pane_falls_back_to_the_session_name() {
     render_snapshot.session_snapshot.session_name = "quiet-lake".to_string();
     render_snapshot.client_snapshot.focused_pane_id = Some(pane_id);
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = None;
+    render_snapshot.pane_snapshots[0].pane_name = None;
 
     assert_eq!(build_window_title(&render_snapshot), "quiet-lake");
 }
@@ -2563,7 +2567,7 @@ fn window_title_keeps_a_non_ascii_pane_title_whole() {
     render_snapshot.session_snapshot.session_name = "quiet-lake".to_string();
     render_snapshot.client_snapshot.focused_pane_id = Some(pane_id);
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = Some("日本語 🙂".to_string());
+    render_snapshot.pane_snapshots[0].pane_name = Some("日本語 🙂".to_string());
 
     assert_eq!(
         build_window_title(&render_snapshot),
@@ -2578,7 +2582,7 @@ fn window_title_with_an_empty_pane_title_falls_back_to_the_session_name() {
     render_snapshot.session_snapshot.session_name = "quiet-lake".to_string();
     render_snapshot.client_snapshot.focused_pane_id = Some(pane_id);
     render_snapshot.pane_snapshots[0].pane_id = pane_id;
-    render_snapshot.pane_snapshots[0].pane_title = Some(String::new());
+    render_snapshot.pane_snapshots[0].pane_name = Some(String::new());
 
     assert_eq!(build_window_title(&render_snapshot), "quiet-lake");
 }
@@ -2606,7 +2610,7 @@ fn round_trip_title_through_wire(session_name: &str, pane_title: &str) -> String
     sent_render_snapshot.client_snapshot.focused_pane_id = Some(pane_id);
     for pane_snapshot in &mut sent_render_snapshot.pane_snapshots {
         if pane_snapshot.pane_id == pane_id {
-            pane_snapshot.pane_title = Some(pane_title.to_string());
+            pane_snapshot.pane_name = Some(pane_title.to_string());
         }
     }
 
@@ -3568,6 +3572,7 @@ fn host_resize_and_paste_events_keep_their_exact_values() {
         client_id: actual_client_id,
         viewport_size,
         pane_area,
+        can_pan_panes: false,
         cell_size,
     }) = resize_runtime_event
     else {
@@ -4064,30 +4069,35 @@ fn placement_interpolation_returns_both_ends_and_the_exact_midpoint() {
     let target_pane_id = PaneId::new();
     let placement_snapshot =
         build_same_tab_placement_snapshot(TabId::new(), source_pane_id, target_pane_id);
-    let from_tab_snapshot = placement_snapshot
+    let from_tab_snapshot = &placement_snapshot
         .find_source_tab_snapshot()
-        .expect("the source pane is tiled");
+        .expect("the source pane is tiled")
+        .tab_snapshot;
     let to_tab_snapshot = placement_snapshot
         .build_placed_preview(&TiledPlacementTarget::Swap { target_pane_id })
         .expect("the swap target is in the tab")
-        .placed_tab_snapshot;
+        .placed_tab_snapshot
+        .tab_snapshot;
 
+    let mut start_tab_snapshot = to_tab_snapshot.clone();
+    start_tab_snapshot.layout_area.pane_slots = vec![
+        from_tab_snapshot.layout_area.pane_slots[1].clone(),
+        from_tab_snapshot.layout_area.pane_slots[0].clone(),
+    ];
     assert_eq!(
-        interpolate_placement_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 0.0),
-        *from_tab_snapshot
+        interpolate_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 0.0),
+        start_tab_snapshot
     );
     assert_eq!(
-        interpolate_placement_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 1.0),
+        interpolate_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 1.0),
         to_tab_snapshot
     );
-    let halfway_outer_rects =
-        interpolate_placement_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 0.5)
-            .tab_snapshot
-            .layout_area
-            .pane_slots
-            .iter()
-            .map(|pane_slot| (pane_slot.pane_id, pane_slot.outer_rect))
-            .collect::<Vec<_>>();
+    let halfway_outer_rects = interpolate_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 0.5)
+        .layout_area
+        .pane_slots
+        .iter()
+        .map(|pane_slot| (pane_slot.pane_id, pane_slot.outer_rect))
+        .collect::<Vec<_>>();
     let halfway_outer_rect = CoreRect::from_origin_and_size(
         Point { column: 12, row: 0 },
         Size {
@@ -4101,30 +4111,6 @@ fn placement_interpolation_returns_both_ends_and_the_exact_midpoint() {
             (target_pane_id, halfway_outer_rect),
             (source_pane_id, halfway_outer_rect),
         ]
-    );
-}
-
-#[test]
-fn placement_interpolation_between_two_tab_sizes_shows_the_end_tab() {
-    let source_pane_id = PaneId::new();
-    let target_pane_id = PaneId::new();
-    let mut placement_snapshot =
-        build_same_tab_placement_snapshot(TabId::new(), source_pane_id, target_pane_id);
-    placement_snapshot.insertion_tab_sizes.destination_tab_size = Some(Size {
-        column_count: 40,
-        row_count: 8,
-    });
-    let from_tab_snapshot = placement_snapshot
-        .find_source_tab_snapshot()
-        .expect("the source pane is tiled");
-    let to_tab_snapshot = placement_snapshot
-        .build_placed_preview(&TiledPlacementTarget::Swap { target_pane_id })
-        .expect("the swap target is in the tab")
-        .placed_tab_snapshot;
-
-    assert_eq!(
-        interpolate_placement_tab_snapshot(from_tab_snapshot, &to_tab_snapshot, 0.5),
-        to_tab_snapshot
     );
 }
 
@@ -4155,7 +4141,7 @@ fn the_target_outline_stays_at_the_target_slot_of_the_tab_size_it_was_shown_at()
         .placed_tab_snapshot;
     let displayed_render_snapshot = build_placement_render_snapshot(
         &render_snapshot,
-        &placement_display_tab_snapshot,
+        &placement_display_tab_snapshot.tab_snapshot,
         source_pane_id,
     );
     let viewport_area = Rect::new(0, 0, 80, 24);
@@ -4165,7 +4151,7 @@ fn the_target_outline_stays_at_the_target_slot_of_the_tab_size_it_was_shown_at()
 
     draw_placement_target_outline(
         &placement_snapshot,
-        &placement_display_tab_snapshot,
+        &placement_display_tab_snapshot.tab_snapshot,
         &displayed_render_snapshot,
         &placement_target,
         &theme,
@@ -4241,7 +4227,7 @@ fn pane_insertion_preview_shows_both_messages_and_terminal_contents() {
         .placed_tab_snapshot;
     let displayed_render_snapshot = build_placement_render_snapshot(
         &render_snapshot,
-        &placement_display_tab_snapshot,
+        &placement_display_tab_snapshot.tab_snapshot,
         source_pane_id,
     );
     let viewport_area = Rect::new(0, 0, 80, 24);
@@ -4290,13 +4276,12 @@ fn pane_insertion_preview_shows_both_messages_and_terminal_contents() {
         Some(&placement_target),
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
-        None,
         DrawnRows::Every,
         &mut render_buffer,
     );
     draw_placement_target_outline(
         &placement_snapshot,
-        &placement_display_tab_snapshot,
+        &placement_display_tab_snapshot.tab_snapshot,
         &displayed_render_snapshot,
         &placement_target,
         &theme,
@@ -4397,8 +4382,11 @@ fn placement_render_snapshot_shows_the_placed_tab_with_the_pane_content_of_the_f
         .expect("the swap target is in the tab")
         .placed_tab_snapshot;
 
-    let displayed_render_snapshot =
-        build_placement_render_snapshot(&render_snapshot, &placed_tab_snapshot, source_pane_id);
+    let displayed_render_snapshot = build_placement_render_snapshot(
+        &render_snapshot,
+        &placed_tab_snapshot.tab_snapshot,
+        source_pane_id,
+    );
 
     assert_eq!(
         displayed_render_snapshot
@@ -4437,8 +4425,11 @@ fn placement_render_snapshot_shows_a_cross_tab_destination_in_the_pane_area() {
         .find_displayed_tab_snapshot()
         .expect("the preview carries the destination tab");
 
-    let displayed_render_snapshot =
-        build_placement_render_snapshot(&render_snapshot, destination_tab_snapshot, source_pane_id);
+    let displayed_render_snapshot = build_placement_render_snapshot(
+        &render_snapshot,
+        &destination_tab_snapshot.tab_snapshot,
+        source_pane_id,
+    );
 
     assert_eq!(
         displayed_render_snapshot
@@ -4484,7 +4475,7 @@ fn placement_render_snapshot_keeps_the_floating_panes_and_their_content() {
         ));
     let mut floating_pane_snapshot = render_snapshot.pane_snapshots[0].clone();
     floating_pane_snapshot.pane_id = floating_slot_pane_id;
-    floating_pane_snapshot.pane_title = Some("htop".to_string());
+    floating_pane_snapshot.pane_name = Some("htop".to_string());
     render_snapshot
         .pane_snapshots
         .push(floating_pane_snapshot.clone());
@@ -4500,8 +4491,11 @@ fn placement_render_snapshot_keeps_the_floating_panes_and_their_content() {
         .find_displayed_tab_snapshot()
         .expect("the preview carries the destination tab");
 
-    let displayed_render_snapshot =
-        build_placement_render_snapshot(&render_snapshot, destination_tab_snapshot, source_pane_id);
+    let displayed_render_snapshot = build_placement_render_snapshot(
+        &render_snapshot,
+        &destination_tab_snapshot.tab_snapshot,
+        source_pane_id,
+    );
 
     assert_eq!(
         displayed_render_snapshot
@@ -4557,83 +4551,6 @@ fn target_outline_skips_a_group_member_with_an_empty_rect() {
             layout_rect,
         ),
         Some(Rect::new(24, 0, 24, 8))
-    );
-}
-
-#[test]
-fn placement_tab_interpolation_switches_headers_and_layout_mode_at_halfway() {
-    let tab_id = TabId::new();
-    let (left_pane_id, right_pane_id) = (PaneId::new(), PaneId::new());
-    let from_tab_snapshot =
-        build_test_placement_tab_snapshot(tab_id, "work", [left_pane_id, right_pane_id]);
-    let mut to_tab_snapshot = from_tab_snapshot.clone();
-    to_tab_snapshot.tab_snapshot.layout_area.stack_headers =
-        vec![koshi_layout::solver::StackHeader {
-            pane_id: left_pane_id,
-            header_rect: CoreRect::from_origin_and_size(
-                Point { column: 0, row: 0 },
-                Size {
-                    column_count: 24,
-                    row_count: 1,
-                },
-            ),
-            member_index: 0,
-            member_count: 2,
-        }];
-    to_tab_snapshot.tab_snapshot.layout_area.layout_mode = LayoutMode::Fullscreen {
-        focused_pane_id: right_pane_id,
-    };
-    to_tab_snapshot
-        .tab_snapshot
-        .layout_area
-        .is_every_pane_suppressed = true;
-
-    let before_halfway_tab_snapshot =
-        interpolate_placement_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 0.25);
-    let after_halfway_tab_snapshot =
-        interpolate_placement_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 0.75);
-
-    assert_eq!(
-        before_halfway_tab_snapshot
-            .tab_snapshot
-            .layout_area
-            .stack_headers,
-        from_tab_snapshot.tab_snapshot.layout_area.stack_headers
-    );
-    assert_eq!(
-        before_halfway_tab_snapshot
-            .tab_snapshot
-            .layout_area
-            .layout_mode,
-        LayoutMode::Tiled
-    );
-    assert!(
-        !before_halfway_tab_snapshot
-            .tab_snapshot
-            .layout_area
-            .is_every_pane_suppressed
-    );
-    assert_eq!(
-        after_halfway_tab_snapshot
-            .tab_snapshot
-            .layout_area
-            .stack_headers,
-        to_tab_snapshot.tab_snapshot.layout_area.stack_headers
-    );
-    assert_eq!(
-        after_halfway_tab_snapshot
-            .tab_snapshot
-            .layout_area
-            .layout_mode,
-        LayoutMode::Fullscreen {
-            focused_pane_id: right_pane_id,
-        }
-    );
-    assert!(
-        after_halfway_tab_snapshot
-            .tab_snapshot
-            .layout_area
-            .is_every_pane_suppressed
     );
 }
 
@@ -4695,11 +4612,11 @@ fn build_same_tab_placement_snapshot(
 ) -> PlacementSnapshot {
     PlacementSnapshot {
         source_pane_id,
-        source: PlacementSource::Tiled(build_test_placement_tab_snapshot(
+        source: PlacementSource::Tiled(Box::new(build_test_placement_tab_snapshot(
             tab_id,
             "work",
             [source_pane_id, target_pane_id],
-        )),
+        ))),
         destination_tab_id: tab_id,
         destination_tab_snapshot: None,
         pane_sizing: PaneSizing::default(),
@@ -4722,11 +4639,11 @@ fn build_cross_tab_placement_snapshot(
 ) -> PlacementSnapshot {
     PlacementSnapshot {
         source_pane_id,
-        source: PlacementSource::Tiled(build_test_placement_tab_snapshot(
+        source: PlacementSource::Tiled(Box::new(build_test_placement_tab_snapshot(
             source_tab_id,
             "source",
             [source_pane_id, PaneId::new()],
-        )),
+        ))),
         destination_tab_id,
         destination_tab_snapshot: Some(build_test_placement_tab_snapshot(
             destination_tab_id,
@@ -4788,6 +4705,7 @@ fn build_test_placement_tab_snapshot(
                 LayoutMode::Tiled,
                 pane_sizing.gap_cell_count,
             ),
+            last_pane_placement: None,
         },
     }
 }
@@ -4852,6 +4770,7 @@ fn committed_placement_slide_moves_shown_panes_and_keeps_every_other_slot_at_its
             is_every_pane_suppressed: false,
             gap_cell_count: 0,
         },
+        last_pane_placement: None,
     };
     let collapsed_header_rect = build_rect(
         40,
@@ -4882,8 +4801,7 @@ fn committed_placement_slide_moves_shown_panes_and_keeps_every_other_slot_at_its
         member_count: 2,
     }];
 
-    let halfway_tab_snapshot =
-        interpolate_committed_placement_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 0.5);
+    let halfway_tab_snapshot = interpolate_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 0.5);
     let mut expected_halfway_tab_snapshot = to_tab_snapshot.clone();
     expected_halfway_tab_snapshot.layout_area.pane_slots[0] = build_committed_test_pane_slot(
         moved_pane_id,
@@ -4896,8 +4814,7 @@ fn committed_placement_slide_moves_shown_panes_and_keeps_every_other_slot_at_its
          committed slots, the leaving pane is gone, and the committed headers show"
     );
 
-    let early_tab_snapshot =
-        interpolate_committed_placement_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 0.25);
+    let early_tab_snapshot = interpolate_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 0.25);
     assert_eq!(
         early_tab_snapshot.layout_area.stack_headers,
         Vec::new(),
@@ -4908,7 +4825,7 @@ fn committed_placement_slide_moves_shown_panes_and_keeps_every_other_slot_at_its
         build_rect(10, 0, half_width_size)
     );
     assert_eq!(
-        interpolate_committed_placement_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 1.0),
+        interpolate_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, 1.0),
         to_tab_snapshot
     );
     let mut expected_start_tab_snapshot = to_tab_snapshot.clone();
@@ -4916,7 +4833,7 @@ fn committed_placement_slide_moves_shown_panes_and_keeps_every_other_slot_at_its
         from_tab_snapshot.layout_area.pane_slots[0].clone();
     expected_start_tab_snapshot.layout_area.stack_headers = Vec::new();
     assert_eq!(
-        interpolate_committed_placement_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, -1.0),
+        interpolate_tab_snapshot(&from_tab_snapshot, &to_tab_snapshot, -1.0),
         expected_start_tab_snapshot,
         "a progress below 0.0 draws the start of the slide"
     );
@@ -5067,7 +4984,6 @@ impl ListedRowPaintCheck {
                         keybinding_hint_popup_content: frame_inputs
                             .keybinding_hint_popup_content
                             .as_deref(),
-                        prompt_card_text: frame_inputs.prompt_card_text.as_deref(),
                         drawn_rows,
                     }
                     .render(render_area, frame_buffer);
@@ -5340,6 +5256,7 @@ fn seeded_frames_that_draw_their_changed_rows_write_the_bytes_of_frames_that_dra
                         client_id,
                         viewport_size,
                         pane_area: None,
+                        can_pan_panes: false,
                         cell_size: None,
                     });
                     client.set_viewport_size(viewport_size);
@@ -5454,12 +5371,11 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
         has_placement_state: false,
         notification_revision: 0,
         keybinding_hint_popup_content: None,
-        prompt_card_text: None,
         peer_cursor_markers: FramePeerCursorMarkers::default(),
         pane_chip_groups: FramePaneChipGroups::default(),
         tooltip: None,
     };
-    let changes: [FrameInputsChange; 14] = [
+    let changes: [FrameInputsChange; 13] = [
         ("the region solve", |frame_inputs| {
             frame_inputs.committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 1);
         }),
@@ -5515,12 +5431,9 @@ fn frame_inputs_list_no_rows_when_an_input_other_than_the_render_snapshot_differ
         ("the prompt card", |frame_inputs| {
             frame_inputs.viewer_chrome.prompt_card = Some(PromptCard {
                 card_kind: PromptCardKind::FileUploadProgress,
-                text_column_count: 4,
+                card_text: "Uploading a.png to desk · 4%".into(),
                 hovered_button: None,
             });
-        }),
-        ("the prompt card text", |frame_inputs| {
-            frame_inputs.prompt_card_text = Some("Uploading a.png to desk · 4%".to_string());
         }),
     ];
 
@@ -5586,7 +5499,6 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
         has_placement_state: false,
         notification_revision: 0,
         keybinding_hint_popup_content: None,
-        prompt_card_text: None,
         peer_cursor_markers: FramePeerCursorMarkers::default(),
         pane_chip_groups: FramePaneChipGroups::default(),
         tooltip: None,
@@ -5611,7 +5523,7 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
         frame_layout,
         &client_chip_groups,
         HitRegion::Tabline,
-        Point { column: 57, row: 0 },
+        Point { column: 63, row: 0 },
     )
     .expect("the viewer chip draws its tooltip");
     assert_eq!(
@@ -5619,7 +5531,7 @@ fn a_chip_hover_change_lists_the_rows_of_its_tooltip() {
         koshi_renderer::TooltipHover::ClientChip(ClientChipHover::TabStrip {
             target: ClientChipHoverTarget::ViewerClient,
             row_index: 0,
-            start_column: 57,
+            start_column: 63,
         })
     );
     let mut changed_frame_inputs = frame_inputs.clone();
@@ -5657,7 +5569,7 @@ fn a_floating_source_preview_shows_the_pane_in_the_destination_tab_with_its_fram
         ));
     let mut floating_pane_snapshot = render_snapshot.pane_snapshots[0].clone();
     floating_pane_snapshot.pane_id = floating_slot_pane_id;
-    floating_pane_snapshot.pane_title = Some("htop".to_string());
+    floating_pane_snapshot.pane_name = Some("htop".to_string());
     render_snapshot
         .pane_snapshots
         .push(floating_pane_snapshot.clone());
@@ -5681,7 +5593,7 @@ fn a_floating_source_preview_shows_the_pane_in_the_destination_tab_with_its_fram
 
     let displayed_render_snapshot = build_placement_render_snapshot(
         &render_snapshot,
-        &placed_tab_snapshot,
+        &placed_tab_snapshot.tab_snapshot,
         floating_slot_pane_id,
     );
 
@@ -5740,7 +5652,8 @@ fn a_placement_preview_keeps_the_content_of_every_pane_of_a_floating_pane() {
         ));
     let floating_pane_snapshots =
         [(vim_pane_id, "vim"), (htop_pane_id, "htop")].map(|(pane_id, pane_title)| PaneSnapshot {
-            pane_title: Some(pane_title.to_string()),
+            pane_name: Some(pane_title.to_string()),
+            pane_folder: None,
             ..PaneSnapshot::from_empty_pane(pane_id)
         });
     render_snapshot
@@ -5757,8 +5670,11 @@ fn a_placement_preview_keeps_the_content_of_every_pane_of_a_floating_pane() {
             .expect("the split fits the tab")
             .placed_tab_snapshot;
 
-    let displayed_render_snapshot =
-        build_placement_render_snapshot(&render_snapshot, &placed_tab_snapshot, source_pane_id);
+    let displayed_render_snapshot = build_placement_render_snapshot(
+        &render_snapshot,
+        &placed_tab_snapshot.tab_snapshot,
+        source_pane_id,
+    );
 
     assert_eq!(
         displayed_render_snapshot
@@ -5837,6 +5753,7 @@ impl EmulatedOuterTerminal {
             client_id,
             viewport_size,
             pane_area: None,
+            can_pan_panes: false,
             cell_size: None,
         });
         client.set_viewport_size(viewport_size);
@@ -6127,7 +6044,11 @@ fn apply_image_session_change(
             }),
         ),
         ImageSessionChange::ToggleFullscreen => {
-            submit_client_command(server, client_id, Command::TogglePaneFullscreen);
+            submit_client_command(
+                server,
+                client_id,
+                Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
+            );
         }
         ImageSessionChange::CloseImagePane => submit_client_command(
             server,
@@ -6416,6 +6337,7 @@ fn a_host_resize_of_one_client_redraws_its_images_and_writes_no_image_to_another
         kitty_client_id,
         TEST_VIEWPORT_SIZE,
         None,
+        false,
         sixel_client_frame.client_snapshot.active_tab_id,
         Some(build_one_pixel_cell_size()),
         true,
@@ -6504,4 +6426,28 @@ fn a_host_resize_of_one_client_redraws_its_images_and_writes_no_image_to_another
         kitty_outer_terminal.list_shown_image_pixels(),
         kitty_expected_image_pixels
     );
+}
+
+#[test]
+fn the_undo_hint_shows_only_while_a_clear_can_be_undone_and_is_pinned_then() {
+    let client = crate::tests::build_test_client();
+    let undo_action_reference = ActionReference::from_core_action_name("undo-notification-clear")
+        .expect("a valid action name");
+
+    for (has_cleared_entries, expected_pinned_flags) in [(false, Vec::new()), (true, vec![true])] {
+        let mut keymap_hints =
+            client
+                .keymap_catalog
+                .build_frame_hints(LockMode::NotificationCenter, false, false);
+
+        show_undo_hint_while_a_clear_can_be_undone(&mut keymap_hints, has_cleared_entries);
+
+        let pinned_flags: Vec<bool> = keymap_hints
+            .hint_bindings
+            .iter()
+            .filter(|hint_binding| hint_binding.action_reference == undo_action_reference)
+            .map(|hint_binding| hint_binding.is_pinned)
+            .collect();
+        assert_eq!(pinned_flags, expected_pinned_flags);
+    }
 }

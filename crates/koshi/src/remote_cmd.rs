@@ -23,6 +23,7 @@
 
 use std::time::SystemTime;
 
+use koshi_core::notification::end_sentence;
 use koshi_ipc::remote_servers::{
     AccessEnd, SavedServer, SavedServerLookup, ServerAddresses, ServerStore,
 };
@@ -155,7 +156,7 @@ fn edit_saved_server_from_prompts(
     )?;
 
     let server_check_outcome = if saved_server.pending_join.is_some() {
-        println!("that machine has not answered the join yet; the next connection finishes it.");
+        println!("that machine has not answered the join yet. The next connection finishes it.");
         ServerCheckOutcome::Kept
     } else {
         check_saved_server_connection(&saved_server, &server_addresses, certificate_fingerprint)?
@@ -210,8 +211,7 @@ fn find_unchanged_saved_server(
     {
         return Err(CliError::InvalidArgs {
             detail: format!(
-                "{server_reference} changed while the questions were open, so nothing was \
-                 saved; run `koshi remote edit {server_reference}` again"
+                "{server_reference} changed while the questions were open, so nothing was saved. Run `koshi remote edit {server_reference}` again"
             ),
         });
     }
@@ -293,7 +293,7 @@ fn prompt_until_valid_answer<Answer>(
         };
         match parse_entered_answer(accepted_answer) {
             Ok(settled_answer) => return Ok(settled_answer),
-            Err(parse_error) => eprintln!("koshi: {parse_error}"),
+            Err(parse_error) => eprintln!("{}", end_sentence(&format!("koshi: {parse_error}"))),
         }
     }
 }
@@ -363,8 +363,7 @@ fn validate_server_name_available(
         SavedServerLookup::NotSaved => Ok(()),
         SavedServerLookup::Saved(_) | SavedServerLookup::Ambiguous => Err(CliError::InvalidArgs {
             detail: format!(
-                "{server_name} already answers for a saved server; run `koshi remote list` and \
-                 pick another name"
+                "{server_name} already answers for a saved server. Run `koshi remote list` and pick another name"
             ),
         }),
     }
@@ -427,8 +426,7 @@ fn validate_saved_server_address_is_available(
     if is_address_taken {
         return Err(CliError::InvalidArgs {
             detail: format!(
-                "{server_address} already answers for a saved server; run `koshi remote edit \
-                 {server_address}` to change it"
+                "{server_address} already answers for a saved server. Run `koshi remote edit {server_address}` to change it"
             ),
         });
     }

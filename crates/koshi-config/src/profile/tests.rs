@@ -443,7 +443,7 @@ fn missing_version_is_reported() {
 fn version_newer_than_schema_is_reported() {
     assert_eq!(
         collect_profile_diagnostic_messages("version 999\ntab {pane}"),
-        ["config schema version 999 is newer than this koshi supports (2)"]
+        ["config schema version 999 is newer than this koshi supports (3)"]
     );
 }
 

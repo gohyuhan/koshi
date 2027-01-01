@@ -28,8 +28,7 @@ use koshi_core::command::{
     ToggleLockModeArgs,
 };
 use koshi_core::event::{
-    InputModeChanged, PaneClosing, PaneFocused, PanePlacementCommitted, PaneProcessExited,
-    PaneRemoved, SubscriberLagged,
+    InputModeChanged, PaneClosing, PaneFocused, PaneProcessExited, PaneRemoved, SubscriberLagged,
 };
 use koshi_core::geometry::{Direction, FloatingPanePosition, PaneArea, Point};
 use koshi_core::ids::{CommandId, TabId};
@@ -54,9 +53,7 @@ use koshi_terminal::state::ProgramFact;
 use koshi_test_support::fake_pty::FakePtyBackend;
 
 use super::*;
-use crate::runtime::bus::tests::{
-    build_test_copy, build_test_copy_event, build_test_pane_placement_committed,
-};
+use crate::runtime::bus::tests::{build_test_copy, build_test_copy_event, build_test_pane_removed};
 use crate::runtime::bus::SUBSCRIBER_QUEUE_CAPACITY;
 use crate::runtime::command::tests::{
     attach_client_through_server, build_floating_new_pane_args, build_tab, create_floating_pane,
@@ -562,6 +559,7 @@ fn every_fresh_client_takes_the_label_its_origin_and_grant_identity_give() {
                 client_id,
                 TEST_VIEWPORT_SIZE,
                 None,
+                false,
                 active_tab_id,
                 None,
                 true,
@@ -613,6 +611,7 @@ fn every_fresh_client_takes_the_label_its_origin_and_grant_identity_give() {
         first_bob_client_id,
         TEST_VIEWPORT_SIZE,
         None,
+        false,
         active_tab_id,
         None,
         true,
@@ -668,6 +667,7 @@ fn detaching_a_client_leaves_the_server_healthy_with_panes_alive() {
         attached_client_id,
         TEST_VIEWPORT_SIZE,
         None,
+        false,
         active_tab_id,
         None,
         true,
@@ -872,7 +872,7 @@ fn a_session_post_to_a_subscriber_whose_receiver_is_gone_loses_its_recorded_clie
     server.post_session_notification(
         session_id,
         NotificationSeverity::Error,
-        "pane …a1b2 killed by signal 9",
+        "pane …a1b2 killed by signal 9.",
         None,
         None,
     );
@@ -932,6 +932,7 @@ fn resyncing_a_starving_sole_viewer_keeps_its_subscription() {
         client_id,
         TEST_VIEWPORT_SIZE,
         Some(PaneArea::Starving),
+        false,
         None,
     );
     let (delivery_receiver, _) = server.subscribe(client_id, 60, None);
@@ -1426,17 +1427,15 @@ fn list_recorded_pty_resizes(server: &Server, pane_ids: &[PaneId]) -> Vec<PaneId
         .collect()
 }
 
-/// Publish one committed pane placement [`SUBSCRIBER_QUEUE_CAPACITY`] times,
-/// which fills the queue of every subscriber whose queue was empty and leaves
-/// it live. Returns the placement.
-fn fill_subscriber_queues(server: &mut Server) -> PanePlacementCommitted {
-    let pane_placement_committed = build_test_pane_placement_committed(TabId::new());
+/// Publish one pane removal [`SUBSCRIBER_QUEUE_CAPACITY`] times, which fills
+/// the queue of every subscriber whose queue was empty and leaves it live.
+/// Returns the removal.
+fn fill_subscriber_queues(server: &mut Server) -> PaneRemoved {
+    let pane_removed = build_test_pane_removed(TabId::new());
     for _ in 0..SUBSCRIBER_QUEUE_CAPACITY {
-        server.event_bus.publish(&Event::PanePlacementCommitted(
-            pane_placement_committed.clone(),
-        ));
+        server.event_bus.publish(&Event::PaneRemoved(pane_removed));
     }
-    pane_placement_committed
+    pane_removed
 }
 
 #[test]
@@ -1448,7 +1447,7 @@ fn freed_slots_on_two_full_queues_give_each_client_one_frame_and_owe_nothing_mor
     server.handle_attach_answer_received(local_client_id);
     let (remote_receiver, remote_writer_handoff) = server.subscribe(remote_client_id, 60, None);
     server.handle_attach_answer_received(remote_client_id);
-    let placement_delivery = Delivery::PanePlacementCommitted(fill_subscriber_queues(&mut server));
+    let removal_delivery = Delivery::PaneRemoved(fill_subscriber_queues(&mut server));
     // The first frames find both queues full: both frames are dropped, and
     // both subscribers are owed a frame.
     let render_time = Instant::now();
@@ -1464,7 +1463,7 @@ fn freed_slots_on_two_full_queues_give_each_client_one_frame_and_owe_nothing_mor
         (&local_receiver, &local_writer_handoff),
     ];
     for (pass_number, (delivery_receiver, writer_handoff)) in (1..).zip(wakes) {
-        assert_eq!(delivery_receiver.recv(), Ok(placement_delivery.clone()));
+        assert_eq!(delivery_receiver.recv(), Ok(removal_delivery.clone()));
         assert!(writer_handoff.take_owed_frame_mark());
         let control_flow = server.handle_runtime_event(RuntimeEvent::QueueRoomFreed);
         assert_eq!(control_flow, std::ops::ControlFlow::Continue(()));
@@ -1477,13 +1476,13 @@ fn freed_slots_on_two_full_queues_give_each_client_one_frame_and_owe_nothing_mor
     );
     assert!(!local_writer_handoff.take_owed_frame_mark());
     let mut expected_local_deliveries =
-        vec![placement_delivery.clone(); SUBSCRIBER_QUEUE_CAPACITY - 1];
+        vec![removal_delivery.clone(); SUBSCRIBER_QUEUE_CAPACITY - 1];
     expected_local_deliveries.push(Delivery::Frame(Box::new(local_frame)));
     assert_eq!(
         local_receiver.try_iter().collect::<Vec<_>>(),
         expected_local_deliveries
     );
-    let mut expected_remote_deliveries = vec![placement_delivery; SUBSCRIBER_QUEUE_CAPACITY - 1];
+    let mut expected_remote_deliveries = vec![removal_delivery; SUBSCRIBER_QUEUE_CAPACITY - 1];
     expected_remote_deliveries.push(Delivery::Frame(Box::new(remote_frame)));
     assert_eq!(
         remote_receiver.try_iter().collect::<Vec<_>>(),
@@ -1496,16 +1495,14 @@ fn a_freed_slot_taken_before_the_frame_owes_the_subscriber_a_frame_again() {
     let (mut server, client_id) = boot_server();
     let (delivery_receiver, writer_handoff) = server.subscribe(client_id, 60, None);
     server.handle_attach_answer_received(client_id);
-    let pane_placement_committed = fill_subscriber_queues(&mut server);
-    let placement_delivery = Delivery::PanePlacementCommitted(pane_placement_committed.clone());
+    let pane_removed = fill_subscriber_queues(&mut server);
+    let removal_delivery = Delivery::PaneRemoved(pane_removed);
     let frame_time = Instant::now();
     server.push_frames(frame_time);
-    assert_eq!(delivery_receiver.recv(), Ok(placement_delivery.clone()));
+    assert_eq!(delivery_receiver.recv(), Ok(removal_delivery.clone()));
     assert!(writer_handoff.take_owed_frame_mark());
     // An event takes the freed slot before the session reads the wake.
-    server.event_bus.publish(&Event::PanePlacementCommitted(
-        pane_placement_committed.clone(),
-    ));
+    server.event_bus.publish(&Event::PaneRemoved(pane_removed));
 
     let _ = server.handle_runtime_event(RuntimeEvent::QueueRoomFreed);
     server.push_due_frames(frame_time);
@@ -1513,7 +1510,7 @@ fn a_freed_slot_taken_before_the_frame_owes_the_subscriber_a_frame_again() {
     assert!(writer_handoff.take_owed_frame_mark());
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),
-        vec![placement_delivery; SUBSCRIBER_QUEUE_CAPACITY]
+        vec![removal_delivery; SUBSCRIBER_QUEUE_CAPACITY]
     );
 }
 
@@ -1560,11 +1557,11 @@ fn a_render_offers_a_subscriber_owed_a_frame_nothing_until_its_writer_takes_the_
     let (mut server, client_id) = boot_server();
     let (delivery_receiver, writer_handoff) = server.subscribe(client_id, 60, None);
     server.handle_attach_answer_received(client_id);
-    let placement_delivery = Delivery::PanePlacementCommitted(fill_subscriber_queues(&mut server));
+    let removal_delivery = Delivery::PaneRemoved(fill_subscriber_queues(&mut server));
     let frame_time = Instant::now();
     server.push_frames(frame_time);
     // The writing thread reads one delivery and has not taken its mark yet.
-    assert_eq!(delivery_receiver.recv(), Ok(placement_delivery.clone()));
+    assert_eq!(delivery_receiver.recv(), Ok(removal_delivery.clone()));
 
     server.push_frames(frame_time);
     let owed_deliveries: Vec<Delivery> = delivery_receiver.try_iter().collect();
@@ -1574,7 +1571,7 @@ fn a_render_offers_a_subscriber_owed_a_frame_nothing_until_its_writer_takes_the_
 
     assert_eq!(
         owed_deliveries,
-        vec![placement_delivery; SUBSCRIBER_QUEUE_CAPACITY - 1]
+        vec![removal_delivery; SUBSCRIBER_QUEUE_CAPACITY - 1]
     );
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),
@@ -1945,6 +1942,7 @@ fn an_attach_claiming_a_carried_client_keeps_its_id_zoom_focus_and_tab() {
             Some(resume_token),
             REMOTE_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -1997,6 +1995,7 @@ fn handle_ipc_attach_lists_every_pane_the_session_holds_with_whether_it_waits() 
             None,
             REMOTE_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -2029,6 +2028,7 @@ fn handle_ipc_attach_echoes_the_stored_pane_area() {
             None,
             REMOTE_VIEWPORT_SIZE,
             Some(PaneArea::Starving),
+            false,
             None,
             true,
             SystemTime::now(),
@@ -2048,6 +2048,7 @@ fn handle_ipc_attach_echoes_the_stored_pane_area() {
             None,
             REMOTE_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -2074,6 +2075,7 @@ fn an_attach_claiming_a_client_this_session_does_not_hold_mints_a_new_one() {
             None,
             REMOTE_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -2111,6 +2113,7 @@ fn an_attach_claiming_a_client_a_connection_is_streaming_for_mints_a_new_one() {
             Some(resume_token),
             TEST_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -2130,6 +2133,7 @@ fn an_attach_claiming_a_client_a_connection_is_streaming_for_mints_a_new_one() {
             None,
             REMOTE_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -2194,6 +2198,7 @@ fn an_attach_naming_no_client_to_come_back_as_mints_one_on_the_first_tab() {
             None,
             REMOTE_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -2321,6 +2326,7 @@ fn attach_from_origin_with_lost_answer(
             resume_token,
             TEST_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             attached_at,
@@ -2437,6 +2443,7 @@ fn a_re_attach_keeps_its_index_and_label_whatever_saved_view_it_names() {
         booted_client_id,
         TEST_VIEWPORT_SIZE,
         None,
+        false,
         booted_tab_id,
         None,
         true,
@@ -2709,6 +2716,7 @@ fn a_client_awaiting_its_reconnect_keeps_its_index_from_fresh_clients_and_takes_
             Some(resume_token),
             TEST_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -3448,6 +3456,7 @@ fn an_attach_that_finds_no_session_spends_no_token() {
         Some(leaving_attachment.resume_token.clone()),
         TEST_VIEWPORT_SIZE,
         None,
+        false,
         None,
         true,
         now,
@@ -3571,6 +3580,7 @@ fn closing_the_grace_window_detaches_only_the_clients_that_never_came_back() {
             Some(resume_token),
             TEST_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -3928,6 +3938,7 @@ fn after_a_swap_a_carried_client_comes_back_only_with_the_token_its_last_attach_
             None,
             REMOTE_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -3947,6 +3958,7 @@ fn after_a_swap_a_carried_client_comes_back_only_with_the_token_its_last_attach_
             Some(viewer_attachment.resume_token),
             REMOTE_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -3978,6 +3990,7 @@ fn after_a_swap_a_carried_client_comes_back_only_with_the_token_its_last_attach_
             Some(owner_attachment.resume_token),
             TEST_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -4021,6 +4034,7 @@ fn after_a_swap_a_carried_client_with_no_token_hash_is_not_handed_back_by_its_id
             None,
             TEST_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -4156,6 +4170,7 @@ fn a_carried_client_whose_tab_is_gone_is_taken_over_by_its_token_and_keeps_its_v
             Some(resume_token),
             TEST_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -4197,6 +4212,7 @@ fn a_token_proven_claim_on_a_client_a_connection_is_streaming_for_takes_that_cli
             Some(first_attachment.resume_token.clone()),
             TEST_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -4234,11 +4250,23 @@ fn a_session_switch_reaches_every_subscriber_that_views_the_client() {
     server.handle_attach_answer_received(onlooker_client_id);
     let target_session_id = SessionId::new();
 
-    assert!(server.send_switch(client_id, target_session_id, Some(1001)));
+    assert!(server.send_switch(
+        client_id,
+        &koshi_core::command::SwitchTarget::Session {
+            session_id: target_session_id,
+            owner_user_id: Some(1001),
+            session_name: None
+        },
+        None,
+    ));
 
     let expected_delivery = Delivery::SwitchTo {
-        session_id: target_session_id,
-        owner_user_id: Some(1001),
+        target: koshi_core::command::SwitchTarget::Session {
+            session_id: target_session_id,
+            owner_user_id: Some(1001),
+            session_name: None,
+        },
+        pane_id: None,
     };
     assert_eq!(
         first_receiver.try_iter().collect::<Vec<_>>(),
@@ -4260,7 +4288,15 @@ fn a_session_switch_for_a_client_no_subscriber_views_is_held_by_nobody() {
     let (delivery_receiver, _) = server.subscribe(client_id, 60, None);
     server.handle_attach_answer_received(client_id);
 
-    assert!(!server.send_switch(ClientId::new(), SessionId::new(), None));
+    assert!(!server.send_switch(
+        ClientId::new(),
+        &koshi_core::command::SwitchTarget::Session {
+            session_id: SessionId::new(),
+            owner_user_id: None,
+            session_name: None
+        },
+        None,
+    ));
 
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),
@@ -4277,7 +4313,15 @@ fn a_session_switch_offered_to_a_paused_subscriber_is_held_by_nobody() {
     pause_subscribers(&mut server);
     let _backlog: Vec<Delivery> = delivery_receiver.try_iter().collect();
 
-    assert!(!server.send_switch(client_id, SessionId::new(), None));
+    assert!(!server.send_switch(
+        client_id,
+        &koshi_core::command::SwitchTarget::Session {
+            session_id: SessionId::new(),
+            owner_user_id: None,
+            session_name: None
+        },
+        None,
+    ));
 
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<_>>(),
@@ -4963,7 +5007,7 @@ fn a_session_post_reaches_every_attached_client_once_and_stays_in_the_session_qu
     let control_flow = server.handle_runtime_event(RuntimeEvent::PostSessionNotification {
         session_id,
         severity: NotificationSeverity::Error,
-        text: "pane …a1b2 killed by signal 9".to_string(),
+        text: "pane …a1b2 killed by signal 9.".to_string(),
     });
     assert_eq!(control_flow, ControlFlow::Continue(()));
 
@@ -4979,7 +5023,7 @@ fn a_session_post_reaches_every_attached_client_once_and_stays_in_the_session_qu
     );
     assert_eq!(posted_entry.notification_id.sequence, 0);
     assert_eq!(posted_entry.severity, NotificationSeverity::Error);
-    assert_eq!(posted_entry.text, "pane …a1b2 killed by signal 9");
+    assert_eq!(posted_entry.text, "pane …a1b2 killed by signal 9.");
     assert_eq!(notification_queue.get_revision(), 1);
     let expected_deliveries = vec![Delivery::NotificationPosted {
         revision: 1,
@@ -5014,7 +5058,7 @@ fn a_killed_pane_the_session_survives_posts_one_error_to_each_attached_client() 
     let exit_events = server.handle_child_exit(split_pane_id, ExitStatus::Signaled(9));
     server.publish_events(&exit_events);
 
-    let expected_text = format!("{} killed by signal 9", split_pane_id.format_short_label());
+    let expected_text = format!("{} killed by signal 9.", split_pane_id.format_short_label());
     for delivery_receiver in [first_delivery_receiver, second_delivery_receiver] {
         let posted_texts: Vec<String> = delivery_receiver
             .try_iter()
@@ -5173,7 +5217,7 @@ fn a_remote_attach_posts_joined_remotely_to_every_client_once_the_joiner_reads_i
     );
 
     receive_attach_answer(&mut server, bob_attachment.client_id);
-    let joined_notice = build_notice("bob (2) joined remotely", bob_attachment.client_id);
+    let joined_notice = build_notice("bob (2) joined remotely.", bob_attachment.client_id);
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![joined_notice.clone()]
@@ -5258,7 +5302,7 @@ fn an_attach_from_another_account_posts_joined_from_another_account_on_this_mach
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![build_notice(
-            &format!("{other_account_label} (2) joined from another account on this machine"),
+            &format!("{other_account_label} (2) joined from another account on this machine."),
             other_account_attachment.client_id
         )]
     );
@@ -5287,9 +5331,9 @@ fn the_host_account_posts_for_its_last_and_first_terminal_while_another_person_i
     assert_eq!(
         take_posted_notices(&bob_attachment.deliveries),
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("host (1) left", first_host_client_id),
-            build_notice("host (1) joined", returning_host_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("host (1) left.", first_host_client_id),
+            build_notice("host (1) joined.", returning_host_attachment.client_id),
         ]
     );
 }
@@ -5347,14 +5391,14 @@ fn a_leaving_that_does_not_attach_again_posts_left_and_a_connection_that_may_pos
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![
-            build_notice("bob (2) left", bob_attachment.client_id),
-            build_notice("carol (3) disconnected", carol_attachment.client_id),
+            build_notice("bob (2) left.", bob_attachment.client_id),
+            build_notice("carol (3) disconnected.", carol_attachment.client_id),
         ]
     );
     assert_eq!(take_posted_notices(&bob_attachment.deliveries), Vec::new());
     assert_eq!(
         take_posted_notices(&carol_attachment.deliveries),
-        vec![build_notice("bob (2) left", bob_attachment.client_id)]
+        vec![build_notice("bob (2) left.", bob_attachment.client_id)]
     );
 }
 
@@ -5382,7 +5426,7 @@ fn a_connection_on_this_machine_that_ends_with_no_leaving_posts_disconnected() {
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![build_notice(
-            &format!("{other_account_label} (2) disconnected"),
+            &format!("{other_account_label} (2) disconnected."),
             other_account_attachment.client_id
         )]
     );
@@ -5423,7 +5467,7 @@ fn a_detach_command_posts_left_once_and_the_connection_end_after_it_posts_nothin
 
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
-        vec![build_notice("bob (2) left", bob_attachment.client_id)]
+        vec![build_notice("bob (2) left.", bob_attachment.client_id)]
     );
 }
 
@@ -5466,8 +5510,8 @@ fn detach_all_posts_left_for_each_client_in_client_id_order() {
     ));
 
     let mut left_notices = [
-        (bob_attachment.client_id, "bob (2) left"),
-        (carol_attachment.client_id, "carol (3) left"),
+        (bob_attachment.client_id, "bob (2) left."),
+        (carol_attachment.client_id, "carol (3) left."),
     ];
     left_notices.sort_by_key(|(left_client_id, _)| *left_client_id);
     let expected_notices: Vec<(String, Option<NotificationSubject>)> = left_notices
@@ -5512,15 +5556,15 @@ fn a_dropped_link_posts_disconnected_and_its_redial_posts_reconnected_under_the_
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("bob (2) disconnected", bob_attachment.client_id),
-            build_notice("bob (2) reconnected", returning_bob_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("bob (2) disconnected.", bob_attachment.client_id),
+            build_notice("bob (2) reconnected.", returning_bob_attachment.client_id),
         ]
     );
     assert_eq!(
         take_posted_notices(&returning_bob_attachment.deliveries),
         vec![build_notice(
-            "bob (2) reconnected",
+            "bob (2) reconnected.",
             returning_bob_attachment.client_id
         )]
     );
@@ -5547,7 +5591,7 @@ fn a_link_that_drops_and_comes_back_again_and_again_holds_one_entry_in_the_sessi
         now,
     );
     let mut expected_posted_notices = vec![build_notice(
-        "bob (2) joined remotely",
+        "bob (2) joined remotely.",
         bob_attachment.client_id,
     )];
 
@@ -5563,9 +5607,9 @@ fn a_link_that_drops_and_comes_back_again_and_again_holds_one_entry_in_the_sessi
             Some("bob"),
             now,
         );
-        expected_posted_notices.push(build_notice("bob (2) disconnected", dropped_client_id));
+        expected_posted_notices.push(build_notice("bob (2) disconnected.", dropped_client_id));
         expected_posted_notices.push(build_notice(
-            "bob (2) reconnected",
+            "bob (2) reconnected.",
             bob_attachment.client_id,
         ));
     }
@@ -5579,7 +5623,7 @@ fn a_link_that_drops_and_comes_back_again_and_again_holds_one_entry_in_the_sessi
         list_queued_notices(notification_queue),
         vec![
             expected_posted_notices[0].clone(),
-            build_notice("bob (2) reconnected", bob_attachment.client_id),
+            build_notice("bob (2) reconnected.", bob_attachment.client_id),
         ]
     );
     assert_eq!(
@@ -5620,15 +5664,15 @@ fn a_redial_before_the_drop_is_read_posts_disconnected_then_reconnected() {
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("bob (2) disconnected", bob_attachment.client_id),
-            build_notice("bob (2) reconnected", returning_bob_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("bob (2) disconnected.", bob_attachment.client_id),
+            build_notice("bob (2) reconnected.", returning_bob_attachment.client_id),
         ]
     );
     assert_eq!(
         take_posted_notices(&bob_attachment.deliveries),
         vec![build_notice(
-            "bob (2) joined remotely",
+            "bob (2) joined remotely.",
             bob_attachment.client_id
         )]
     );
@@ -5696,6 +5740,7 @@ fn claim_client_from_origin(
             Some(claimed_attachment.resume_token.clone()),
             TEST_VIEWPORT_SIZE,
             None,
+            false,
             None,
             true,
             SystemTime::now(),
@@ -5747,8 +5792,8 @@ fn a_resume_claim_and_a_token_takeover_of_a_record_awaiting_its_reattach_post_no
     assert_eq!(
         presence_notices_before,
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("carol (3) joined remotely", carol_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("carol (3) joined remotely.", carol_attachment.client_id),
         ]
     );
 
@@ -5807,8 +5852,8 @@ fn the_grace_window_closing_posts_disconnected_for_each_unclaimed_client_host_ac
     assert_eq!(
         take_posted_notices(&claimed_dave_attachment.deliveries),
         vec![
-            build_notice("host (1) disconnected", host_client_id),
-            build_notice("bob (2) disconnected", bob_attachment.client_id),
+            build_notice("host (1) disconnected.", host_client_id),
+            build_notice("bob (2) disconnected.", bob_attachment.client_id),
         ]
     );
 }
@@ -5851,11 +5896,11 @@ fn the_grace_window_closing_posts_disconnected_for_a_host_terminal_whose_only_ot
     );
     let mut expected_notices = notices_before;
     expected_notices.push(build_notice(
-        &format!("{host_label} ({host_number}) disconnected"),
+        &format!("{host_label} ({host_number}) disconnected."),
         host_attachment.client_id,
     ));
     expected_notices.push(build_notice(
-        "bob (2) disconnected",
+        "bob (2) disconnected.",
         bob_attachment.client_id,
     ));
     let session = resumed_server.get_sole_session().expect("the session");
@@ -5920,9 +5965,9 @@ fn a_redial_whose_answer_is_lost_posts_nothing_and_the_next_redial_with_the_same
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("bob (2) disconnected", bob_attachment.client_id),
-            build_notice("bob (2) reconnected", redial_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("bob (2) disconnected.", bob_attachment.client_id),
+            build_notice("bob (2) reconnected.", redial_attachment.client_id),
         ]
     );
     assert_eq!(
@@ -5974,9 +6019,9 @@ fn a_second_redial_with_the_same_token_replaces_a_redial_whose_answer_is_lost_wi
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("bob (2) disconnected", bob_attachment.client_id),
-            build_notice("bob (2) reconnected", redial_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("bob (2) disconnected.", bob_attachment.client_id),
+            build_notice("bob (2) reconnected.", redial_attachment.client_id),
         ]
     );
     assert_eq!(
@@ -6021,7 +6066,7 @@ fn a_restart_claim_whose_answer_is_lost_comes_back_with_the_token_it_presented()
     assert_eq!(
         list_queued_notices_after(&resumed_server, queued_notice_count),
         vec![build_notice(
-            "bob (2) reconnected",
+            "bob (2) reconnected.",
             redial_attachment.client_id
         )]
     );
@@ -6086,7 +6131,7 @@ fn a_late_detach_of_a_restart_claim_whose_answer_is_lost_leaves_the_next_dial_at
     assert_eq!(
         list_queued_notices_after(&resumed_server, queued_notice_count),
         vec![build_notice(
-            "bob (2) reconnected",
+            "bob (2) reconnected.",
             redial_attachment.client_id
         )]
     );
@@ -6133,7 +6178,7 @@ fn a_token_takeover_of_a_record_whose_arrival_never_posted_posts_that_arrival_on
     assert_eq!(
         list_queued_notices_after(&resumed_server, queued_notice_count),
         vec![build_notice(
-            "bob (2) joined remotely",
+            "bob (2) joined remotely.",
             takeover_attachment.client_id
         )]
     );
@@ -6169,7 +6214,7 @@ fn the_grace_window_closing_posts_nothing_for_a_client_whose_arrival_never_poste
 
     assert_eq!(
         take_posted_notices(&claimed_dave_attachment.deliveries),
-        vec![build_notice("host (1) disconnected", host_client_id)]
+        vec![build_notice("host (1) disconnected.", host_client_id)]
     );
 }
 
@@ -6227,9 +6272,9 @@ fn a_redial_whose_reply_was_never_written_files_its_view_under_the_token_it_pres
     assert_eq!(
         take_posted_notices(&host_delivery_receiver),
         vec![
-            build_notice("bob (2) joined remotely", bob_attachment.client_id),
-            build_notice("bob (2) disconnected", bob_attachment.client_id),
-            build_notice("bob (2) reconnected", redial_attachment.client_id),
+            build_notice("bob (2) joined remotely.", bob_attachment.client_id),
+            build_notice("bob (2) disconnected.", bob_attachment.client_id),
+            build_notice("bob (2) reconnected.", redial_attachment.client_id),
         ]
     );
 }
@@ -6286,7 +6331,7 @@ fn an_owner_terminal_whose_reclaim_answer_is_lost_keeps_the_owner_present_until_
     assert_eq!(
         take_posted_notices(&claimed_carol_attachment.deliveries),
         vec![build_notice(
-            &format!("{second_host_label} ({second_host_number}) disconnected"),
+            &format!("{second_host_label} ({second_host_number}) disconnected."),
             second_host_attachment.client_id
         )]
     );
@@ -6350,7 +6395,7 @@ fn an_owner_terminal_still_on_its_way_back_after_an_update_keeps_the_owner_prese
     assert_eq!(
         take_posted_notices(&claimed_carol_attachment.deliveries),
         vec![build_notice(
-            &format!("{second_host_label} ({second_host_number}) left"),
+            &format!("{second_host_label} ({second_host_number}) left."),
             second_host_attachment.client_id
         )]
     );
@@ -6386,7 +6431,7 @@ fn the_grace_window_closing_posts_one_owner_departure_for_two_unclaimed_owner_te
     assert_eq!(
         take_posted_notices(&claimed_carol_attachment.deliveries),
         vec![build_notice(
-            &format!("{last_owner_label} ({last_owner_number}) disconnected"),
+            &format!("{last_owner_label} ({last_owner_number}) disconnected."),
             last_owner_client_id
         )]
     );

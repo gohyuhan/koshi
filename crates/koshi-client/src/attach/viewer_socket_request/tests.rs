@@ -1323,7 +1323,7 @@ fn always_sharing_reports_a_failed_share_sockets_save() {
         .any(|notification_entry| {
             notification_entry.severity == koshi_core::notification::NotificationSeverity::Warning
                 && notification_entry.text
-                    == "share-sockets was not saved: this machine has no config folder"
+                    == "share-sockets was not saved: this machine has no config folder."
         }));
     std::env::remove_var(&variable_name);
 }

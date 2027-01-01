@@ -2,6 +2,7 @@
 //! prefix labels, and color parsing.
 
 use super::*;
+use koshi_core::command::TogglePaneFullscreenArgs;
 
 use koshi_core::action::{ActionReference, ClientActionKind, KeybindingHintPopupScrollStep};
 use koshi_core::command::{
@@ -130,6 +131,7 @@ fn default_server_and_client_configs_match_expected_settings() {
             &ModeName::from_text("pane-move-choice"),
             &ModeName::from_text("pane-placement"),
             &ModeName::from_text("send-enter-question"),
+            &ModeName::from_text("session-list"),
         ]
     );
 
@@ -282,7 +284,7 @@ fn default_palette_has_expected_roles() {
     );
     assert_eq!(
         default_palette.letterbox,
-        RgbColor::from_channels(0x58, 0x58, 0x58)
+        RgbColor::from_channels(0x00, 0x00, 0x00)
     );
     assert_eq!(
         default_palette.bar_bg,
@@ -556,13 +558,97 @@ fn the_default_keybindings_hold_the_table_for_their_own_leader() {
     );
 }
 
+/// The modes whose surface is a list.
+const SHARED_LIST_MODE_NAMES: [&str; 4] = [
+    "notification-center",
+    "session-list",
+    "floating-pane-tray",
+    "keybinding-hint-popup",
+];
+
+/// The key sequence of the one chord `chord_text`.
+fn parse_test_key_sequence(chord_text: &str) -> KeySequence {
+    KeySequence::from(parse_chord(chord_text).expect("the chord text parses"))
+}
+
+#[test]
+fn each_list_mode_binds_the_shared_keys_to_its_own_actions() {
+    let default_mode_bindings = build_default_mode_bindings(Leader::default());
+    // The keys of each list mode: up, down, act and close.
+    for (mode_name, up_action_name, down_action_name, act_action_name, close_action_name) in [
+        (
+            "notification-center",
+            "select-newer-notification",
+            "select-older-notification",
+            Some("open-selected-notification"),
+            "close-notification-center",
+        ),
+        (
+            "session-list",
+            "select-previous-session-list-row",
+            "select-next-session-list-row",
+            Some("open-selected-session-list-row"),
+            "close-session-list",
+        ),
+        (
+            "floating-pane-tray",
+            "select-tray-tile-up",
+            "select-tray-tile-down",
+            Some("activate-selected-tray-tile"),
+            "close-floating-pane-tray",
+        ),
+        (
+            "keybinding-hint-popup",
+            "scroll-keybinding-hint-popup-up",
+            "scroll-keybinding-hint-popup-down",
+            None,
+            "close-keybinding-hint-popup",
+        ),
+    ] {
+        let mode_bindings = &default_mode_bindings[&ModeName::from_text(mode_name)];
+        let find_action_name = |chord_text: &str| {
+            mode_bindings
+                .bound_action_by_key_sequence
+                .get(&parse_test_key_sequence(chord_text))
+                .map(|bound_action| bound_action.action_reference.to_string())
+        };
+        let build_action_name = |action_name: &str| Some(format!("core:{action_name}"));
+        for (chord_text, action_name) in [
+            ("<Up>", up_action_name),
+            ("k", up_action_name),
+            ("<Down>", down_action_name),
+            ("j", down_action_name),
+            ("<Esc>", close_action_name),
+            ("?", "toggle-keybinding-hint-popup"),
+        ] {
+            assert_eq!(
+                find_action_name(chord_text),
+                build_action_name(action_name),
+                "{mode_name} {chord_text}"
+            );
+        }
+        assert_eq!(
+            find_action_name("<CR>"),
+            act_action_name.and_then(build_action_name),
+            "{mode_name} <CR>"
+        );
+    }
+}
+
 #[test]
 fn each_default_mode_binds_every_action_to_one_key() {
     for (mode_name, mode_bindings) in build_default_mode_bindings(Leader::default()) {
         let mut action_references: Vec<String> = mode_bindings
             .bound_action_by_key_sequence
-            .values()
-            .map(|bound_action| bound_action.action_reference.to_string())
+            .iter()
+            // The list modes also take `k`, `j` and `?` for Up, Down and Alt+/.
+            .filter(|(key_sequence, _)| {
+                !SHARED_LIST_MODE_NAMES.contains(&mode_name.get_name())
+                    || !["k", "j", "?"]
+                        .iter()
+                        .any(|alias_text| **key_sequence == parse_test_key_sequence(alias_text))
+            })
+            .map(|(_, bound_action)| bound_action.action_reference.to_string())
             .collect();
         let bound_key_count = action_references.len();
         action_references.sort();
@@ -593,7 +679,7 @@ fn a_shift_modifier_leader_moves_every_leader_binding() {
         build_default_mode_bindings(Leader::Modifiers(BindingModifierFlags::SHIFT));
     let normal_mode_bindings = &mode_bindings_by_name[&ModeName::from_text("normal")];
 
-    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 35);
+    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 36);
     assert_eq!(
         normal_mode_bindings.bound_action_by_key_sequence
             [&build_single_chord_sequence(BindingModifierFlags::SHIFT, 'q')],
@@ -650,12 +736,12 @@ fn a_chord_leader_prefixes_the_locked_bindings_and_leaves_the_unlock_chord() {
 fn a_leader_chord_that_is_also_a_binding_keeps_both() {
     // `<A-f>` is the fullscreen binding and, here, the leader as well. The
     // one-chord sequence and the sequences it opens are separate map keys:
-    // the table holds all 35 normal-mode bindings.
+    // the table holds all 36 normal-mode bindings.
     let fullscreen_key_chord = build_character_chord(BindingModifierFlags::ALT, 'f');
     let mode_bindings_by_name = build_default_mode_bindings(Leader::Chord(fullscreen_key_chord));
     let normal_mode_bindings = &mode_bindings_by_name[&ModeName::from_text("normal")];
 
-    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 35);
+    assert_eq!(normal_mode_bindings.bound_action_by_key_sequence.len(), 36);
     assert_eq!(
         normal_mode_bindings.bound_action_by_key_sequence[&KeySequence::from(fullscreen_key_chord)],
         build_bound_action("toggle-pane-fullscreen")
@@ -887,7 +973,9 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
             "normal",
             "<A-f>",
             "toggle-pane-fullscreen",
-            Ok(Command::TogglePaneFullscreen),
+            Ok(Command::TogglePaneFullscreen(
+                TogglePaneFullscreenArgs::default(),
+            )),
         ),
         build_expected_binding(
             "normal",
@@ -1216,14 +1304,68 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
         build_expected_client_binding(
             "notification-center",
             "<CR>",
-            "save-selected-download",
-            ClientActionKind::SaveSelectedDownload,
+            "open-selected-notification",
+            ClientActionKind::OpenSelectedNotification,
+        ),
+        build_expected_client_binding(
+            "notification-center",
+            "k",
+            "select-newer-notification",
+            ClientActionKind::SelectNewerNotification,
+        ),
+        build_expected_client_binding(
+            "notification-center",
+            "j",
+            "select-older-notification",
+            ClientActionKind::SelectOlderNotification,
+        ),
+        build_expected_client_binding(
+            "notification-center",
+            "?",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "floating-pane-tray",
+            "k",
+            "select-tray-tile-up",
+            ClientActionKind::SelectTrayTile(Direction::Up),
+        ),
+        build_expected_client_binding(
+            "floating-pane-tray",
+            "j",
+            "select-tray-tile-down",
+            ClientActionKind::SelectTrayTile(Direction::Down),
+        ),
+        build_expected_client_binding(
+            "floating-pane-tray",
+            "?",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "keybinding-hint-popup",
+            "k",
+            "scroll-keybinding-hint-popup-up",
+            ClientActionKind::ScrollKeybindingHintPopup(KeybindingHintPopupScrollStep::RowUp),
+        ),
+        build_expected_client_binding(
+            "keybinding-hint-popup",
+            "j",
+            "scroll-keybinding-hint-popup-down",
+            ClientActionKind::ScrollKeybindingHintPopup(KeybindingHintPopupScrollStep::RowDown),
+        ),
+        build_expected_client_binding(
+            "keybinding-hint-popup",
+            "?",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
         ),
         build_expected_client_binding(
             "notification-center",
             "<Del>",
-            "decline-selected-download",
-            ClientActionKind::DeclineSelectedDownload,
+            "deny-selected-download",
+            ClientActionKind::DenySelectedDownload,
         ),
         build_expected_client_binding(
             "notification-center",
@@ -1234,14 +1376,20 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
         build_expected_client_binding(
             "notification-center",
             "n",
-            "decline-selected-question",
-            ClientActionKind::DeclineSelectedQuestion,
+            "deny-selected-question",
+            ClientActionKind::DenySelectedQuestion,
         ),
         build_expected_client_binding(
             "notification-center",
             "c",
             "clear-notifications",
             ClientActionKind::ClearNotifications,
+        ),
+        build_expected_client_binding(
+            "notification-center",
+            "u",
+            "undo-notification-clear",
+            ClientActionKind::UndoNotificationClear,
         ),
         build_expected_client_binding(
             "notification-center",
@@ -1254,6 +1402,84 @@ fn list_expected_default_bindings() -> Vec<ExpectedBinding> {
             "<A-n>",
             "toggle-notification-center",
             ClientActionKind::ToggleNotificationCenter,
+        ),
+        build_expected_client_binding(
+            "normal",
+            "<A-o>",
+            "toggle-session-list",
+            ClientActionKind::ToggleSessionList,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "<A-o>",
+            "toggle-session-list",
+            ClientActionKind::ToggleSessionList,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "<Up>",
+            "select-previous-session-list-row",
+            ClientActionKind::SelectPreviousSessionListRow,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "k",
+            "select-previous-session-list-row",
+            ClientActionKind::SelectPreviousSessionListRow,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "<Down>",
+            "select-next-session-list-row",
+            ClientActionKind::SelectNextSessionListRow,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "j",
+            "select-next-session-list-row",
+            ClientActionKind::SelectNextSessionListRow,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "<CR>",
+            "open-selected-session-list-row",
+            ClientActionKind::OpenSelectedSessionListRow,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "/",
+            "find-in-session-list",
+            ClientActionKind::FindInSessionList,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "n",
+            "start-session-from-list",
+            ClientActionKind::StartSessionFromList,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "r",
+            "reload-session-list",
+            ClientActionKind::ReloadSessionList,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "<Esc>",
+            "close-session-list",
+            ClientActionKind::CloseSessionList,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "?",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
+        ),
+        build_expected_client_binding(
+            "session-list",
+            "<A-/>",
+            "toggle-keybinding-hint-popup",
+            ClientActionKind::ToggleKeybindingHintPopup,
         ),
         build_expected_binding(
             "normal",
@@ -1500,6 +1726,7 @@ fn default_keybindings_use_non_typeable_openers_and_avoid_ambiguous_ctrl_chords(
             "floating-pane-move",
             "floating-pane-tray",
             "notification-center",
+            "session-list",
             "keybinding-hint-popup",
         ]
         .contains(&mode_name.get_name())
@@ -1512,6 +1739,7 @@ fn default_keybindings_use_non_typeable_openers_and_avoid_ambiguous_ctrl_chords(
             "file-upload-question",
             "file-upload-progress",
             "send-enter-question",
+            "session-list",
         ]
         .contains(&mode_name.get_name())
         {
@@ -1687,7 +1915,7 @@ fn a_chord_leader_drops_the_ambiguous_prefix_labels() {
 }
 
 #[test]
-fn this_build_writes_config_schema_version_two() {
-    // Every config file this build writes carries schema version 2.
-    assert_eq!(SCHEMA_VERSION, 2);
+fn this_build_writes_config_schema_version_three() {
+    // Every config file this build writes carries schema version 3.
+    assert_eq!(SCHEMA_VERSION, 3);
 }

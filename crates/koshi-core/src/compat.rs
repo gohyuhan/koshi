@@ -102,6 +102,23 @@ pub struct Surface {
 /// - The client of each frame carries `last_taken_request_id` and
 ///   `input_refusal_count`, and the `AcceptInputAfterRefusal` request answers a
 ///   refusal. A frame of 6 has no such fields, and 6 has no such request.
+/// - Each tab of a frame and of a placement preview carries
+///   `last_pane_placement`: the command id and the source panes of the last
+///   pane placement that named the tab. 6 has no such field.
+/// - 7 has no `PanePlacementCommitted` event.
+/// - The `Discovery` answer carries `started_by` in its session and
+///   `session_start`: the grant that started the session from another
+///   machine, and the record of that start. 6 has no such fields.
+/// - The `Attach` and `Resize` requests carry `can_pan_panes`: whether the
+///   client can move its view over a pane larger than its content rect. A
+///   request without the field fails to decode. 6 has no such field.
+/// - A pane of a frame, a minimized floating pane of a frame and a pane of the
+///   `Discovery` answer carry `pane_name` and `pane_folder`. 6 carries one
+///   `pane_title`.
+/// - The `TogglePaneFullscreen` command names a pane, or none for the focused
+///   one. 6 names none and has no arguments.
+/// - Each tab entry of a frame carries `pane_name` and `pane_folder`, those of
+///   the pane the client has focused in that tab. 6 has no such fields.
 ///
 /// A restart request the session reads and refuses is answered with the
 /// `RequestFailed` code and a sentence naming what stopped the restart. A
@@ -136,13 +153,25 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// `InviteCreated` and `InvitesCancelled` answers, and the
 /// `FindTailscaleDevice` request and its `TailscaleDeviceFound` answer.
 ///
+/// Version 4 adds `environment` to `CreateSession`: the variables the new
+/// session starts with. A router speaking 3 ignores it, and a request without
+/// it starts the session with the environment of the router.
+///
+/// Version 4 adds `is_claim_required` to `CreateSession`, and the
+/// `ClaimSession` request with its `SessionClaimed` answer. With
+/// `is_claim_required` `Some(true)`, the router ends the new session when the
+/// connection closes before a `ClaimSession` for it. The Hello of a connection
+/// that sends such a create asks for version 4 at least, so a router speaking
+/// 3 refuses that Hello and answers the create with `HelloRequired`.
+///
 /// Version 4 adds the session folder requests: `OpenSessionFolder`,
-/// `CloseSessionFolder`, `FollowSessionFolder` and `AnswerWaitingEdit`, with
-/// their `SessionFolderOpened`, `SessionFolderClosed`, `SessionFolderChanged`,
+/// `CloseSessionFolder`, `FollowSessionFolder`, `AnswerWaitingEdit` and
+/// `SendWaitingEdits`, with their `SessionFolderOpened`, `SessionFolderClosed`, `SessionFolderChanged`,
 /// `WaitingEditsPart` and `WaitingEditAnswered` answers. A
 /// `FollowSessionFolder` gets one `SessionFolderChanged` at once and one per
 /// change. A change with more waiting edits than one answer takes has
-/// `WaitingEditsPart` answers before it.
+/// `WaitingEditsPart` answers before it. `SendWaitingEdits` is answered with
+/// `WaitingEditAnswered`.
 ///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A
@@ -213,6 +242,11 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// connection still works and how long it works in all, or no value for a grant
 /// with no end.
 ///
+/// In 4, a `Request` starts a session with `StartSession`, answered with
+/// `SessionStarted` or `SessionNotStarted`, and each session row carries
+/// `started_by`: the name of the grant that started the session from another
+/// machine, for a grant that reaches the whole machine.
+///
 /// The following frames are in 4 and not in 3:
 ///
 /// - `ForwardHello` opens a forward connection: it names the remote
@@ -230,6 +264,12 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 /// - `FileServiceAdmitted` answers a `FileServiceHello`: it carries the
 ///   settled remote protocol version. The stream frames of a file service
 ///   connection follow it.
+/// - A call stream open of a file service connection carries the call and its
+///   urgency: foreground or background. The stream's bytes from the viewer are
+///   the range bytes of a write call. The router sends the bytes of a
+///   background call stream only while no foreground stream has bytes to send.
+///   `RaiseStreamUrgency` makes a background call stream that the viewer
+///   opened foreground.
 /// - `RedeemInvite` opens a connection that uses an invite: it names the
 ///   remote protocol versions, the one-time secret of the invite code, the
 ///   name of the device, the hash of the secret the device keeps, and the
@@ -247,7 +287,8 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 ///   side has seen.
 /// - The frames a forward connection carries after its `ForwardAdmitted`:
 ///   stream open, opened, and refusal frames, window grants, end-of-input
-///   and reset frames, data frames, and the viewer's `Goodbye`.
+///   and reset frames, data frames, `LinkProbe` and its `LinkProbeAnswer`,
+///   and the viewer's `Goodbye`.
 /// - The forward record frames a forward connection carries after its
 ///   `ForwardAdmitted`: register, list and close asks and their answers,
 ///   and the record-ended notice. A stream open carries the id of the
@@ -458,18 +499,23 @@ pub const REMOTE_ACCESS_RECORD_FORMAT: Surface = Surface {
 /// or older comes back with an empty table, and every cell of it comes back in
 /// no link. Format 7 also holds each pane's last typist on the body, as
 /// `last_typist_client_id_by_pane_id`, and each pane's last operator, as
-/// `last_operator_by_pane_id`; a body of format 6 or older takes
-/// empty maps. Format 7 also stores the `last_taken_request_id` of each client
-/// and each saved view, the last input the session took; one of format 6 or older
-/// takes `0`. Format 7 also stores the `last_pane_area` of each session, the size
-/// a new pane takes while no client is attached; one of format 6 or older takes
-/// `80x22`. Format 7 also stores each pane state's
+/// `last_operator_by_pane_id`; a body of format 6 or older takes empty maps.
+/// Format 7 also stores the `last_taken_request_id` of each client and each
+/// saved view, the last input the session took; one of format 6 or older takes
+/// `0`. Format 7 also stores the `can_pan_panes` of each client; one of format
+/// 6 or older takes `false`. Format 7 also stores the `last_pane_area` of each
+/// session, the size a new pane takes while no client is attached; one of
+/// format 6 or older takes `80x22`. Format 7 also stores the `session_start` of
+/// each session, the id and grant of a start from another machine; one of
+/// format 6 or older takes `null`. Format 7 also stores each pane state's
 /// `is_xtgettcap_request_open`, `xtgettcap_request_bytes` and
 /// `is_xtgettcap_request_overflowed`; a pane state of format 6 or older comes
 /// back with a closed request, an empty body and no overflow. The
 /// `terminal_input` of a synchronized-output group holds `input_state` and
 /// `remaining_utf8_continuation_count`; the last 8 bytes that one of format 6
-/// or older also holds are not read.
+/// or older also holds are not read. Format 7 also stores the `shell_program`
+/// of each pane record, the default shell a pane with no spawn spec was started
+/// with; one of format 6 or older takes `null`.
 pub const RESUME_FORMAT: Surface = Surface {
     surface_name: "resume file format",
     minimum_version: 1,
@@ -479,13 +525,14 @@ pub const RESUME_FORMAT: Surface = Surface {
 
 /// The config schema: the shape of the files under the config directory.
 ///
-/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. `koshi serve-session` and
-/// `koshi serve-router` migrate version 1 files to version 2 before they read
-/// config.
+/// `v0.4.0` writes 1. `v0.5.0` to `v0.7.0` write 2. Format 3 renames the
+/// action `core:decline-selected-download` to `core:deny-selected-download`.
+/// `koshi serve-session` and `koshi serve-router` migrate older files to
+/// version 3 before they read config.
 pub const CONFIG_SCHEMA: Surface = Surface {
     surface_name: "config schema",
     minimum_version: 1,
-    maximum_version: 2,
+    maximum_version: 3,
     released_version: Some(2),
 };
 
@@ -590,7 +637,10 @@ pub const FILE_SERVICE_WRITE_JOURNAL_FORMAT: Surface = Surface {
 /// one entry id per reached session machine path, a `cache` folder
 /// with the read byte ranges, a `spool` folder and an `outbox` folder,
 /// each holding numbered `<n>.meta` (JSON) and `<n>.data` (write log)
-/// pairs, and a `local-store` folder for viewer-own files. A write log
+/// pairs, a `local-store` folder for viewer-own files, and an
+/// `unowned-spool-writes.json` file (JSON) that names the spooled writes no
+/// app owns: each file held behind a rename, and each entry id that waits for
+/// its quiet time. A write log
 /// record starts with one kind byte: `W`, `T`, `S`, `Z`, or `C`. A
 /// `format` file holding any other text makes the reader refuse the
 /// folder and change nothing in it.

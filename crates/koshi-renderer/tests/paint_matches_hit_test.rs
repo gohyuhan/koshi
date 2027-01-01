@@ -7,9 +7,10 @@
 //! its committed region owns, a pane's content cells sit inside the rect
 //! [`find_pane_content_rect`] gives for that pane, a border cell carries a box
 //! glyph, a shown tiled handle cell carries `⠿` and the title cells after it
-//! hit the top border, a stack header carries the header background, every
-//! notification center and toast control carries its label, and every
-//! unclassified cell carries the letterbox backdrop.
+//! hit the top border, a pane button cell carries its mark, a stack header
+//! carries the header background, every notification center and toast control
+//! carries its label, and every unclassified cell carries the letterbox
+//! backdrop.
 
 use koshi_core::ids::FloatingPaneId;
 use koshi_test_support::fixtures::build_floating_pane_id;
@@ -29,7 +30,7 @@ use koshi_core::lock::LockMode;
 use koshi_core::mouse::MouseTracking;
 use koshi_core::notification::{
     NotificationEntry, NotificationEpoch, NotificationId, NotificationQueueOwner,
-    NotificationSeverity, NotificationSource,
+    NotificationSeverity, NotificationSource, NotificationSubject,
 };
 use koshi_layout::mode::LayoutMode;
 use koshi_layout::regions::SolvedRegions;
@@ -39,9 +40,11 @@ use koshi_renderer::keybinding_hint_popup::{
     find_keybinding_hint_popup_layout, KeybindingHintPopupContent, KeybindingHintPopupRow,
 };
 use koshi_renderer::notification::{
-    NotificationCenterEntries, NotificationCenterEntry, NotificationToastContent,
-    NotificationToastView, NotificationView, ToastTextRowCache,
+    find_drawn_notification_center_layout, find_notification_card_at, NotificationCenterEntries,
+    NotificationCenterEntry, NotificationToastContent, NotificationToastView, NotificationView,
+    QuestionKind, ToastControl, ToastTextRowCache,
 };
+use koshi_renderer::pane_buttons::{find_pane_button, PaneButton};
 use koshi_renderer::prompt_card::{find_prompt_card_layout, PromptCard, PromptCardKind};
 use koshi_renderer::snapshot::{
     ClientSnapshot, CommittedRegions, CursorSnapshot, DrawnNotifications, FloatingPane,
@@ -53,7 +56,7 @@ use koshi_renderer::snapshot::{
 use koshi_renderer::theme::Theme;
 use koshi_renderer::{
     build_frame_geometry, find_pane_content_rect, get_cursor_position, render_frame,
-    resolve_hit_region, DrawnRows, HitRegion, ImageRenderMode,
+    resolve_hit_region, solve_painted_client_chip_groups, DrawnRows, HitRegion, ImageRenderMode,
 };
 use koshi_terminal::grid::state::{Cell, Grid};
 use koshi_terminal::style::Style as CellStyle;
@@ -76,7 +79,7 @@ const EFFECTIVE_LAYOUT_SIZE: Size = Size {
 const TAB_NAMES: [&str; 3] = ["a", "b", "c"];
 
 /// The glyphs a tiled pane's border ring is drawn with.
-const BORDER_GLYPHS: [&str; 6] = ["┌", "┐", "└", "┘", "─", "│"];
+const BORDER_GLYPHS: [&str; 6] = ["╭", "╮", "╰", "╯", "─", "│"];
 
 /// A visible pane slot whose content area is `outer_rect` inset by its one-cell
 /// border.
@@ -144,7 +147,8 @@ fn build_pane_snapshot(
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: None,
+        pane_name: None,
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: cursor_row_index,
             column_index: cursor_column_index,
@@ -188,6 +192,8 @@ fn build_render_snapshot(
             tab_index,
             is_active: tab_index == 0,
             has_waiting_pane: false,
+            pane_name: Some((*tab_name).to_string()),
+            pane_folder: None,
         })
         .collect();
     RenderSnapshot {
@@ -205,6 +211,7 @@ fn build_render_snapshot(
                     is_every_pane_suppressed: false,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tabs_metadata,
             floating_pane_slots: Vec::new(),
@@ -221,7 +228,8 @@ fn build_render_snapshot(
             active_tab_id: tab_id,
             focused_pane_id,
             active_tab_focused_pane_id: focused_pane_id,
-            lock_mode: LockMode::Normal,
+            // Locked: the row ends in the six cells of ` LOCK `.
+            lock_mode: LockMode::Locked,
             last_settled_lock_command_id: None,
             last_applied_floating_pane_move_command_id: None,
             is_mouse_selection_enabled: false,
@@ -324,7 +332,6 @@ fn paint_render_snapshot_with_notifications(
         None,
         notification_view,
         None,
-        None,
         DrawnRows::Every,
         &mut screen_buffer,
     );
@@ -388,6 +395,17 @@ fn every_cell_classifies_as_what_was_painted() {
                         row_index, 0,
                         "tabline classified off the tabline row at ({column_index}, {row_index})"
                     );
+                }
+                HitRegion::SessionListButton => {
+                    assert_eq!(
+                        row_index, 0,
+                        "session name classified off the tabline row at ({column_index}, {row_index})"
+                    );
+                }
+                HitRegion::SessionListClose
+                | HitRegion::SessionListRow { .. }
+                | HitRegion::SessionList => {
+                    panic!("a closed session list was hit at ({column_index}, {row_index})")
                 }
                 HitRegion::Statusline => {
                     assert_eq!(
@@ -490,6 +508,7 @@ fn every_cell_classifies_as_what_was_painted() {
                 }
                 HitRegion::NotificationCenterClose
                 | HitRegion::NotificationCenterClearAll
+                | HitRegion::NotificationCenterUndoClear
                 | HitRegion::NotificationCenterBody
                 | HitRegion::NotificationCenter
                 | HitRegion::NotificationToastClose
@@ -590,7 +609,6 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
             shown_toast: None,
         },
         Some(&popup_content),
-        None,
         DrawnRows::Every,
         &mut screen_buffer,
     );
@@ -607,7 +625,7 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
             .expect("the test viewport fits the popup");
     let close_button_rect = popup_layout
         .close_button_rect
-        .expect("the popup's titlebar has room for its close button");
+        .expect("the popup's top border has room for its close button");
 
     let mut popup_cell_count = 0_u32;
     for row_index in 0..TEST_VIEWPORT_SIZE.row_count {
@@ -638,11 +656,11 @@ fn every_open_keybinding_hint_popup_cell_classifies_as_what_was_painted() {
             }
         }
     }
-    // The 39x5 popup that fits the content's 35 columns and one row at
-    // `(10, 4)` on a 60x14 viewport, less its close button.
-    assert_eq!(popup_cell_count, 39 * 5 - 1);
+    // The 39x3 popup that fits the content's 35 columns and one row at
+    // `(10, 5)` on a 60x14 viewport, less its close button.
+    assert_eq!(popup_cell_count, 39 * 3 - 1);
     assert_eq!(
-        get_row_text(&screen_buffer, 7, 12, 17),
+        get_row_text(&screen_buffer, 6, 12, 17),
         "Alt+/",
         "the popup's first body row"
     );
@@ -655,11 +673,11 @@ fn every_prompt_card_cell_classifies_as_what_was_painted() {
     let card_text = "Upload a.png?";
     let prompt_card = PromptCard {
         card_kind: PromptCardKind::FileUploadQuestion,
-        text_column_count: 13,
+        card_text: card_text.into(),
         hovered_button: None,
     };
     let viewer_chrome = ViewerChrome {
-        prompt_card: Some(prompt_card),
+        prompt_card: Some(prompt_card.clone()),
         ..ViewerChrome::default()
     };
     let viewport_area = build_viewport_area(TEST_VIEWPORT_SIZE);
@@ -684,7 +702,6 @@ fn every_prompt_card_cell_classifies_as_what_was_painted() {
             shown_toast: None,
         },
         None,
-        Some(card_text),
         DrawnRows::Every,
         &mut screen_buffer,
     );
@@ -699,7 +716,7 @@ fn every_prompt_card_cell_classifies_as_what_was_painted() {
     // The pane area of the 60x14 viewport: every row between the tabline and
     // the statusline.
     let card_layout = find_prompt_card_layout(
-        prompt_card,
+        &prompt_card,
         RatatuiRect::new(0, 1, TEST_VIEWPORT_SIZE.column_count, 12),
     )
     .expect("the test viewport fits the card");
@@ -760,7 +777,7 @@ fn every_prompt_card_cell_classifies_as_what_was_painted() {
 #[test]
 fn a_shown_tiled_handle_paints_and_hits_the_three_cells_before_the_title() {
     let (mut render_snapshot, left_pane_id, ..) = build_tiled_frame();
-    render_snapshot.pane_snapshots[0].pane_title = Some("user@host".to_string());
+    render_snapshot.pane_snapshots[0].pane_name = Some("user@host".to_string());
     let viewer_chrome = ViewerChrome {
         placement_handle_hover: Some(PlacementHandleHover::TiledTopBorder {
             pane_id: left_pane_id,
@@ -798,7 +815,7 @@ fn a_shown_tiled_handle_paints_and_hits_the_three_cells_before_the_title() {
 
     assert_eq!(
         get_row_text(&screen_buffer, 2, 5, 30),
-        format!("┌⠿⠿⠿ user@host {}┐", "─".repeat(9))
+        "╭⠿⠿⠿ user@ho… │ ─ ⧉ □ ✕ ╮"
     );
     let mut expected_hit_regions = vec![HitRegion::PaneBorder {
         pane_id: left_pane_id,
@@ -845,7 +862,7 @@ fn every_floating_pane_cell_classifies_as_what_was_painted() {
         0,
         0,
     );
-    floating_pane_snapshot.pane_title = Some("htop".to_string());
+    floating_pane_snapshot.pane_name = Some("htop".to_string());
     render_snapshot.pane_snapshots.push(floating_pane_snapshot);
     let committed_regions = CommittedRegions::build_core(TEST_VIEWPORT_SIZE, 0);
     let screen_buffer = paint_render_snapshot(
@@ -886,7 +903,7 @@ fn every_floating_pane_cell_classifies_as_what_was_painted() {
                         pane_id,
                         side: Direction::Up,
                         ..
-                    } => (1, pane_id, &["┌", "┐", "─", " ", "h", "t", "o", "p"]),
+                    } => (1, pane_id, &["╭", "╮", "─", " ", "h", "t", "o", "p"]),
                     HitRegion::PaneBorder { pane_id, .. } => (1, pane_id, &BORDER_GLYPHS),
                     HitRegion::PlacementHandle { pane_id } => (2, pane_id, &["⣿"]),
                     HitRegion::PaneTitlebar { pane_id } => (3, pane_id, &[" "]),
@@ -939,7 +956,7 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
         ));
     let mut htop_pane_snapshot =
         build_pane_snapshot(htop_pane_id, Some(build_filled_grid(22, 5, 'f')), 0, 0);
-    htop_pane_snapshot.pane_title = Some("htop".to_string());
+    htop_pane_snapshot.pane_name = Some("htop".to_string());
     render_snapshot.pane_snapshots.push(htop_pane_snapshot);
     render_snapshot.session_snapshot.floating_panes = vec![
         FloatingPane::Shown {
@@ -949,7 +966,8 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
         FloatingPane::Minimized {
             floating_pane_id: FloatingPaneId::new(),
             pane_id: PaneId::new(),
-            pane_title: Some("logs".to_string()),
+            pane_name: Some("logs".to_string()),
+            pane_folder: None,
             pane_count: NonZeroUsize::MIN,
             is_waiting: false,
         },
@@ -983,7 +1001,7 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
 
     // ` TRAY ` takes columns 54 to 59 and the button 51 to 53. Four slots per
     // row fit the 54 columns left of the tray's right border: the tray is
-    // 47x13 at (7, 1), slot 0 at (9, 4) and slot 1 at (20, 4).
+    // 47x11 at (7, 1), slot 0 at (9, 2) and slot 1 at (20, 2).
     assert_eq!(get_row_text(&screen_buffer, 0, 51, 54), " ⧉ ");
     for column_index in 51..54 {
         assert_eq!(
@@ -997,46 +1015,46 @@ fn every_open_tray_cell_classifies_as_what_was_painted() {
             HitRegion::FloatingPaneTrayButton
         );
     }
-    // The tray paints, row by row from (7, 1): the top border, the titlebar
-    // with the selected tile's title, the label at columns 36 to 47 and the
-    // close button at column 50, the separator, three rows of four slots,
-    // and the bottom border.
-    let empty_slot_rows = ["┌────────┐", "│        │", "└────────┘"];
+    // The tray paints, row by row from (7, 1): the top border with the
+    // selected tile's title, the label at columns 37 to 48 and the close
+    // button at column 51, three rows of four slots, and the bottom border.
+    let empty_slot_rows = ["╭────────╮", "│        │", "╰────────╯"];
     let expected_tray_rows = vec![
-        format!("┌{}┐", "─".repeat(45)),
-        format!("│ htop{}minimize all  ✕  │", " ".repeat(23)),
-        format!("├{}┤", "─".repeat(45)),
-        format!("│ ┌ 1 ─────┐ ┌ 2 ─────┐ {0} {0} │", empty_slot_rows[0]),
         format!(
-            "│ │ htop   │ │ logs   │ │ + new  │ {0} │",
+            "╭ Floating panes · htop {} minimize all  ✕ ╮",
+            "─".repeat(5)
+        ),
+        format!("│ ╭ 1 ─────╮ ╭ 2 ─────╮ {0} {0} │", empty_slot_rows[0]),
+        format!(
+            "│ │▌htop   │ │ logs   │ │ + new  │ {0} │",
             empty_slot_rows[1]
         ),
-        format!("│ └────────┘ └────────┘ {0} {0} │", empty_slot_rows[2]),
+        format!("│ ╰────────╯ ╰────────╯ {0} {0} │", empty_slot_rows[2]),
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[0]),
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[1]),
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[2]),
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[0]),
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[1]),
         format!("│ {0} {0} {0} {0} │", empty_slot_rows[2]),
-        format!("└{}┘", "─".repeat(45)),
+        format!("╰{}╯", "─".repeat(45)),
     ];
-    let painted_tray_rows: Vec<String> = (1..14)
+    let painted_tray_rows: Vec<String> = (1..12)
         .map(|row_index| get_row_text(&screen_buffer, row_index, 7, 54))
         .collect();
     assert_eq!(painted_tray_rows, expected_tray_rows);
 
     // Every cell of the tray hits the region painted there: tile 0's box at
-    // (9, 4) 10x3, tile 1's box at (20, 4) 10x3, the `+ new` tile's box at
-    // (31, 4) 10x3, the label's 12 cells and the close button on row 2, and
+    // (9, 2) 10x3, tile 1's box at (20, 2) 10x3, the `+ new` tile's box at
+    // (31, 2) 10x3, the label's 12 cells and the close button on row 1, and
     // the tray for every other cell, the empty slots included.
     let tile_rects = [
-        build_cell_rect(9, 4, 10, 3),
-        build_cell_rect(20, 4, 10, 3),
-        build_cell_rect(31, 4, 10, 3),
+        build_cell_rect(9, 2, 10, 3),
+        build_cell_rect(20, 2, 10, 3),
+        build_cell_rect(31, 2, 10, 3),
     ];
-    let label_rect = build_cell_rect(36, 2, 12, 1);
-    let close_button_point = Point { column: 50, row: 2 };
-    for row_index in 1..14 {
+    let label_rect = build_cell_rect(37, 1, 12, 1);
+    let close_button_point = Point { column: 51, row: 1 };
+    for row_index in 1..12 {
         for column_index in 7..54 {
             let screen_point = Point {
                 column: column_index,
@@ -1085,15 +1103,18 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
         notification_center: Some(NotificationCenter {
             scroll_row_offset: 0,
             selected_notification_id: None,
+            has_clearable_entries: true,
+            has_cleared_entries: false,
             hidden_per_mille: 0,
         }),
         notification_button: NotificationButton {
             unread_entry_count: 3,
         },
         notification_toast: Some(NotificationToast {
-            toast_control: Some(koshi_renderer::notification::ToastControl::FocusPane),
+            toast_control: Some(ToastControl::FocusPane),
             toast_position: ToastPosition::BottomLeft,
             text_row_count: 1,
+            has_more_text_rows: false,
             hidden_per_mille: 0,
         }),
         ..ViewerChrome::default()
@@ -1146,29 +1167,29 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
         );
     }
 
-    // The center is 24x12 at (36, 1): its close button at (56, 2), its body
-    // at (37, 4) 22x7 with the entry's card on rows 4 to 7, and `Clear all`
+    // The center is 24x12 at (36, 1): its close button at (57, 1), its body
+    // at (37, 2) 22x9 with the entry's card on rows 2 to 5, and `Clear all`
     // at columns 43 to 51 of row 11.
     let expected_center_rows = vec![
-        format!("┌{}┐", "─".repeat(22)),
-        "│ Notifications     ✕  │".to_string(),
-        format!("├{}┤", "─".repeat(22)),
-        format!("│┌{} ✕ ─┐│", "─".repeat(16)),
+        format!("╭ Notifications {} ✕ ╮", "─".repeat(4)),
+        format!("│╭{} ✕ ─╮│", "─".repeat(16)),
         format!("││ [Koshi] Error{}││", " ".repeat(6)),
         format!("││ pane exited{}││", " ".repeat(8)),
-        format!("│└{}┘│", "─".repeat(20)),
+        format!("│╰{}╯│", "─".repeat(20)),
+        format!("│{}│", " ".repeat(22)),
+        format!("│{}│", " ".repeat(22)),
         format!("│{}│", " ".repeat(22)),
         format!("│{}│", " ".repeat(22)),
         format!("│{}│", " ".repeat(22)),
         "│      Clear all       │".to_string(),
-        format!("└{}┘", "─".repeat(22)),
+        format!("╰{}╯", "─".repeat(22)),
     ];
     let painted_center_rows: Vec<String> = (1..13)
         .map(|row_index| get_row_text(&screen_buffer, row_index, 36, 60))
         .collect();
     assert_eq!(painted_center_rows, expected_center_rows);
-    let center_close_point = Point { column: 56, row: 2 };
-    let center_body_rect = build_cell_rect(37, 4, 22, 7);
+    let center_close_point = Point { column: 57, row: 1 };
+    let center_body_rect = build_cell_rect(37, 2, 22, 9);
     let center_clear_all_rect = build_cell_rect(43, 11, 9, 1);
     for row_index in 1..13 {
         for column_index in 36..60 {
@@ -1193,22 +1214,21 @@ fn every_notification_center_toast_and_button_cell_classifies_as_what_was_painte
         }
     }
 
-    // The toast is 24x4 at (0, 9): its focus control at columns 16 to 18 of
-    // row 9, and its close control at columns 19 to 21. Every other toast
+    // The toast is 24x3 at (0, 10): its focus control at columns 17 to 19 of
+    // row 10, and its close control at columns 20 to 22. Every other toast
     // cell hits the toast.
     let expected_toast_rows = vec![
-        format!("┌{} ↗  ✕ ─┐", "─".repeat(15)),
-        format!("│ [Koshi] Error{}│", " ".repeat(8)),
+        "╭ [Koshi] Error ─ ↗  ✕ ╮".to_owned(),
         format!("│ pane exited{}│", " ".repeat(10)),
-        format!("└{}┘", "─".repeat(22)),
+        format!("╰{}╯", "─".repeat(22)),
     ];
-    let painted_toast_rows: Vec<String> = (9..13)
+    let painted_toast_rows: Vec<String> = (10..13)
         .map(|row_index| get_row_text(&screen_buffer, row_index, 0, 24))
         .collect();
     assert_eq!(painted_toast_rows, expected_toast_rows);
-    let toast_focus_pane_rect = build_cell_rect(16, 9, 3, 1);
-    let toast_close_rect = build_cell_rect(19, 9, 3, 1);
-    for row_index in 9..13 {
+    let toast_focus_pane_rect = build_cell_rect(17, 10, 3, 1);
+    let toast_close_rect = build_cell_rect(20, 10, 3, 1);
+    for row_index in 10..13 {
         for column_index in 0..24 {
             let screen_point = Point {
                 column: column_index,
@@ -1346,11 +1366,7 @@ fn a_tab_ribbon_spells_the_tab_it_hits() {
         );
         assert_eq!(
             get_row_text(&screen_buffer, 0, first_column_index, last_column_index + 1),
-            format!(
-                " #{}  {} ",
-                tab_metadata.tab_index + 1,
-                tab_metadata.tab_name
-            ),
+            format!(" {} {} ", tab_metadata.tab_index + 1, tab_metadata.tab_name),
             "tab {} hits columns that spell something else",
             tab_metadata.tab_name
         );
@@ -1386,7 +1402,7 @@ fn every_client_chip_cell_hits_the_tabline_and_a_click_on_tab_3_hits_tab_3() {
     let frame_layout = mouse_frame.build_frame_layout();
     let theme = Theme::default();
     let chip_fill_colors: Vec<Color> = (0..3)
-        .map(|color_index| Color::from(theme.compute_client_color(color_index).fill_color))
+        .map(|color_index| theme.compute_client_color(color_index).fill_color)
         .collect();
 
     let chip_column_indexes: Vec<u16> = (0..TEST_VIEWPORT_SIZE.column_count)
@@ -1461,7 +1477,7 @@ fn every_client_chip_cell_hits_the_tabline_and_a_click_on_tab_3_hits_tab_3() {
             first_column_index,
             last_column_index + 1
         ),
-        " #3  c "
+        " 3 c "
     );
 }
 
@@ -1557,13 +1573,13 @@ fn a_zero_height_chrome_region_paints_nothing() {
 
     let top_row_text = get_row_text(&screen_buffer, 0, 0, TEST_VIEWPORT_SIZE.column_count);
     assert!(
-        !top_row_text.contains("work") && !top_row_text.contains("BASE"),
+        !top_row_text.contains("work") && !top_row_text.contains("⧉"),
         "a zero-height tabline region painted the tab bar: {top_row_text:?}"
     );
     assert_eq!(
         top_row_text,
         format!(
-            "┌{}┐",
+            "╭{}╮",
             "─".repeat(usize::from(TEST_VIEWPORT_SIZE.column_count) - 2)
         )
     );
@@ -1575,4 +1591,458 @@ fn a_zero_height_chrome_region_paints_nothing() {
             corner_horizontal_side: Some(Direction::Up),
         }
     );
+}
+
+#[test]
+fn every_pane_button_cell_holds_the_painted_mark_at_each_width() {
+    let marks = ["│", "─", "⧉", "□", "✕"];
+    let kinds = |is_zoomed| {
+        [
+            PaneButton::SplitRight,
+            PaneButton::SplitDown,
+            PaneButton::Float,
+            if is_zoomed {
+                PaneButton::Unzoom
+            } else {
+                PaneButton::Zoom
+            },
+            PaneButton::Close,
+        ]
+    };
+    let mut buttoned_case_count = 0_u32;
+    for column_count in 4..=200u16 {
+        for case_index in 0..8u8 {
+            let is_waiting = case_index & 1 != 0;
+            let is_zoomed = case_index & 2 != 0;
+            let has_chip = case_index & 4 != 0;
+            let pane_id = PaneId::new();
+            let size = Size {
+                column_count,
+                row_count: 8,
+            };
+            let mut pane_snapshot = build_pane_snapshot(pane_id, None, 0, 0);
+            pane_snapshot.pane_name = Some("claude".to_string());
+            pane_snapshot.pane_folder = Some("~/code/storefront".to_string());
+            pane_snapshot.is_waiting = is_waiting;
+            let mut render_snapshot = build_render_snapshot(
+                size,
+                vec![build_pane_slot(
+                    pane_id,
+                    build_cell_rect(0, 0, column_count, 8),
+                )],
+                vec![pane_snapshot],
+                Vec::new(),
+                Some(pane_id),
+            );
+            render_snapshot.client_snapshot.viewport_size = Size {
+                column_count,
+                row_count: 10,
+            };
+            if is_zoomed {
+                render_snapshot
+                    .session_snapshot
+                    .active_tab_snapshot
+                    .layout_area
+                    .layout_mode = LayoutMode::Fullscreen {
+                    focused_pane_id: pane_id,
+                };
+            }
+            if has_chip {
+                render_snapshot.session_snapshot.peers = vec![PeerSnapshot {
+                    client_id: ClientId::new(),
+                    color_index: 1,
+                    label: "bob".to_string(),
+                    origin: ClientOrigin::Local { is_same_user: true },
+                    typed_pane_id: Some(pane_id),
+                    recent_input_pane_ids: Vec::new(),
+                }];
+            }
+            let committed_regions =
+                CommittedRegions::build_core(render_snapshot.client_snapshot.viewport_size, 0);
+            let viewer_chrome = ViewerChrome {
+                placement_handle_hover: Some(PlacementHandleHover::TiledTopBorder { pane_id }),
+                ..ViewerChrome::default()
+            };
+            let viewport_area = build_viewport_area(render_snapshot.client_snapshot.viewport_size);
+            let theme = Theme::default();
+            let screen_buffer =
+                paint_render_snapshot(&render_snapshot, &committed_regions, viewer_chrome.clone());
+            let chip_groups = solve_painted_client_chip_groups(
+                &render_snapshot,
+                &committed_regions,
+                &viewer_chrome,
+                viewport_area,
+                &theme,
+            );
+            let mouse_frame = MouseFrame::from_snapshot(
+                &render_snapshot,
+                committed_regions,
+                viewer_chrome,
+                DrawnNotifications::default(),
+                chip_groups.clone(),
+            );
+            let frame_layout = mouse_frame.build_frame_layout();
+            let case = format!(
+                "{column_count} columns, waiting {is_waiting}, zoomed {is_zoomed}, chip {has_chip}"
+            );
+            let top_row = find_pane_content_rect(frame_layout.clone(), pane_id)
+                .map(|content_rect| content_rect.origin.row - 1);
+            let Some(top_row) = top_row else {
+                continue;
+            };
+            let mut hit_columns = Vec::new();
+            for column in 0..column_count {
+                if let Some(hit) = find_pane_button(
+                    frame_layout.clone(),
+                    &chip_groups,
+                    Point {
+                        column,
+                        row: top_row,
+                    },
+                ) {
+                    assert_eq!(hit.pane_id, pane_id, "{case}");
+                    hit_columns.push((column, hit.pane_button, hit.start_column));
+                }
+            }
+            let top_text = get_row_text(&screen_buffer, top_row, 0, column_count);
+            if hit_columns.is_empty() {
+                assert!(!top_text.contains('✕'), "{case}: {top_text}");
+                continue;
+            }
+            buttoned_case_count += 1;
+            assert_eq!(hit_columns.len(), 10, "{case}: {top_text}");
+            for (index, (column, pane_button, mark_column)) in hit_columns.iter().enumerate() {
+                assert_eq!(*pane_button, kinds(is_zoomed)[index / 2], "{case}");
+                assert_eq!(*mark_column, column - (index as u16 % 2), "{case}");
+                assert_eq!(
+                    screen_buffer[(*mark_column, top_row)].symbol(),
+                    marks[index / 2],
+                    "{case}: {top_text}"
+                );
+            }
+            assert!(top_text.contains("⠿⠿⠿"), "{case}: {top_text}");
+            assert_eq!(top_text.contains('●'), is_waiting, "{case}: {top_text}");
+            assert_eq!(
+                top_text.contains("[fullscreen]"),
+                is_zoomed,
+                "{case}: {top_text}"
+            );
+        }
+    }
+    // Buttons start at 19 columns, 33 while zoomed, and 4 columns later beside
+    // one client chip; each of those 4 cases runs with and without `●`.
+    assert_eq!(buttoned_case_count, 2 * (182 + 168 + 178 + 164));
+}
+
+/// A frame of one pane and two floating panes, `htop` shown and `logs`
+/// minimized, on a `viewport_size` viewport.
+fn build_surface_render_snapshot(viewport_size: Size) -> RenderSnapshot {
+    let pane_id = PaneId::new();
+    let layout_size = Size {
+        column_count: viewport_size.column_count,
+        row_count: viewport_size.row_count - 2,
+    };
+    let mut render_snapshot = build_render_snapshot(
+        layout_size,
+        vec![build_pane_slot(
+            pane_id,
+            Rect::from_size_at_origin(layout_size),
+        )],
+        vec![build_pane_snapshot(pane_id, None, 0, 0)],
+        Vec::new(),
+        Some(pane_id),
+    );
+    render_snapshot.client_snapshot.viewport_size = viewport_size;
+    render_snapshot.session_snapshot.floating_panes = ["htop", "logs"]
+        .into_iter()
+        .map(|pane_name| FloatingPane::Minimized {
+            floating_pane_id: FloatingPaneId::new(),
+            pane_id: PaneId::new(),
+            pane_name: Some(pane_name.to_string()),
+            pane_folder: None,
+            pane_count: NonZeroUsize::MIN,
+            is_waiting: false,
+        })
+        .collect();
+    render_snapshot
+}
+
+/// An entry of `text` with `subject`.
+fn build_surface_entry(text: &str, subject: Option<NotificationSubject>) -> NotificationEntry {
+    NotificationEntry {
+        notification_id: NotificationId {
+            owner: NotificationQueueOwner::Session(SessionId::new()),
+            epoch: NotificationEpoch::new(),
+            sequence: 0,
+        },
+        source: NotificationSource::Core,
+        severity: NotificationSeverity::Info,
+        text: text.to_string(),
+        created_at: SystemTime::UNIX_EPOCH,
+        repeat_count: 1,
+        subject,
+    }
+}
+
+/// The name of the control at `screen_point`, or `None` on a cell that holds
+/// none. The buttons of a center card are named too.
+fn find_control_name(
+    mouse_frame: &MouseFrame,
+    center_entries: &NotificationCenterEntries,
+    screen_point: Point,
+) -> Option<String> {
+    let hit_region = resolve_hit_region(mouse_frame.build_frame_layout(), screen_point);
+    match hit_region {
+        HitRegion::NotificationCenterBody => {
+            let center_layout =
+                find_drawn_notification_center_layout(mouse_frame.build_frame_layout())?;
+            let notification_view = NotificationView {
+                center_entries,
+                dropped_entry_count: 0,
+                shown_toast: None,
+            };
+            let body_rows = notification_view.compute_center_body_rows(center_layout.body_rect, 0);
+            let card_hit =
+                find_notification_card_at(&body_rows.card_rows, &center_layout, screen_point)?;
+            Some(format!("card {:?}", card_hit.pressed_button?))
+        }
+        HitRegion::NotificationCenterClose
+        | HitRegion::NotificationCenterClearAll
+        | HitRegion::NotificationCenterUndoClear
+        | HitRegion::NotificationToastClose
+        | HitRegion::NotificationToastFocusPane
+        | HitRegion::NotificationToastQuestionAnswer { .. }
+        | HitRegion::FloatingPaneTrayClose
+        | HitRegion::FloatingPaneTrayToggleMinimizeAll
+        | HitRegion::FloatingPaneTrayTile { .. }
+        | HitRegion::KeybindingHintPopupClose
+        | HitRegion::PromptCardButton { .. } => Some(format!("{hit_region:?}")),
+        _ => None,
+    }
+}
+
+#[test]
+fn every_control_of_every_surface_is_hit_where_it_is_drawn_at_three_sizes() {
+    let popup_content = KeybindingHintPopupContent {
+        rows: vec![KeybindingHintPopupRow::Binding {
+            key_text: "Alt+/".to_owned(),
+            action_label: "Toggle Keybinding Hint Popup".to_owned(),
+            is_prefix_key: false,
+        }],
+        prefix_section_starts: Vec::new(),
+        key_column_count: 5,
+        content_column_count: 35,
+    };
+    let download_entry = build_surface_entry(
+        "a.png",
+        Some(NotificationSubject::DownloadOffer {
+            download_id_bytes: [7; 32],
+        }),
+    );
+    let plain_entry = build_surface_entry("done", None);
+    let mut center_entries = NotificationCenterEntries::default();
+    for notification_entry in [&plain_entry, &download_entry] {
+        center_entries.add_newest_center_entry(NotificationCenterEntry::from_notification_entry(
+            notification_entry.clone(),
+        ));
+    }
+    let toast_of = |toast_control| ViewerChrome {
+        notification_toast: Some(NotificationToast {
+            toast_control: Some(toast_control),
+            toast_position: ToastPosition::TopRight,
+            text_row_count: 1,
+            has_more_text_rows: false,
+            hidden_per_mille: 0,
+        }),
+        ..ViewerChrome::default()
+    };
+    let card_of = |card_kind| ViewerChrome {
+        prompt_card: Some(PromptCard {
+            card_kind,
+            card_text: "Upload a.png?".into(),
+            hovered_button: None,
+        }),
+        ..ViewerChrome::default()
+    };
+    let surfaces: Vec<(&str, ViewerChrome)> = vec![
+        (
+            "center",
+            ViewerChrome {
+                notification_center: Some(NotificationCenter {
+                    scroll_row_offset: 0,
+                    selected_notification_id: None,
+                    has_clearable_entries: true,
+                    has_cleared_entries: true,
+                    hidden_per_mille: 0,
+                }),
+                ..ViewerChrome::default()
+            },
+        ),
+        ("pane toast", toast_of(ToastControl::FocusPane)),
+        (
+            "question toast",
+            toast_of(ToastControl::QuestionAnswers(QuestionKind::Download)),
+        ),
+        (
+            "tray",
+            ViewerChrome {
+                floating_pane_tray: Some(FloatingPaneTray {
+                    selected_tile_index: 0,
+                    hovered_tile_index: None,
+                }),
+                ..ViewerChrome::default()
+            },
+        ),
+        (
+            "popup",
+            ViewerChrome {
+                keybinding_hint_popup: Some(KeybindingHintPopup {
+                    first_shown_row_index: 0,
+                    content_size: popup_content.get_content_size(),
+                }),
+                ..ViewerChrome::default()
+            },
+        ),
+        ("upload card", card_of(PromptCardKind::FileUploadQuestion)),
+        ("progress card", card_of(PromptCardKind::FileUploadProgress)),
+        ("enter card", card_of(PromptCardKind::SendEnterQuestion)),
+        ("paste card", card_of(PromptCardKind::SendPasteQuestion)),
+    ];
+
+    let first_controls = [
+        "center: NotificationCenterClose \"✕\"",
+        "center: card QuestionAnswer(SaveDownload) \"Save\"",
+        "center: card QuestionAnswer(DenyDownload) \"Deny\"",
+        "center: card Dismiss \"✕\"",
+        "center: NotificationCenterClearAll \"Clear all\"",
+        "center: NotificationCenterUndoClear \"Undo clear\"",
+        "pane toast: NotificationToastFocusPane \" ↗ \"",
+        "pane toast: NotificationToastClose \" ✕ \"",
+        "question toast: NotificationToastClose \" ✕ \"",
+        "question toast: NotificationToastQuestionAnswer { question_answer: SaveDownload } \" Save\"",
+        "question toast: NotificationToastQuestionAnswer { question_answer: DenyDownload } \" Deny\"",
+        "tray: FloatingPaneTrayToggleMinimizeAll \"restore all\"",
+        "tray: FloatingPaneTrayClose \"✕\"",
+    ];
+    let wrapped_tray_tiles = [
+        "tray: FloatingPaneTrayTile { tile_index: 0 } \"╭ 1 ─────╮\"",
+        "tray: FloatingPaneTrayTile { tile_index: 1 } \"╭ 2 ─────╮\"",
+        "tray: FloatingPaneTrayTile { tile_index: 0 } \"│▌htop   │\"",
+        "tray: FloatingPaneTrayTile { tile_index: 1 } \"│ logs   │\"",
+        "tray: FloatingPaneTrayTile { tile_index: 0 } \"╰────────╯\"",
+        "tray: FloatingPaneTrayTile { tile_index: 1 } \"╰────────╯\"",
+        "tray: FloatingPaneTrayTile { tile_index: 2 } \"╭────────╮\"",
+        "tray: FloatingPaneTrayTile { tile_index: 2 } \"│ + new  │\"",
+        "tray: FloatingPaneTrayTile { tile_index: 2 } \"╰────────╯\"",
+    ];
+    let one_row_tray_tiles = [
+        "tray: FloatingPaneTrayTile { tile_index: 0 } \"╭ 1 ─────╮\"",
+        "tray: FloatingPaneTrayTile { tile_index: 1 } \"╭ 2 ─────╮\"",
+        "tray: FloatingPaneTrayTile { tile_index: 2 } \"╭────────╮\"",
+        "tray: FloatingPaneTrayTile { tile_index: 0 } \"│▌htop   │\"",
+        "tray: FloatingPaneTrayTile { tile_index: 1 } \"│ logs   │\"",
+        "tray: FloatingPaneTrayTile { tile_index: 2 } \"│ + new  │\"",
+        "tray: FloatingPaneTrayTile { tile_index: 0 } \"╰────────╯\"",
+        "tray: FloatingPaneTrayTile { tile_index: 1 } \"╰────────╯\"",
+        "tray: FloatingPaneTrayTile { tile_index: 2 } \"╰────────╯\"",
+    ];
+    let last_controls = [
+        "popup: KeybindingHintPopupClose \"✕\"",
+        "upload card: PromptCardButton { card_button: Upload } \"[Upload]\"",
+        "upload card: PromptCardButton { card_button: PasteText } \"[Paste the text]\"",
+        "progress card: PromptCardButton { card_button: Stop } \"[Stop]\"",
+        "enter card: PromptCardButton { card_button: SendEnter } \"[Send Enter]\"",
+        "enter card: PromptCardButton { card_button: Cancel } \"[Cancel]\"",
+        "paste card: PromptCardButton { card_button: SendPaste } \"[Send paste]\"",
+        "paste card: PromptCardButton { card_button: Cancel } \"[Cancel]\"",
+    ];
+
+    for (column_count, row_count, tray_tiles) in [
+        (40, 12, wrapped_tray_tiles),
+        (80, 24, one_row_tray_tiles),
+        (200, 50, one_row_tray_tiles),
+    ] {
+        let viewport_size = Size {
+            column_count,
+            row_count,
+        };
+        let render_snapshot = build_surface_render_snapshot(viewport_size);
+        let committed_regions = CommittedRegions::build_core(viewport_size, 0);
+        let mut drawn_controls = Vec::new();
+        for (surface_name, viewer_chrome) in &surfaces {
+            let viewport_area = build_viewport_area(viewport_size);
+            let mut screen_buffer = Buffer::empty(viewport_area);
+            render_frame(
+                &build_frame_geometry(
+                    &render_snapshot,
+                    &committed_regions,
+                    viewer_chrome,
+                    viewport_area,
+                    &Theme::default(),
+                    &KeymapHints::default(),
+                ),
+                None,
+                ImageRenderMode::Placeholder,
+                &[],
+                None,
+                None,
+                NotificationView {
+                    center_entries: &center_entries,
+                    dropped_entry_count: 0,
+                    shown_toast: viewer_chrome.notification_toast.as_ref().map(|_| {
+                        NotificationToastView {
+                            toast_content: NotificationToastContent::Entry(&download_entry),
+                            toast_text_row_cache: Box::leak(Box::default()),
+                        }
+                    }),
+                },
+                viewer_chrome
+                    .keybinding_hint_popup
+                    .as_ref()
+                    .map(|_| &popup_content),
+                DrawnRows::Every,
+                &mut screen_buffer,
+            );
+            let mouse_frame = MouseFrame::from_snapshot(
+                &render_snapshot,
+                committed_regions.clone(),
+                viewer_chrome.clone(),
+                DrawnNotifications::default(),
+                koshi_renderer::PaintedClientChipGroups::default(),
+            );
+            for row_index in 0..row_count {
+                let mut open_run: Option<(String, String)> = None;
+                for column_index in 0..=column_count {
+                    let control_name = (column_index < column_count)
+                        .then(|| {
+                            find_control_name(
+                                &mouse_frame,
+                                &center_entries,
+                                Point {
+                                    column: column_index,
+                                    row: row_index,
+                                },
+                            )
+                        })
+                        .flatten();
+                    if open_run.as_ref().map(|(run_name, _)| run_name) != control_name.as_ref() {
+                        if let Some((run_name, painted_text)) = open_run.take() {
+                            drawn_controls
+                                .push(format!("{surface_name}: {run_name} {painted_text:?}"));
+                        }
+                        open_run = control_name.map(|control_name| (control_name, String::new()));
+                    }
+                    if let Some((_, painted_text)) = open_run.as_mut() {
+                        painted_text.push_str(screen_buffer[(column_index, row_index)].symbol());
+                    }
+                }
+            }
+        }
+
+        let expected_controls = [&first_controls[..], &tray_tiles[..], &last_controls[..]].concat();
+        assert_eq!(
+            drawn_controls, expected_controls,
+            "{column_count}x{row_count}"
+        );
+    }
 }

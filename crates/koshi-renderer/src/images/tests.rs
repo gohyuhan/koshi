@@ -80,7 +80,8 @@ fn build_render_snapshot(
         pane_id,
         hyperlink_pane_number: None,
         hyperlinks: Vec::new(),
-        pane_title: None,
+        pane_name: None,
+        pane_folder: None,
         cursor_snapshot: CursorSnapshot {
             row_index: 0,
             column_index: 0,
@@ -128,6 +129,7 @@ fn build_render_snapshot(
                     is_every_pane_suppressed,
                     gap_cell_count: 0,
                 },
+                last_pane_placement: None,
             },
             tabs_metadata: vec![TabMetadata {
                 tab_id,
@@ -135,6 +137,8 @@ fn build_render_snapshot(
                 tab_index: 0,
                 is_active: true,
                 has_waiting_pane: false,
+                pane_name: None,
+                pane_folder: None,
             }],
             floating_pane_slots: Vec::new(),
             floating_panes: Vec::new(),
@@ -1132,7 +1136,6 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
-        None,
         DrawnRows::Every,
         &mut placeholder_buffer,
     );
@@ -1166,7 +1169,6 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
-        None,
         DrawnRows::Every,
         &mut placement_buffer,
     );
@@ -1192,7 +1194,6 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
-        None,
         None,
         DrawnRows::Every,
         &mut native_buffer,
@@ -1221,7 +1222,6 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
         None,
-        None,
         DrawnRows::Every,
         &mut unavailable_buffer,
     );
@@ -1244,7 +1244,6 @@ fn native_mode_keeps_image_cells_and_placeholder_mode_writes_the_label() {
         None,
         None,
         build_test_notification_view(&NotificationCenterEntries::default()),
-        None,
         None,
         DrawnRows::Every,
         &mut other_unavailable_buffer,
@@ -2000,6 +1999,8 @@ fn an_image_the_open_notification_center_or_the_drawn_toast_meets_is_left_out() 
             notification_center: Some(NotificationCenter {
                 scroll_row_offset: 0,
                 selected_notification_id: None,
+                has_clearable_entries: true,
+                has_cleared_entries: false,
                 hidden_per_mille: 0,
             }),
             ..ViewerChrome::default()
@@ -2012,6 +2013,7 @@ fn an_image_the_open_notification_center_or_the_drawn_toast_meets_is_left_out() 
                 toast_control: None,
                 toast_position: ToastPosition::TopRight,
                 text_row_count: 2,
+                has_more_text_rows: false,
                 hidden_per_mille: 0,
             }),
             ..ViewerChrome::default()
@@ -2280,4 +2282,136 @@ fn a_peer_cursor_marker_outside_the_snapshot_area_changes_no_cell_of_it() {
         image_cell_snapshot.cell_states,
         vec![ImageCellState::default(); 15]
     );
+}
+
+/// Two tiled panes that share columns `10..20`, as halfway through a slide:
+/// `A` with its box at `(0, 0)` `20x8`, then `B` with its box at `(10, 0)`
+/// `30x8`. Each shows one row of its own letter and one image over columns
+/// `12..16`. Returns the frame and the ids of `A` and `B`.
+fn build_overlapping_tiled_panes() -> (RenderSnapshot, PaneId, PaneId) {
+    let [first_pane_id, second_pane_id] = [PaneId::new(), PaneId::new()];
+    let mut render_snapshot = build_render_snapshot(
+        first_pane_id,
+        build_cell_rect(1, 1, 18, 6),
+        vec![build_image_placement(1, 4, 4, (0, 11), 4, 2)],
+        true,
+        true,
+        false,
+    );
+    let mut second_pane_snapshot = render_snapshot.pane_snapshots[0].clone();
+    second_pane_snapshot.pane_id = second_pane_id;
+    second_pane_snapshot.image_placement_snapshots =
+        vec![build_image_placement(2, 4, 4, (0, 1), 4, 2)];
+    render_snapshot.pane_snapshots.push(second_pane_snapshot);
+    for (pane_snapshot, letter) in render_snapshot.pane_snapshots.iter_mut().zip(['a', 'b']) {
+        update_pane_grid(pane_snapshot, |terminal_grid| {
+            for column_index in 0..terminal_grid.get_grid_dimensions().1 {
+                *terminal_grid
+                    .get_cell_mut(3, column_index)
+                    .expect("the row is inside the grid") =
+                    Cell::from_character(letter, 1, Style::default());
+            }
+        });
+        pane_snapshot.cursor_snapshot.is_visible = true;
+    }
+    let pane_slots = &mut render_snapshot
+        .session_snapshot
+        .active_tab_snapshot
+        .layout_area
+        .pane_slots;
+    pane_slots[0].outer_rect = build_cell_rect(0, 0, 20, 8);
+    pane_slots.push(PaneSlot {
+        pane_id: second_pane_id,
+        outer_rect: build_cell_rect(10, 0, 30, 8),
+        content_rect: Some(build_cell_rect(11, 1, 28, 6)),
+        is_visible: true,
+        is_suppressed: false,
+    });
+    (render_snapshot, first_pane_id, second_pane_id)
+}
+
+#[test]
+fn a_raised_pane_covers_the_cells_images_and_cursor_of_the_panes_under_it() {
+    let (mut render_snapshot, first_pane_id, second_pane_id) = build_overlapping_tiled_panes();
+    let regions = build_regions();
+    let theme = Theme::default();
+    let keymap_hints = KeymapHints::default();
+    for (raised_pane_id, shown_letter, shown_image_pane_id) in [
+        (first_pane_id, "a", first_pane_id),
+        (second_pane_id, "b", second_pane_id),
+    ] {
+        let viewer_chrome = ViewerChrome {
+            raised_pane_ids: vec![raised_pane_id],
+            ..ViewerChrome::default()
+        };
+        let frame_geometry = build_frame_geometry(
+            &render_snapshot,
+            &regions,
+            &viewer_chrome,
+            build_screen_area(),
+            &theme,
+            &keymap_hints,
+        );
+        let mut screen_buffer = Buffer::empty(build_screen_area());
+        crate::render::render_frame(
+            &frame_geometry,
+            None,
+            ImageRenderMode::Native,
+            &[],
+            None,
+            None,
+            build_test_notification_view(&NotificationCenterEntries::default()),
+            None,
+            DrawnRows::Every,
+            &mut screen_buffer,
+        );
+
+        assert_eq!(screen_buffer[(12, 4)].symbol(), shown_letter);
+        assert_eq!(
+            list_paint_targets(&build_image_paints(&frame_geometry))
+                .iter()
+                .map(|(pane_id, _, _)| *pane_id)
+                .collect::<Vec<_>>(),
+            [shown_image_pane_id]
+        );
+        let image_cell_snapshot = build_image_cell_snapshot(&frame_geometry, build_screen_area())
+            .expect("the frame fits");
+        // The raised pane's text stands in the shared columns, and its border
+        // cell shows none of the text under it.
+        let find_character = |column_index| {
+            image_cell_snapshot
+                .find_cell(column_index, 4)
+                .map(|cell_state| cell_state.character)
+        };
+        assert_eq!(find_character(12), shown_letter.chars().next());
+        let raised_border_column = if raised_pane_id == first_pane_id {
+            19
+        } else {
+            10
+        };
+        assert_eq!(find_character(raised_border_column), Some(' '));
+    }
+
+    // The focused pane's cursor, at column 11 of `B`, lies under `A`.
+    render_snapshot.client_snapshot.focused_pane_id = Some(second_pane_id);
+    for (raised_pane_id, cursor_position) in
+        [(first_pane_id, None), (second_pane_id, Some((11, 1)))]
+    {
+        let viewer_chrome = ViewerChrome {
+            raised_pane_ids: vec![raised_pane_id],
+            ..ViewerChrome::default()
+        };
+        assert_eq!(
+            crate::render::get_cursor_position(&build_frame_geometry(
+                &render_snapshot,
+                &regions,
+                &viewer_chrome,
+                build_screen_area(),
+                &theme,
+                &keymap_hints,
+            ))
+            .map(|position| (position.x, position.y)),
+            cursor_position
+        );
+    }
 }

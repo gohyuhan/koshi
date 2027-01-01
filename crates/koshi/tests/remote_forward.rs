@@ -1753,7 +1753,7 @@ fn a_forward_run_in_a_pane_names_the_terminal_whose_port_is_taken() {
     start_forward_from_pane(&mut attach_client, taken_port, 5173);
 
     let refusal_text =
-        format!("viewerdidnotstarttheforward:localhost:{taken_port}isinuseonthatmachine;");
+        format!("viewerdidnotstarttheforward:localhost:{taken_port}isinuseonthatmachine");
     let refusal_deadline = Instant::now() + Duration::from_secs(20);
     while !read_printed_text(&attach_client.output_bytes).contains(&refusal_text) {
         assert!(
@@ -2247,7 +2247,13 @@ fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerSc
     };
     let ready_bytes: &[u8] = b"pane-listener-ready";
     while Instant::now() < observation_deadline {
-        if let Ok(mut client_stream) = TcpStream::connect(("127.0.0.1", listen_port)) {
+        // Windows asks a port that nothing listens on again every 500 ms for
+        // 2 seconds. An attempt that ends after 100 ms finds a new listener
+        // within 125 ms.
+        if let Ok(mut client_stream) = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, listen_port)),
+            Duration::from_millis(100),
+        ) {
             has_viewer_port_refused_throughout = false;
             if first_connect_elapsed_after_ready.is_none() {
                 first_connect_elapsed_after_ready =
@@ -2869,7 +2875,7 @@ fn a_stream_through_a_local_forward_survives_a_router_restart() {
 }
 
 #[test]
-fn a_viewer_port_another_carrier_holds_starts_once_that_carrier_lets_go() {
+fn a_viewer_port_another_carrier_holds_is_refused_until_that_carrier_lets_go() {
     let mut test_session = start_forward_test_session();
     let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
     let echo_port = start_echo_server();
@@ -2903,27 +2909,7 @@ fn a_viewer_port_another_carrier_holds_starts_once_that_carrier_lets_go() {
         "expected the port lock refusal for {viewer_port}, got {locked_result:?}"
     );
 
-    let port_lock_directory = waiting_carrier.get_port_lock_directory().to_path_buf();
-    let (released_sender, released_receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let wait_outcome = koshi_link::forward_client::port_lock::wait_for_forward_port_release(
-            &port_lock_directory,
-            viewer_port,
-        );
-        let _ = released_sender.send(wait_outcome.map_err(|wait_error| wait_error.to_string()));
-    });
-    assert_eq!(
-        released_receiver.recv_timeout(Duration::from_millis(300)),
-        Err(mpsc::RecvTimeoutError::Timeout),
-        "the wait runs while the first carrier holds the port"
-    );
-
     holding_carrier.stop_viewer_forward(&loopback_listen_end(viewer_port));
-    assert_eq!(
-        released_receiver.recv_timeout(Duration::from_secs(10)),
-        Ok(Ok(())),
-        "the wait returns once the first carrier lets go"
-    );
     waiting_carrier
         .start_forward(
             grant_credential(&granted_token),

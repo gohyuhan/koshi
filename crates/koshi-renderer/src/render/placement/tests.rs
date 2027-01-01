@@ -16,7 +16,7 @@ fn soften_pane_area_tints_cells_and_keeps_the_outline_and_glyphs() {
     );
 
     let moving_pane_background_color = compute_placement_background_color(
-        theme.bar_background_color,
+        &theme,
         theme.focused_border_color,
         MOVING_PANE_TINT_PERCENTAGE,
     );
@@ -42,7 +42,7 @@ fn placement_background_colors_distinguish_the_moving_and_destination_panes() {
 
     assert_eq!(
         compute_placement_background_color(
-            theme.bar_background_color,
+            &theme,
             theme.focused_border_color,
             MOVING_PANE_TINT_PERCENTAGE,
         ),
@@ -50,14 +50,21 @@ fn placement_background_colors_distinguish_the_moving_and_destination_panes() {
     );
     assert_eq!(
         compute_placement_background_color(
-            theme.bar_background_color,
+            &theme,
             theme.hover_border_color,
             DESTINATION_PANE_TINT_PERCENTAGE,
         ),
         Color::Rgb(22, 12, 33)
     );
     assert_eq!(
-        compute_placement_background_color((1, 2, 3), Color::Reset, 24),
+        compute_placement_background_color(
+            &Theme {
+                bar_background_color: (1, 2, 3),
+                ..Theme::default()
+            },
+            Color::Reset,
+            24,
+        ),
         Color::Rgb(1, 2, 3)
     );
 }

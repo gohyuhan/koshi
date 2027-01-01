@@ -128,9 +128,7 @@ fn a_killed_session_server_ends_the_attaching_client_with_the_death_message() {
     assert_eq!(
         client_error_text,
         format!(
-            "koshi: the session ended unexpectedly\n  \
-             run `koshi list-sessions`; if session {session_id} is still listed, \
-             reattach with `koshi join {session_id}`\n"
+            "koshi: The session ended unexpectedly.\n  Run `koshi list-sessions`. If session {session_id} is still listed, reattach with `koshi join {session_id}`.\n"
         )
     );
 }
@@ -203,7 +201,7 @@ fn an_attaching_client_comes_back_after_the_session_replaces_its_image() {
     // again on the new socket, `detach --all` refuses with `client <id> is
     // reconnecting` and detaches nobody. Asked for until the client takes it.
     let reconnecting_refusal_text = format!(
-        "koshi: invalid in the current state\n  client {attached_client_id} is reconnecting\n"
+        "koshi: invalid in the current state\n  client {attached_client_id} is reconnecting.\n"
     );
     let detach_deadline = Instant::now() + WAIT_DURATION;
     while attaching_client
@@ -243,7 +241,7 @@ fn an_attaching_client_comes_back_after_the_session_replaces_its_image() {
     );
     assert_eq!(client_error_text, "");
     assert!(
-        client_output_text.ends_with(&format!("detached from session {session_id}\n")),
+        client_output_text.ends_with(&format!("Detached from session {session_id}.\n")),
         "the client ended with {client_output_text:?}"
     );
 }
@@ -289,7 +287,7 @@ fn a_detach_ends_the_attaching_client_with_a_success() {
     // The client leaves the alternate screen before it prints, so what it says
     // about the ending is the last thing on its output.
     assert!(
-        client_output_text.ends_with(&format!("detached from session {session_id}\n")),
+        client_output_text.ends_with(&format!("Detached from session {session_id}.\n")),
         "the client ended with {client_output_text:?}"
     );
 }

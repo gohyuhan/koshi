@@ -167,7 +167,7 @@ impl Server {
                 | Command::SetFloatingPaneMinimized(_)
                 | Command::SetAllFloatingPanesMinimized(_)
                 | Command::ToggleAllFloatingPanesMinimized
-                | Command::TogglePaneFullscreen
+                | Command::TogglePaneFullscreen(_)
                 | Command::ToggleMouseSelect
                 | Command::WriteToPane(_)
                 | Command::NewTab(_)
@@ -476,8 +476,8 @@ impl Server {
             // A zoom flips one client's own view of the pane that client is
             // looking at. The pane and the client resolve together through one
             // helper the handler shares.
-            Command::TogglePaneFullscreen => self
-                .resolve_fullscreen_target(command_source, session)
+            Command::TogglePaneFullscreen(command_args) => self
+                .resolve_fullscreen_target(command_args.pane_id, command_source, session)
                 .map(drop),
             Command::CloseTab(command_args) => self
                 .resolve_tab_or_active(command_args.tab_reference.as_ref(), command_source, session)
@@ -748,7 +748,7 @@ impl Server {
     /// Each refusal is [`RejectReason::InvalidState`] and changes nothing,
     /// checked in this order:
     /// - a swap from a pane inside a floating pane, or onto one: `<pane-id> is
-    ///   floating; a swap exchanges tiled slots`;
+    ///   floating. A swap exchanges tiled slots.`;
     /// - a stack onto a pane inside a floating pane: `<pane-id> is floating; a
     ///   stack holds tiled panes`;
     /// - a target pane in another session, with no help.
@@ -766,7 +766,7 @@ impl Server {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
                 &format!(
-                    "{} is floating; a swap exchanges tiled slots",
+                    "{} is floating. A swap exchanges tiled slots.",
                     source_pane_target.pane_id
                 ),
             ));
@@ -793,16 +793,16 @@ impl Server {
                     LayoutAreaId::Tab(tab_id) => Ok(tab_id),
                     LayoutAreaId::FloatingPane(_) => Err(Rejection::from_reason_and_help(
                         RejectReason::InvalidState,
-                        &format!("{target_pane_id} is floating; {floating_target_help}"),
+                        &format!("{target_pane_id} is floating. {floating_target_help}."),
                     )),
                 }
             };
         let destination_tab_id = match tiled_placement_target {
             TiledPlacementTarget::Swap { target_pane_id } => {
-                resolve_target_pane_tab_id(*target_pane_id, "a swap exchanges tiled slots")?
+                resolve_target_pane_tab_id(*target_pane_id, "A swap exchanges tiled slots")?
             }
             TiledPlacementTarget::Stack { target_pane_id } => {
-                resolve_target_pane_tab_id(*target_pane_id, "a stack holds tiled panes")?
+                resolve_target_pane_tab_id(*target_pane_id, "A stack holds tiled panes")?
             }
             TiledPlacementTarget::Split {
                 destination_tab_id,
@@ -999,7 +999,7 @@ impl Server {
     /// ([`Client::is_floating_pane_shown`]).
     ///
     /// A client that does not show it is [`RejectReason::InvalidState`]:
-    /// `<pane> is minimized; restore it first` when the client holds a
+    /// `<pane> is minimized. Restore it first.` when the client holds a
     /// minimized view of it, else `<pane> is not shown on this client`. A
     /// `pane_id` that no floating pane of `session` holds is
     /// [`RejectReason::TargetNotFound`].
@@ -1018,7 +1018,7 @@ impl Server {
             .get_floating_pane_view(floating_pane_id)
             .is_some_and(|floating_pane_view| floating_pane_view.is_minimized);
         let refusal_help = if is_minimized {
-            format!("{pane_id} is minimized; restore it first")
+            format!("{pane_id} is minimized. Restore it first.")
         } else {
             format!("{pane_id} is not shown on this client")
         };
@@ -1049,9 +1049,9 @@ impl Server {
     /// Refusals, each changing nothing:
     /// - no pane named, and no focused floating pane:
     ///   [`RejectReason::InvalidState`] `no floating pane is focused`;
-    /// - a tiled pane: [`RejectReason::InvalidState`] `<pane> is tiled; only a
+    /// - a tiled pane: [`RejectReason::InvalidState`] `<pane> is tiled. Only a
     ///   floating pane <tiled_refusal_verb_phrase>`. `moves this way` gives
-    ///   `<pane> is tiled; only a floating pane moves this way`.
+    ///   `<pane> is tiled. Only a floating pane moves this way`.
     pub(super) fn resolve_floating_pane_view_target(
         &self,
         requested_pane_id: Option<PaneId>,
@@ -1094,7 +1094,7 @@ impl Server {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
                 &format!(
-                    "{} is tiled; only a floating pane {tiled_refusal_verb_phrase}",
+                    "{} is tiled. Only a floating pane {tiled_refusal_verb_phrase}.",
                     pane_target.pane_id
                 ),
             ));
@@ -1122,7 +1122,7 @@ impl Server {
     ///
     /// A pane the acting client minimized, and a pane that client does not
     /// show, both resolve. A pane the acting client pinned is
-    /// [`RejectReason::InvalidState`] `<pane> is pinned; unpin it to move it`.
+    /// [`RejectReason::InvalidState`] `<pane> is pinned. Unpin it to move it.`.
     pub(super) fn resolve_move_floating_pane_target(
         &self,
         command_args: &MoveFloatingPaneArgs,
@@ -1147,7 +1147,7 @@ impl Server {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
                 &format!(
-                    "{} is pinned; unpin it to move it",
+                    "{} is pinned. Unpin it to move it.",
                     floating_pane_view_target.pane_id
                 ),
             ));
@@ -1227,10 +1227,10 @@ impl Server {
     /// Shared by validation and [`Self::handle_pane_minimize_change`].
     ///
     /// `None` when the view already has the asked state: a minimize of a pane
-    /// the acting client does not show ([`Client::is_floating_pane_shown`]),
-    /// or a restore of a pane it shows. A tiled pane is
-    /// [`RejectReason::InvalidState`] `<pane> is tiled; only a floating pane
-    /// minimizes`. A restore by a client that cannot draw floating panes
+    /// the acting client does not show ([`Client::is_floating_pane_shown`]), or
+    /// a restore of a pane it shows. A tiled pane is
+    /// [`RejectReason::InvalidState`] `<pane> is tiled. Only a floating pane
+    /// m.inimizes`. A restore by a client that cannot draw floating panes
     /// ([`Session::can_client_draw_floating_panes`]) is
     /// [`RejectReason::InvalidState`] `<pane> cannot be drawn on this client`.
     pub(super) fn resolve_pane_minimize_target(
@@ -1298,7 +1298,7 @@ impl Server {
                     Rejection::from_reason_and_help(
                         RejectReason::TargetAmbiguous,
                         &format!(
-                            "several clients are attached; specify the client: {}",
+                            "Several clients are attached. Specify the client: {}",
                             client_id_strings.join(", ")
                         ),
                     )
@@ -1600,15 +1600,16 @@ impl Server {
     ///   viewport): [`RejectReason::InvalidState`] `no attached terminal has a
     ///   pane area to size floating panes in`;
     /// - `Left` or `Up` on a pane the acting client pinned:
-    ///   [`RejectReason::InvalidState`] `<pane> is pinned; unpin it to move
-    ///   its left or top edge`;
+    ///   [`RejectReason::InvalidState`] `<pane> is pinned. Unpin it to move its
+    ///   left or top edge.`;
     /// - a shrink of an axis at the floating minimum:
     ///   [`RejectReason::MinimumSize`], unlogged, `<pane> cannot shrink from
-    ///   the <side> here; it is at its minimum size`;
+    ///   the <side> here: it is at its minimum size`;
     /// - a growth of an axis at the floating cap, 90% of the shared floating
     ///   viewport rounding down ([`compute_floating_pane_size_cap`]):
     ///   [`RejectReason::InvalidState`] `<pane> already spans 90% of the
-    ///   smallest attached pane area on that axis`;
+    ///   smallest attached pane area on that axis` (the pane area of the clients
+    ///   that count, [`SmallestViewerSize`](koshi_session::client::SmallestViewerSize));
     /// - a growth of an axis below the floating cap whose moved edge already
     ///   reaches the acting client's pane area edge:
     ///   [`RejectReason::InvalidState`] `<pane> already reaches the <side>
@@ -1650,7 +1651,7 @@ impl Server {
         if is_left_or_top_edge && matches!(client_position, FloatingPanePosition::Pinned(_)) {
             return Err(Rejection::from_reason_and_help(
                 RejectReason::InvalidState,
-                &format!("{pane_id} is pinned; unpin it to move its left or top edge"),
+                &format!("{pane_id} is pinned. Unpin it to move its left or top edge."),
             ));
         }
         let is_width = matches!(direction, Direction::Left | Direction::Right);
@@ -2396,7 +2397,8 @@ impl Server {
     ///
     /// Both halves go through the target client the command source names
     /// ([`CommandSource::get_target_client_id`]), so the pane is the one that client
-    /// is looking at. Against a session with clients A and B,
+    /// is looking at. `requested_pane_id` names another pane in place of it.
+    /// Against a session with clients A and B,
     /// `koshi toggle-pane-fullscreen --client <B>` zooms B's focused pane on
     /// B's screen and leaves A tiled. A named client not attached to the acting
     /// session is [`RejectReason::TargetNotFound`]. A pane inside a floating
@@ -2409,11 +2411,12 @@ impl Server {
     /// while its client's input is on a floating pane.
     pub(super) fn resolve_fullscreen_target(
         &self,
+        requested_pane_id: Option<PaneId>,
         command_source: &CommandSource,
         session: Option<&Session>,
     ) -> Result<ClientViewPaneTarget, Rejection> {
         let pane_target = self.resolve_pane_target(
-            None,
+            requested_pane_id,
             command_source.get_target_client_id(),
             command_source,
             session,
@@ -2563,8 +2566,8 @@ impl Server {
     /// name of no tab is [`RejectReason::TargetNotFound`] with the help ``no
     /// tab named `logs` in session `work` ``. A name of several tabs is
     /// [`RejectReason::TargetAmbiguous`], and its help lists their ids in tab
-    /// order: ``several tabs are named `logs` in session `work`: tab-<uuid>,
-    /// tab-<uuid>; use the tab id``.
+    /// order: ``Several tabs are named `logs` in session `work`: tab-<uuid>,
+    /// tab-<uuid>. Use the tab id.``.
     pub(super) fn resolve_tab_reference(
         session: &Session,
         tab_reference: &TabReference,
@@ -2597,8 +2600,7 @@ impl Server {
                 Err(Rejection::from_reason_and_help(
                     RejectReason::TargetAmbiguous,
                     &format!(
-                        "several tabs are named `{tab_name}` in session `{session_name}`: \
-                         {tab_ids_text}; use the tab id"
+                        "Several tabs are named `{tab_name}` in session `{session_name}`: {tab_ids_text}. Use the tab id."
                     ),
                 ))
             }
@@ -2610,9 +2612,9 @@ impl Server {
     ///
     /// [`RejectReason::TargetNotFound`] when `tab_index` is past the last tab,
     /// with a help naming the session's tab count and the `--index` values it
-    /// takes. Session `work` with 3 tabs gives ``session `work` has 3 tabs;
-    /// --index takes 0 to 2``, with 1 tab ``session `work` has 1 tab; --index
-    /// takes 0``, and with no tab ``session `work` has no tab``.
+    /// takes. Session `work` with 3 tabs gives ``Session `work` has 3 tabs.
+    /// --index takes 0 to 2.``, with 1 tab ``Session `work` has 1 tab. --index
+    /// takes 0.``, and with no tab ``session `work` has no tab``.
     pub(super) fn require_tab_index(session: &Session, tab_index: usize) -> Result<(), Rejection> {
         let tab_count = session.tabs.len();
         if tab_index < tab_count {
@@ -2621,9 +2623,9 @@ impl Server {
         let session_name = &session.session_name;
         let tab_index_help = match tab_count {
             0 => format!("session `{session_name}` has no tab"),
-            1 => format!("session `{session_name}` has 1 tab; --index takes 0"),
+            1 => format!("Session `{session_name}` has 1 tab. --index takes 0."),
             _ => format!(
-                "session `{session_name}` has {tab_count} tabs; --index takes 0 to {}",
+                "Session `{session_name}` has {tab_count} tabs. --index takes 0 to {}.",
                 tab_count - 1
             ),
         };

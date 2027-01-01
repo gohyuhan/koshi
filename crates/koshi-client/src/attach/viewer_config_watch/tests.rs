@@ -297,9 +297,7 @@ fn a_keymap_refused_once_posts_its_warning_once_and_the_running_keymap_stays() {
     assert_eq!(
         list_warning_texts(&client),
         vec![
-            "keybinding.kdl was not applied: locked mode has no binding from `<C-l>` to \
-             `core:unlock`; the unlock escape would be unreachable; `koshi keys conflicts` lists \
-             every finding"
+            "keybinding.kdl was not applied: locked mode has no binding from `<C-l>` to `core:unlock`; the unlock escape would be unreachable. To see every finding, run `koshi keys conflicts`."
                 .to_string()
         ]
     );

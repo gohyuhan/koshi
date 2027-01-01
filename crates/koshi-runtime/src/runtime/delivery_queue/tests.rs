@@ -16,7 +16,7 @@ use koshi_core::ids::{PaneId, SubscriberId, TabId};
 use koshi_renderer::snapshot::RenderSnapshot;
 
 use super::*;
-use crate::runtime::bus::tests::{build_test_notification_queue, build_test_placement_delivery};
+use crate::runtime::bus::tests::{build_test_notification_queue, build_test_removal_delivery};
 use crate::runtime::event::SessionEnding;
 use crate::runtime::frame::tests::build_render_snapshot;
 
@@ -72,23 +72,23 @@ fn deliveries_come_out_in_the_order_they_went_in_and_a_full_queue_drops_one() {
     let (first_tab_id, second_tab_id, third_tab_id) = (TabId::new(), TabId::new(), TabId::new());
 
     delivery_sender
-        .try_send(build_test_placement_delivery(first_tab_id))
+        .try_send(build_test_removal_delivery(first_tab_id))
         .expect("the first delivery fits");
     delivery_sender
-        .try_send(build_test_placement_delivery(second_tab_id))
+        .try_send(build_test_removal_delivery(second_tab_id))
         .expect("the second delivery fits");
 
     assert_eq!(
-        delivery_sender.try_send(build_test_placement_delivery(third_tab_id)),
-        Err(TrySendError::Full(build_test_placement_delivery(
+        delivery_sender.try_send(build_test_removal_delivery(third_tab_id)),
+        Err(TrySendError::Full(build_test_removal_delivery(
             third_tab_id
         )))
     );
     assert_eq!(
         delivery_receiver.try_iter().collect::<Vec<Delivery>>(),
         vec![
-            build_test_placement_delivery(first_tab_id),
-            build_test_placement_delivery(second_tab_id)
+            build_test_removal_delivery(first_tab_id),
+            build_test_removal_delivery(second_tab_id)
         ]
     );
     assert_eq!(delivery_receiver.try_recv(), Err(TryRecvError::Empty));
@@ -112,7 +112,7 @@ fn a_frame_takes_the_place_of_the_frame_at_the_tail_and_of_nothing_else() {
         Ok(1)
     );
     delivery_sender
-        .try_send(build_test_placement_delivery(tab_id))
+        .try_send(build_test_removal_delivery(tab_id))
         .expect("the event fits");
     assert_eq!(
         delivery_sender.try_send_frame(Delivery::Frame(build_named_frame(
@@ -133,7 +133,7 @@ fn a_frame_takes_the_place_of_the_frame_at_the_tail_and_of_nothing_else() {
         delivery_receiver.try_iter().collect::<Vec<Delivery>>(),
         vec![
             Delivery::Frame(build_named_frame(&base_render_snapshot, "a")),
-            build_test_placement_delivery(tab_id),
+            build_test_removal_delivery(tab_id),
             Delivery::Frame(build_named_frame(&base_render_snapshot, "c")),
         ]
     );
@@ -196,7 +196,7 @@ fn a_frame_taken_notice_answers_once_when_the_requested_frame_is_taken_while_a_n
         Ok(1)
     );
     delivery_sender
-        .try_send(build_test_placement_delivery(tab_id))
+        .try_send(build_test_removal_delivery(tab_id))
         .expect("the event fits");
     assert_eq!(
         delivery_sender.try_send_frame(Delivery::Frame(build_named_frame(
@@ -219,7 +219,7 @@ fn a_frame_taken_notice_answers_once_when_the_requested_frame_is_taken_while_a_n
                 Delivery::Frame(build_named_frame(&base_render_snapshot, "a")),
                 true
             ),
-            (build_test_placement_delivery(tab_id), false),
+            (build_test_removal_delivery(tab_id), false),
             (
                 Delivery::Frame(build_named_frame(&base_render_snapshot, "b")),
                 false
@@ -385,14 +385,14 @@ fn a_dropped_sender_closes_the_queue_after_every_queued_delivery() {
     let (delivery_sender, delivery_receiver) = create_delivery_queue(2);
     let tab_id = TabId::new();
     delivery_sender
-        .try_send(build_test_placement_delivery(tab_id))
+        .try_send(build_test_removal_delivery(tab_id))
         .expect("the event fits");
 
     drop(delivery_sender);
 
     assert_eq!(
         delivery_receiver.recv(),
-        Ok(build_test_placement_delivery(tab_id))
+        Ok(build_test_removal_delivery(tab_id))
     );
     assert_eq!(delivery_receiver.recv(), Err(RecvError));
     assert_eq!(
@@ -410,8 +410,8 @@ fn a_dropped_receiver_refuses_each_delivery_sent_after_the_drop() {
     drop(delivery_receiver);
 
     assert_eq!(
-        delivery_sender.try_send(build_test_placement_delivery(tab_id)),
-        Err(TrySendError::Disconnected(build_test_placement_delivery(
+        delivery_sender.try_send(build_test_removal_delivery(tab_id)),
+        Err(TrySendError::Disconnected(build_test_removal_delivery(
             tab_id
         )))
     );
@@ -460,7 +460,7 @@ fn a_paced_receive_holds_a_frame_and_everything_behind_it_until_a_frame_may_go()
     let ending_notice = EndingNotice::default();
     let tab_id = TabId::new();
     delivery_sender
-        .try_send(build_test_placement_delivery(tab_id))
+        .try_send(build_test_removal_delivery(tab_id))
         .expect("the event fits");
     delivery_sender
         .try_send_frame(Delivery::Frame(build_named_frame(
@@ -469,12 +469,12 @@ fn a_paced_receive_holds_a_frame_and_everything_behind_it_until_a_frame_may_go()
         )))
         .expect("the frame fits");
     delivery_sender
-        .try_send(build_test_placement_delivery(tab_id))
+        .try_send(build_test_removal_delivery(tab_id))
         .expect("the event behind the frame fits");
 
     assert_eq!(
         delivery_receiver.recv_paced(None, false, &ending_notice),
-        PacedReceive::Delivery(build_test_placement_delivery(tab_id)),
+        PacedReceive::Delivery(build_test_removal_delivery(tab_id)),
         "an event at the head goes while no frame may go"
     );
     assert_eq!(
@@ -516,7 +516,7 @@ fn a_paced_receive_holds_a_frame_and_everything_behind_it_until_a_frame_may_go()
     );
     assert_eq!(
         delivery_receiver.recv_paced(None, false, &ending_notice),
-        PacedReceive::Delivery(build_test_placement_delivery(tab_id))
+        PacedReceive::Delivery(build_test_removal_delivery(tab_id))
     );
 }
 
@@ -641,13 +641,13 @@ fn a_paced_receive_on_an_empty_queue_takes_a_delivery_put_on_it_before_its_deadl
 
     let sending_thread = thread::spawn(move || {
         delivery_sender
-            .try_send(build_test_placement_delivery(tab_id))
+            .try_send(build_test_removal_delivery(tab_id))
             .expect("the event fits");
         delivery_sender
     });
     assert_eq!(
         delivery_receiver.recv_paced(Some(wait_deadline), false, &ending_notice),
-        PacedReceive::Delivery(build_test_placement_delivery(tab_id))
+        PacedReceive::Delivery(build_test_removal_delivery(tab_id))
     );
     assert!(
         Instant::now() < wait_deadline,

@@ -26,6 +26,7 @@ use crate::render::{
 use crate::snapshot::{
     ImagePlacementSnapshot, PanePlacementPresentation, PaneSnapshot, RenderSnapshot,
 };
+use crate::theme::get_color_channels;
 
 /// The text a client paints when it cannot display terminal image pixels.
 pub const TERMINAL_IMAGE_UNAVAILABLE: &str = "terminal image unavailable";
@@ -148,14 +149,20 @@ pub fn build_image_cell_snapshot(
         });
     }
 
-    for (pane_snapshot, placed_content_rect) in list_visible_layout_area_panes(
-        render_snapshot,
-        &render_snapshot
-            .session_snapshot
-            .active_tab_snapshot
-            .layout_area,
-        frame_geometry.get_layout_origin(),
-    ) {
+    let raised_pane_ids = &frame_geometry.viewer_chrome.raised_pane_ids;
+    let list_tiled_panes = || {
+        list_visible_layout_area_panes(
+            render_snapshot,
+            &render_snapshot
+                .session_snapshot
+                .active_tab_snapshot
+                .layout_area,
+            frame_geometry.get_layout_origin(),
+        )
+    };
+    for (pane_snapshot, placed_content_rect) in list_tiled_panes()
+        .filter(|(pane_snapshot, _)| !raised_pane_ids.contains(&pane_snapshot.pane_id))
+    {
         write_pane_cell_states(
             pane_snapshot,
             placed_content_rect,
@@ -176,16 +183,46 @@ pub fn build_image_cell_snapshot(
         screen_area,
         &mut cell_states,
     )?;
+    for raised_area in frame_geometry.list_raised_pane_areas() {
+        reset_cell_states(raised_area, screen_area, &mut cell_states)?;
+    }
+    for (pane_snapshot, placed_content_rect) in list_tiled_panes()
+        .filter(|(pane_snapshot, _)| raised_pane_ids.contains(&pane_snapshot.pane_id))
+    {
+        write_pane_cell_states(
+            pane_snapshot,
+            placed_content_rect,
+            placed_content_rect,
+            screen_area,
+            &mut cell_states,
+        )?;
+        if frame_geometry
+            .list_placement_hover_tint_areas(FrameLayer::ActiveTab)
+            .contains(&placed_content_rect)
+        {
+            write_placement_hover_tint_cell_states(
+                &[placed_content_rect],
+                screen_area,
+                &mut cell_states,
+            )?;
+        }
+    }
+    let raised_markers: Vec<PeerCursorMarker> = frame_geometry
+        .peer_cursor_markers
+        .list_layer_markers(FrameLayer::ActiveTab)
+        .iter()
+        .filter(|peer_cursor_marker| raised_pane_ids.contains(&peer_cursor_marker.pane_id))
+        .copied()
+        .collect();
+    write_peer_cursor_marker_cell_states(&raised_markers, screen_area, &mut cell_states)?;
     for (floating_pane_index, placed_floating_pane) in
         frame_geometry.placed_floating_panes.iter().enumerate()
     {
-        let outer_cell_area = placed_floating_pane.outer_area.intersection(screen_area);
-        for screen_row in outer_cell_area.top()..outer_cell_area.bottom() {
-            for screen_column in outer_cell_area.left()..outer_cell_area.right() {
-                let cell_index = compute_cell_index(screen_area, screen_column, screen_row)?;
-                cell_states[cell_index] = ImageCellState::default();
-            }
-        }
+        reset_cell_states(
+            placed_floating_pane.outer_area,
+            screen_area,
+            &mut cell_states,
+        )?;
         for (pane_snapshot, content_area, visible_content_area) in
             placed_floating_pane.list_visible_panes(render_snapshot)
         {
@@ -217,6 +254,24 @@ pub fn build_image_cell_snapshot(
         screen_area,
         cell_states,
     })
+}
+
+/// Make each cell of `cell_states`, the row-major cells of `screen_area`,
+/// inside `area` a blank cell. Returns `None` only when a cell index does not
+/// fit in `usize`.
+fn reset_cell_states(
+    area: RatatuiRect,
+    screen_area: RatatuiRect,
+    cell_states: &mut [ImageCellState],
+) -> Option<()> {
+    let cell_area = area.intersection(screen_area);
+    for screen_row in cell_area.top()..cell_area.bottom() {
+        for screen_column in cell_area.left()..cell_area.right() {
+            let cell_index = compute_cell_index(screen_area, screen_column, screen_row)?;
+            cell_states[cell_index] = ImageCellState::default();
+        }
+    }
+    Some(())
 }
 
 /// Set the background of each cell of `cell_states`, the row-major cells of
@@ -263,8 +318,16 @@ fn write_peer_cursor_marker_cell_states(
             peer_cursor_marker.position.x,
             peer_cursor_marker.position.y,
         )?;
-        let (text_red, text_green, text_blue) = peer_cursor_marker.client_color.text_color;
-        let (fill_red, fill_green, fill_blue) = peer_cursor_marker.client_color.fill_color;
+        let Some((text_red, text_green, text_blue)) =
+            get_color_channels(peer_cursor_marker.client_color.text_color)
+        else {
+            continue;
+        };
+        let Some((fill_red, fill_green, fill_blue)) =
+            get_color_channels(peer_cursor_marker.client_color.fill_color)
+        else {
+            continue;
+        };
         let cell_style = &mut cell_states[cell_index].style;
         cell_style.set_foreground_color(CellColor::Rgb(text_red, text_green, text_blue));
         cell_style.set_background_color(CellColor::Rgb(fill_red, fill_green, fill_blue));
@@ -472,6 +535,9 @@ pub fn build_image_paints(frame_geometry: &FrameGeometry<'_>) -> Vec<ImagePaint>
             &mut image_paints,
         );
     }
+    image_paints.retain(|image_paint| {
+        !frame_geometry.is_under_raised_pane(image_paint.pane_id, image_paint.target_area)
+    });
     for (floating_pane_index, placed_floating_pane) in placed_floating_panes.iter().enumerate() {
         for (pane_snapshot, content_area, visible_content_area) in
             placed_floating_pane.list_visible_panes(render_snapshot)
@@ -615,14 +681,16 @@ pub(crate) fn compute_image_placeholder_rects(
             placed_content_rect,
             screen_area,
         ) {
-            if should_show_image_placeholder(
-                pane_snapshot.pane_id,
-                image_placement_snapshot,
-                target_area,
-                &frame_geometry.placed_floating_panes,
-                image_mode,
-                unavailable_image_keys,
-            ) {
+            if !frame_geometry.is_under_raised_pane(pane_snapshot.pane_id, target_area)
+                && should_show_image_placeholder(
+                    pane_snapshot.pane_id,
+                    image_placement_snapshot,
+                    target_area,
+                    &frame_geometry.placed_floating_panes,
+                    image_mode,
+                    unavailable_image_keys,
+                )
+            {
                 placeholder_rects.push(target_area);
             }
         }

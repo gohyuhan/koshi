@@ -457,8 +457,8 @@ fn a_session_replacing_its_image_earns_a_row_that_could_not_be_asked() {
                     session_id: Some(restarting_session_id),
                     build: ServerBuild::Unreachable {
                         detail: format!(
-                            "IPC unavailable: session {restarting_session_id} is restarting; \
-                             ask again in a moment"
+                            "IPC unavailable: session {restarting_session_id} is restarting. \
+                             Ask again in a moment."
                         ),
                     },
                 },
@@ -467,7 +467,7 @@ fn a_session_replacing_its_image_earns_a_row_that_could_not_be_asked() {
             unread_path_count: 0,
             gap_notes: vec![format!(
                 "session {restarting_session_id} did not answer: IPC unavailable: session \
-                 {restarting_session_id} is restarting; ask again in a moment"
+                 {restarting_session_id} is restarting. Ask again in a moment."
             )],
         }
     );
@@ -510,8 +510,7 @@ fn an_id_two_folders_of_the_shared_directory_advertise_earns_a_row_that_could_no
             session_id: Some(duplicated_session_id),
             build: ServerBuild::Unreachable {
                 detail: format!(
-                    "IPC unavailable: session {duplicated_session_id} is advertised 2 times in \
-                     the shared directory, by user id {own_user_id}; koshi reaches none of them"
+                    "IPC unavailable: Session {duplicated_session_id} is advertised 2 times in the shared directory, by user id {own_user_id}. koshi reaches none of them"
                 ),
             },
         }]

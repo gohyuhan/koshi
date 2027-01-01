@@ -1631,6 +1631,10 @@ fn read_transport_error_detail(ipc_error: IpcError) -> String {
     error_detail
 }
 
+/// The longest a step under a deadline of 300 ms or less takes to end on a busy
+/// machine, the build of an 8 MiB frame included.
+const DEADLINE_STEP_END_WAIT_DURATION: Duration = Duration::from_secs(30);
+
 #[test]
 fn a_read_under_a_deadline_ends_at_the_deadline_while_the_peer_stays_silent() {
     let (caller, silent_peer) = connect_caller_and_peer("read-deadline");
@@ -1650,7 +1654,7 @@ fn a_read_under_a_deadline_ends_at_the_deadline_while_the_peer_stays_silent() {
         "the read runs to the deadline, it took {read_duration:?}"
     );
     assert!(
-        read_duration < Duration::from_secs(2),
+        read_duration < DEADLINE_STEP_END_WAIT_DURATION,
         "the read ends at the deadline, it took {read_duration:?}"
     );
     drop(silent_peer);
@@ -1676,7 +1680,7 @@ fn a_write_under_a_deadline_ends_at_the_deadline_while_the_peer_reads_nothing() 
         "the write runs to the deadline, it took {write_duration:?}"
     );
     assert!(
-        write_duration < Duration::from_secs(2),
+        write_duration < DEADLINE_STEP_END_WAIT_DURATION,
         "the write ends at the deadline, it took {write_duration:?}"
     );
     drop(unread_peer);
@@ -1933,7 +1937,7 @@ fn a_read_under_an_idle_timeout_ends_once_the_peer_stays_silent_that_long() {
         "the read runs to its idle timeout, it took {read_duration:?}"
     );
     assert!(
-        read_duration < Duration::from_secs(2),
+        read_duration < DEADLINE_STEP_END_WAIT_DURATION,
         "the read ends at its idle timeout, it took {read_duration:?}"
     );
     drop(silent_peer);

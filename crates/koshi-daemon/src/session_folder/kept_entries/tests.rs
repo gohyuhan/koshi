@@ -1025,7 +1025,7 @@ fn a_folder_shows_its_own_attributes_while_watched_and_another_time_when_no_watc
         Some(12),
         started,
     );
-    assert_eq!(show_folder(&mut kept), with_time("f1", 42));
+    assert_eq!(show_folder(&mut kept), with_time("f1", 44));
     // A change of a name in the folder brings the folder's new attributes.
     kept.apply_watch_record(&make_entry_record(
         12,
@@ -1034,7 +1034,7 @@ fn a_folder_shows_its_own_attributes_while_watched_and_another_time_when_no_watc
         EntryChangeKind::Created,
         Some(make_attributes("v1")),
     ));
-    assert_eq!(show_folder(&mut kept), with_time("f2", 42));
+    assert_eq!(show_folder(&mut kept), with_time("f2", 46));
     // A change that the folder above reports, and one of the folder itself.
     kept.apply_watch_record(&make_entry_record(
         11,
@@ -1043,20 +1043,20 @@ fn a_folder_shows_its_own_attributes_while_watched_and_another_time_when_no_watc
         EntryChangeKind::AttributesChanged,
         Some(make_folder_attributes("f3")),
     ));
-    assert_eq!(show_folder(&mut kept), with_time("f3", 42));
+    assert_eq!(show_folder(&mut kept), with_time("f3", 46));
     kept.apply_watch_record(&FileServiceWatchRecord::FolderChanged {
         watch_number: 12,
         folder_path_names: path_names(&["folder"]),
         folder_attributes: Some(make_folder_attributes("f4")),
         last_answer_number: 0,
     });
-    assert_eq!(show_folder(&mut kept), with_time("f4", 42));
+    assert_eq!(show_folder(&mut kept), with_time("f4", 46));
     // The watch ends: the time changes, and the next use lists the folder.
     kept.apply_watch_record(&FileServiceWatchRecord::WatchEnded {
         watch_number: 12,
         folder_path_names: path_names(&["folder"]),
     });
-    assert_eq!(show_folder(&mut kept), with_time("f4", 43));
+    assert_eq!(show_folder(&mut kept), with_time("f4", 47));
     assert_eq!(
         plan_in_folder(&mut kept, "a.txt"),
         KeptEntryPlan::ListParentFolder
@@ -2220,4 +2220,61 @@ fn a_crossed_listing_drops_the_names_that_desk_no_longer_has() {
         plan_in_folder(&mut kept_entries, "other.txt"),
         KeptEntryPlan::NotFound
     );
+}
+
+#[test]
+fn each_change_of_the_names_of_a_folder_changes_its_shown_modified_time() {
+    let folder_path_names = path_names(&["folder"]);
+    let mut kept_entries = watched_store();
+    let read_shown_time = |kept_entries: &KeptEntries| {
+        let mut folder_attributes = make_folder_attributes("f2");
+        kept_entries.mark_folder_time(&folder_path_names, &mut folder_attributes);
+        folder_attributes.modified_time_unix_ns
+    };
+    let apply_record = |kept_entries: &mut KeptEntries, entry_name, change_kind, attributes| {
+        kept_entries.apply_watch_record(&make_entry_record(
+            12,
+            &["folder"],
+            entry_name,
+            change_kind,
+            attributes,
+        ));
+    };
+    assert_eq!(read_shown_time(&kept_entries), 42);
+
+    let attributes = Some(make_attributes("v1"));
+    apply_record(
+        &mut kept_entries,
+        "a",
+        EntryChangeKind::Created,
+        attributes.clone(),
+    );
+    assert_eq!(read_shown_time(&kept_entries), 44);
+    apply_record(
+        &mut kept_entries,
+        "b",
+        EntryChangeKind::Created,
+        attributes.clone(),
+    );
+    assert_eq!(read_shown_time(&kept_entries), 46);
+    apply_record(
+        &mut kept_entries,
+        "b",
+        EntryChangeKind::ContentChanged,
+        attributes,
+    );
+    assert_eq!(read_shown_time(&kept_entries), 46);
+    apply_record(&mut kept_entries, "a", EntryChangeKind::Removed, None);
+    assert_eq!(read_shown_time(&kept_entries), 48);
+
+    kept_entries.store_listing_answer(
+        &[make_listing(
+            &["folder"],
+            vec![make_entry("notes.txt", "v1")],
+            Some(13),
+        )],
+        1,
+        kept_entries.read_stamp(),
+    );
+    assert_eq!(read_shown_time(&kept_entries), 50);
 }

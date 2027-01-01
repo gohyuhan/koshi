@@ -116,8 +116,7 @@ pub fn complete_pending_join(
         None => settled_server.ok_or_else(|| {
             PendingJoinError::Unanswered(DialError::Refused(CliError::Runtime {
                 detail: format!(
-                    "{} was forgotten or changed while it let this machine in; run `koshi invite` \
-                     there again, then `koshi join --invite` here",
+                    "{} was forgotten or changed while it let this machine in. Run `koshi invite` there again, then `koshi join --invite` here.",
                     format_saved_server_label(saved_server)
                 ),
             }))
@@ -378,7 +377,7 @@ fn build_join_refusal(invite_refusal: &InviteRefusal, server_label: &str) -> Cli
         }
     };
     CliError::AccessRefused {
-        detail: format!("{refusal_cause}; run `koshi invite` on {server_label} again"),
+        detail: format!("{refusal_cause}. Run `koshi invite` on {server_label} again."),
     }
 }
 

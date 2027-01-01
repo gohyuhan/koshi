@@ -10,6 +10,8 @@ use std::time::Instant;
 
 use koshi_core::text::sanitize_reported_text;
 
+use crate::open_file_limit::restore_open_file_limit_in_child;
+
 #[cfg(test)]
 mod tests;
 
@@ -85,7 +87,7 @@ pub(crate) fn run_tool_by_deadline(
         Some(_) => Stdio::piped(),
         None => Stdio::null(),
     };
-    tool_command
+    restore_open_file_limit_in_child(&mut tool_command)
         .stdin(standard_input)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

@@ -34,7 +34,7 @@ use koshi_layout::placement::{
 use koshi_layout::tree::LayoutNode;
 use thiserror::Error;
 
-use crate::client::Client;
+use crate::client::{Client, SmallestViewerSize};
 use crate::error::FloatingSetError;
 use crate::session::cascade::{
     list_floating_pane_focused_client_rects, list_focused_client_rects, remove_pane_from_tab,
@@ -1089,7 +1089,9 @@ pub fn list_following_client_ids(
 /// per-axis minimum pane area ([`Client::get_pane_area`]) of every attached
 /// client of `arriving_client_ids`, and of every other attached client, not in
 /// `leaving_client_ids`, whose active tab is `tab_id` or
-/// `landing_viewer_tab_id`. `None` when none of those clients has a pane area.
+/// `landing_viewer_tab_id`. A client that can pan counts only while each of
+/// them can ([`SmallestViewerSize`]). `None` when none of those clients has a
+/// pane area.
 ///
 /// `tab_id` viewed by an `80x22` client that leaves and a `100x30` client
 /// that stays, with a `90x20` client arriving, gives `90x20`.
@@ -1111,8 +1113,9 @@ pub fn compute_tab_size_after_clients_move(
                 || (!leaving_client_ids.contains(&client_id)
                     && (active_tab_id == tab_id || landing_viewer_tab_id == Some(active_tab_id)))
         })
-        .filter_map(Client::get_pane_area)
-        .reduce(Size::compute_minimum_axes)
+        .filter_map(|client| Some((client.can_pan_panes(), client.get_pane_area()?)))
+        .collect::<SmallestViewerSize>()
+        .get_size()
 }
 
 /// The tab sizes a placement of `source_pane_id` into `destination_tab_id`

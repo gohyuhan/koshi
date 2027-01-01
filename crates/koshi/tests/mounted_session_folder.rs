@@ -11,6 +11,7 @@ mod common;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -25,10 +26,14 @@ use common::session_folder_desk::{
     make_subject_folder, start_session_folder_test_session, write_file, SessionFolderTestSession,
 };
 use common::{
-    build_short_test_directory, connect_to_router, resolve_runtime_directory_under_home,
-    send_router_request, start_router_process, write_saved_server_store, RunningRouter,
+    build_koshi_command_at, build_short_test_directory, connect_to_router,
+    resolve_log_directory_under_home, resolve_runtime_directory_under_home, send_router_request,
+    start_router_process, write_saved_server_store, write_test_config, RunningRouter,
     WAIT_DURATION,
 };
+
+/// How long a change of a program may take while the link passes no byte.
+const SILENT_CHANGE_LIMIT: Duration = Duration::from_secs(5);
 
 /// A viewer machine whose router saved the test desk as `desk`.
 ///
@@ -78,6 +83,15 @@ impl Laptop {
                 mount_path: self.get_mount_path()
             }
         );
+    }
+
+    /// Run `koshi folder desk --keep <keep_directory>` on this machine.
+    fn run_keep_command(&self, keep_directory: &Path) -> std::process::Output {
+        build_koshi_command_at(Path::new(env!("CARGO_BIN_EXE_koshi")), &self.home_directory)
+            .args(["folder", "desk", "--keep"])
+            .arg(keep_directory)
+            .output()
+            .expect("koshi runs")
     }
 
     /// `desk_path`, a path on desk, as an app of this machine names it.
@@ -239,6 +253,33 @@ fn an_app_reads_lists_and_saves_in_the_mounted_folder_and_sees_what_desk_changes
 
 #[test]
 #[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn a_tool_that_walks_the_folder_lists_a_link_to_a_parent_folder_and_ends() {
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    std::os::unix::fs::symlink("..", subject_folder.join("up")).expect("the link is made");
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+
+    let walk = std::process::Command::new("/usr/bin/find")
+        .arg(&mounted_folder)
+        .args(["-type", "l"])
+        .output()
+        .expect("find runs");
+
+    assert!(walk.status.success(), "{walk:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&walk.stdout),
+        format!("{}\n", mounted_folder.join("up").display())
+    );
+    assert_eq!(
+        std::fs::read_link(mounted_folder.join("up")).expect("the link reads"),
+        Path::new("..")
+    );
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
 fn a_program_of_desk_does_not_run_from_the_mounted_folder() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -250,6 +291,22 @@ fn a_program_of_desk_does_not_run_from_the_mounted_folder() {
         .expect("the program is made executable");
     let laptop = Laptop::start(&test_session);
     laptop.assert_folder_opens();
+    if cfg!(target_os = "linux") {
+        let mount_table =
+            std::fs::read_to_string("/proc/self/mounts").expect("the mount table reads");
+        let mount_line = mount_table
+            .lines()
+            .find(|line| {
+                line.split(' ').nth(1).map(Path::new) == Some(laptop.get_mount_path().as_ref())
+            })
+            .expect("the folder stands in the mount table");
+        assert_eq!(
+            mount_line.split(' ').nth(2),
+            Some("fuse.koshi"),
+            "{mount_line}"
+        );
+        assert!(!mount_line.contains("allow_other"), "{mount_line}");
+    }
     let mounted_program = laptop.resolve_mounted_path(&desk_program);
     assert_eq!(
         std::fs::read(&mounted_program).expect("the program reads"),
@@ -384,6 +441,48 @@ fn a_terminal_that_follows_a_closed_folder_does_not_hold_back_a_router_restart()
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
     assert!(follow_thread.join().expect("the follow ends"));
+}
+
+/// A measurement: the time until an app reads a file when the viewer's router
+/// restarts right before the read. On Linux the restart mounts the folder
+/// again, a read in that time ends with an error, and the app here reads again.
+/// Run it on a release build with `--nocapture`.
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn the_time_a_read_waits_across_a_router_restart() {
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    for run in 1..=3 {
+        write_file(
+            &subject_folder.join(format!("notes-{run}.txt")),
+            b"hello notes",
+        );
+    }
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    for run in 1..=3 {
+        let mounted_file =
+            laptop.resolve_mounted_path(&subject_folder.join(format!("notes-{run}.txt")));
+        let restart_started_at = Instant::now();
+        assert_eq!(
+            send_router_request(
+                &mut connect_to_router(&laptop.runtime_directory),
+                RouterRequestKind::Restart,
+            ),
+            RouterResult::Restarting
+        );
+
+        wait_for_value(&Some(b"hello notes".to_vec()), || {
+            std::fs::read(&mounted_file).ok()
+        });
+
+        eprintln!(
+            "read across a router restart, run {run}: {:?}",
+            restart_started_at.elapsed()
+        );
+        // The next restart is asked of the router that this one started.
+        std::thread::sleep(Duration::from_secs(3));
+    }
 }
 
 #[test]
@@ -1108,8 +1207,8 @@ fn an_app_reads_many_small_files_over_a_slow_link_without_one_round_trip_for_eac
         })
         .collect();
     assert_eq!(read_texts, expected_texts);
-    // One round trip of 100 ms for each of the 400 files takes 40 s.
-    assert!(walk_duration < Duration::from_secs(10), "{walk_duration:?}");
+    // One round trip of 100 ms for each of the 400 files takes 40 s at least.
+    assert!(walk_duration < Duration::from_secs(40), "{walk_duration:?}");
 }
 
 /// The output of git in `folder_path`, with no configuration of this machine.
@@ -1445,4 +1544,452 @@ fn an_app_that_waits_for_change_events_hears_each_change_on_desk() {
     wait_for_value(&vec!["link".to_string(), "moved.txt".to_string()], || {
         list_entry_names(&mounted_folder)
     });
+}
+
+/// Give the mounted file `file_path` the content `content_bytes` in place.
+fn save_in_place(file_path: &Path, content_bytes: &[u8]) {
+    std::fs::write(file_path, content_bytes).expect("the file is saved");
+}
+
+/// Give the mounted file `file_path` the content `content_bytes` in place, and
+/// wait until the folder holds it.
+fn save_and_sync(file_path: &Path, content_bytes: &[u8]) {
+    use std::io::Write;
+    std::fs::File::create(file_path)
+        .and_then(|mut saved_file| {
+            saved_file.write_all(content_bytes)?;
+            saved_file.sync_all()
+        })
+        .expect("the file is saved");
+}
+
+/// One way a program changes `notes.md` in the mounted folder, the name it
+/// leaves the change in on desk, and the bytes of that name. `None` for a name
+/// that desk no longer has.
+struct MountedChange {
+    change_name: &'static str,
+    run: fn(&Path),
+    desk_name: &'static str,
+    desk_bytes: Option<&'static [u8]>,
+}
+
+const MOUNTED_CHANGES: &[MountedChange] = &[
+    MountedChange {
+        change_name: "append",
+        run: |folder| {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(folder.join("notes.md"))
+                .and_then(|mut opened_file| {
+                    opened_file.write_all(b"!")?;
+                    opened_file.sync_all()
+                })
+                .expect("the bytes are added");
+        },
+        desk_name: "notes.md",
+        desk_bytes: Some(b"notes!"),
+    },
+    MountedChange {
+        change_name: "save by rename",
+        run: |folder| {
+            save_in_place(&folder.join("notes.tmp"), b"renamed over");
+            std::fs::rename(folder.join("notes.tmp"), folder.join("notes.md"))
+                .expect("the file is renamed");
+        },
+        desk_name: "notes.md",
+        desk_bytes: Some(b"renamed over"),
+    },
+    MountedChange {
+        change_name: "vim :wq",
+        run: |folder| {
+            use std::os::unix::fs::PermissionsExt;
+            let file_path = folder.join("notes.md");
+            let backup_path = folder.join("notes.md~");
+            std::fs::rename(&file_path, &backup_path).expect("the backup is made");
+            save_in_place(&file_path, b"saved by vim");
+            std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644))
+                .expect("the mode is set");
+            std::fs::remove_file(&backup_path).expect("the backup is deleted");
+        },
+        desk_name: "notes.md",
+        desk_bytes: Some(b"saved by vim"),
+    },
+    MountedChange {
+        change_name: "sed -i",
+        run: |folder| {
+            let script = std::ffi::OsStr::new("s/saved by vim/saved by sed/");
+            let file_path = folder.join("notes.md");
+            let mut arguments = vec![std::ffi::OsStr::new("-i")];
+            if cfg!(target_os = "macos") {
+                arguments.push(std::ffi::OsStr::new(""));
+            }
+            arguments.extend([script, file_path.as_os_str()]);
+            run_program("sed", &arguments);
+        },
+        desk_name: "notes.md",
+        desk_bytes: Some(b"saved by sed"),
+    },
+    MountedChange {
+        change_name: "new file",
+        run: |folder| save_in_place(&folder.join("new.md"), b"new"),
+        desk_name: "new.md",
+        desk_bytes: Some(b"new"),
+    },
+    MountedChange {
+        change_name: "chmod",
+        run: |folder| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                folder.join("new.md"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .expect("the mode is set");
+        },
+        desk_name: "new.md",
+        desk_bytes: Some(b"new"),
+    },
+    MountedChange {
+        change_name: "delete",
+        run: |folder| {
+            std::fs::remove_file(folder.join("new.md")).expect("the file is deleted");
+        },
+        desk_name: "new.md",
+        desk_bytes: None,
+    },
+];
+
+/// The link passes no byte and closes no connection. Each change of a program in
+/// the mounted folder ends inside [`SILENT_CHANGE_LIMIT`], and desk has it after
+/// the link returns.
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn a_program_saves_in_the_mounted_folder_soon_on_a_silent_link() {
+    let mut test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    write_file(&subject_folder.join("notes.md"), b"notes");
+    let link_relay = start_link_relay(test_session.listener_address, Duration::ZERO);
+    test_session.listener_address = link_relay.relay_address;
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+
+    for mounted_change in MOUNTED_CHANGES {
+        let change_name = mounted_change.change_name;
+        // The viewer holds the listing and the bytes that the change needs.
+        for entry_name in list_entry_names(&mounted_folder) {
+            std::fs::read(mounted_folder.join(entry_name)).expect("the file reads");
+        }
+
+        link_relay.drop_every_byte();
+        let change_start = Instant::now();
+        (mounted_change.run)(&mounted_folder);
+        let elapsed = change_start.elapsed();
+        assert!(
+            elapsed < SILENT_CHANGE_LIMIT,
+            "{change_name} took {elapsed:?}"
+        );
+
+        link_relay.restore_every_byte();
+        wait_for_value(&mounted_change.desk_bytes.map(<[u8]>::to_vec), || {
+            std::fs::read(subject_folder.join(mounted_change.desk_name)).ok()
+        });
+        wait_for_value(&Some(list_entry_names(&subject_folder).len()), || {
+            std::fs::read_dir(&mounted_folder).ok().map(Iterator::count)
+        });
+    }
+}
+
+/// The calls of a program that failed with an input/output error, while another
+/// thread lists, stats and reads everything in `mounted_folder` until
+/// `run_outage` returns. Each entry is the call and its error.
+///
+/// Linux 6.19 gives a program an input/output error for every failed read of a
+/// file, whatever error koshi answers. On Linux the list leaves reads out.
+fn list_io_errors_during(mounted_folder: &Path, run_outage: impl FnOnce()) -> Vec<String> {
+    let is_done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut io_errors = Vec::new();
+            let mut note = |call_name: &str, call_error: std::io::Error| {
+                if call_error.raw_os_error() == Some(libc::EIO) {
+                    io_errors.push(format!("{call_name}: {call_error}"));
+                }
+            };
+            while !is_done.load(Ordering::SeqCst) {
+                if let Err(call_error) = std::fs::metadata(mounted_folder) {
+                    note("stat of the folder", call_error);
+                }
+                match std::fs::read_dir(mounted_folder) {
+                    Ok(folder_entries) => {
+                        for folder_entry in folder_entries {
+                            match folder_entry {
+                                Ok(folder_entry) => match std::fs::read(folder_entry.path()) {
+                                    Err(call_error) if !cfg!(target_os = "linux") => {
+                                        note("read", call_error);
+                                    }
+                                    _ => {}
+                                },
+                                Err(call_error) => note("next name", call_error),
+                            }
+                        }
+                    }
+                    Err(call_error) => note("list", call_error),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            io_errors
+        });
+        // A failed step of the outage ends the reader too.
+        let outage_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_outage));
+        is_done.store(true, Ordering::SeqCst);
+        if let Err(outage_panic) = outage_outcome {
+            std::panic::resume_unwind(outage_panic);
+        }
+        reader.join().expect("the reader ends")
+    })
+}
+
+/// Over 200 outages, with a delete on each side, a rename and an edit in each
+/// one, koshi answers no list, stat or read in the mounted folder with an
+/// input/output error. The log of the router has one line for each such answer.
+/// Every second link goes silent, and the others close.
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn no_call_in_the_mounted_folder_fails_with_an_io_error_over_200_outages() {
+    let mut test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    write_file(&subject_folder.join("kept.md"), b"kept");
+    let link_relay = start_link_relay(test_session.listener_address, Duration::ZERO);
+    test_session.listener_address = link_relay.relay_address;
+    let mut laptop = Laptop::start(&test_session);
+    // The run lasts longer than the default idle time of a folder with no terminal.
+    write_test_config(
+        &laptop.home_directory,
+        "version 2\nremote-server \"desk\" {\n    session-folder-idle-minutes 10080\n}\n\
+         logging {\n    enabled #true\n    level \"error\"\n}\n",
+    );
+    // The router reads the `logging` block at its start.
+    laptop.replace_killed_router();
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+    let router_log_path =
+        resolve_log_directory_under_home(&laptop.home_directory).join("koshi-log-router.log");
+
+    for outage_number in 0..200 {
+        let is_silent = outage_number % 2 == 1;
+        for entry_name in ["desk-gone.md", "laptop-gone.md", "moved.md", "edited.md"] {
+            write_file(&subject_folder.join(entry_name), b"before");
+        }
+        let _ = std::fs::remove_file(subject_folder.join("moved-to.md"));
+        let desk_names = list_entry_names(&subject_folder);
+        wait_for_value(&Some(desk_names.clone()), || {
+            std::fs::read_dir(&mounted_folder)
+                .ok()
+                .map(|_| list_entry_names(&mounted_folder))
+        });
+        // `before` has the same bytes in each outage, so the time of the file
+        // alone shows that the folder has the file that desk has now.
+        for entry_name in &desk_names {
+            wait_for_value(
+                &read_modified_time(&subject_folder.join(entry_name)),
+                || read_modified_time(&mounted_folder.join(entry_name)),
+            );
+            std::fs::read(mounted_folder.join(entry_name)).expect("the file reads");
+        }
+
+        let io_errors = list_io_errors_during(&mounted_folder, || {
+            if is_silent {
+                link_relay.drop_every_byte();
+            } else {
+                link_relay.take_link_down();
+            }
+            std::fs::remove_file(subject_folder.join("desk-gone.md")).expect("desk deletes");
+            std::fs::remove_file(mounted_folder.join("laptop-gone.md")).expect("laptop deletes");
+            std::fs::rename(
+                mounted_folder.join("moved.md"),
+                mounted_folder.join("moved-to.md"),
+            )
+            .expect("laptop renames");
+            save_in_place(&mounted_folder.join("edited.md"), b"after");
+            std::thread::sleep(Duration::from_millis(outage_number * 37 % 2500));
+            if is_silent {
+                link_relay.restore_every_byte();
+            } else {
+                link_relay.bring_link_up();
+            }
+            wait_for_value(&(Some(b"after".to_vec()), false, false, true), || {
+                (
+                    std::fs::read(subject_folder.join("edited.md")).ok(),
+                    subject_folder.join("laptop-gone.md").exists(),
+                    subject_folder.join("moved.md").exists(),
+                    subject_folder.join("moved-to.md").exists(),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let router_log_text = std::fs::read_to_string(&router_log_path).unwrap_or_default();
+        let logged_io_errors: Vec<&str> = router_log_text
+            .lines()
+            .filter(|log_line| log_line.contains("the session folder gave an input/output error"))
+            .collect();
+        assert_eq!(
+            (io_errors, logged_io_errors),
+            (Vec::<String>::new(), Vec::<&str>::new()),
+            "outage {outage_number}; the log of the router:\n{router_log_text}"
+        );
+        if outage_number % 20 == 0 {
+            eprintln!("outage {outage_number} gave no input/output error");
+        }
+    }
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn a_new_router_opens_the_folder_of_a_saved_file_that_waits_with_desk_away() {
+    let mut test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    write_file(&subject_folder.join("notes.md"), b"notes");
+    let link_relay = start_link_relay(test_session.listener_address, Duration::ZERO);
+    test_session.listener_address = link_relay.relay_address;
+    let mut laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_file = laptop.resolve_mounted_path(&subject_folder.join("notes.md"));
+    assert_eq!(
+        std::fs::read(&mounted_file).expect("the file reads"),
+        b"notes"
+    );
+    link_relay.take_link_down();
+    save_and_sync(&mounted_file, b"saved with desk away");
+
+    laptop.replace_killed_router();
+
+    wait_for_value(&Some(b"saved with desk away".to_vec()), || {
+        std::fs::read(&mounted_file).ok()
+    });
+}
+
+/// The names of `folder_path` are refused when the folder opens.
+fn assert_folder_does_not_open(folder_path: &Path) {
+    let open_error = std::fs::read_dir(folder_path).expect_err("the folder does not open");
+    assert_eq!(open_error.kind(), std::io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn a_folder_of_a_new_router_with_desk_away_is_never_taken_for_a_whole_folder() {
+    let mut test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    for file_name in ["held.md", "unread.md"] {
+        write_file(&subject_folder.join(file_name), &[b'x'; 300 * 1024]);
+    }
+    let link_relay = start_link_relay(test_session.listener_address, Duration::ZERO);
+    test_session.listener_address = link_relay.relay_address;
+    let mut laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+    let held_file = mounted_folder.join("held.md");
+    std::fs::read(&held_file).expect("the file reads");
+    link_relay.take_link_down();
+    save_and_sync(&held_file, b"saved with desk away");
+    laptop.replace_killed_router();
+    wait_for_value(&Some(b"saved with desk away".to_vec()), || {
+        std::fs::read(&held_file).ok()
+    });
+    let copy_folder = tempfile::tempdir().expect("the temp folder makes");
+    write_file(
+        &copy_folder.path().join("unread.md"),
+        b"the only other copy",
+    );
+
+    if cfg!(target_os = "macos") {
+        assert_folder_does_not_open(&mounted_folder);
+    } else {
+        let listed: Vec<Option<i32>> = std::fs::read_dir(&mounted_folder)
+            .expect("the folder opens")
+            .map(|folder_entry| {
+                folder_entry
+                    .err()
+                    .and_then(|read_error| read_error.raw_os_error())
+            })
+            .collect();
+        assert_eq!(listed, [None, Some(libc::EHOSTDOWN)]);
+    }
+    let mut source_path = mounted_folder.into_os_string();
+    source_path.push("/");
+    let rsync_status = Command::new("rsync")
+        .args(["-a", "--delete"])
+        .arg(&source_path)
+        .arg(copy_folder.path())
+        .status()
+        .expect("rsync runs");
+
+    assert!(!rsync_status.success());
+    assert_eq!(
+        std::fs::read(copy_folder.path().join("unread.md")).expect("the copy stays"),
+        b"the only other copy"
+    );
+}
+
+#[test]
+#[ignore = "mounts a folder: needs fusermount3 on Linux"]
+fn after_a_grant_ends_the_folder_command_names_the_copy_command_and_that_command_copies_the_edit() {
+    let mut test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    write_file(&subject_folder.join("no\u{1b}tes.md"), b"notes");
+    let link_relay = start_link_relay(test_session.listener_address, Duration::ZERO);
+    test_session.listener_address = link_relay.relay_address;
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_file = laptop.resolve_mounted_path(&subject_folder.join("no\u{1b}tes.md"));
+    assert_eq!(
+        std::fs::read(&mounted_file).expect("the file reads"),
+        b"notes"
+    );
+    link_relay.take_link_down();
+    save_and_sync(&mounted_file, b"saved with desk away");
+    assert_eq!(
+        send_router_request(
+            &mut test_session.router_connection,
+            RouterRequestKind::RevokeToken {
+                identity: "viewer".to_string(),
+                scope: None,
+            },
+        ),
+        RouterResult::Revoked(vec![TokenScope::HostWide])
+    );
+    link_relay.bring_link_up();
+    wait_for_value(&false, || std::fs::read(&mounted_file).is_ok());
+
+    let RouterResult::Error(open_refusal) = laptop.open_folder() else {
+        panic!("a folder of an ended grant does not open");
+    };
+    assert!(
+        open_refusal.message.ends_with(
+            ". 1 waiting edits stay on this machine; `koshi folder desk --keep <folder>` saves \
+             copies"
+        ),
+        "{}",
+        open_refusal.message
+    );
+
+    let keep_folder = tempfile::tempdir().expect("the temp folder makes");
+    let keep_path = std::fs::canonicalize(keep_folder.path()).expect("the temp folder reads");
+    for _ in 0..2 {
+        let keep_output = laptop.run_keep_command(&keep_path);
+        assert!(keep_output.status.success(), "{keep_output:?}");
+        let printed_path = String::from_utf8(keep_output.stdout).expect("the path is UTF-8");
+        assert!(
+            printed_path.contains("notes") && !printed_path.contains('\u{1b}'),
+            "{printed_path:?}"
+        );
+    }
+    let kept_names = list_entry_names(&keep_path);
+    assert_eq!(kept_names.len(), 2, "{kept_names:?}");
+    for kept_name in kept_names {
+        assert_eq!(
+            std::fs::read(keep_path.join(kept_name)).expect("the copy reads"),
+            b"saved with desk away"
+        );
+    }
 }

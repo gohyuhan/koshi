@@ -7,6 +7,7 @@ use clap::CommandFactory;
 use clap::Parser;
 use koshi_config::app_config::parse_app_config;
 use koshi_core::action::{build_core_action_seeds, ActionHandlerReference};
+use koshi_core::command::TogglePaneFullscreenArgs;
 use koshi_core::event::{RejectReason, SEVERAL_CLIENTS_ATTACHED_HELP};
 use koshi_link::error::CliError;
 use std::path::Path;
@@ -1042,6 +1043,7 @@ fn the_command_tree_lists_exactly_the_declared_subcommands() {
     let mut expected_subcommand_names: Vec<String> = [
         "actions",
         "attach",
+        "autostart",
         "close-pane",
         "close-tab",
         "config",
@@ -1076,6 +1078,7 @@ fn the_command_tree_lists_exactly_the_declared_subcommands() {
         "pin-pane",
         "place-pane",
         "previous-tab",
+        "print-environment",
         "remote",
         "resize-pane",
         "restart-servers",
@@ -1118,12 +1121,47 @@ fn start_router_takes_the_runtime_directory_and_needs_it() {
 }
 
 #[test]
+fn autostart_takes_on_with_yes_off_and_status() {
+    for (arguments, expected_command) in [
+        (
+            &["koshi", "autostart", "on"][..],
+            AutostartCommand::On {
+                is_confirmed: false,
+            },
+        ),
+        (
+            &["koshi", "autostart", "on", "--yes"][..],
+            AutostartCommand::On { is_confirmed: true },
+        ),
+        (&["koshi", "autostart", "off"][..], AutostartCommand::Off),
+        (
+            &["koshi", "autostart", "status"][..],
+            AutostartCommand::Status,
+        ),
+    ] {
+        assert_eq!(
+            parse_cli_command(arguments),
+            CliCommand::Autostart {
+                command: expected_command
+            },
+            "{arguments:?}"
+        );
+    }
+    assert_eq!(
+        parse_cli_error(&["koshi", "serve-router", "--registration-file", "F"]).kind(),
+        ErrorKind::MissingRequiredArgument
+    );
+}
+
+#[test]
 fn serve_router_takes_the_wait_for_lock_flag() {
     assert_eq!(
         parse_cli_arguments(&["koshi", "serve-router", "--runtime-dir", "X"]).command,
         Some(CliCommand::ServeRouter {
             runtime_directory: Some(PathBuf::from("X")),
             should_wait_for_lock: false,
+            is_autostarted: false,
+            registration_file: None,
             original_soft_open_file_limit: None,
         })
     );
@@ -1139,6 +1177,8 @@ fn serve_router_takes_the_wait_for_lock_flag() {
         Some(CliCommand::ServeRouter {
             runtime_directory: Some(PathBuf::from("X")),
             should_wait_for_lock: true,
+            is_autostarted: false,
+            registration_file: None,
             original_soft_open_file_limit: None,
         })
     );
@@ -1147,6 +1187,8 @@ fn serve_router_takes_the_wait_for_lock_flag() {
         Some(CliCommand::ServeRouter {
             runtime_directory: None,
             should_wait_for_lock: false,
+            is_autostarted: false,
+            registration_file: None,
             original_soft_open_file_limit: None,
         })
     );
@@ -1166,6 +1208,7 @@ fn serve_session_parses_its_two_positionals_and_every_flag() {
             resume_state_path: None,
             supervisor_token: None,
             supervisor_pid: None,
+            should_read_start_details: false,
         }
     );
     assert_eq!(
@@ -1195,6 +1238,7 @@ fn serve_session_parses_its_two_positionals_and_every_flag() {
             resume_state_path: Some(PathBuf::from("image.bin")),
             supervisor_token: Some(ConnectionToken::from_secret("secret")),
             supervisor_pid: Some(4321),
+            should_read_start_details: false,
         }
     );
 }
@@ -1238,6 +1282,7 @@ fn serve_session_supervisor_pid_takes_the_u32_range_and_nothing_past_it() {
             resume_state_path: None,
             supervisor_token: None,
             supervisor_pid: Some(u32::MAX),
+            should_read_start_details: false,
         }
     );
     assert_eq!(
@@ -1395,7 +1440,8 @@ fn the_help_hides_the_self_run_subcommands_and_attach() {
             "start-router",
             "serve-session",
             "serve-pty-supervisor",
-            "resume-support"
+            "resume-support",
+            "print-environment"
         ]
     );
 }
@@ -1509,7 +1555,8 @@ fn resize_pane_help_renders_its_about_usage_and_flags() {
          place; defaults to the issuing client, else the session's only attached one\n\n      \
          --remote <SERVER>\n          \
          Run this invocation against the machine SERVER names — the name it was saved under, \
-         or the `host:port` it listens on — instead of this one\n\n  \
+         or the `host:port` it listens on — instead of this one. With no command, start a \
+         session there\n\n  \
          -h, --help\n          Print help (see a summary with '-h')\n"
     );
 }
@@ -1913,7 +1960,10 @@ fn toggle_pane_fullscreen_takes_a_client_flag() {
         action_reference,
         ActionReference::from_core_action_name("toggle-pane-fullscreen").expect("valid")
     );
-    assert_eq!(mapped_command, Command::TogglePaneFullscreen);
+    assert_eq!(
+        mapped_command,
+        Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default())
+    );
 }
 
 #[test]
@@ -2725,7 +2775,7 @@ fn floating_pane_dimension_parses_cells_and_percents_and_refuses_the_rest() {
         assert_eq!(
             parse_floating_pane_dimension(refused_size),
             Err(format!(
-                "`{refused_size}` is not a size; give cells from 1 to 65535, like `80`, or a percent, like `60%`"
+                "`{refused_size}` is not a size. Give cells from 1 to 65535, like `80`, or a percent, like `60%`"
             ))
         );
     }
@@ -3579,7 +3629,7 @@ fn action_subcommands_map_to_their_exact_commands() {
         (
             vec!["koshi", "toggle-pane-fullscreen"],
             "toggle-pane-fullscreen",
-            Command::TogglePaneFullscreen,
+            Command::TogglePaneFullscreen(TogglePaneFullscreenArgs::default()),
         ),
         (
             vec!["koshi", "new-tab"],
@@ -5001,6 +5051,7 @@ fn every_id_the_json_output_prints_parses_back_through_its_target_flag() {
         &[koshi_link::discovery::PaneRow {
             pane_id,
             pane_name: None,
+            pane_folder: None,
             layout_area: koshi_link::discovery::PaneRowLayoutArea::Tab {
                 tab_id,
                 tab_name: "editor".to_string(),
@@ -5074,7 +5125,7 @@ fn build_actions_run_request_for(action_reference_text: &str) -> Result<SessionR
 fn every_registered_action_runs_as_its_key_does_or_names_the_verb_that_takes_its_arguments() {
     let action_registry = ActionRegistry::new();
     let action_seeds = build_core_action_seeds();
-    assert_eq!(action_seeds.len(), 110);
+    assert_eq!(action_seeds.len(), 120);
     for (action_reference, action_metadata) in &action_seeds {
         let key_dispatch_plan = koshi_core::resolve::resolve_action_with_scroll_line_count(
             action_reference,
@@ -5102,8 +5153,7 @@ fn every_registered_action_runs_as_its_key_does_or_names_the_verb_that_takes_its
                 assert_eq!(
                     run_error.to_string(),
                     format!(
-                        "invalid arguments: {action_reference} takes arguments; run \
-                         {verb_invocation}"
+                        "invalid arguments: {action_reference} takes arguments. Run {verb_invocation}"
                     )
                 );
                 let verb_name = verb_invocation
@@ -5304,8 +5354,8 @@ fn move_tab_with_several_clients_names_the_tab_flag() {
             help,
         }
         .to_string(),
-        "target matched more than one\n  several clients are attached; \
-         pass --tab <name-or-id>"
+        "target matched more than one\n  several clients are attached. \
+         Pass --tab <name-or-id>"
     );
 }
 
@@ -5324,8 +5374,8 @@ fn lock_with_several_clients_names_the_client_flag() {
             help,
         }
         .to_string(),
-        "target matched more than one\n  several clients are attached; \
-         pass --client <client-id>"
+        "target matched more than one\n  several clients are attached. \
+         Pass --client <client-id>"
     );
 }
 
@@ -5341,7 +5391,7 @@ fn a_bare_new_pane_with_several_clients_names_every_flag_that_picks_its_target()
     assert_eq!(
         help.as_deref(),
         Some(
-            "several clients are attached; pass --pane <pane-id> or --tab <name-or-id> or \
+            "several clients are attached. Pass --pane <pane-id> or --tab <name-or-id> or \
              --client <client-id>"
         )
     );
@@ -5358,7 +5408,7 @@ fn new_tab_naming_its_session_with_several_clients_names_only_the_client_flag() 
 
     assert_eq!(
         help.as_deref(),
-        Some("several clients are attached; pass --client <client-id>")
+        Some("several clients are attached. Pass --client <client-id>")
     );
 }
 
@@ -5367,11 +5417,11 @@ fn a_command_with_no_terminal_attached_names_the_flag_that_replaces_it_or_asks_f
     let help_cases: [(&[&str], &str); 4] = [
         (
             &["koshi", "next-tab"],
-            "the command acts on an attached terminal; attach one first",
+            "the command acts on an attached terminal. Attach one first",
         ),
         (
             &["koshi", "lock"],
-            "the command acts on an attached terminal; attach one first",
+            "the command acts on an attached terminal. Attach one first",
         ),
         (&["koshi", "close-tab"], "pass --tab <name-or-id>"),
         (&["koshi", "close-pane"], "pass --pane <pane-id>"),
@@ -5580,15 +5630,21 @@ fn upload_parses_local_paths() {
 
 #[test]
 fn folder_mounts_a_server_and_close_unmounts_it() {
-    for (argument_values, should_close) in [
-        (vec!["koshi", "folder", "desk"], false),
-        (vec!["koshi", "folder", "desk", "--close"], true),
+    for (argument_values, should_close, keep_directory) in [
+        (vec!["koshi", "folder", "desk"], false, None),
+        (vec!["koshi", "folder", "desk", "--close"], true, None),
+        (
+            vec!["koshi", "folder", "desk", "--keep", "kept"],
+            false,
+            Some(PathBuf::from("kept")),
+        ),
     ] {
         assert_eq!(
             parse_cli_command(&argument_values),
             CliCommand::Folder {
                 server_reference: "desk".to_string(),
                 should_close,
+                keep_directory,
             }
         );
     }

@@ -17,8 +17,8 @@ use std::time::Instant;
 use koshi_ipc::router::RouterResult;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use koshi_ipc::session_folder::{
-    compute_fnv1a_64_hex, SessionFolderChange, SessionFolderEvent, WaitingEdit, WaitingEditAnswer,
-    WaitingEditOutcome, WaitingEditsChange,
+    compute_fnv1a_64_hex, has_stored_edits, resolve_session_folder_state_path, SessionFolderChange,
+    SessionFolderEvent, WaitingEdit, WaitingEditAnswer, WaitingEditOutcome, WaitingEditsChange,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use koshi_ipc::transport::ConnectionCloser;
@@ -151,6 +151,108 @@ impl SessionFolderService {
                 saved_server,
                 stale_mounts_detached: self.stale_mounts_detached.clone(),
             })))
+        }
+    }
+
+    /// Open the folder of `prepared_folder_mount` on a worker thread, and send
+    /// the outcome to `response_sender`. A folder that is opening already
+    /// takes the sender and starts no second thread.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn start_folder_open(
+        &mut self,
+        data_directory: &Path,
+        config_directory: Option<&Path>,
+        prepared_folder_mount: Box<PreparedFolderMount>,
+        router_events_sender: &Sender<RouterEvent>,
+        response_sender: Sender<RouterResult>,
+    ) {
+        let mount_key = prepared_folder_mount.mount_key.clone();
+        let is_already_opening = self.has_open_in_progress(&mount_key);
+        self.add_open_waiter(&mount_key, response_sender);
+        if is_already_opening {
+            return;
+        }
+        let events_sender = router_events_sender.clone();
+        let worker_data_directory = data_directory.to_path_buf();
+        let worker_config_directory = config_directory.map(Path::to_path_buf);
+        let worker_mount_key = mount_key.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("koshi-session-folder-open".to_string())
+            .spawn(move || {
+                let outcome = open_prepared_folder(
+                    &worker_data_directory,
+                    worker_config_directory.as_deref(),
+                    *prepared_folder_mount,
+                    &events_sender,
+                );
+                let event = RouterEvent::SessionFolderOpened {
+                    mount_key: worker_mount_key,
+                    outcome,
+                };
+                if let Err(std::sync::mpsc::SendError(RouterEvent::SessionFolderOpened {
+                    outcome: Ok(mut mounted_folder),
+                    ..
+                })) = events_sender.send(event)
+                {
+                    let _ = mounted_folder.unmount_with_system_command(true);
+                }
+            });
+        if let Err(thread_start_error) = spawn_result {
+            let (open_waiters, _) = self.take_folder_waiters(&mount_key);
+            for response_sender in open_waiters {
+                let _ = response_sender.send(crate::router::build_refused_result(format!(
+                    "the router could not start a thread to open the folder: {thread_start_error}"
+                )));
+            }
+        }
+    }
+
+    /// Open the folder of each saved server whose state folder holds an edit
+    /// that the server does not have. A folder that does not open goes to the
+    /// log at warn level.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn open_folders_with_waiting_edits(
+        &mut self,
+        data_directory: &Path,
+        config_directory: Option<&Path>,
+        router_events_sender: &Sender<RouterEvent>,
+    ) {
+        let server_store = match load_server_store(data_directory) {
+            Ok(server_store) => server_store,
+            Err(load_error) => {
+                tracing::warn!(%load_error, "no session folder with waiting edits was opened");
+                return;
+            }
+        };
+        for saved_server in &server_store.saved_servers {
+            let has_waiting_edits = saved_server.certificate_fingerprint.as_deref().is_some_and(
+                |certificate_fingerprint| {
+                    has_stored_edits(&resolve_session_folder_state_path(
+                        data_directory,
+                        certificate_fingerprint,
+                    ))
+                },
+            );
+            if !has_waiting_edits {
+                continue;
+            }
+            match self.plan_open_folder(data_directory, saved_server.get_server_reference()) {
+                Ok(FolderOpenPlan::Start(prepared_folder_mount)) => {
+                    // No caller waits for this open.
+                    let (response_sender, _) = std::sync::mpsc::channel();
+                    self.start_folder_open(
+                        data_directory,
+                        config_directory,
+                        prepared_folder_mount,
+                        router_events_sender,
+                        response_sender,
+                    );
+                }
+                Ok(FolderOpenPlan::AlreadyMounted(_)) => {}
+                Err(open_error) => {
+                    tracing::warn!(%open_error, "a session folder with waiting edits did not open");
+                }
+            }
         }
     }
 
@@ -454,7 +556,7 @@ impl SessionFolderService {
                 Arc::clone(&mounted_folder_record.mounted_folder.session_folder)
             })
             .ok_or_else(|| {
-                format!("the session folder of {server_reference} is closed; attach again")
+                format!("The session folder of {server_reference} is closed. Attach again.")
             })
     }
 
@@ -939,6 +1041,21 @@ pub fn apply_waiting_edit_answer(
         })
 }
 
+/// Send each of `sent_edits` that still asks whether to send a saved file
+/// ([`SessionFolder::send_waiting_edits`]).
+///
+/// # Errors
+/// The text of a state folder that could not be written.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn send_waiting_edits(
+    session_folder: &SessionFolder,
+    sent_edits: &[koshi_ipc::session_folder::SentWaitingEdit],
+) -> Result<WaitingEditOutcome, String> {
+    session_folder
+        .send_waiting_edits(sent_edits)
+        .map_err(|send_error| send_error.to_string())
+}
+
 /// The saved-server store under `data_directory`, converted first when it is of
 /// an older format.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1045,6 +1162,15 @@ pub(crate) fn open_prepared_folder(
         )
         .map_err(|open_error| format!("the session folder could not open: {open_error}"))?,
     );
+    if let Some((refusal_text, waiting_edit_count)) =
+        session_folder.find_refused_grant_with_waiting_edits()
+    {
+        let server_reference = &prepared_folder_mount.mount_key;
+        return Err(format!(
+            "{refusal_text}. {waiting_edit_count} waiting edits stay on this machine; `koshi \
+             folder {server_reference} --keep <folder>` saves copies"
+        ));
+    }
     session_folder.set_signal_listener(build_signal_listener(
         router_events_sender,
         prepared_folder_mount.server_identity.clone(),

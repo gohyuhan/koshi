@@ -2,15 +2,21 @@
 //! whole-machine grant, make read and change calls on it, open its
 //! watch stream, and close it.
 //!
-//! One call is one call stream. The record of the call goes on the
-//! stream, the write direction ends, and the answer records come
-//! back. A byte range answer streams its bytes between a head record
+//! One call is one call stream. The frame that opens the stream carries
+//! the call, the write direction ends, and the answer records come back.
+//! A call that ends without an answer reads as
+//! [`FileServiceCallError::NotSent`](crate::file_service_client::FileServiceCallError::NotSent)
+//! when its open frame never went to the
+//! link or desk refused its stream. A byte range answer streams its bytes between a head record
 //! and a trailer record. A folder listing answer streams one folder
 //! at a time and ends with a listing-end record.
 //!
 //! At most [`MAX_RUNNING_CALL_COUNT`](koshi_ipc::file_service::MAX_RUNNING_CALL_COUNT)
 //! calls hold a slot at once. A
 //! call over that count waits in this client.
+//!
+//! Each call runs at a [`CallUrgency`](crate::file_service_client::CallUrgency):
+//! desk sends a foreground answer before every background one.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -28,13 +34,15 @@ use koshi_ipc::file_service::{
     MAX_RUNNING_CALL_COUNT, MAX_SMALL_FILE_BYTE_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
 };
 use koshi_ipc::forward_stream::{
-    split_stream_socket, ForwardStreamEngine, ForwardStreamRole, StreamOpenRefusal, StreamSocket,
+    split_stream_socket, CallDelivery, CallDeliveryState, ForwardStreamEngine, ForwardStreamRole,
+    StreamOpenRefusal, StreamRefusal, StreamSocket, StreamUrgency,
 };
 use koshi_ipc::protocol::ConnectionToken;
 use koshi_ipc::remote_wire::{
     is_retryable_refusal, open_remote_connection, OpenedRemoteConnection, RemoteClientFrame,
     RemoteServerFrame, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
 };
+use koshi_ipc::transport::is_io_timeout;
 
 use crate::error::CliError;
 use crate::link_address_watch::start_link_address_watch;
@@ -125,12 +133,14 @@ impl std::error::Error for FileServiceDialError {
 pub enum FileServiceCallError {
     /// Desk refused the call.
     Refused(FileServiceRefusal),
-    /// The connection ended before the answer completed.
+    /// Desk never got the call, or refused its stream before it ran.
+    NotSent(CallNotSentReason),
+    /// The connection ended after the request was written and before the
+    /// answer completed.
     ConnectionEnded,
-    /// The wait for a slot or a socket operation reached its deadline.
+    /// A socket operation reached its deadline after the request was
+    /// written.
     CallTimedOut,
-    /// The connection already holds its stream limit.
-    StreamLimitReached,
     /// The answer held a record shape the call does not expect, or
     /// bytes that do not decode.
     MalformedAnswer {
@@ -149,10 +159,34 @@ impl fmt::Display for FileServiceCallError {
             FileServiceCallError::CallTimedOut => {
                 write!(formatter, "the file service call timed out")
             }
-            FileServiceCallError::StreamLimitReached => {
+            FileServiceCallError::NotSent(CallNotSentReason::ConnectionEnded) => {
+                write!(
+                    formatter,
+                    "the file service connection ended before the call was sent"
+                )
+            }
+            FileServiceCallError::NotSent(CallNotSentReason::SlotWaitTimedOut) => {
+                write!(
+                    formatter,
+                    "the file service call found no free call slot before its deadline"
+                )
+            }
+            FileServiceCallError::NotSent(CallNotSentReason::StreamLimitReached) => {
                 write!(
                     formatter,
                     "the file service connection holds its stream limit"
+                )
+            }
+            FileServiceCallError::NotSent(CallNotSentReason::SendWaitTimedOut) => {
+                write!(
+                    formatter,
+                    "the file service call was not sent before its deadline"
+                )
+            }
+            FileServiceCallError::NotSent(CallNotSentReason::StreamRefused(stream_refusal)) => {
+                write!(
+                    formatter,
+                    "the file service server refused the call before it ran: {stream_refusal:?}"
                 )
             }
             FileServiceCallError::MalformedAnswer { error_detail } => {
@@ -162,6 +196,52 @@ impl fmt::Display for FileServiceCallError {
                 )
             }
         }
+    }
+}
+
+/// Why desk never got a call, or refused it before it ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallNotSentReason {
+    /// The connection was closed, or gave the call no stream, before the
+    /// frame that carries the call went to the link.
+    ConnectionEnded,
+    /// No running-call slot freed up before the call's deadline.
+    SlotWaitTimedOut,
+    /// The connection already holds its stream limit.
+    StreamLimitReached,
+    /// The frame that carries the call did not go to the link before the
+    /// call's deadline, and it left the queue.
+    SendWaitTimedOut,
+    /// Desk refused the call's stream before the call ran.
+    StreamRefused(StreamRefusal),
+}
+
+/// The error payload of a call stream step whose call desk never got, or
+/// refused before it ran. [`call_read_error`] reads it as
+/// [`FileServiceCallError::NotSent`].
+#[derive(Debug)]
+struct CallNotSentError {
+    not_sent_reason: CallNotSentReason,
+}
+
+impl fmt::Display for CallNotSentError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "the call was not sent: {:?}",
+            self.not_sent_reason
+        )
+    }
+}
+
+impl std::error::Error for CallNotSentError {}
+
+impl FileServiceCallError {
+    /// Whether desk never got the call, or refused it before it ran:
+    /// [`FileServiceCallError::NotSent`].
+    #[must_use]
+    pub fn is_unsent(&self) -> bool {
+        matches!(self, FileServiceCallError::NotSent(_))
     }
 }
 
@@ -300,11 +380,15 @@ impl RunningCallSlots {
             .unwrap_or_else(|poison_error| poison_error.into_inner());
         loop {
             if running_call_state.is_closed {
-                return Err(FileServiceCallError::ConnectionEnded);
+                return Err(FileServiceCallError::NotSent(
+                    CallNotSentReason::ConnectionEnded,
+                ));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(FileServiceCallError::CallTimedOut);
+                return Err(FileServiceCallError::NotSent(
+                    CallNotSentReason::SlotWaitTimedOut,
+                ));
             }
             if running_call_state.running_call_count < MAX_RUNNING_CALL_COUNT {
                 running_call_state.running_call_count += 1;
@@ -381,11 +465,114 @@ fn create_client_socket_pair() -> io::Result<(StreamSocket, StreamSocket)> {
     }
 }
 
+/// When desk sends the answer of one call, beside the answers of the other
+/// calls of its connection. [`CallUrgency::FOREGROUND`] answers go before
+/// every background answer. A background call's answer goes only while no
+/// foreground answer has bytes to send, until [`CallUrgency::raise`] makes it
+/// foreground. Clones of a background urgency share one call.
+#[derive(Clone)]
+pub struct CallUrgency {
+    /// The call while it is a background call, or `None` for a foreground call.
+    background_call: Option<Arc<Mutex<BackgroundCall>>>,
+}
+
+/// Where one background call stands.
+#[derive(Default)]
+struct BackgroundCall {
+    /// [`CallUrgency::raise`] made the call foreground.
+    is_raised: bool,
+    /// The engine and the stream id of the call's stream, from its open to its
+    /// end.
+    open_stream: Option<(ForwardStreamEngine, u32)>,
+}
+
+impl CallUrgency {
+    /// A call whose answer desk sends before every background answer.
+    pub const FOREGROUND: CallUrgency = CallUrgency {
+        background_call: None,
+    };
+
+    /// A call whose answer desk sends only while no foreground answer has bytes
+    /// to send.
+    #[must_use]
+    pub fn background() -> CallUrgency {
+        CallUrgency {
+            background_call: Some(Arc::new(Mutex::new(BackgroundCall::default()))),
+        }
+    }
+
+    /// Make the call foreground. A call that has not opened its stream opens
+    /// it as foreground. A call whose stream is open sends
+    /// [`ForwardControlFrame::RaiseStreamUrgency`](koshi_ipc::forward_stream::ForwardControlFrame::RaiseStreamUrgency)
+    /// for it. Does nothing for a foreground call.
+    pub fn raise(&self) {
+        let Some(background_call) = &self.background_call else {
+            return;
+        };
+        let mut background_call = lock_background_call(background_call);
+        if background_call.is_raised {
+            return;
+        }
+        background_call.is_raised = true;
+        if let Some((engine, stream_id)) = &background_call.open_stream {
+            engine.raise_stream_urgency(*stream_id);
+        }
+    }
+}
+
+impl CallUrgency {
+    /// The urgency a call opens with now: [`StreamUrgency::Background`] for a
+    /// background call that no raise reached, else
+    /// [`StreamUrgency::Foreground`].
+    #[must_use]
+    pub fn get_stream_urgency(&self) -> StreamUrgency {
+        match &self.background_call {
+            Some(background_call) if !lock_background_call(background_call).is_raised => {
+                StreamUrgency::Background
+            }
+            _ => StreamUrgency::Foreground,
+        }
+    }
+}
+
+impl fmt::Debug for CallUrgency {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CallUrgency")
+            .field("stream_urgency", &self.get_stream_urgency())
+            .finish()
+    }
+}
+
+fn lock_background_call(
+    background_call: &Mutex<BackgroundCall>,
+) -> std::sync::MutexGuard<'_, BackgroundCall> {
+    background_call
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner())
+}
+
 /// One open call: its client socket end and its running-call slot.
 struct CallStreamSocket {
     socket: StreamSocket,
+    /// The engine of the connection that carries the call.
+    engine: ForwardStreamEngine,
+    /// The stream of the call on that engine.
+    stream_id: u32,
+    /// Where the frame that carries the call stands.
+    call_delivery: CallDelivery,
     deadline: Option<Instant>,
+    /// The urgency the call opened with. Its open stream ends with this socket.
+    call_urgency: CallUrgency,
     _slot_guard: RunningCallSlotGuard,
+}
+
+impl Drop for CallStreamSocket {
+    fn drop(&mut self) {
+        if let Some(background_call) = &self.call_urgency.background_call {
+            lock_background_call(background_call).open_stream = None;
+        }
+    }
 }
 
 impl CallStreamSocket {
@@ -393,17 +580,67 @@ impl CallStreamSocket {
         self.deadline
             .unwrap_or_else(|| Instant::now() + CALL_TIMEOUT_DURATION)
     }
+
+    /// Run `socket_step` until the step deadline. While it waits for the peer,
+    /// the engine checks that the link still answers
+    /// ([`ForwardStreamEngine::check_waiting_link`]).
+    fn run_socket_step(
+        &mut self,
+        mut socket_step: impl FnMut(&StreamSocket, Instant) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let step_deadline = self.step_deadline();
+        let mut seen_read_count = None;
+        let mut check_wait = self.engine.check_waiting_link(&mut seen_read_count);
+        loop {
+            let wake_at = check_wait.map_or(step_deadline, |check_wait| {
+                step_deadline.min(Instant::now() + check_wait)
+            });
+            match socket_step(&self.socket, wake_at) {
+                Err(step_error) if is_io_timeout(&step_error) && wake_at < step_deadline => {
+                    check_wait = self.engine.check_waiting_link(&mut seen_read_count);
+                }
+                step_result => return self.resolve_unanswered_step(step_result),
+            }
+        }
+    }
+
+    /// Give back `step_result`, or, for a step that failed or met the end of
+    /// the stream while desk never got the call or refused it, an error that
+    /// carries a [`CallNotSentError`]. An interrupted step passes through.
+    fn resolve_unanswered_step(&self, step_result: io::Result<usize>) -> io::Result<usize> {
+        let is_unanswered = match &step_result {
+            Ok(step_byte_count) => *step_byte_count == 0,
+            Err(step_error) => step_error.kind() != io::ErrorKind::Interrupted,
+        };
+        if !is_unanswered {
+            return step_result;
+        }
+        let delivery_state = self
+            .engine
+            .settle_unanswered_call_stream(self.stream_id, &self.call_delivery);
+        let not_sent_reason = match delivery_state {
+            CallDeliveryState::Sent => return step_result,
+            CallDeliveryState::Refused(stream_refusal) => {
+                CallNotSentReason::StreamRefused(stream_refusal)
+            }
+            CallDeliveryState::Unsent => match &step_result {
+                Err(step_error) if is_io_timeout(step_error) => CallNotSentReason::SendWaitTimedOut,
+                _ => CallNotSentReason::ConnectionEnded,
+            },
+        };
+        Err(io::Error::other(CallNotSentError { not_sent_reason }))
+    }
 }
 
 impl Read for CallStreamSocket {
     fn read(&mut self, read_buffer: &mut [u8]) -> io::Result<usize> {
-        self.socket.read_before(read_buffer, self.step_deadline())
+        self.run_socket_step(|socket, deadline| socket.read_before(read_buffer, deadline))
     }
 }
 
 impl Write for CallStreamSocket {
     fn write(&mut self, call_bytes: &[u8]) -> io::Result<usize> {
-        self.socket.write_before(call_bytes, self.step_deadline())
+        self.run_socket_step(|socket, deadline| socket.write_before(call_bytes, deadline))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -476,6 +713,7 @@ pub fn dial_file_service_connection_until(
         maximum_remote_version: REMOTE_PROTOCOL_VERSION,
         connection_token: connection_token.clone(),
     };
+    let dial_start = Instant::now();
     let OpenedRemoteConnection {
         frame_reader,
         frame_writer,
@@ -510,6 +748,7 @@ pub fn dial_file_service_connection_until(
                 engine.close_all();
                 return Err(FileServiceDialError::ConnectionClosed);
             };
+            engine.measure_round_trip(dial_start.elapsed());
             Ok(FileServiceConnection {
                 _link_address_watch: start_link_address_watch(
                     local_address,
@@ -558,7 +797,8 @@ impl FileServiceConnection {
     /// Run [`Self::list_root_path_name_lists`] within the caller's deadline.
     ///
     /// # Errors
-    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
+    /// Returns the call error, or on expiry [`FileServiceCallError::CallTimedOut`]
+    /// or [`CallNotSentReason::SlotWaitTimedOut`].
     pub fn list_root_path_name_lists_until(
         &self,
         deadline: Instant,
@@ -600,7 +840,8 @@ impl FileServiceConnection {
     /// Run [`Self::read_entry_attributes`] within the caller's deadline.
     ///
     /// # Errors
-    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
+    /// Returns the call error, or on expiry [`FileServiceCallError::CallTimedOut`]
+    /// or [`CallNotSentReason::SlotWaitTimedOut`].
     pub fn read_entry_attributes_until(
         &self,
         path_names: &[String],
@@ -615,8 +856,9 @@ impl FileServiceConnection {
     /// the caller's deadline.
     ///
     /// # Errors
-    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on
-    /// expiry. A path whose folder does not stand is refused with `NotFound`.
+    /// Returns the call error, or on expiry [`FileServiceCallError::CallTimedOut`]
+    /// or [`CallNotSentReason::SlotWaitTimedOut`]. A path whose folder does not
+    /// stand is refused with `NotFound`.
     pub fn read_entry_state_until(
         &self,
         path_names: &[String],
@@ -650,17 +892,20 @@ impl FileServiceConnection {
             None,
             false,
             Instant::now() + CALL_TIMEOUT_DURATION,
+            &CallUrgency::FOREGROUND,
         )
     }
 
-    /// Run [`Self::list_folder`] within the caller's deadline. A folder with
+    /// Run [`Self::list_folder`] at `call_urgency` within the caller's
+    /// deadline. A folder with
     /// more than `maximum_entry_count` entries is refused with
     /// `TooManyEntries`; `None` lists a folder of every size. With
     /// `should_include_subfolders`, the answer carries the subfolders too,
     /// whether or not the folder's parent was listed just before.
     ///
     /// # Errors
-    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
+    /// Returns the call error, or on expiry [`FileServiceCallError::CallTimedOut`]
+    /// or [`CallNotSentReason::SlotWaitTimedOut`].
     pub fn list_folder_until(
         &self,
         path_names: &[String],
@@ -668,6 +913,7 @@ impl FileServiceConnection {
         maximum_entry_count: Option<u64>,
         should_include_subfolders: bool,
         deadline: Instant,
+        call_urgency: &CallUrgency,
     ) -> Result<Vec<ListedFolder>, FileServiceCallError> {
         let canonical_path_names = canonical_requested_path(path_names, has_drive_roots)?;
         let call_stream = self.open_call_stream(
@@ -677,14 +923,16 @@ impl FileServiceConnection {
                 should_include_subfolders,
             },
             deadline,
+            call_urgency,
         )?;
         read_listing(call_stream, &self.last_answer_number, &canonical_path_names)
     }
 
     /// Read the first [`MAX_SMALL_FILE_BYTE_COUNT`] bytes of each file of
-    /// `folders` with one call. `note_file` gets each file as its answer
-    /// arrives, in the order of the call: the path, and the range answer with the
-    /// bytes, or the refusal. Each read of the call has a separate idle timeout.
+    /// `folders` with one call at `call_urgency`. `note_file` gets each file as
+    /// its answer arrives, in the order of the call: the path, and the range
+    /// answer with the bytes, or the refusal. Each read of the call has a
+    /// separate idle timeout.
     ///
     /// # Errors
     /// [`FileServiceCallError`] for every way the call ends before the answer of
@@ -692,6 +940,7 @@ impl FileServiceConnection {
     pub fn read_small_files(
         &self,
         folders: &[SmallFilesOfFolder],
+        call_urgency: &CallUrgency,
         mut note_file: impl FnMut(&[String], Result<(FileRangeAnswer, &[u8]), FileServiceRefusal>),
     ) -> Result<(), FileServiceCallError> {
         let mut call_stream = self.open_call_stream(
@@ -699,6 +948,7 @@ impl FileServiceConnection {
                 folders: folders.to_vec(),
             },
             Instant::now() + CALL_TIMEOUT_DURATION,
+            call_urgency,
         )?;
         call_stream.deadline = None;
         read_small_file_answers(
@@ -732,14 +982,16 @@ impl FileServiceConnection {
             byte_count,
             output_writer,
             None,
+            &CallUrgency::FOREGROUND,
         )
     }
 
-    /// Run [`Self::read_byte_range`] within the caller's deadline.
-    /// With `None`, each read has a separate idle timeout.
+    /// Run [`Self::read_byte_range`] at `call_urgency` within the caller's
+    /// deadline. With `None`, each read has a separate idle timeout.
     ///
     /// # Errors
-    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
+    /// Returns the call error, or on expiry [`FileServiceCallError::CallTimedOut`]
+    /// or [`CallNotSentReason::SlotWaitTimedOut`].
     pub fn read_byte_range_until(
         &self,
         path_names: &[String],
@@ -747,6 +999,7 @@ impl FileServiceConnection {
         byte_count: u64,
         output_writer: &mut dyn Write,
         deadline: Option<Instant>,
+        call_urgency: &CallUrgency,
     ) -> Result<FileRangeAnswer, FileServiceCallError> {
         let mut call_stream = self.open_call_stream(
             &FileServiceCall::ReadRange {
@@ -755,6 +1008,7 @@ impl FileServiceConnection {
                 byte_count,
             },
             deadline.unwrap_or_else(|| Instant::now() + CALL_TIMEOUT_DURATION),
+            call_urgency,
         )?;
         call_stream.deadline = deadline;
         read_range_answer(
@@ -782,7 +1036,8 @@ impl FileServiceConnection {
     /// Run [`Self::read_link_target_names`] within the caller's deadline.
     ///
     /// # Errors
-    /// Returns the call error or [`FileServiceCallError::CallTimedOut`] on expiry.
+    /// Returns the call error, or on expiry [`FileServiceCallError::CallTimedOut`]
+    /// or [`CallNotSentReason::SlotWaitTimedOut`].
     pub fn read_link_target_names_until(
         &self,
         path_names: &[String],
@@ -894,6 +1149,7 @@ impl FileServiceConnection {
                     entry_times,
                 },
                 Instant::now() + CALL_TIMEOUT_DURATION,
+                &CallUrgency::FOREGROUND,
             )
             .map_err(FileServiceStreamWriteError::Call)?;
         call_stream.deadline = None;
@@ -1082,21 +1338,27 @@ impl FileServiceConnection {
     /// toward the connection's streams, not its running calls.
     ///
     /// # Errors
-    /// [`FileServiceCallError::ConnectionEnded`] or
-    /// [`FileServiceCallError::StreamLimitReached`] when the stream
-    /// cannot open.
+    /// [`FileServiceCallError::NotSent`] with
+    /// [`CallNotSentReason::ConnectionEnded`] or
+    /// [`CallNotSentReason::StreamLimitReached`] when the stream cannot open.
     pub fn open_watch_stream(&self) -> Result<StreamSocket, FileServiceCallError> {
+        let build_connection_ended =
+            |_| FileServiceCallError::NotSent(CallNotSentReason::ConnectionEnded);
         let (engine_end_socket, client_end_socket) =
-            create_client_socket_pair().map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        let split_socket = split_stream_socket(engine_end_socket)
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
+            create_client_socket_pair().map_err(build_connection_ended)?;
+        let split_socket =
+            split_stream_socket(engine_end_socket).map_err(build_connection_ended)?;
         match self.engine.open_watch_stream(split_socket) {
             Ok(_) => {}
             Err(StreamOpenRefusal::StreamLimitReached) => {
-                return Err(FileServiceCallError::StreamLimitReached);
+                return Err(FileServiceCallError::NotSent(
+                    CallNotSentReason::StreamLimitReached,
+                ));
             }
             Err(StreamOpenRefusal::NotReady { .. } | StreamOpenRefusal::EngineClosed { .. }) => {
-                return Err(FileServiceCallError::ConnectionEnded);
+                return Err(FileServiceCallError::NotSent(
+                    CallNotSentReason::ConnectionEnded,
+                ));
             }
         }
         Ok(client_end_socket)
@@ -1113,6 +1375,13 @@ impl FileServiceConnection {
     #[must_use]
     pub fn get_engine(&self) -> &ForwardStreamEngine {
         &self.engine
+    }
+
+    /// Whether desk went silent on this link, as
+    /// [`ForwardStreamEngine::is_link_silent`] states.
+    #[must_use]
+    pub fn is_link_silent(&self) -> bool {
+        self.engine.is_link_silent()
     }
 
     /// Wake all callers and close the link without waiting for the peer.
@@ -1136,7 +1405,7 @@ impl FileServiceConnection {
         call: &FileServiceCall,
         deadline: Instant,
     ) -> Result<FileServiceAnswer, FileServiceCallError> {
-        let mut call_stream = self.open_call_stream(call, deadline)?;
+        let mut call_stream = self.open_call_stream(call, deadline, &CallUrgency::FOREGROUND)?;
         let answer = read_answer(&mut call_stream, &self.last_answer_number)?;
         match answer {
             FileServiceAnswer::Refused { refusal } => Err(FileServiceCallError::Refused(refusal)),
@@ -1148,50 +1417,82 @@ impl FileServiceConnection {
         &self,
         call: &FileServiceCall,
         deadline: Instant,
+        call_urgency: &CallUrgency,
     ) -> Result<CallStreamSocket, FileServiceCallError> {
-        let call_stream = self.open_call_stream_raw(call, deadline)?;
+        let call_stream = self.open_call_stream_raw(call, deadline, call_urgency)?;
         let _ = call_stream.socket.shutdown_write();
         Ok(call_stream)
     }
 
+    /// Open the stream of `call` at `call_urgency`. The frame that opens the
+    /// stream carries the call. A background call records its open stream
+    /// until the stream ends.
     fn open_call_stream_raw(
         &self,
         call: &FileServiceCall,
         deadline: Instant,
+        call_urgency: &CallUrgency,
     ) -> Result<CallStreamSocket, FileServiceCallError> {
-        let call_record = encode_call_record(call)?;
+        check_call_record_length(call)?;
         let _slot_guard = self.running_call_slots.acquire(deadline)?;
+        let build_connection_ended =
+            |_| FileServiceCallError::NotSent(CallNotSentReason::ConnectionEnded);
         let (engine_end_socket, client_end_socket) =
-            create_client_socket_pair().map_err(|_| FileServiceCallError::ConnectionEnded)?;
+            create_client_socket_pair().map_err(build_connection_ended)?;
         #[cfg(unix)]
         client_end_socket
             .set_non_blocking(true)
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        let split_socket = split_stream_socket(engine_end_socket)
-            .map_err(|_| FileServiceCallError::ConnectionEnded)?;
-        match self.engine.open_call_stream(split_socket) {
-            Ok(_) => {}
-            Err(StreamOpenRefusal::StreamLimitReached) => {
-                return Err(FileServiceCallError::StreamLimitReached);
-            }
-            Err(StreamOpenRefusal::NotReady { .. } | StreamOpenRefusal::EngineClosed { .. }) => {
-                return Err(FileServiceCallError::ConnectionEnded);
-            }
-        }
-        let mut call_stream = CallStreamSocket {
-            socket: client_end_socket,
-            deadline: Some(deadline),
-            _slot_guard,
+            .map_err(build_connection_ended)?;
+        let split_socket =
+            split_stream_socket(engine_end_socket).map_err(build_connection_ended)?;
+        let mut background_call = call_urgency
+            .background_call
+            .as_deref()
+            .map(lock_background_call);
+        let stream_urgency = match &background_call {
+            Some(background_call) if !background_call.is_raised => StreamUrgency::Background,
+            _ => StreamUrgency::Foreground,
         };
-        call_stream
-            .write_all(&call_record)
-            .map_err(|write_error| call_read_error(&write_error))?;
-        Ok(call_stream)
+        let (stream_id, call_delivery) =
+            match self
+                .engine
+                .open_call_stream(split_socket, stream_urgency, call.clone())
+            {
+                Ok(opened_call_stream) => opened_call_stream,
+                Err(StreamOpenRefusal::StreamLimitReached) => {
+                    return Err(FileServiceCallError::NotSent(
+                        CallNotSentReason::StreamLimitReached,
+                    ));
+                }
+                Err(
+                    StreamOpenRefusal::NotReady { .. } | StreamOpenRefusal::EngineClosed { .. },
+                ) => {
+                    return Err(FileServiceCallError::NotSent(
+                        CallNotSentReason::ConnectionEnded,
+                    ));
+                }
+            };
+        if let Some(background_call) = &mut background_call {
+            background_call.open_stream = Some((self.engine.clone(), stream_id));
+        }
+        drop(background_call);
+        Ok(CallStreamSocket {
+            socket: client_end_socket,
+            engine: self.engine.clone(),
+            stream_id,
+            call_delivery,
+            deadline: Some(deadline),
+            call_urgency: call_urgency.clone(),
+            _slot_guard,
+        })
     }
 }
 
-/// Check the framed request before opening a stream or reading any body bytes.
-fn encode_call_record(call: &FileServiceCall) -> Result<Vec<u8>, FileServiceCallError> {
+/// Refuse a call whose record form is longer than
+/// [`MAX_CALL_RECORD_BYTE_COUNT`] before any stream opens: a
+/// `WriteSessionFile` call with [`FileServiceRefusal::InvalidWrittenRanges`],
+/// every other call with [`FileServiceRefusal::InvalidName`].
+fn check_call_record_length(call: &FileServiceCall) -> Result<(), FileServiceCallError> {
     let mut call_record = Vec::new();
     let refusal = match call {
         FileServiceCall::WriteSessionFile { .. } => FileServiceRefusal::InvalidWrittenRanges,
@@ -1202,7 +1503,7 @@ fn encode_call_record(call: &FileServiceCall) -> Result<Vec<u8>, FileServiceCall
     {
         return Err(FileServiceCallError::Refused(refusal));
     }
-    Ok(call_record)
+    Ok(())
 }
 
 impl Drop for FileServiceConnection {
@@ -1442,9 +1743,7 @@ fn read_listing(
                     remaining_subfolder_entry_count =
                         remaining_subfolder_entry_count.saturating_sub(folder_entry_count);
                 } else {
-                    if remaining_subfolder_entry_count == 0
-                        || folder_entry_count > remaining_subfolder_entry_count
-                    {
+                    if folder_entry_count > remaining_subfolder_entry_count {
                         return Err(malformed_answer("subtree exceeds the entry count"));
                     }
                     remaining_subfolder_entry_count -= folder_entry_count;
@@ -1494,6 +1793,12 @@ fn unexpected_answer_error(answer: &FileServiceAnswer) -> FileServiceCallError {
 }
 
 fn call_read_error(read_error: &io::Error) -> FileServiceCallError {
+    let call_not_sent_error = read_error
+        .get_ref()
+        .and_then(|error_payload| error_payload.downcast_ref::<CallNotSentError>());
+    if let Some(call_not_sent_error) = call_not_sent_error {
+        return FileServiceCallError::NotSent(call_not_sent_error.not_sent_reason);
+    }
     match read_error.kind() {
         io::ErrorKind::UnexpectedEof => FileServiceCallError::ConnectionEnded,
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => FileServiceCallError::CallTimedOut,

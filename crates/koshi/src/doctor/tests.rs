@@ -56,6 +56,8 @@ fn build_doctor_context(root_directory: &Path) -> DoctorContext {
         upload_cleanup_days: Some(30),
         attached_clients: None,
         viewer_socket_variables: Vec::new(),
+        autostart_program: None,
+        program_path: None,
     }
 }
 
@@ -158,7 +160,7 @@ fn config_fails_on_a_file_that_does_not_validate() {
                 "invalid config file {}: line 1, column 1: file must declare `version`",
                 config_directory.join("koshi.kdl").display()
             ),
-            help: Some("run koshi config check to see each file".to_string()),
+            help: Some("run `koshi config check` to see each file".to_string()),
             detail: None,
         }
     );
@@ -539,7 +541,7 @@ fn runtime_directory_is_ok_when_it_does_not_exist_yet() {
         DoctorOutcome {
             verdict: Verdict::Ok,
             reason: format!(
-                "{} does not exist yet; koshi creates it under {} when a session starts; KOSHI_RUNTIME_DIR names it",
+                "{} does not exist yet. koshi creates it under {} when a session starts; KOSHI_RUNTIME_DIR names it",
                 doctor_context.runtime_directory.as_deref().unwrap().display(),
                 test_directory.path().display()
             ),
@@ -587,11 +589,11 @@ fn runtime_directory_fails_on_a_mode_other_than_700() {
         DoctorOutcome {
             verdict: Verdict::Fail,
             reason: format!(
-                "{} has mode 755; koshi serves a session socket only from a directory with mode 700; KOSHI_RUNTIME_DIR names it",
+                "{} has mode 755. koshi serves a session socket only from a directory with mode 700; KOSHI_RUNTIME_DIR names it",
                 runtime_directory_path.display()
             ),
             help: Some(format!(
-                "run chmod 700 {}",
+                "run `chmod 700 {}`",
                 runtime_directory_path.display()
             )),
             detail: None,
@@ -803,7 +805,7 @@ fn router_fails_when_none_runs_beside_a_session() {
             DoctorOutcome {
                 verdict: Verdict::Fail,
                 reason: expected_reason.to_string(),
-                help: Some("run: koshi list-sessions".to_string()),
+                help: Some("run `koshi list-sessions`".to_string()),
                 detail: None,
             }
         );
@@ -829,7 +831,7 @@ fn router_fails_when_none_runs_and_remote_access_is_on() {
             reason: "no router runs, so nothing listens on 127.0.0.1:7654, the `remote-listen` \
                      address of koshi.kdl"
                 .to_string(),
-            help: Some("run: koshi list-sessions".to_string()),
+            help: Some("run `koshi list-sessions`".to_string()),
             detail: None,
         }
     );
@@ -838,7 +840,7 @@ fn router_fails_when_none_runs_and_remote_access_is_on() {
         DoctorOutcome {
             verdict: Verdict::Warn,
             reason: "no router runs, so nothing is listening".to_string(),
-            help: Some("follow the router row's help, then run: koshi doctor".to_string()),
+            help: Some("follow the router row's help, then run `koshi doctor`".to_string()),
             detail: None,
         }
     );
@@ -856,7 +858,7 @@ fn router_fails_on_a_router_of_koshi_0_4_0_and_names_restart_servers() {
             verdict: Verdict::Fail,
             reason: "the running router runs koshi 0.4.0 or older, which this koshi cannot talk to"
                 .to_string(),
-            help: Some("run: koshi restart-servers".to_string()),
+            help: Some("run `koshi restart-servers`".to_string()),
             detail: None,
         }
     );
@@ -882,8 +884,7 @@ fn router_fails_when_a_listening_router_did_not_answer_and_names_the_command_end
             verdict: Verdict::Fail,
             reason: "a router is listening and did not answer".to_string(),
             help: Some(format!(
-                "{expected_router_ending_step}; every session keeps running, and a session or the next koshi \
-                 command starts a router"
+                "{expected_router_ending_step}. Every session keeps running, and a session or the next koshi command starts a router."
             )),
             detail: Some("connection refused".to_string()),
         }
@@ -905,8 +906,7 @@ fn router_fails_when_a_listening_router_did_not_answer_and_its_process_id_is_unk
             verdict: Verdict::Fail,
             reason: "a router is listening and did not answer".to_string(),
             help: Some(
-                "end the koshi router process; every session keeps running, and a session or the next koshi \
-                 command starts a router"
+                "end the koshi router process. Every session keeps running, and a session or the next koshi command starts a router."
                     .to_string()
             ),
             detail: Some("connection refused".to_string()),
@@ -945,7 +945,7 @@ fn log_directory_is_ok_when_it_does_not_exist_yet() {
         DoctorOutcome {
             verdict: Verdict::Ok,
             reason: format!(
-                "{} does not exist yet; koshi creates it under {} when logging is on",
+                "{} does not exist yet. koshi creates it under {} when logging is on",
                 doctor_context.log_directory.as_deref().unwrap().display(),
                 test_directory.path().display()
             ),
@@ -1034,8 +1034,7 @@ fn session_log_file_reports_the_name_shape_when_run_outside_a_pane() {
         check_session_log_file(&doctor_context),
         DoctorOutcome {
             verdict: Verdict::Ok,
-            reason: "not inside a koshi pane; each session writes koshi-log-<session-id>.log in \
-                     the log directory, and koshi list-sessions names the id"
+            reason: "not inside a koshi pane. Each session writes koshi-log-<session-id>.log in the log directory, and `koshi list-sessions` names the id"
                 .to_string(),
             help: None,
             detail: None,
@@ -1056,7 +1055,7 @@ fn session_log_file_warns_when_the_in_session_identity_is_unreadable() {
             verdict: Verdict::Warn,
             reason: "the session's log file cannot be named: KOSHI_SESSION_ID is not a uuid"
                 .to_string(),
-            help: Some("run koshi doctor from a shell koshi started, or unset KOSHI".to_string()),
+            help: Some("run `koshi doctor` from a shell koshi started, or unset KOSHI".to_string()),
             detail: None,
         }
     );
@@ -1437,7 +1436,7 @@ fn remote_listener_warns_when_the_file_changed_since_the_router_started() {
                  no remote listen address",
                 build_router_config_file_path().display()
             ),
-            help: Some("run: koshi invite".to_string()),
+            help: Some("run `koshi invite`".to_string()),
             detail: None,
         }
     );
@@ -1459,13 +1458,13 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
         DoctorOutcome {
             verdict: Verdict::Warn,
             reason: format!(
-                "the router serves 127.0.0.1:7654 with the certificate fingerprint sha256:{}; {} \
+                "the router serves 127.0.0.1:7654 with the certificate fingerprint sha256:{}. {} \
                  names the remote listen address 0.0.0.0:7654, and the running router listens on \
                  the remote listen address 127.0.0.1:7654",
                 "a".repeat(64),
                 build_router_config_file_path().display()
             ),
-            help: Some("run: koshi invite".to_string()),
+            help: Some("run `koshi invite`".to_string()),
             detail: None,
         }
     );
@@ -1476,7 +1475,7 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
     });
     assert_eq!(
         check_remote_listener(&doctor_context).help,
-        Some("run: koshi restart-servers".to_string()),
+        Some("run `koshi restart-servers`".to_string()),
         "a restart closes a port no file names"
     );
 
@@ -1489,7 +1488,7 @@ fn remote_listener_keeps_the_fingerprint_beside_a_change_the_serving_router_has_
     assert_eq!(
         check_remote_listener(&doctor_context).help,
         Some(format!(
-            "fix the problem in {}, then run: koshi invite",
+            "fix the problem in {}, then run `koshi invite`",
             build_router_config_file_path().display()
         ))
     );
@@ -1504,7 +1503,7 @@ fn remote_listener_warns_and_names_the_file_to_edit_when_the_router_reads_anothe
         "a".repeat(64)
     );
     let edit_help = format!(
-        "to change the remote port, edit `remote-listen` in {}, then run: koshi invite",
+        "to change the remote port, edit `remote-listen` in {}, then run `koshi invite`",
         build_router_config_file_path().display()
     );
     let mut doctor_context = build_doctor_context(test_directory.path());
@@ -1533,11 +1532,11 @@ fn remote_listener_warns_and_names_the_file_to_edit_when_the_router_reads_anothe
         DoctorOutcome {
             verdict: Verdict::Warn,
             reason: format!(
-                "{serving_reason}; {} names no remote listen address, and the running router \
+                "{serving_reason}. {} names no remote listen address, and the running router \
                  listens on the remote listen address 127.0.0.1:7654; {other_router_file_fact}",
                 build_router_config_file_path().display()
             ),
-            help: Some("run: koshi restart-servers".to_string()),
+            help: Some("run `koshi restart-servers`".to_string()),
             detail: None,
         }
     );
@@ -1557,8 +1556,7 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
         check_remote_listener(&doctor_context),
         DoctorOutcome {
             verdict: Verdict::Ok,
-            reason: "the router read no remote listen address when it started, so nothing is \
-                     listening; `koshi invite` opens a port"
+            reason: "the router read no remote listen address when it started, so nothing is listening. `koshi invite` opens a port"
                 .to_string(),
             help: None,
             detail: None,
@@ -1574,9 +1572,9 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
         check_remote_listener(&doctor_context),
         DoctorOutcome {
             verdict: Verdict::Ok,
-            reason: "remote access is off, so nothing is listening; `koshi invite` opens \
-                     127.0.0.1:7654"
-                .to_string(),
+            reason:
+                "remote access is off, so nothing is listening. `koshi invite` opens 127.0.0.1:7654"
+                    .to_string(),
             help: None,
             detail: None,
         }
@@ -1593,22 +1591,20 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
             reason: "remote access is on, and nothing is listening on 127.0.0.1:7654: the router \
                      could not open it when it started"
                 .to_string(),
-            help: Some("run: koshi invite".to_string()),
+            help: Some("run `koshi invite`".to_string()),
             detail: None,
         }
     );
 
     // The router gives the reason of a closed port, and of a port that does not
     // follow its address.
-    let absent_help = "turn on the network that has this address. Tailscale in userspace mode \
-                       never gives it to the machine; then set remote-listen to 127.0.0.1:7654 \
-                       and run: koshi invite";
+    let absent_help = "turn on the network that has this address. Tailscale in userspace mode never gives it to the machine. Then set remote-listen to 127.0.0.1:7654 and run `koshi invite`";
     let watch_error = "Too many open files (os error 24)";
     for (closed_reason, address_watch_error, expected_reason, expected_help) in [
         (
             RemotePortClosedReason::AddressAbsent,
             None,
-            "127.0.0.1 is not an address of this machine now; the port opens when it is",
+            "127.0.0.1 is not an address of this machine now. The port opens when it is",
             absent_help,
         ),
         (
@@ -1616,13 +1612,13 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
             Some(watch_error),
             "127.0.0.1 is not an address of this machine now, and the port does not follow it: \
              Too many open files (os error 24)",
-            "turn on the network that has this address, then run: koshi invite",
+            "turn on the network that has this address, then run `koshi invite`",
         ),
         (
             RemotePortClosedReason::AddressNotNamed,
             None,
             "the koshi.kdl of the router does not name 127.0.0.1:7654 now",
-            "run: koshi invite",
+            "run `koshi invite`",
         ),
         (
             RemotePortClosedReason::OpenFailed {
@@ -1631,7 +1627,7 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
             None,
             "the remote listener could not open 127.0.0.1:7654: Address already in use (os error \
              48)",
-            "fix that, then run: koshi invite",
+            "fix that, then run `koshi invite`",
         ),
     ] {
         let mut closed_status = build_remote_access_status(0);
@@ -1659,11 +1655,10 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
         DoctorOutcome {
             verdict: Verdict::Warn,
             reason: format!(
-                "the router serves 127.0.0.1:7654 with the certificate fingerprint sha256:{}; the \
-                 port does not follow its address: Too many open files (os error 24)",
+                "the router serves 127.0.0.1:7654 with the certificate fingerprint sha256:{}. The port does not follow its address: Too many open files (os error 24)",
                 "a".repeat(64)
             ),
-            help: Some("run: koshi invite".to_string()),
+            help: Some("run `koshi invite`".to_string()),
             detail: None,
         }
     );
@@ -1678,7 +1673,7 @@ fn remote_listener_rates_each_state_of_a_router_with_no_mismatch() {
             verdict: Verdict::Warn,
             reason: "the router serves 127.0.0.1:7654 and names no certificate fingerprint"
                 .to_string(),
-            help: Some("run: koshi restart-servers".to_string()),
+            help: Some("run `koshi restart-servers`".to_string()),
             detail: None,
         }
     );
@@ -1711,7 +1706,7 @@ fn remote_listener_is_ok_with_no_router_and_warns_with_an_unanswered_router() {
             DoctorOutcome {
                 verdict: Verdict::Warn,
                 reason: "the running router did not answer, so this is not known".to_string(),
-                help: Some("follow the router row's help, then run: koshi doctor".to_string()),
+                help: Some("follow the router row's help, then run `koshi doctor`".to_string()),
                 detail: None,
             }
         );
@@ -1773,7 +1768,7 @@ fn remote_connections_warns_that_the_count_is_not_known_when_the_router_did_not_
     let expected_unknown_connection_outcome = DoctorOutcome {
         verdict: Verdict::Warn,
         reason: "the running router did not answer, so this is not known".to_string(),
-        help: Some("follow the router row's help, then run: koshi doctor".to_string()),
+        help: Some("follow the router row's help, then run `koshi doctor`".to_string()),
         detail: None,
     };
 
@@ -1961,6 +1956,73 @@ fn a_sticky_runtime_directory_passes_the_same_check_the_socket_bind_applies() {
     );
 }
 
+// ------------------------------------------------------------------ autostart
+
+#[test]
+fn the_autostart_check_fails_for_a_program_that_is_gone_or_is_not_this_koshi() {
+    let test_directory = TempDir::new().unwrap();
+    let this_program = test_directory.path().join("koshi");
+    let other_program = test_directory.path().join("other-koshi");
+    let gone_program = test_directory.path().join("gone");
+    std::fs::write(&this_program, b"").unwrap();
+    std::fs::write(&other_program, b"").unwrap();
+    let mut doctor_context = build_doctor_context(test_directory.path());
+    doctor_context.program_path = Some(this_program.clone());
+    let mut check_with = |autostart_program| {
+        doctor_context.autostart_program = autostart_program;
+        let outcome = check_autostart(&doctor_context);
+        (outcome.verdict, outcome.reason, outcome.help)
+    };
+    let again = Some("run `koshi autostart on`".to_string());
+
+    assert_eq!(
+        check_with(None),
+        (
+            Verdict::Ok,
+            "koshi is not registered to start with this machine".to_string(),
+            None
+        )
+    );
+    assert_eq!(
+        check_with(Some(Ok(this_program.clone()))),
+        (
+            Verdict::Ok,
+            format!("registered for {}", this_program.display()),
+            None
+        )
+    );
+    assert_eq!(
+        check_with(Some(Ok(other_program.clone()))),
+        (
+            Verdict::Fail,
+            format!(
+                "the registration names {}, which is not this koshi",
+                other_program.display()
+            ),
+            again.clone()
+        )
+    );
+    assert_eq!(
+        check_with(Some(Ok(gone_program.clone()))),
+        (
+            Verdict::Fail,
+            format!(
+                "the registration names {}, which is gone",
+                gone_program.display()
+            ),
+            again
+        )
+    );
+    assert_eq!(
+        check_with(Some(Err("no user manager".to_string()))),
+        (
+            Verdict::Warn,
+            "the registration cannot be read: no user manager".to_string(),
+            Some("run `koshi autostart status`".to_string())
+        )
+    );
+}
+
 // ---------------------------------------------------------- check rows and exit
 
 #[test]
@@ -1988,6 +2050,7 @@ fn build_doctor_check_rows_runs_every_check_in_print_order() {
             "remote access",
             "remote listener",
             "remote connections",
+            "autostart",
             "uploads",
             #[cfg(target_os = "linux")]
             "session folder",
@@ -2110,7 +2173,7 @@ fn shell_fails_when_the_named_shell_carries_no_execute_bit() {
                 "{} is on this machine and carries no execute bit",
                 doctor_context.shell.display()
             ),
-            help: Some(format!("run chmod +x {}", doctor_context.shell.display())),
+            help: Some(format!("run `chmod +x {}`", doctor_context.shell.display())),
             detail: None,
         }
     );
@@ -2245,7 +2308,7 @@ fn runtime_directory_is_ok_under_a_symlink_that_points_at_a_real_directory() {
         DoctorOutcome {
             verdict: Verdict::Ok,
             reason: format!(
-                "{} does not exist yet; koshi creates it under {} when a session starts; KOSHI_RUNTIME_DIR names it",
+                "{} does not exist yet. koshi creates it under {} when a session starts; KOSHI_RUNTIME_DIR names it",
                 symlink_path.join("koshi").display(),
                 symlink_path.display()
             ),
@@ -2389,7 +2452,7 @@ fn shell_fails_when_the_execute_bits_do_not_apply_to_this_user() {
                 "{} is on this machine and carries no execute bit",
                 doctor_context.shell.display()
             ),
-            help: Some(format!("run chmod +x {}", doctor_context.shell.display())),
+            help: Some(format!("run `chmod +x {}`", doctor_context.shell.display())),
             detail: None,
         }
     );
@@ -2479,7 +2542,7 @@ fn the_session_folder_check_names_the_package_of_a_missing_fusermount3() {
     let root_directory = TempDir::new().expect("make a temporary folder");
     let doctor_context = build_doctor_context(root_directory.path());
     let missing_tool_outcome = DoctorOutcome::build_warning_outcome(
-        "this machine has no fusermount3 that you can run, so koshi folder shows no folder"
+        "this machine has no fusermount3 that you can run, so `koshi folder` shows no folder"
             .to_string(),
         "install fuse3",
     );
@@ -2498,7 +2561,7 @@ fn the_session_folder_check_names_the_package_of_a_missing_fusermount3() {
     assert_eq!(
         check_session_folder(&doctor_context),
         DoctorOutcome::build_success_outcome(
-            "fusermount3 is here, so koshi folder can show the folder of a server".to_string()
+            "fusermount3 is here, so `koshi folder` can show the folder of a server".to_string()
         )
     );
 }
@@ -2557,8 +2620,7 @@ fn doctor_counts_unfinished_upload_folders_and_no_record_file() {
     assert_eq!(
         check_uploads(&doctor_context),
         DoctorOutcome::build_success_outcome(
-            "1 folder, 312 B; each is deleted 30 days after it arrived; 1 unfinished (40 B), each \
-             deleted 1 day after it started unless an upload is sending to it"
+            "1 folder, 312 B; each is deleted 30 days after it arrived. 1 unfinished (40 B), each deleted 1 day after it started unless an upload is sending to it"
                 .to_string()
         )
     );
@@ -2567,8 +2629,7 @@ fn doctor_counts_unfinished_upload_folders_and_no_record_file() {
     assert_eq!(
         check_uploads(&doctor_context),
         DoctorOutcome::build_success_outcome(
-            "1 folder, 312 B; each is kept until you delete it; 1 unfinished (40 B), each deleted \
-             1 day after it started unless an upload is sending to it"
+            "1 folder, 312 B; each is kept until you delete it. 1 unfinished (40 B), each deleted 1 day after it started unless an upload is sending to it"
                 .to_string()
         )
     );
@@ -2625,16 +2686,14 @@ fn doctor_names_each_attached_client_whose_terminal_focus_is_unreported() {
         vec![
             DoctorOutcome {
                 verdict: Verdict::Warn,
-                reason: "bob (2) in session work sends no focus reports, so the pane it shows \
-                         can be marked waiting; in tmux: set -g focus-events on"
+                reason: "bob (2) in session work sends no focus reports, so the pane it shows can be marked waiting. In tmux, run `set -g focus-events on`"
                     .to_string(),
                 help: None,
                 detail: None,
             },
             DoctorOutcome {
                 verdict: Verdict::Warn,
-                reason: "host-2 (3) in session play sends no focus reports, so the pane it \
-                         shows can be marked waiting; in tmux: set -g focus-events on"
+                reason: "host-2 (3) in session play sends no focus reports, so the pane it shows can be marked waiting. In tmux, run `set -g focus-events on`"
                     .to_string(),
                 help: None,
                 detail: None,

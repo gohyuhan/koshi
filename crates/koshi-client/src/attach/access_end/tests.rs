@@ -144,9 +144,7 @@ fn the_longest_numbers_a_server_can_send_stay_in_range() {
 fn the_card_names_the_server_the_time_left_and_the_steps() {
     assert_eq!(
         format_access_end_warning("desk", None, Duration::from_millis(8_639_001)),
-        "access to desk ends in 2h 24m. after that, a lost link does not come back. to keep \
-         access, run `koshi invite` on desk, then `koshi join --invite` here. `koshi invite \
-         --expires never` gives access with no end"
+        "Access to desk ends in 2h 24m. After that, a lost link does not come back. To keep access, run `koshi invite` on desk, then `koshi join --invite` here. `koshi invite --expires never` gives access with no end."
     );
 }
 
@@ -154,8 +152,7 @@ fn the_card_names_the_server_the_time_left_and_the_steps() {
 fn the_card_of_a_grant_for_one_session_names_that_session() {
     assert_eq!(
         format_access_end_warning("desk", Some("quiet-lake"), Duration::from_secs(3)),
-        "access to desk ends in 3s. after that, a lost link does not come back. to keep access, \
-         run `koshi invite --session quiet-lake` on desk, then `koshi join --invite` here"
+        "Access to desk ends in 3s. After that, a lost link does not come back. To keep access, run `koshi invite --session quiet-lake` on desk, then `koshi join --invite` here."
     );
 }
 
@@ -163,8 +160,7 @@ fn the_card_of_a_grant_for_one_session_names_that_session() {
 fn the_card_after_the_end_says_that_the_access_ended() {
     assert_eq!(
         format_access_end_warning("desk", Some("quiet-lake"), Duration::ZERO),
-        "access to desk ended. a lost link does not come back. to keep access, run `koshi invite \
-         --session quiet-lake` on desk, then `koshi join --invite` here"
+        "Access to desk ended. A lost link does not come back. To keep access, run `koshi invite --session quiet-lake` on desk, then `koshi join --invite` here."
     );
 }
 
@@ -187,7 +183,7 @@ fn a_due_warning_posts_one_card() {
                 notification_entry.repeat_count,
                 notification_entry
                     .text
-                    .starts_with("access to desk ends in "),
+                    .starts_with("Access to desk ends in "),
             )
         })
         .collect();

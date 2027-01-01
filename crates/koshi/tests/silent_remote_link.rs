@@ -15,7 +15,9 @@
 
 mod common;
 
+use std::io::Read;
 use std::path::Path;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -32,9 +34,17 @@ use common::{
     RunningSessions,
 };
 
+/// The bytes of the server's label on the tab bar. The client draws them once
+/// its join has its answer.
+const DRAWN_SERVER_LABEL: &[u8] = b" desk / ";
+
 /// Start `koshi join --remote desk <session_id>` under `home_directory`. A thread
-/// reads the client's standard output to its end and drops it.
-fn start_remote_client(home_directory: &Path, session_id: SessionId) -> RunningClient {
+/// reads the client's standard output to its end, and sends on the returned
+/// channel once the client drew its tab bar.
+fn start_remote_client(
+    home_directory: &Path,
+    session_id: SessionId,
+) -> (RunningClient, mpsc::Receiver<()>) {
     let mut child_process = build_koshi_command_under_home(home_directory)
         .args(["join", "--remote", "desk"])
         .arg(session_id.to_string())
@@ -44,10 +54,23 @@ fn start_remote_client(home_directory: &Path, session_id: SessionId) -> RunningC
         .stdout
         .take()
         .expect("the client's output is a pipe");
+    let (drawn_sender, drawn_receiver) = mpsc::channel();
     thread::spawn(move || {
+        let mut output_bytes = Vec::new();
+        let mut read_bytes = [0_u8; 4096];
+        while let Ok(read_byte_count @ 1..) = client_output_stream.read(&mut read_bytes) {
+            output_bytes.extend_from_slice(&read_bytes[..read_byte_count]);
+            if output_bytes
+                .windows(DRAWN_SERVER_LABEL.len())
+                .any(|window| window == DRAWN_SERVER_LABEL)
+            {
+                let _ = drawn_sender.send(());
+                break;
+            }
+        }
         let _ = std::io::copy(&mut client_output_stream, &mut std::io::sink());
     });
-    RunningClient { child_process }
+    (RunningClient { child_process }, drawn_receiver)
 }
 
 #[test]
@@ -80,8 +103,14 @@ fn a_silent_link_ends_the_remote_viewer_and_its_session_removes_it() {
             )
         }],
     );
-    let mut remote_client = start_remote_client(home_directory.path(), session_id);
+    let (mut remote_client, drawn_receiver) =
+        start_remote_client(home_directory.path(), session_id);
     wait_for_attached_client_count(&runtime_directory, session_id, 1, &mut remote_client);
+    // The session counts the client before the client reads the answer to its
+    // join.
+    drawn_receiver
+        .recv_timeout(common::WAIT_DURATION)
+        .expect("the client drew its tab bar");
 
     link_relay.drop_every_byte();
 
@@ -99,10 +128,7 @@ fn a_silent_link_ends_the_remote_viewer_and_its_session_removes_it() {
     assert_eq!(
         client_error_text,
         format!(
-            "koshi: the session ended unexpectedly\n  \
-             run `koshi join --remote desk` to see that server's sessions; \
-             if session {session_id} is among them, reattach with \
-             `koshi join --remote desk {session_id}`\n"
+            "koshi: The session ended unexpectedly.\n  Run `koshi join --remote desk` to see that server's sessions. If session {session_id} is among them, reattach with `koshi join --remote desk {session_id}`.\n"
         )
     );
 }

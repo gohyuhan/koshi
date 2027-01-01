@@ -6,6 +6,7 @@ use ratatui::layout::{Position, Rect as RatatuiRect};
 use ratatui::style::Modifier;
 
 use koshi_core::geometry::Point;
+use koshi_core::ids::PaneId;
 
 use crate::snapshot::{LayoutAreaSnapshot, RenderSnapshot};
 use crate::theme::ClientColor;
@@ -26,6 +27,8 @@ pub(crate) struct PeerCursorMarker {
     pub(crate) frame_layer: FrameLayer,
     /// The buffer cell the marker paints.
     pub(crate) position: Position,
+    /// The pane whose cursor the marker marks.
+    pub(crate) pane_id: PaneId,
     /// The index of the peer the marker marks.
     pub(crate) color_index: u32,
     /// The peer's colors in the viewer's theme, which the marker cell takes.
@@ -145,6 +148,7 @@ fn push_layer_peer_cursor_markers(
                     .then_some(PeerCursorMarker {
                         frame_layer,
                         position,
+                        pane_id: typed_pane_id,
                         color_index: peer_snapshot.color_index,
                         client_color: *client_color,
                     })

@@ -39,6 +39,7 @@ fn build_test_tab_snapshot(tab_id: TabId, pane_id: PaneId) -> PanePlacementTabSn
                 is_every_pane_suppressed: false,
                 gap_cell_count: 0,
             },
+            last_pane_placement: None,
         },
     }
 }
@@ -49,7 +50,7 @@ fn build_test_snapshot() -> PanePlacementSnapshot {
     let tab_id = TabId::new();
     PanePlacementSnapshot {
         source_pane_id: pane_id,
-        source: PanePlacementSource::Tiled(build_test_tab_snapshot(tab_id, pane_id)),
+        source: PanePlacementSource::Tiled(Box::new(build_test_tab_snapshot(tab_id, pane_id))),
         destination_tab_id: tab_id,
         destination_tab_snapshot: None,
         pane_sizing: PanePlacementSizing {

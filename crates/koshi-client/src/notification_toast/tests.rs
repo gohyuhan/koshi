@@ -19,6 +19,9 @@ const DEFAULT_TOAST_TIMING: ToastTiming = ToastTiming {
     should_reduce_motion: false,
 };
 
+/// The frame interval at 30 frames a second.
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+
 /// `own_entry_count` `Warning` entries of one viewer's own queue, oldest first,
 /// with the texts `entry 0`, `entry 1`, ….
 fn post_own_entries(own_entry_count: usize) -> Vec<NotificationEntry> {
@@ -97,11 +100,11 @@ fn one_toast_runs_one_second_of_appear_three_of_stay_and_one_of_withdraw() {
         slide_positions,
         vec![
             build_shown_entry_preview(&posted_entries[0], 1000),
-            build_shown_entry_preview(&posted_entries[0], 500),
+            build_shown_entry_preview(&posted_entries[0], 125),
             build_shown_entry_preview(&posted_entries[0], 0),
             build_shown_entry_preview(&posted_entries[0], 0),
             build_shown_entry_preview(&posted_entries[0], 0),
-            build_shown_entry_preview(&posted_entries[0], 500),
+            build_shown_entry_preview(&posted_entries[0], 875),
         ]
     );
     assert!(is_preview_changed);
@@ -138,7 +141,7 @@ fn a_waiting_preview_runs_each_phase_of_the_shown_toast_for_half_a_second() {
 
     assert_eq!(
         first_at_250,
-        build_shown_entry_preview(&posted_entries[0], 500)
+        build_shown_entry_preview(&posted_entries[0], 125)
     );
     assert!(is_preview_changed);
     assert_eq!(
@@ -147,12 +150,12 @@ fn a_waiting_preview_runs_each_phase_of_the_shown_toast_for_half_a_second() {
     );
     assert_eq!(
         clone_shown_preview(&toast_queue),
-        build_shown_entry_preview(&posted_entries[1], 500)
+        build_shown_entry_preview(&posted_entries[1], 125)
     );
 }
 
 #[test]
-fn a_new_successor_caps_the_shown_phase_at_half_a_second_from_its_start() {
+fn a_new_successor_ends_the_shown_slide_half_a_second_after_it_waits() {
     let posted_entries = post_own_entries(2);
     let mut toast_queue = build_previewing_queue(&posted_entries[..1]);
     let start = Instant::now();
@@ -179,14 +182,25 @@ fn a_new_successor_caps_the_shown_phase_at_half_a_second_from_its_start() {
         false,
         &|_| false,
     );
+    let in_the_shortened_slide = clone_shown_preview(&toast_queue);
+    toast_queue.advance(
+        compute_instant_after_milliseconds(start, 800),
+        DEFAULT_TOAST_TIMING,
+        false,
+        &|_| false,
+    );
 
     assert_eq!(
         before_the_successor,
-        build_shown_entry_preview(&posted_entries[0], 800)
+        build_shown_entry_preview(&posted_entries[0], 512)
     );
     assert_eq!(
         after_the_successor,
-        build_shown_entry_preview(&posted_entries[0], 400)
+        build_shown_entry_preview(&posted_entries[0], 512)
+    );
+    assert_eq!(
+        in_the_shortened_slide,
+        build_shown_entry_preview(&posted_entries[0], 111)
     );
     assert_eq!(
         clone_shown_preview(&toast_queue),
@@ -195,7 +209,7 @@ fn a_new_successor_caps_the_shown_phase_at_half_a_second_from_its_start() {
 }
 
 #[test]
-fn a_successor_past_the_capped_deadline_ends_the_shown_phase_at_the_next_advance() {
+fn a_successor_near_the_end_of_a_slide_lets_the_slide_finish() {
     let posted_entries = post_own_entries(2);
     let mut toast_queue = build_previewing_queue(&posted_entries[..1]);
     let start = Instant::now();
@@ -217,7 +231,7 @@ fn a_successor_past_the_capped_deadline_ends_the_shown_phase_at_the_next_advance
     );
     let in_the_capped_stay = clone_shown_preview(&toast_queue);
     toast_queue.advance(
-        compute_instant_after_milliseconds(start, 1299),
+        compute_instant_after_milliseconds(start, 1499),
         DEFAULT_TOAST_TIMING,
         false,
         &|_| false,
@@ -232,11 +246,11 @@ fn a_successor_past_the_capped_deadline_ends_the_shown_phase_at_the_next_advance
 
     assert_eq!(
         before_the_successor,
-        build_shown_entry_preview(&posted_entries[0], 200)
+        build_shown_entry_preview(&posted_entries[0], 8)
     );
     assert_eq!(
         in_the_capped_stay,
-        build_shown_entry_preview(&posted_entries[0], 0)
+        build_shown_entry_preview(&posted_entries[0], 8)
     );
     assert_eq!(
         at_the_end_of_the_capped_stay,
@@ -244,7 +258,7 @@ fn a_successor_past_the_capped_deadline_ends_the_shown_phase_at_the_next_advance
     );
     assert_eq!(
         clone_shown_preview(&toast_queue),
-        build_shown_entry_preview(&posted_entries[0], 500)
+        build_shown_entry_preview(&posted_entries[0], 271)
     );
 }
 
@@ -283,11 +297,11 @@ fn successors_that_arrive_late_in_a_long_stay_each_show_after_the_shown_toast_wi
         shown_previews,
         vec![
             build_shown_entry_preview(&posted_entries[0], 0),
-            build_shown_entry_preview(&posted_entries[0], 500),
+            build_shown_entry_preview(&posted_entries[0], 875),
             build_shown_entry_preview(&posted_entries[1], 1000),
             build_shown_entry_preview(&posted_entries[2], 1000),
             build_shown_entry_preview(&posted_entries[3], 1000),
-            build_shown_entry_preview(&posted_entries[3], 500),
+            build_shown_entry_preview(&posted_entries[3], 125),
         ]
     );
 }
@@ -321,7 +335,7 @@ fn a_successor_after_an_earlier_backlog_cleared_caps_the_phase_from_its_own_arri
         shown_previews,
         vec![
             build_shown_entry_preview(&posted_entries[1], 0),
-            build_shown_entry_preview(&posted_entries[1], 500),
+            build_shown_entry_preview(&posted_entries[1], 875),
             build_shown_entry_preview(&posted_entries[2], 1000),
         ]
     );
@@ -366,7 +380,7 @@ fn a_successor_queued_while_the_clock_is_paused_caps_the_stay_when_the_clock_run
         shown_previews,
         vec![
             build_shown_entry_preview(&posted_entries[0], 0),
-            build_shown_entry_preview(&posted_entries[0], 500),
+            build_shown_entry_preview(&posted_entries[0], 875),
             build_shown_entry_preview(&posted_entries[1], 1000),
         ]
     );
@@ -431,8 +445,8 @@ fn a_withdraw_requested_while_a_successor_waits_slides_out_in_half_a_second_from
     assert_eq!(
         shown_previews,
         vec![
-            build_shown_entry_preview(&posted_entries[0], 400),
-            build_shown_entry_preview(&posted_entries[0], 700),
+            build_shown_entry_preview(&posted_entries[0], 64),
+            build_shown_entry_preview(&posted_entries[0], 883),
             build_shown_entry_preview(&posted_entries[1], 1000),
         ]
     );
@@ -460,6 +474,7 @@ fn an_advance_an_hour_late_ends_the_shown_preview_and_starts_the_next_at_that_ad
     let next_wakeup = toast_queue.find_next_wakeup(
         compute_instant_after_milliseconds(start, 3_600_000),
         toast_timing,
+        FRAME_INTERVAL,
     );
     toast_queue.advance(
         compute_instant_after_milliseconds(start, 3_600_250),
@@ -469,10 +484,10 @@ fn an_advance_an_hour_late_ends_the_shown_preview_and_starts_the_next_at_that_ad
     );
 
     assert!(is_preview_changed);
-    assert_eq!(next_wakeup, Some(Duration::from_millis(50)));
+    assert_eq!(next_wakeup, Some(FRAME_INTERVAL));
     assert_eq!(
         clone_shown_preview(&toast_queue),
-        build_shown_entry_preview(&posted_entries[1], 500)
+        build_shown_entry_preview(&posted_entries[1], 125)
     );
     assert_eq!(toast_queue.waiting_entries.len(), 2);
 }
@@ -507,7 +522,7 @@ fn a_successor_first_seen_after_the_shown_phase_ended_keeps_that_phase_end() {
 
     assert_eq!(
         in_the_withdraw,
-        build_shown_entry_preview(&posted_entries[0], 200)
+        build_shown_entry_preview(&posted_entries[0], 488)
     );
     assert!(is_preview_changed);
     assert_eq!(
@@ -517,7 +532,7 @@ fn a_successor_first_seen_after_the_shown_phase_ended_keeps_that_phase_end() {
 }
 
 #[test]
-fn removing_every_successor_restores_the_normal_deadline_of_the_unfinished_phase() {
+fn removing_every_successor_leaves_the_running_slide_at_its_length() {
     let posted_entries = post_own_entries(2);
     let mut toast_queue = build_previewing_queue(&posted_entries);
     let start = Instant::now();
@@ -540,11 +555,11 @@ fn removing_every_successor_restores_the_normal_deadline_of_the_unfinished_phase
 
     assert_eq!(
         with_the_successor,
-        build_shown_entry_preview(&posted_entries[0], 400)
+        build_shown_entry_preview(&posted_entries[0], 64)
     );
     assert_eq!(
         clone_shown_preview(&toast_queue),
-        build_shown_entry_preview(&posted_entries[0], 700)
+        build_shown_entry_preview(&posted_entries[0], 64)
     );
 }
 
@@ -579,7 +594,7 @@ fn removing_every_successor_never_rewinds_a_finished_phase() {
             build_shown_entry_preview(&posted_entries[0], 0),
             build_shown_entry_preview(&posted_entries[0], 0),
             build_shown_entry_preview(&posted_entries[0], 0),
-            build_shown_entry_preview(&posted_entries[0], 500),
+            build_shown_entry_preview(&posted_entries[0], 875),
         ]
     );
 }
@@ -622,7 +637,7 @@ fn a_toast_duration_of_five_seconds_holds_the_toast_five_seconds() {
     );
     assert_eq!(
         in_the_withdraw,
-        build_shown_entry_preview(&posted_entries[0], 500)
+        build_shown_entry_preview(&posted_entries[0], 875)
     );
     assert_eq!(clone_shown_preview(&toast_queue), None);
 }
@@ -765,7 +780,7 @@ fn an_entry_that_arrives_while_the_summary_shows_waits_behind_it_and_shows_after
                 posted_entries[4].notification_id,
                 posted_entries[4].severity
             )]),
-            500
+            875
         ))
     );
     assert_eq!(
@@ -871,6 +886,7 @@ fn the_close_control_withdraws_the_toast_from_where_it_stands() {
     let wakeup_after_the_press = toast_queue.find_next_wakeup(
         compute_instant_after_milliseconds(start, 300),
         DEFAULT_TOAST_TIMING,
+        FRAME_INTERVAL,
     );
     toast_queue.advance(
         compute_instant_after_milliseconds(start, 300),
@@ -896,11 +912,11 @@ fn the_close_control_withdraws_the_toast_from_where_it_stands() {
     assert_eq!(wakeup_after_the_press, Some(Duration::ZERO));
     assert_eq!(
         at_the_press,
-        build_shown_entry_preview(&posted_entries[0], 700)
+        build_shown_entry_preview(&posted_entries[0], 343)
     );
     assert_eq!(
         halfway_out,
-        build_shown_entry_preview(&posted_entries[0], 850)
+        build_shown_entry_preview(&posted_entries[0], 918)
     );
     assert!(is_preview_changed);
     assert_eq!(clone_shown_preview(&toast_queue), None);
@@ -945,7 +961,7 @@ fn the_close_control_during_a_withdraw_changes_nothing() {
 
     assert_eq!(
         clone_shown_preview(&toast_queue),
-        build_shown_entry_preview(&posted_entries[0], 750)
+        build_shown_entry_preview(&posted_entries[0], 984)
     );
 }
 
@@ -985,7 +1001,7 @@ fn an_evicted_shown_entry_withdraws_in_half_a_second() {
 
     assert_eq!(
         halfway_out,
-        build_shown_entry_preview(&posted_entries[0], 500)
+        build_shown_entry_preview(&posted_entries[0], 875)
     );
     assert!(is_preview_changed);
     assert_eq!(clone_shown_preview(&toast_queue), None);
@@ -1019,7 +1035,7 @@ fn an_evicted_waiting_entry_loses_its_preview() {
     );
     assert_eq!(
         clone_shown_preview(&toast_queue),
-        build_shown_entry_preview(&posted_entries[2], 500)
+        build_shown_entry_preview(&posted_entries[2], 125)
     );
 }
 
@@ -1116,6 +1132,7 @@ fn a_paused_clock_holds_the_toast_and_resumes_where_it_stopped() {
     let wakeup_while_paused = toast_queue.find_next_wakeup(
         compute_instant_after_milliseconds(start, 400),
         DEFAULT_TOAST_TIMING,
+        FRAME_INTERVAL,
     );
     toast_queue.advance(
         compute_instant_after_milliseconds(start, 10_000),
@@ -1133,12 +1150,12 @@ fn a_paused_clock_holds_the_toast_and_resumes_where_it_stopped() {
     assert!(!is_preview_changed);
     assert_eq!(
         while_paused,
-        build_shown_entry_preview(&posted_entries[0], 700)
+        build_shown_entry_preview(&posted_entries[0], 343)
     );
     assert_eq!(wakeup_while_paused, None);
     assert_eq!(
         clone_shown_preview(&toast_queue),
-        build_shown_entry_preview(&posted_entries[0], 600)
+        build_shown_entry_preview(&posted_entries[0], 216)
     );
 }
 
@@ -1165,21 +1182,23 @@ fn a_toast_that_arrives_while_the_clock_is_paused_starts_when_it_runs_again() {
 
     assert_eq!(
         clone_shown_preview(&toast_queue),
-        build_shown_entry_preview(&posted_entries[0], 500)
+        build_shown_entry_preview(&posted_entries[0], 125)
     );
 }
 
 #[test]
-fn the_next_wakeup_is_the_next_slide_step_or_the_end_of_the_stay() {
+fn the_next_wakeup_is_the_next_frame_of_a_slide_or_the_end_of_the_stay() {
     let posted_entries = post_own_entries(2);
     let mut toast_queue = build_previewing_queue(&posted_entries[..1]);
     let start = Instant::now();
 
-    let before_the_first_advance = toast_queue.find_next_wakeup(start, DEFAULT_TOAST_TIMING);
+    let before_the_first_advance =
+        toast_queue.find_next_wakeup(start, DEFAULT_TOAST_TIMING, FRAME_INTERVAL);
     toast_queue.advance(start, DEFAULT_TOAST_TIMING, false, &|_| false);
     let in_the_appear = toast_queue.find_next_wakeup(
         compute_instant_after_milliseconds(start, 120),
         DEFAULT_TOAST_TIMING,
+        FRAME_INTERVAL,
     );
     toast_queue.advance(
         compute_instant_after_milliseconds(start, 1000),
@@ -1190,19 +1209,25 @@ fn the_next_wakeup_is_the_next_slide_step_or_the_end_of_the_stay() {
     let in_the_stay = toast_queue.find_next_wakeup(
         compute_instant_after_milliseconds(start, 1000),
         DEFAULT_TOAST_TIMING,
+        FRAME_INTERVAL,
     );
     toast_queue.queue_preview(&posted_entries[1]);
     let in_the_capped_stay = toast_queue.find_next_wakeup(
         compute_instant_after_milliseconds(start, 1000),
         DEFAULT_TOAST_TIMING,
+        FRAME_INTERVAL,
     );
 
     assert_eq!(before_the_first_advance, Some(Duration::ZERO));
-    assert_eq!(in_the_appear, Some(Duration::from_millis(30)));
+    assert_eq!(in_the_appear, Some(FRAME_INTERVAL));
     assert_eq!(in_the_stay, Some(Duration::from_millis(3000)));
     assert_eq!(in_the_capped_stay, Some(Duration::from_millis(500)));
     assert_eq!(
-        NotificationToastQueue::default().find_next_wakeup(start, DEFAULT_TOAST_TIMING),
+        NotificationToastQueue::default().find_next_wakeup(
+            start,
+            DEFAULT_TOAST_TIMING,
+            FRAME_INTERVAL
+        ),
         None
     );
 }
@@ -1217,6 +1242,7 @@ fn the_next_wakeup_in_a_slide_stops_at_the_end_of_its_phase() {
     let near_the_end_of_the_appear = toast_queue.find_next_wakeup(
         compute_instant_after_milliseconds(start, 480),
         DEFAULT_TOAST_TIMING,
+        FRAME_INTERVAL,
     );
 
     assert_eq!(near_the_end_of_the_appear, Some(Duration::from_millis(20)));
@@ -1366,7 +1392,7 @@ fn withdrawing_a_pane_drops_its_waiting_previews_and_slides_its_toast_out_in_hal
 
     assert_eq!(
         halfway_out,
-        build_shown_entry_preview(&posted_entries[0], 500)
+        build_shown_entry_preview(&posted_entries[0], 875)
     );
     assert!(is_preview_changed);
     assert_eq!(
@@ -1420,15 +1446,15 @@ fn a_repeat_of_a_withdrawing_toast_turns_it_back_from_where_it_stands_as_a_new_t
 
     assert_eq!(
         turned_back_preview,
-        build_shown_entry_preview(&repeated_entry, 500)
+        build_shown_entry_preview(&repeated_entry, 875)
     );
     assert_eq!(turned_back_toast_number, Some(1));
     assert_eq!(toast_queue.waiting_entries.len(), 0);
     assert_eq!(
         slide_positions,
         vec![
-            build_shown_entry_preview(&repeated_entry, 500),
-            build_shown_entry_preview(&repeated_entry, 250),
+            build_shown_entry_preview(&repeated_entry, 875),
+            build_shown_entry_preview(&repeated_entry, 109),
             build_shown_entry_preview(&repeated_entry, 0),
             build_shown_entry_preview(&repeated_entry, 0),
         ]
@@ -1470,7 +1496,7 @@ fn a_repeat_after_a_requested_withdraw_keeps_the_toast_in_place_as_a_new_toast()
             build_shown_entry_preview(&repeated_entry, 0),
             build_shown_entry_preview(&repeated_entry, 0),
             build_shown_entry_preview(&repeated_entry, 0),
-            build_shown_entry_preview(&repeated_entry, 100),
+            build_shown_entry_preview(&repeated_entry, 271),
         ]
     );
 }
@@ -1501,7 +1527,7 @@ fn a_repeat_of_a_toast_in_place_counts_on_the_same_toast() {
     assert_eq!(toast_queue.find_shown_toast_number(), Some(0));
     assert_eq!(
         clone_shown_preview(&toast_queue),
-        build_shown_entry_preview(&repeated_entry, 100)
+        build_shown_entry_preview(&repeated_entry, 271)
     );
 }
 
@@ -1652,7 +1678,7 @@ fn a_toast_that_shows_stays_when_the_frame_starts_to_draw_its_pane() {
     assert!(!is_preview_changed);
     assert_eq!(
         clone_shown_preview(&toast_queue),
-        build_shown_entry_preview(&posted_entries[0], 500)
+        build_shown_entry_preview(&posted_entries[0], 125)
     );
 }
 

@@ -27,6 +27,10 @@ pub struct PaneRecord {
     pub spawn_spec: Option<SpawnSpec>,
     /// The working directory that the pane starts in, when it is known.
     pub working_directory: Option<PathBuf>,
+    /// The default shell program that a pane with no `spawn_spec` was started
+    /// with. `None` for a pane with a `spawn_spec`, and for a pane whose
+    /// program is unknown.
+    pub shell_program: Option<PathBuf>,
     /// What this pane asks a person to look at, one reason of each kind, and
     /// since when. `None` for a pane that waits for nobody: it never asked, a
     /// client attended it since, or its program withdrew every reason. A
@@ -55,6 +59,7 @@ impl PaneRecord {
             pane_id,
             spawn_spec: None,
             working_directory: None,
+            shell_program: None,
             attention: None,
             program_status_records: Vec::new(),
             notified_attention_kinds: Vec::new(),

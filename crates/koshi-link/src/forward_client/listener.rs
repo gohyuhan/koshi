@@ -305,19 +305,69 @@ impl ActiveForwardListeners {
             .collect()
     }
 
-    /// Whether `localhost:<port>` on this machine reaches a `ViewerListen`
-    /// forward of this set, registered or not.
+    /// The `localhost` port and the session machine's port of each TCP
+    /// `ViewerListen` forward of this set that `localhost` reaches,
+    /// registered or not. A forward counts when its connect end is a
+    /// loopback or unspecified host, or names its own listen port. Example:
+    /// `localhost:5174` to the session machine's `localhost:5173` gives
+    /// `(5174, 5173)`, and `localhost:3000` to `db:5432` gives nothing.
     #[must_use]
-    pub fn is_localhost_port_held(&self, port: u16) -> bool {
-        self.list_viewer_listen_ends()
+    pub fn list_localhost_routes(&self) -> Vec<(u16, u16)> {
+        self.listeners
             .iter()
-            .any(|held_listen_end| match held_listen_end {
-                ForwardListenEnd::Tcp {
-                    bind_address,
-                    port: held_port,
-                } => *held_port == port && is_localhost_bind(bind_address.as_deref()),
-                ForwardListenEnd::UnixSocket { .. } | ForwardListenEnd::NamedPipe { .. } => false,
+            .filter_map(|listener| {
+                let listener_state = listener.lock_state();
+                let (
+                    ForwardDirection::ViewerListen,
+                    ForwardListenEnd::Tcp {
+                        bind_address,
+                        port: localhost_port,
+                    },
+                    ForwardConnectEnd::Tcp { host, port },
+                ) = (
+                    listener_state.direction,
+                    &listener_state.bound_listen_end,
+                    &listener_state.connect_end,
+                )
+                else {
+                    return None;
+                };
+                let is_route = is_localhost_bind(bind_address.as_deref())
+                    && (localhost_port == port || is_localhost_bind(Some(host)));
+                is_route.then_some((*localhost_port, *port))
             })
+            .collect()
+    }
+
+    /// The `localhost` port of this machine to open for `port` of the session
+    /// machine. A forward that reaches `port`
+    /// ([`list_localhost_routes`](Self::list_localhost_routes)) gives its
+    /// localhost port: `port` itself when one listens on it, else the lowest.
+    /// With no such forward, `port` itself when a `ViewerListen` forward
+    /// listens on `localhost:<port>`, whatever it connects to. `None` when
+    /// neither stands.
+    #[must_use]
+    pub fn find_localhost_port(&self, port: u16) -> Option<u16> {
+        let routed_port = self
+            .list_localhost_routes()
+            .into_iter()
+            .filter(|&(_, routed_port)| routed_port == port)
+            .map(|(localhost_port, _)| localhost_port)
+            .min_by_key(|&localhost_port| (localhost_port != port, localhost_port));
+        let is_listened_on = || {
+            self.list_viewer_listen_ends()
+                .iter()
+                .any(|held_listen_end| match held_listen_end {
+                    ForwardListenEnd::Tcp {
+                        bind_address,
+                        port: held_port,
+                    } => *held_port == port && is_localhost_bind(bind_address.as_deref()),
+                    ForwardListenEnd::UnixSocket { .. } | ForwardListenEnd::NamedPipe { .. } => {
+                        false
+                    }
+                })
+        };
+        routed_port.or_else(|| is_listened_on().then_some(port))
     }
 
     /// Stop holding every `ViewerListen` forward whose bound listen end

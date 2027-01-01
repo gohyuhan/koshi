@@ -21,10 +21,15 @@
 //!    wait for it, or it saved them. Each such post takes the place of the one
 //!    before it. Saves that follow each other within
 //!    [`SAVE_BURST_GAP_DURATION`] are counted together, and the first one alone
-//!    raises a toast. Example: a `git commit` that writes 12 files shows
-//!    `12 files → desk · saved`.
+//!    raises a toast. Example: a `git commit` that writes 12 files shows `12
+//!    files → desk · saved`.
 //! 8. An answer goes to the router on a connection of its own. An answer that
 //!    fails posts a `Warning`, and the question comes back.
+//! 9. Two or more saved files that wait for the answer whether to send them
+//!    have one question: `30 saved files are not on desk yet.`, with `Send all`
+//!    and `Look at each`. Its count follows the edits that wait. `Send all`
+//!    sends each file at the version its edit started from. `Look at each` asks
+//!    about each file on its own card. A deletion always has its own card.
 //!
 //! Example: `report.pdf` changed on `desk` while this terminal had no
 //! connection. The question reads `desk's report.pdf changed since you opened
@@ -45,9 +50,9 @@ use koshi_core::notification::{NotificationId, NotificationSeverity, WaitingEdit
 use koshi_core::text::{format_counted_noun, sanitize_reported_text};
 use koshi_ipc::router::{resolve_router_endpoint_path, RouterRequestKind, RouterResult};
 use koshi_ipc::session_folder::{
-    has_stored_edits, resolve_session_folder_state_path, HiddenNames, SessionFolderChange,
-    SessionFolderEvent, ShownEdit, WaitingEdit, WaitingEditAnswer, WaitingEditOutcome,
-    WaitingEditState,
+    has_stored_edits, resolve_session_folder_state_path, HiddenNames, SentWaitingEdit,
+    SessionFolderChange, SessionFolderEvent, ShownEdit, WaitingEdit, WaitingEditAnswer,
+    WaitingEditOutcome, WaitingEditState,
 };
 use koshi_ipc::transport::ConnectionCloser;
 use koshi_link::config_watch::{ConfigFileWatch, WatchedConfigFiles};
@@ -105,7 +110,7 @@ impl SaveBurst {
             MAX_COUNTED_SAVED_FILE_COUNT => format!("{MAX_COUNTED_SAVED_FILE_COUNT}+ files"),
             saved_file_count => format!("{saved_file_count} files"),
         };
-        format!("{saved_text} → {server_reference} · saved")
+        format!("{saved_text} → {server_reference} · saved.")
     }
 }
 
@@ -134,6 +139,13 @@ pub(super) enum SessionFolderReport {
         /// What the answer did, or why it did not apply.
         answer_result: Result<WaitingEditOutcome, String>,
     },
+    /// The router answered `Send all`, or the ask failed.
+    SendAllEnded {
+        /// The entry number of each edit that was asked to be sent.
+        sent_entry_numbers: Vec<u64>,
+        /// Why the edits were not sent.
+        send_result: Result<(), String>,
+    },
 }
 
 /// The session folder of one attachment. Dropping it ends its follow thread
@@ -150,6 +162,15 @@ pub(super) struct SessionFolderFollow {
     /// Each waiting edit that this terminal posted a question or a notice
     /// about, as the post showed it, by entry number.
     posted_edit_by_entry_number: BTreeMap<u64, WaitingEdit>,
+    /// Each edit that the question about every saved file counts, by entry
+    /// number.
+    summarized_edit_by_entry_number: BTreeMap<u64, WaitingEdit>,
+    /// Whether the person answered `Look at each`, until no saved file waits
+    /// for an answer.
+    is_looking_at_each: bool,
+    /// Whether the question about every saved file found no place when it was
+    /// last posted.
+    is_summary_unasked: bool,
     /// Each question that found no place, with its text, by the entry number of
     /// its edit.
     unasked_question_by_entry_number: BTreeMap<u64, (String, WaitingEditQuestion)>,
@@ -320,6 +341,9 @@ impl SessionFolderFollow {
             incoming_sender,
             waiting_edit_by_entry_number: BTreeMap::new(),
             posted_edit_by_entry_number: BTreeMap::new(),
+            summarized_edit_by_entry_number: BTreeMap::new(),
+            is_looking_at_each: false,
+            is_summary_unasked: false,
             unasked_question_by_entry_number: BTreeMap::new(),
             full_notification_revision: None,
             is_server_reachable: true,
@@ -371,8 +395,8 @@ impl SessionFolderFollow {
     /// - remove the question of each edit that no longer waits, or whose path,
     ///   state or bytes changed;
     /// - post one question for each edit that waits for a person;
-    /// - while the server is not reachable, show in one entry how many edits wait
-    ///   for it, or that it is not reachable when no edit waits;
+    /// - while the server is not reachable, show in one entry how many edits
+    ///   wait for it, or that it is not reachable when no edit waits;
     /// - post what the change says happened. A save shows in that same entry.
     fn apply_folder_change(
         &mut self,
@@ -399,20 +423,112 @@ impl SessionFolderFollow {
                 }
                 is_unchanged
             });
-        let unposted_edits: Vec<WaitingEdit> = self
-            .waiting_edit_by_entry_number
-            .values()
-            .filter(|waiting_edit| {
-                !self
-                    .posted_edit_by_entry_number
-                    .contains_key(&waiting_edit.entry_number)
-            })
-            .cloned()
-            .collect();
+        self.summarized_edit_by_entry_number
+            .retain(|entry_number, summarized_edit| {
+                self.waiting_edit_by_entry_number
+                    .get(entry_number)
+                    .is_some_and(|waiting_edit| {
+                        is_posted_edit_current(summarized_edit, waiting_edit)
+                    })
+            });
         let is_any_edit_told_waiting = self
             .posted_edit_by_entry_number
             .values()
             .any(|posted_edit| posted_edit.edit_state == WaitingEditState::WaitingToSend);
+        let newest_untold_path_names =
+            self.ask_about_waiting_edits(client, server_reference, is_server_reachable);
+        let is_connection_lost = self.is_server_reachable && !is_server_reachable;
+        self.is_server_reachable = is_server_reachable;
+        let unsent_edits: Vec<&WaitingEdit> = self
+            .waiting_edit_by_entry_number
+            .values()
+            .filter(|waiting_edit| waiting_edit.edit_state == WaitingEditState::WaitingToSend)
+            .collect();
+        let waiting_edit_count = unsent_edits.len();
+        let told_path_names = newest_untold_path_names.or_else(|| {
+            unsent_edits
+                .first()
+                .filter(|_| is_connection_lost)
+                .map(|unsent_edit| unsent_edit.path_names.clone())
+        });
+        if let Some(path_names) = told_path_names {
+            let waiting_text = match waiting_edit_count {
+                1 => format!(
+                    "An edit of {} waits for {server_reference}.",
+                    format_edit_file_name(&path_names)
+                ),
+                _ => format!("{waiting_edit_count} edits wait for {server_reference}."),
+            };
+            self.post_folder_notice(client, &waiting_text, !is_any_edit_told_waiting);
+        }
+        if let (true, true, Some(mount_path)) = (
+            is_connection_lost,
+            self.waiting_edit_by_entry_number.is_empty(),
+            mount_path,
+        ) {
+            self.post_folder_notice(
+                client,
+                &format!(
+                    "{server_reference} is not reachable. The files you read before still open in `{}`.",
+                    mount_path.display()
+                ),
+                true,
+            );
+        }
+        match folder_event {
+            Some(SessionFolderEvent::EditSaved { path_names }) => {
+                let is_new_burst = self.save_burst.note_save(&path_names, Instant::now());
+                let saved_text = self.save_burst.format_text(&path_names, server_reference);
+                self.post_folder_notice(client, &saved_text, is_new_burst);
+            }
+            Some(SessionFolderEvent::DeletionRefused {
+                path_names,
+                reason_text,
+            }) => post_warning(
+                client,
+                &format!(
+                    "{server_reference} kept {}, which you deleted: {reason_text}.",
+                    format_edit_file_name(&path_names)
+                ),
+            ),
+            Some(SessionFolderEvent::NamesHidden { hidden_names }) => post_warning(
+                client,
+                &format_hidden_names_text(server_reference, &hidden_names),
+            ),
+            Some(SessionFolderEvent::GrantEnded { waiting_edit_count }) => post_warning(
+                client,
+                &format_grant_ended_text(server_reference, waiting_edit_count),
+            ),
+            None => {}
+        }
+    }
+
+    /// Post one question for each edit that waits for a person and has none,
+    /// lowest entry number first. Two or more saved files that wait for the
+    /// answer whether to send them have one question together, unless the
+    /// person answered `Look at each`.
+    ///
+    /// Returns the path of the newest edit that waits for a server that is not
+    /// reachable and that no call named before.
+    fn ask_about_waiting_edits(
+        &mut self,
+        client: &mut Client,
+        server_reference: &str,
+        is_server_reachable: bool,
+    ) -> Option<Vec<String>> {
+        self.summarize_saved_files(client, server_reference);
+        let unposted_edits: Vec<WaitingEdit> = self
+            .waiting_edit_by_entry_number
+            .values()
+            .filter(|waiting_edit| {
+                let entry_number = waiting_edit.entry_number;
+                !self.posted_edit_by_entry_number.contains_key(&entry_number)
+                    && !self
+                        .summarized_edit_by_entry_number
+                        .contains_key(&entry_number)
+            })
+            .cloned()
+            .collect();
         let mut newest_untold_path_names = None;
         for waiting_edit in unposted_edits {
             let entry_number = waiting_edit.entry_number;
@@ -432,63 +548,122 @@ impl SessionFolderFollow {
                     .insert(entry_number, waiting_edit);
             }
         }
-        if let Some(path_names) = newest_untold_path_names {
-            let waiting_edit_count = self
-                .waiting_edit_by_entry_number
-                .values()
-                .filter(|waiting_edit| waiting_edit.edit_state == WaitingEditState::WaitingToSend)
-                .count();
-            let waiting_text = match waiting_edit_count {
-                1 => format!(
-                    "{}: an edit waits for {server_reference}",
-                    format_edit_file_name(&path_names)
-                ),
-                _ => format!("{waiting_edit_count} edits wait for {server_reference}"),
-            };
-            self.post_folder_notice(client, &waiting_text, !is_any_edit_told_waiting);
+        // The cards of the files stand before the question about all of them
+        // goes, so the center keeps a question.
+        if self.summarized_edit_by_entry_number.is_empty() {
+            client.remove_waiting_summary_notification();
         }
-        let is_connection_lost = self.is_server_reachable && !is_server_reachable;
-        self.is_server_reachable = is_server_reachable;
-        if let (true, true, Some(mount_path)) = (
-            is_connection_lost,
-            self.waiting_edit_by_entry_number.is_empty(),
-            mount_path,
-        ) {
-            self.post_folder_notice(
-                client,
-                &format!(
-                    "{server_reference} is not reachable; the files you read before still open in {}",
-                    mount_path.display()
-                ),
-                true,
-            );
+        newest_untold_path_names
+    }
+
+    /// Put each saved file that waits for an answer into the question about all
+    /// of them, when two or more wait and the person did not answer
+    /// `Look at each`. Otherwise that question counts no file.
+    fn summarize_saved_files(&mut self, client: &mut Client, server_reference: &str) {
+        let saved_edits: Vec<WaitingEdit> = self
+            .waiting_edit_by_entry_number
+            .values()
+            .filter(|waiting_edit| waiting_edit.edit_state == WaitingEditState::NeedsChoice)
+            .cloned()
+            .collect();
+        if saved_edits.is_empty() {
+            self.is_looking_at_each = false;
         }
-        match folder_event {
-            Some(SessionFolderEvent::EditSaved { path_names }) => {
-                let is_new_burst = self.save_burst.note_save(&path_names, Instant::now());
-                let saved_text = self.save_burst.format_text(&path_names, server_reference);
-                self.post_folder_notice(client, &saved_text, is_new_burst);
-            }
-            Some(SessionFolderEvent::DeletionRefused {
-                path_names,
-                reason_text,
-            }) => post_warning(
-                client,
-                &format!(
-                    "{server_reference} kept {}, which you deleted: {reason_text}",
-                    format_edit_file_name(&path_names)
-                ),
-            ),
-            Some(SessionFolderEvent::NamesHidden { hidden_names }) => post_warning(
-                client,
-                &format_hidden_names_text(server_reference, &hidden_names),
-            ),
-            Some(SessionFolderEvent::GrantEnded { waiting_edit_count }) => post_warning(
-                client,
-                &format_grant_ended_text(server_reference, waiting_edit_count),
-            ),
-            None => {}
+        // An edit that was posted, with no card and no place to wait for, is
+        // answered.
+        let unanswered_edits: Vec<WaitingEdit> = saved_edits
+            .into_iter()
+            .filter(|saved_edit| {
+                let entry_number = saved_edit.entry_number;
+                !self.posted_edit_by_entry_number.contains_key(&entry_number)
+                    || client.has_waiting_edit_notification(entry_number)
+                    || self
+                        .unasked_question_by_entry_number
+                        .contains_key(&entry_number)
+            })
+            .collect();
+        if self.is_looking_at_each || unanswered_edits.len() < 2 {
+            self.summarized_edit_by_entry_number.clear();
+            return;
         }
+        let summary_text = format!(
+            "{} saved files are not on {server_reference} yet.",
+            unanswered_edits.len()
+        );
+        for unanswered_edit in unanswered_edits {
+            let entry_number = unanswered_edit.entry_number;
+            self.posted_edit_by_entry_number.remove(&entry_number);
+            self.unasked_question_by_entry_number.remove(&entry_number);
+            client.remove_waiting_edit_notification(entry_number);
+            self.summarized_edit_by_entry_number
+                .insert(entry_number, unanswered_edit);
+        }
+        let posted_at = SystemTime::now();
+        let is_asked = client.post_waiting_summary_notification(&summary_text, posted_at);
+        if !is_asked && !self.is_summary_unasked {
+            client.post_unasked_question(&summary_text, posted_at);
+        }
+        self.is_summary_unasked = !is_asked;
+        if !is_asked {
+            self.full_notification_revision =
+                Some(client.get_notification_history().get_revision());
+        }
+    }
+
+    /// Ask the router to send every file that the question about all of them
+    /// counts, on a thread that reports [`SessionFolderReport::SendAllEnded`].
+    fn send_all(&mut self, client: &mut Client) {
+        let summarized_edits = std::mem::take(&mut self.summarized_edit_by_entry_number);
+        let sent_edits: Vec<SentWaitingEdit> = summarized_edits
+            .values()
+            .map(|summarized_edit| SentWaitingEdit {
+                entry_number: summarized_edit.entry_number,
+                edit_revision: summarized_edit.edit_revision,
+            })
+            .collect();
+        let sent_entry_numbers: Vec<u64> = summarized_edits.keys().copied().collect();
+        self.posted_edit_by_entry_number.extend(summarized_edits);
+        let saved_server_handle = self.saved_server_handle.clone();
+        let runtime_directory = self.runtime_directory.clone();
+        let incoming_sender = self.incoming_sender.clone();
+        let reported_entry_numbers = sent_entry_numbers.clone();
+        let spawn_result = thread::Builder::new()
+            .name("koshi-waiting-edit-answer".to_string())
+            .spawn(move || {
+                let send_request_kind = RouterRequestKind::SendWaitingEdits {
+                    server_reference: saved_server_handle.refresh_server_reference(),
+                    sent_edits,
+                };
+                let send_result = submit_answer(&runtime_directory, send_request_kind).map(|_| ());
+                let _ = incoming_sender.send(Incoming::SessionFolder(Box::new(
+                    SessionFolderReport::SendAllEnded {
+                        sent_entry_numbers: reported_entry_numbers,
+                        send_result,
+                    },
+                )));
+            });
+        if let Err(spawn_error) = spawn_result {
+            self.apply_ended_send_all(client, &sent_entry_numbers, Err(spawn_error.to_string()));
+        }
+    }
+
+    /// Show the end of `Send all`. After a failure, the files that were asked
+    /// to be sent and still wait are asked about again.
+    fn apply_ended_send_all(
+        &mut self,
+        client: &mut Client,
+        sent_entry_numbers: &[u64],
+        send_result: Result<(), String>,
+    ) {
+        let Err(failure_text) = send_result else {
+            return;
+        };
+        post_warning(client, &failure_text);
+        for entry_number in sent_entry_numbers {
+            self.posted_edit_by_entry_number.remove(entry_number);
+        }
+        let server_reference = self.saved_server_handle.refresh_server_reference();
+        self.ask_about_waiting_edits(client, &server_reference, true);
     }
 
     /// Post `text` as the entry that says where the files stand, in the place of
@@ -522,11 +697,21 @@ impl SessionFolderFollow {
     ) {
         let should_ask_again = match answer_result {
             Ok(WaitingEditOutcome::Applied) => false,
+            Ok(WaitingEditOutcome::AnsweredElsewhere) => {
+                post_info(
+                    client,
+                    &format!(
+                        "Another terminal answered the question about {}.",
+                        format_edit_file_name(&waiting_edit.path_names)
+                    ),
+                );
+                true
+            }
             Ok(WaitingEditOutcome::KeptOnViewer { kept_path }) => {
                 post_info(
                     client,
                     &format!(
-                        "{} is kept at {}",
+                        "{} is kept at `{}`.",
                         format_edit_file_name(&waiting_edit.path_names),
                         kept_path.display()
                     ),
@@ -599,6 +784,10 @@ impl SessionFolderFollow {
         if self.full_notification_revision == Some(notification_revision) {
             return;
         }
+        if self.is_summary_unasked {
+            let server_reference = self.saved_server_handle.refresh_server_reference();
+            self.ask_about_waiting_edits(client, &server_reference, true);
+        }
         while let Some(unasked_question) = self.unasked_question_by_entry_number.first_entry() {
             let (question_text, waiting_edit_question) = unasked_question.get();
             let is_asked = client.post_waiting_edit_notification(
@@ -641,9 +830,9 @@ impl SessionFolderFollow {
             WaitingEditChoice::CreateAgain => WaitingEditAnswer::CreateAgain,
             WaitingEditChoice::KeepOnViewer => {
                 let Some(download_directory) = client.find_download_directory() else {
-                    let failure_text = "this machine has no download folder; set download-folder \
-                                        in koshi.kdl"
-                        .to_string();
+                    let failure_text =
+                        "This machine has no download folder. Set download-folder in koshi.kdl."
+                            .to_string();
                     self.apply_ended_answer(client, &waiting_edit, Err(failure_text));
                     return;
                 };
@@ -665,17 +854,7 @@ impl SessionFolderFollow {
                     path_names: answered_edit.path_names.clone(),
                     waiting_edit_answer,
                 };
-                let answer_result =
-                    match submit_router_request(&runtime_directory, answer_request_kind) {
-                        Ok(RouterResult::WaitingEditAnswered(waiting_edit_outcome)) => {
-                            Ok(waiting_edit_outcome)
-                        }
-                        Ok(RouterResult::Error(refusal)) => Err(refusal.message),
-                        Ok(unexpected_result) => Err(ROUTER_PEER_WORDS
-                            .build_unexpected_reply_error(&unexpected_result)
-                            .to_string()),
-                        Err(router_error) => Err(router_error.to_string()),
-                    };
+                let answer_result = submit_answer(&runtime_directory, answer_request_kind);
                 let _ = incoming_sender.send(Incoming::SessionFolder(Box::new(
                     SessionFolderReport::AnswerEnded {
                         waiting_edit: answered_edit,
@@ -716,14 +895,19 @@ impl Uplink {
             } => post_warning(
                 client,
                 &format!(
-                    "{server_reference} does not have all your edits, and its folder did not \
-                     open: {failure_text}. They wait in the session folder's outbox"
+                    "{server_reference} does not have all your edits, and its folder did not open: {failure_text}. They wait in the session folder's outbox."
                 ),
             ),
             SessionFolderReport::AnswerEnded {
                 waiting_edit,
                 answer_result,
             } => session_folder_follow.apply_ended_answer(client, &waiting_edit, answer_result),
+            SessionFolderReport::SendAllEnded {
+                sent_entry_numbers,
+                send_result,
+            } => {
+                session_folder_follow.apply_ended_send_all(client, &sent_entry_numbers, send_result)
+            }
         }
     }
 
@@ -745,6 +929,17 @@ impl Uplink {
         };
         for (entry_number, waiting_edit_choice) in client.take_waiting_edit_answers() {
             session_folder_follow.send_answer(client, entry_number, waiting_edit_choice);
+        }
+        match client.take_waiting_summary_answer() {
+            Some(true) => session_folder_follow.send_all(client),
+            Some(false) => {
+                session_folder_follow.is_looking_at_each = true;
+                let server_reference = session_folder_follow
+                    .saved_server_handle
+                    .refresh_server_reference();
+                session_folder_follow.ask_about_waiting_edits(client, &server_reference, true);
+            }
+            None => {}
         }
     }
 }
@@ -857,6 +1052,22 @@ fn is_posted_edit_current(posted_edit: &WaitingEdit, waiting_edit: &WaitingEdit)
             || waiting_edit.edit_state == WaitingEditState::WaitingToSend)
 }
 
+/// Send `answer_request_kind` to the router of `runtime_directory`, and give
+/// what the answer did, or why it did not apply.
+fn submit_answer(
+    runtime_directory: &Path,
+    answer_request_kind: RouterRequestKind,
+) -> Result<WaitingEditOutcome, String> {
+    match submit_router_request(runtime_directory, answer_request_kind) {
+        Ok(RouterResult::WaitingEditAnswered(waiting_edit_outcome)) => Ok(waiting_edit_outcome),
+        Ok(RouterResult::Error(refusal)) => Err(refusal.message),
+        Ok(unexpected_result) => Err(ROUTER_PEER_WORDS
+            .build_unexpected_reply_error(&unexpected_result)
+            .to_string()),
+        Err(router_error) => Err(router_error.to_string()),
+    }
+}
+
 /// The question about `waiting_edit` of the folder of `server_reference`, with
 /// its text. `None` for an edit that waits for the server.
 fn build_waiting_edit_question(
@@ -868,22 +1079,19 @@ fn build_waiting_edit_question(
         WaitingEditState::WaitingToSend => None,
         WaitingEditState::NeedsChoice => Some((
             format!(
-                "{file_name} has an edit that {server_reference} does not have. Send it, discard \
-                 it, or show it first"
+                "{file_name} has an edit that {server_reference} does not have. Send it, discard it, or show it first."
             ),
             WaitingEditQuestion::SendEdit,
         )),
         WaitingEditState::DeletionNeedsChoice => Some((
             format!(
-                "{file_name} is deleted on this machine, and {server_reference} still has it. \
-                 Keep the file, or send the deletion"
+                "{file_name} is deleted on this machine, and {server_reference} still has it. Keep the file, or send the deletion."
             ),
             WaitingEditQuestion::SendDeletion,
         )),
         WaitingEditState::ChangedOnServer { copy_file_name } => Some((
             format!(
-                "{server_reference}'s {file_name} changed since you opened it. Yours can be \
-                 saved as {copy_file_name}, or replace it"
+                "{server_reference}'s {file_name} changed since you opened it. Yours can be saved as {copy_file_name}, or replace it."
             ),
             WaitingEditQuestion::ReplaceChangedFile {
                 server_reference: sanitize_reported_text(server_reference),
@@ -892,8 +1100,7 @@ fn build_waiting_edit_question(
         )),
         WaitingEditState::GoneFromServer => Some((
             format!(
-                "{server_reference}'s {file_name} is gone. Yours can create it again, or be kept \
-                 on this machine"
+                "{server_reference}'s {file_name} is gone. Yours can create it again, or be kept on this machine."
             ),
             WaitingEditQuestion::RestoreDeletedFile,
         )),
@@ -907,13 +1114,13 @@ fn build_waiting_edit_question(
             );
             Some(if *can_send_again {
                 (
-                    format!("{refusal_text}. Send it again, discard it, or show it first"),
+                    format!("{refusal_text}. Send it again, discard it, or show it first."),
                     WaitingEditQuestion::SendEdit,
                 )
             } else {
                 (
                     format!(
-                        "{refusal_text}. Keep it on this machine, discard it, or show it first"
+                        "{refusal_text}. Keep it on this machine, discard it, or show it first."
                     ),
                     WaitingEditQuestion::KeepRefusedEdit,
                 )
@@ -921,8 +1128,7 @@ fn build_waiting_edit_question(
         }
         WaitingEditState::Unreadable { reason_text } => Some((
             format!(
-                "the edit of {file_name} that waits for {server_reference} does not read: \
-                 {reason_text}. Keep it in the session folder's outbox, or discard it"
+                "The edit of {file_name} that waits for {server_reference} does not read: {reason_text}. Keep it in the session folder's outbox, or discard it."
             ),
             WaitingEditQuestion::KeepUnreadableEdit,
         )),
@@ -937,8 +1143,8 @@ fn format_edit_file_name(path_names: &[String]) -> &str {
 
 /// The details of `shown_edit`: `docs/report.pdf: 2.4 MB with your edit;
 /// changed: 4.1 KB from byte 0, 512 B from byte 1200000, and 3 more parts`. An
-/// edit with no changed part reads `docs/report.pdf: 0 B with your edit; only
-/// the length changed`.
+/// edit with no changed part reads `docs/report.pdf: 0 B with your edit. Only
+/// the length changed.`.
 fn format_shown_edit_text(shown_edit: &ShownEdit) -> String {
     let length_text = format!(
         "{}: {} with your edit",
@@ -946,7 +1152,7 @@ fn format_shown_edit_text(shown_edit: &ShownEdit) -> String {
         format_byte_count(shown_edit.file_length_bytes)
     );
     if shown_edit.first_written_ranges.is_empty() {
-        return format!("{length_text}; only the length changed");
+        return format!("{length_text}. Only the length changed.");
     }
     let mut changed_parts: Vec<String> = shown_edit
         .first_written_ranges
@@ -967,12 +1173,12 @@ fn format_shown_edit_text(shown_edit: &ShownEdit) -> String {
         1 => changed_parts.push("and 1 more part".to_string()),
         _ => changed_parts.push(format!("and {unlisted_part_count} more parts")),
     }
-    format!("{length_text}; changed: {}", changed_parts.join(", "))
+    format!("{length_text}. Changed: {}.", changed_parts.join(", "))
 }
 
 /// The entries of one folder that this machine cannot show: `desk's
-/// /home/user/proj holds 5 names that this machine cannot show: a\b, c\d, e\f and
-/// 2 more`.
+/// /home/user/proj holds 5 names that this machine cannot show: a\.b, c\d, e\f
+/// and 2 more`.
 fn format_hidden_names_text(server_reference: &str, hidden_names: &HiddenNames) -> String {
     let unlisted_name_count = hidden_names
         .hidden_name_count
@@ -982,7 +1188,7 @@ fn format_hidden_names_text(server_reference: &str, hidden_names: &HiddenNames) 
         _ => format!(" and {unlisted_name_count} more"),
     };
     format!(
-        "{server_reference}'s {} holds {} that this machine cannot show: {}{unlisted_text}",
+        "{server_reference}'s {} holds {} that this machine cannot show: {}{unlisted_text}.",
         hidden_names.folder_path,
         format_counted_noun(hidden_names.hidden_name_count, "name", "names"),
         hidden_names.first_hidden_names.join(", "),
@@ -992,11 +1198,17 @@ fn format_hidden_names_text(server_reference: &str, hidden_names: &HiddenNames) 
 /// What the end of the grant means for `waiting_edit_count` edits.
 fn format_grant_ended_text(server_reference: &str, waiting_edit_count: usize) -> String {
     let edit_text = match waiting_edit_count {
-        0 => "its files no longer show here".to_string(),
-        1 => "your edit waits in the session folder's outbox".to_string(),
-        _ => format!("your {waiting_edit_count} edits wait in the session folder's outbox"),
+        0 => "Its files no longer show here.".to_string(),
+        1 => format!(
+            "Your edit waits in the session folder's outbox. To save a copy, run `koshi folder \
+             {server_reference} --keep <folder>`."
+        ),
+        _ => format!(
+            "Your {waiting_edit_count} edits wait in the session folder's outbox. To save copies, \
+             run `koshi folder {server_reference} --keep <folder>`."
+        ),
     };
-    format!("{server_reference} no longer accepts this terminal; {edit_text}")
+    format!("{server_reference} no longer accepts this terminal. {edit_text}")
 }
 
 /// Post `text` from koshi at `Info`, arriving now.

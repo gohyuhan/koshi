@@ -451,7 +451,7 @@ fn a_new_watch_closes_the_open_port_when_its_address_is_absent() {
     assert_eq!(
         scene.open_port(absent_address),
         Err(
-            "192.0.2.1 is not an address of this machine now; turn on the network that has it"
+            "192.0.2.1 is not an address of this machine now. Turn on the network that has it."
                 .to_string()
         )
     );
@@ -544,7 +544,7 @@ fn opening_an_absent_address_follows_it_only_when_remote_access_is_on() {
                 &router_events_sender,
             ),
             Err(
-                "192.0.2.1 is not an address of this machine now; turn on the network that has it"
+                "192.0.2.1 is not an address of this machine now. Turn on the network that has it."
                     .to_string()
             )
         );
