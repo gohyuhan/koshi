@@ -582,7 +582,7 @@ fn open_child_folder_unix(
         )
     };
     if opened_descriptor < 0 {
-        return Err(refuse_for_open_error(&io::Error::last_os_error()));
+        return Err(refuse_for_open_error(io::Error::last_os_error()));
     }
     // SAFETY: `opened_descriptor` is a new owned descriptor from the
     // open call above.
@@ -620,12 +620,15 @@ fn c_string_for_entry_name(entry_name: &str) -> Option<std::ffi::CString> {
     std::ffi::CString::new(entry_name.as_bytes()).ok()
 }
 
-/// Map one open failure at a folder name to its refusal. Unix only.
+/// Map one open failure at a folder name to its refusal, as
+/// [`map_io_error_to_refusal`] maps it: `ELOOP` and `ENOTDIR` give
+/// `NotFolder`. The error detail names the OS error number, such as
+/// `Bad file descriptor (os error 9)`. Unix only.
 #[cfg(unix)]
-fn refuse_for_open_error(open_error: &io::Error) -> FileServiceRefusal {
+fn refuse_for_open_error(open_error: io::Error) -> FileServiceRefusal {
     match open_error.raw_os_error() {
         Some(libc::ELOOP | libc::ENOTDIR) => FileServiceRefusal::NotFolder,
-        _ => map_io_error_to_refusal(io::Error::from(open_error.kind())),
+        _ => map_io_error_to_refusal(open_error),
     }
 }
 

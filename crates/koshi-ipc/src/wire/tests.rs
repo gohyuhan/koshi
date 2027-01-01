@@ -885,6 +885,10 @@ fn sample_router_kinds() -> Vec<RouterRequestKind> {
             working_directory: None,
             is_other_user_access_allowed: None,
             environment: None,
+            is_claim_required: None,
+        },
+        RouterRequestKind::ClaimSession {
+            session_id: koshi_core::ids::SessionId::new(),
         },
         RouterRequestKind::AttachLookup {
             session_selector: crate::router::SessionSelector::SessionName("quiet-lake".to_string()),
@@ -949,6 +953,7 @@ fn sample_router_results() -> Vec<RouterResult> {
             process_image_id: None,
         },
         RouterResult::Created(session_address.clone()),
+        RouterResult::SessionClaimed,
         RouterResult::Found(session_address),
         RouterResult::Restarting,
         RouterResult::Revoked(Vec::new()),

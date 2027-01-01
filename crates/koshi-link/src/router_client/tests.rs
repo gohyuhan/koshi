@@ -151,8 +151,9 @@ fn spawn_fake_router(
 /// request behind it and answer it per `router_script`, with
 /// `router_connection_token` as the router's own token, and close the
 /// connection once the caller hung up. With `request_stop`, stops it once the
-/// request is read, before the request's answer goes out. Hands back the kind
-/// of the request behind the Hello.
+/// request is read, before the request's answer goes out, and a reply that
+/// cannot be written is dropped. Hands back the kind of the request behind the
+/// Hello.
 fn answer_router_connection(
     router_listener: &Listener,
     router_connection_token: ConnectionToken,
@@ -190,12 +191,17 @@ fn answer_router_connection(
         router_handshake.validate_request_kind(&router_request.request_kind),
         router_script,
     ) {
-        (Ok(()), RouterScript::AcceptAndAnswer(router_result)) => router_connection
-            .send(&RouterResponse {
+        (Ok(()), RouterScript::AcceptAndAnswer(router_result)) => {
+            let reply_send = router_connection.send(&RouterResponse {
                 request_id: Some(router_request.request_id),
                 answer_result: router_result,
-            })
-            .expect("send the request reply"),
+            });
+            // A stop closes the caller's connection, so the reply may find no
+            // reader.
+            if request_stop.is_none() {
+                reply_send.expect("send the request reply");
+            }
+        }
         (Ok(()), RouterScript::RefuseHello | RouterScript::RefuseVersion) => {
             panic!("a refused hello leaves the handshake closed")
         }
@@ -1384,11 +1390,12 @@ fn session_variables_over_the_limit_are_refused_and_at_the_limit_pass() {
 
 /// The create request [`request_new_session`] sends for `profile_name` and
 /// `is_other_user_access_allowed`, from this test process's directory and
-/// environment.
+/// environment, with `is_claim_required`.
 fn build_expected_create_session_request(
     runtime_directory: &Path,
     profile_name: Option<&str>,
     is_other_user_access_allowed: Option<bool>,
+    is_claim_required: Option<bool>,
 ) -> RouterRequestKind {
     RouterRequestKind::CreateSession {
         profile: profile_name.map(str::to_string),
@@ -1400,6 +1407,7 @@ fn build_expected_create_session_request(
             std::env::vars_os(),
             runtime_directory,
         ))),
+        is_claim_required,
     }
 }
 
@@ -1419,25 +1427,24 @@ fn a_create_sends_this_directory_and_hands_back_the_id_the_router_made() {
         ))],
     );
 
-    let returned_session_id = request_new_session(runtime_directory.path(), None, None, None)
-        .expect("the create succeeds");
+    let returned_session_id =
+        request_new_session(runtime_directory.path(), None, None).expect("the create succeeds");
 
     assert_eq!(returned_session_id, created_session_id);
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
-        build_expected_create_session_request(runtime_directory.path(), None, None)
+        build_expected_create_session_request(runtime_directory.path(), None, None, None)
     );
 }
 
 #[test]
-fn a_create_stopped_after_it_was_written_hands_back_the_id_the_router_made() {
+fn a_claimed_create_stopped_after_it_was_written_closes_its_connection_and_fails() {
     let runtime_directory = build_test_runtime_directory();
-    let created_session_id = SessionId::new();
     let request_stop = Arc::new(TransferStop::default());
     let router_thread = spawn_router_stopping_at_request(
         runtime_directory.path(),
         RouterScript::AcceptAndAnswer(RouterResult::Created(SessionAddress {
-            session_id: created_session_id,
+            session_id: SessionId::new(),
             session_name: "S-quiet-lake".to_string(),
             socket_address: "/nowhere.sock".to_string(),
             process_id: 4321,
@@ -1445,22 +1452,21 @@ fn a_create_stopped_after_it_was_written_hands_back_the_id_the_router_made() {
         Arc::clone(&request_stop),
     );
 
-    let returned_session_id =
-        request_new_session(runtime_directory.path(), None, None, Some(&request_stop))
-            .expect("a create the router read is answered");
+    let stopped_create = request_claimed_session(runtime_directory.path(), &request_stop);
 
-    assert_eq!(returned_session_id, created_session_id);
-    assert!(request_stop.get_stop_flag().load(Ordering::SeqCst));
+    let Err(CliError::IpcUnavailable { .. }) = stopped_create else {
+        panic!("a create stopped after it was written reads no answer");
+    };
     let (router_request_kind, _router_listener) =
         router_thread.join().expect("the stand-in router exits");
     assert_eq!(
         router_request_kind,
-        build_expected_create_session_request(runtime_directory.path(), None, None)
+        build_expected_create_session_request(runtime_directory.path(), None, None, Some(true))
     );
 }
 
 #[test]
-fn a_create_the_router_refused_is_not_sent_again_after_a_stop() {
+fn a_claimed_create_the_router_refused_is_not_sent_again_after_a_stop() {
     let runtime_directory = build_test_runtime_directory();
     let request_stop = Arc::new(TransferStop::default());
     let router_thread = spawn_router_stopping_at_request(
@@ -1471,19 +1477,15 @@ fn a_create_the_router_refused_is_not_sent_again_after_a_stop() {
     let caller_runtime_directory = runtime_directory.path().to_path_buf();
     let caller_request_stop = Arc::clone(&request_stop);
     let caller_thread = std::thread::spawn(move || {
-        request_new_session(
-            &caller_runtime_directory,
-            None,
-            None,
-            Some(&caller_request_stop),
-        )
+        request_claimed_session(&caller_runtime_directory, &caller_request_stop)
+            .map(|(session_id, _session_claim)| session_id)
     });
 
     let (router_request_kind, _router_listener) =
         router_thread.join().expect("the stand-in router exits");
     assert_eq!(
         router_request_kind,
-        build_expected_create_session_request(runtime_directory.path(), None, None)
+        build_expected_create_session_request(runtime_directory.path(), None, None, Some(true))
     );
     // The router advertises another token, which ends the caller's wait for one.
     write_router_endpoint_file(runtime_directory.path(), "another secret");
@@ -1491,6 +1493,141 @@ fn a_create_the_router_refused_is_not_sent_again_after_a_stop() {
         panic!("a stopped create is not sent again");
     };
     assert_eq!(detail, "the request was stopped before it was sent");
+}
+
+/// Bind the router's address in `runtime_directory`, write the endpoint file
+/// advertising it, and serve one caller on a thread of its own: answer its
+/// Hello with `hello_result`, answer a `CreateSession` with `Created` naming
+/// `created_session_id`, answer nothing else, and read every request until the
+/// caller closes the connection. Hands back the kind of each request read.
+fn spawn_router_answering_create(
+    runtime_directory: &Path,
+    hello_result: RouterResult,
+    created_session_id: SessionId,
+) -> JoinHandle<Vec<RouterRequestKind>> {
+    let router_listener = Listener::bind(&compute_router_socket_address(runtime_directory))
+        .expect("bind the stand-in router");
+    write_router_endpoint_file(runtime_directory, "secret");
+    std::thread::spawn(move || {
+        let mut router_connection = router_listener.accept().expect("accept the caller");
+        let mut request_kinds = Vec::new();
+        while let Ok(router_request) = router_connection.recv::<RouterRequest>() {
+            let answer_result = match &router_request.request_kind {
+                RouterRequestKind::Hello { .. } => Some(hello_result.clone()),
+                RouterRequestKind::CreateSession { .. } => {
+                    Some(RouterResult::Created(SessionAddress {
+                        session_id: created_session_id,
+                        session_name: "S-quiet-lake".to_string(),
+                        socket_address: "/nowhere.sock".to_string(),
+                        process_id: 4321,
+                    }))
+                }
+                _ => None,
+            };
+            if let Some(answer_result) = answer_result {
+                router_connection
+                    .send(&RouterResponse {
+                        request_id: Some(router_request.request_id),
+                        answer_result,
+                    })
+                    .expect("send the reply");
+            }
+            request_kinds.push(router_request.request_kind);
+        }
+        request_kinds
+    })
+}
+
+/// The kinds of requests a caller writes for a claimed create of
+/// `created_session_id`, then `trailing_request_kinds`: the Hello, with the
+/// token the stand-in router advertises, and the create.
+fn build_expected_claimed_create_requests(
+    runtime_directory: &Path,
+    trailing_request_kinds: Vec<RouterRequestKind>,
+) -> Vec<RouterRequestKind> {
+    let mut request_kinds = vec![
+        RouterRequestKind::build_hello_request(ConnectionToken::from_secret("secret")),
+        build_expected_create_session_request(runtime_directory, None, None, Some(true)),
+    ];
+    request_kinds.extend(trailing_request_kinds);
+    request_kinds
+}
+
+#[test]
+fn a_claimed_create_hands_back_the_id_and_the_claim_writes_claim_session_before_the_close() {
+    let runtime_directory = build_test_runtime_directory();
+    let created_session_id = SessionId::new();
+    let router_thread = spawn_router_answering_create(
+        runtime_directory.path(),
+        build_hello_result("9.9.9"),
+        created_session_id,
+    );
+
+    let (returned_session_id, session_claim) =
+        request_claimed_session(runtime_directory.path(), &TransferStop::default())
+            .expect("the create succeeds");
+    assert!(session_claim.is_ended_by_router());
+    session_claim.claim().expect("the claim is written");
+
+    assert_eq!(returned_session_id, created_session_id);
+    assert_eq!(
+        router_thread.join().expect("the stand-in router exits"),
+        build_expected_claimed_create_requests(
+            runtime_directory.path(),
+            vec![RouterRequestKind::ClaimSession {
+                session_id: created_session_id
+            }]
+        )
+    );
+}
+
+#[test]
+fn a_claimed_create_dropped_unclaimed_closes_its_connection_with_no_claim() {
+    let runtime_directory = build_test_runtime_directory();
+    let created_session_id = SessionId::new();
+    let router_thread = spawn_router_answering_create(
+        runtime_directory.path(),
+        build_hello_result("9.9.9"),
+        created_session_id,
+    );
+
+    let (_, session_claim) =
+        request_claimed_session(runtime_directory.path(), &TransferStop::default())
+            .expect("the create succeeds");
+    drop(session_claim);
+
+    assert_eq!(
+        router_thread.join().expect("the stand-in router exits"),
+        build_expected_claimed_create_requests(runtime_directory.path(), Vec::new())
+    );
+}
+
+#[test]
+fn a_claimed_create_on_a_router_speaking_3_is_not_ended_by_it_and_writes_no_claim() {
+    let runtime_directory = build_test_runtime_directory();
+    let created_session_id = SessionId::new();
+    let router_thread = spawn_router_answering_create(
+        runtime_directory.path(),
+        RouterResult::Hello {
+            protocol_version: 3,
+            build_version: "0.7.0".to_string(),
+            process_image_id: Some(ProcessImageId::get_own()),
+        },
+        created_session_id,
+    );
+
+    let (_, session_claim) =
+        request_claimed_session(runtime_directory.path(), &TransferStop::default())
+            .expect("the create succeeds");
+    assert!(!session_claim.is_ended_by_router());
+    session_claim
+        .claim()
+        .expect("a claim to such a router writes nothing");
+
+    assert_eq!(
+        router_thread.join().expect("the stand-in router exits"),
+        build_expected_claimed_create_requests(runtime_directory.path(), Vec::new())
+    );
 }
 
 #[test]
@@ -1507,7 +1644,7 @@ fn a_refused_create_sends_its_profile_and_other_users_answer_and_reports_the_rea
     );
 
     let session_creation_error =
-        request_new_session(runtime_directory.path(), Some("desk"), Some(true), None)
+        request_new_session(runtime_directory.path(), Some("desk"), Some(true))
             .expect_err("the create is refused");
 
     let CliError::IpcUnavailable {
@@ -1522,7 +1659,12 @@ fn a_refused_create_sends_its_profile_and_other_users_answer_and_reports_the_rea
     );
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
-        build_expected_create_session_request(runtime_directory.path(), Some("desk"), Some(true))
+        build_expected_create_session_request(
+            runtime_directory.path(),
+            Some("desk"),
+            Some(true),
+            None
+        )
     );
 }
 
@@ -1536,7 +1678,7 @@ fn a_reply_that_creates_nothing_names_what_the_router_answered() {
         ))],
     );
 
-    let session_creation_error = request_new_session(runtime_directory.path(), None, None, None)
+    let session_creation_error = request_new_session(runtime_directory.path(), None, None)
         .expect_err("the reply creates no session");
 
     let CliError::IpcUnavailable {
@@ -1551,7 +1693,7 @@ fn a_reply_that_creates_nothing_names_what_the_router_answered() {
     );
     assert_eq!(
         router_thread.join().expect("the stand-in router exits"),
-        build_expected_create_session_request(runtime_directory.path(), None, None)
+        build_expected_create_session_request(runtime_directory.path(), None, None, None)
     );
 }
 

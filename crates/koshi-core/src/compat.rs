@@ -157,6 +157,13 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// session starts with. A router speaking 3 ignores it, and a request without
 /// it starts the session with the environment of the router.
 ///
+/// Version 4 adds `is_claim_required` to `CreateSession`, and the
+/// `ClaimSession` request with its `SessionClaimed` answer. With
+/// `is_claim_required` `Some(true)`, the router ends the new session when the
+/// connection closes before a `ClaimSession` for it. A router speaking 3
+/// ignores the field and answers `ClaimSession` with the `UnsupportedKind`
+/// refusal.
+///
 /// Version 4 adds the session folder requests: `OpenSessionFolder`,
 /// `CloseSessionFolder`, `FollowSessionFolder`, `AnswerWaitingEdit` and
 /// `SendWaitingEdits`, with their `SessionFolderOpened`, `SessionFolderClosed`, `SessionFolderChanged`,

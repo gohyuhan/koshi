@@ -1550,6 +1550,20 @@ impl SharedSessionFolder {
         })
     }
 
+    /// The connection to desk that stands now, or `None` while none stands.
+    fn find_live_connection(&self) -> Option<LiveConnection> {
+        match &*lock(&self.connection_slot) {
+            ConnectionSlot::Live {
+                connection,
+                connection_generation,
+            } => Some(LiveConnection {
+                connection: Arc::clone(connection),
+                connection_generation: *connection_generation,
+            }),
+            _ => None,
+        }
+    }
+
     /// Whether no connection to desk stands.
     fn is_link_down(&self) -> bool {
         !matches!(&*lock(&self.connection_slot), ConnectionSlot::Live { .. })

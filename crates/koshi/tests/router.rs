@@ -1480,3 +1480,82 @@ impl Drop for StandInRegisteredProgram {
         let _ = self.0.wait();
     }
 }
+
+/// Write a `CreateSession` with `is_claim_required` `Some(true)` on
+/// `connection`, and hand back the session it started.
+fn create_claimed_session(connection: &mut Connection) -> SessionAddress {
+    match send_router_request(
+        connection,
+        RouterRequestKind::CreateSession {
+            profile: None,
+            working_directory: None,
+            is_other_user_access_allowed: None,
+            environment: None,
+            is_claim_required: Some(true),
+        },
+    ) {
+        RouterResult::Created(created_session) => created_session,
+        unexpected_result => panic!("the create was answered with {unexpected_result:?}"),
+    }
+}
+
+#[test]
+fn a_session_whose_connection_closes_before_its_claim_is_ended_by_the_router() {
+    let test_home_directory = build_short_test_directory();
+    let runtime_directory = build_test_runtime_directory();
+    let _router_process =
+        start_router_process(test_home_directory.path(), runtime_directory.path());
+    let mut claim_connection = connect_to_router(runtime_directory.path());
+
+    let created_session = create_claimed_session(&mut claim_connection);
+    let _session_processes = RunningSessions {
+        runtime_directory: runtime_directory.path().to_path_buf(),
+        session_addresses: vec![created_session.clone()],
+    };
+    drop(claim_connection);
+
+    let mut connection = connect_to_router(runtime_directory.path());
+    assert_eq!(
+        wait_for_session_lookup_refusal(
+            &mut connection,
+            &SessionSelector::SessionId(created_session.session_id),
+        ),
+        build_no_such_session_result(created_session.session_id)
+    );
+    assert!(!EndpointFile::resolve_endpoint_file_path(
+        runtime_directory.path(),
+        created_session.session_id
+    )
+    .exists());
+}
+
+#[test]
+fn a_claimed_session_keeps_running_after_its_connection_closes() {
+    let test_home_directory = build_short_test_directory();
+    let runtime_directory = build_test_runtime_directory();
+    let _router_process =
+        start_router_process(test_home_directory.path(), runtime_directory.path());
+    let mut claim_connection = connect_to_router(runtime_directory.path());
+
+    let created_session = create_claimed_session(&mut claim_connection);
+    let _session_processes = RunningSessions {
+        runtime_directory: runtime_directory.path().to_path_buf(),
+        session_addresses: vec![created_session.clone()],
+    };
+    claim_connection
+        .send(&RouterRequest {
+            request_id: 3,
+            request_kind: RouterRequestKind::ClaimSession {
+                session_id: created_session.session_id,
+            },
+        })
+        .expect("the router reads the claim");
+    let claim_response: RouterResponse = claim_connection
+        .recv()
+        .expect("the router answers the claim");
+    drop(claim_connection);
+
+    assert_eq!(claim_response.answer_result, RouterResult::SessionClaimed);
+    let mut connection = connect_to_router(runtime_directory.path());
+    assert_router_finds_session(&mut connection, &created_session);
+}

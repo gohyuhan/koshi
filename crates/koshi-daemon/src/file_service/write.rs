@@ -568,7 +568,9 @@ pub(crate) fn map_write_io_error(write_error: &io::Error) -> FileServiceRefusal 
     let not_writable_reason: Option<NotWritableReason> = None;
     match not_writable_reason {
         Some(reason) => FileServiceRefusal::NotWritable { reason },
-        None => map_io_error_to_refusal(io::Error::from(write_error.kind())),
+        None => {
+            map_io_error_to_refusal(io::Error::new(write_error.kind(), write_error.to_string()))
+        }
     }
 }
 

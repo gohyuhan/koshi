@@ -260,6 +260,18 @@ pub enum RouterRequestKind {
         /// a caller of koshi 0.7.0 sends, starts the session with the
         /// environment of the router.
         environment: Option<SessionVariables>,
+        /// `Some(true)`: the router ends the new session when this connection
+        /// closes before a [`RouterRequestKind::ClaimSession`] for it, also when
+        /// the `Created` answer cannot be written. Until then, a due restart of
+        /// the router waits. Any other value leaves the session running,
+        /// whatever the connection does.
+        is_claim_required: Option<bool>,
+    },
+    /// Keep running the session that a `CreateSession` with
+    /// `is_claim_required` `Some(true)` started on this connection.
+    ClaimSession {
+        /// The id the `Created` answer named.
+        session_id: SessionId,
     },
     /// Look up a running session's control-socket address, so the caller can
     /// connect to that session directly.
@@ -425,6 +437,7 @@ impl RouterRequestKind {
         match self {
             RouterRequestKind::Hello { .. } => "Hello",
             RouterRequestKind::CreateSession { .. } => "CreateSession",
+            RouterRequestKind::ClaimSession { .. } => "ClaimSession",
             RouterRequestKind::AttachLookup { .. } => "AttachLookup",
             RouterRequestKind::Restart => "Restart",
             RouterRequestKind::RevokeToken { .. } => "RevokeToken",
@@ -521,6 +534,9 @@ pub enum RouterResult {
     /// Answers [`RouterRequestKind::CreateSession`]: where the new session
     /// listens.
     Created(SessionAddress),
+    /// Answers [`RouterRequestKind::ClaimSession`]: the session keeps running
+    /// when this connection closes.
+    SessionClaimed,
     /// Answers [`RouterRequestKind::AttachLookup`]: where the named session
     /// listens.
     Found(SessionAddress),
@@ -867,6 +883,7 @@ impl WireVariants for RouterRequestKind {
     const VARIANTS: &'static [&'static str] = &[
         "Hello",
         "CreateSession",
+        "ClaimSession",
         "AttachLookup",
         "Restart",
         "RevokeToken",
@@ -898,6 +915,7 @@ impl WireVariants for RouterResult {
     const VARIANTS: &'static [&'static str] = &[
         "Hello",
         "Created",
+        "SessionClaimed",
         "Found",
         "Restarting",
         "Revoked",
@@ -925,6 +943,7 @@ impl WireName for RouterResult {
         match self {
             RouterResult::Hello { .. } => "Hello",
             RouterResult::Created(_) => "Created",
+            RouterResult::SessionClaimed => "SessionClaimed",
             RouterResult::Found(_) => "Found",
             RouterResult::Restarting => "Restarting",
             RouterResult::Revoked(_) => "Revoked",

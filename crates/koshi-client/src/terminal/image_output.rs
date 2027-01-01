@@ -119,6 +119,12 @@ pub(crate) const fn get_sixel_mode_save_bytes() -> &'static [u8] {
     SIXEL_MODE_SAVE_BYTES
 }
 
+/// Return the Sixel mode-reset sequence: scrolling Sixel, the cursor beside
+/// the picture off, and a private color register set for each picture.
+pub(crate) const fn get_sixel_mode_reset_bytes() -> &'static [u8] {
+    SIXEL_MODE_RESET_BYTES
+}
+
 /// Return the Sixel mode-restore sequence used at application-mode cleanup.
 pub(crate) const fn get_sixel_mode_restore_bytes() -> &'static [u8] {
     SIXEL_MODE_RESTORE_BYTES

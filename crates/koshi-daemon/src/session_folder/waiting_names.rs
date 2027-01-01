@@ -99,10 +99,15 @@ impl SharedSessionFolder {
     /// Find where the change of the files `file_paths` goes, for a call that
     /// started at `call_start`.
     ///
+    /// One read of the connection slot decides the route. While no connection
+    /// stands, or while the outbox changes one of the names, `queue_change`
+    /// runs first. A connection that stands at that read is the connection of
+    /// the change, also when it ends right after. The change dials only when
+    /// no connection stands and the outbox does not take it.
+    ///
     /// `queue_change` puts the change into the outbox, or gives `None` with
-    /// nothing changed. It runs when the change goes into the outbox first
-    /// ([`Self::should_queue_change`]), and when desk does not answer inside the
-    /// wait window. Example: the link ends while an app creates `new.md`, and
+    /// nothing changed. It also runs when desk does not answer inside the wait
+    /// window. Example: the link ends while an app creates `new.md`, and
     /// the dial finds no desk. The outbox takes `new.md`.
     ///
     /// # Errors
@@ -119,7 +124,11 @@ impl SharedSessionFolder {
         if let Some(grant_refusal) = self.grant_refusal_error() {
             return Err(grant_refusal);
         }
-        if self.should_queue_change(file_paths) {
+        let live_connection = self.find_live_connection();
+        let has_waiting_name = file_paths
+            .iter()
+            .any(|file_path| self.outbox.has_waiting_name(file_path));
+        if live_connection.is_none() || has_waiting_name {
             if let Some(queued_change) = queue_change()? {
                 return Ok(ChangeRoute::Outbox(queued_change));
             }
@@ -127,7 +136,10 @@ impl SharedSessionFolder {
         let connect_result = if self.is_past_deadline(call_start) {
             Err(SessionFolderError::Unreachable)
         } else {
-            self.ensure_live_connection(call_start)
+            match live_connection {
+                Some(live_connection) => Ok(live_connection),
+                None => self.ensure_live_connection(call_start),
+            }
         };
         match connect_result {
             Ok(live_connection) => Ok(ChangeRoute::Desk(live_connection)),

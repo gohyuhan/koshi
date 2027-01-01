@@ -85,13 +85,15 @@ fn an_iterm_picture_names_the_cells_it_covers_between_the_cursor_save_and_restor
 }
 
 #[test]
-fn a_sixel_picture_is_one_sixel_string_between_the_cursor_save_and_restore() {
+fn a_sixel_picture_is_one_sixel_string_at_the_cursor_between_the_saved_and_restored_sixel_modes() {
     let picture_bytes = build_terminal_pictures(build_sixel_support(None, None))
         .encode_picture(build_white_picture(20, 40))
         .expect("the picture encodes");
 
-    assert!(picture_bytes.starts_with(b"\r\n\r\n\x1b[2A\x1b7\x1bP"));
-    assert!(picture_bytes.ends_with(b"\x1b\\\x1b8\x1b[2B"));
+    assert!(picture_bytes.starts_with(
+        b"\r\n\r\n\x1b[2A\x1b7\x1b[?80s\x1b[?8452s\x1b[?1070s\x1b[?80l\x1b[?8452l\x1b[?1070h\x1bP"
+    ));
+    assert!(picture_bytes.ends_with(b"\x1b\\\x1b[?80r\x1b[?8452r\x1b[?1070r\x1b8\x1b[2B"));
 }
 
 #[test]

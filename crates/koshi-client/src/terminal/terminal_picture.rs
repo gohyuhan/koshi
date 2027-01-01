@@ -15,6 +15,9 @@ use koshi_sixel::{
     MIN_PALETTE_COLOR_COUNT,
 };
 
+use super::image_output::{
+    get_sixel_mode_reset_bytes, get_sixel_mode_restore_bytes, get_sixel_mode_save_bytes,
+};
 use super::{
     convert_kitty_output_error, probe_terminal, read_local_cell_size, run_with_raw_mode,
     GraphicsSupport, InputReadClock, InputReader, TerminalDevice,
@@ -33,16 +36,27 @@ pub struct TerminalPictures {
     cell_size: PixelCellSize,
 }
 
-/// Ask the terminal of this process how it shows a picture: Kitty, iTerm2 or
-/// Sixel, in that order, and the size of one cell in pixels. The queries and
-/// the replies go through the terminal device in raw mode, and the wait ends at
-/// the reply to the primary device attributes query, or after 300 ms.
+/// Ask the terminal that standard error writes to how it shows a picture:
+/// Kitty, iTerm2 or Sixel, in that order, and the size of one cell in pixels.
+/// The queries and the replies go through the terminal device in raw mode, and
+/// the wait ends at the reply to the primary device attributes query, or after
+/// 300 ms.
 ///
 /// `None` when the terminal device does not open, when the terminal proves no
 /// protocol, and when neither the terminal nor the window gives a cell size.
+/// On Unix, also `None`, with no query written, when standard error, the
+/// terminal input or the terminal output is not the controlling terminal of
+/// this process (`tcgetsid` fails on it). On Windows, standard error,
+/// `CONIN$` and `CONOUT$` belong to the one console of the process.
 #[must_use]
 pub fn probe_terminal_pictures() -> Option<TerminalPictures> {
+    #[cfg(unix)]
+    rustix::termios::tcgetsid(rustix::stdio::stderr()).ok()?;
     let (mut terminal, event_source) = TerminalDevice::open_terminal_device().ok()?;
+    #[cfg(unix)]
+    if !terminal.is_controlling_terminal() {
+        return None;
+    }
     let mut reader =
         InputReader::from_event_source(event_source, Arc::new(InputReadClock::default()));
     let terminal_probe = run_with_raw_mode(
@@ -104,7 +118,11 @@ impl TerminalPictures {
     /// The bytes are: one `CR LF` per row the picture covers, `CSI <rows> A`,
     /// `ESC 7`, the picture, `ESC 8`, and `CSI <rows> B`. A Kitty picture is
     /// transmitted compressed with this process's id as its image id, then
-    /// placed at the cursor with the cursor kept where it is.
+    /// placed at the cursor with the cursor kept where it is. A Sixel picture
+    /// sits between `CSI ? 80 s CSI ? 8452 s CSI ? 1070 s`, which saves the
+    /// Sixel modes, `CSI ? 80 l CSI ? 8452 l CSI ? 1070 h`, which draws it at
+    /// the cursor, and `CSI ? 80 r CSI ? 8452 r CSI ? 1070 r`, which restores
+    /// the modes.
     ///
     /// # Errors
     /// The failure of an encoder for a picture it does not take.
@@ -174,12 +192,15 @@ impl TerminalPictures {
                 let mut encoder =
                     SixelEncoder::with_options(Arc::new(picture), [255, 255, 255], encode_options)
                         .map_err(io::Error::other)?;
+                writer.write_all(get_sixel_mode_save_bytes())?;
+                writer.write_all(get_sixel_mode_reset_bytes())?;
                 while let Some(chunk_bytes) = encoder
                     .take_next_chunk(MAX_SIXEL_CHUNK_BYTE_COUNT)
                     .map_err(io::Error::other)?
                 {
                     writer.write_all(chunk_bytes)?;
                 }
+                writer.write_all(get_sixel_mode_restore_bytes())?;
             }
             GraphicsSupport::Unsupported => {
                 return Err(io::Error::other("the terminal shows no picture"));

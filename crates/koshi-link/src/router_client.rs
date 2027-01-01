@@ -153,35 +153,31 @@ pub fn submit_router_request(
     runtime_directory: &Path,
     request_kind: RouterRequestKind,
 ) -> Result<RouterResult, CliError> {
-    submit_stoppable_router_request(runtime_directory, request_kind, None)
+    submit_router_exchange(
+        runtime_directory,
+        |connection, router_endpoint| {
+            exchange_router_request_on_connection(connection, router_endpoint, &request_kind, None)
+        },
+        || Ok(()),
+    )
 }
 
-/// [`submit_router_request`], with `request_stop`.
+/// [`submit_router_request`], with each exchange on an open connection run
+/// by `exchange_on_connection`, which writes the Hello and the request and
+/// reads both answers, as [`exchange_router_request_on_connection`] does.
 ///
-/// Once `request_stop` is stopped, no attempt writes the request and no router
-/// is started: the call gives [`CliError::Runtime`] reading `the request was
-/// stopped before it was sent`. A stop after the request was written leaves the
-/// exchange running, and the router's answer comes back.
-fn submit_stoppable_router_request(
+/// `check_before_router_start` runs before a router is started. Its error is
+/// handed back, and no router is started.
+fn submit_router_exchange(
     runtime_directory: &Path,
-    request_kind: RouterRequestKind,
-    request_stop: Option<&TransferStop>,
+    mut exchange_on_connection: impl FnMut(
+        Connection,
+        &EndpointFile,
+    ) -> Result<Option<RouterResult>, CliError>,
+    check_before_router_start: impl FnOnce() -> Result<(), CliError>,
 ) -> Result<RouterResult, CliError> {
-    let check_request_stop = || match request_stop {
-        Some(request_stop) if request_stop.get_stop_flag().load(Ordering::SeqCst) => {
-            Err(CliError::Runtime {
-                detail: "the request was stopped before it was sent".to_string(),
-            })
-        }
-        _ => Ok(()),
-    };
-    let run_request_exchange = || {
-        run_router_exchange(runtime_directory, None, |connection, router_endpoint| {
-            check_request_stop()?;
-            exchange_router_request_on_connection(connection, router_endpoint, &request_kind, None)
-        })
-    };
-    check_request_stop()?;
+    let mut run_request_exchange =
+        || run_router_exchange(runtime_directory, None, &mut exchange_on_connection);
     let mut request_exchange = run_request_exchange()?;
     if let Some((router_endpoint, exchange_result)) = &request_exchange {
         if wait_for_refusing_router(runtime_directory, router_endpoint, exchange_result) {
@@ -191,7 +187,7 @@ fn submit_stoppable_router_request(
     let (router_endpoint, exchange_result) = match request_exchange {
         Some(request_exchange) => request_exchange,
         None => {
-            check_request_stop()?;
+            check_before_router_start()?;
             start_router_and_exchange(runtime_directory, run_request_exchange)?
         }
     };
@@ -1256,20 +1252,14 @@ fn build_session_variables(
 /// the new session whatever its `koshi.kdl` says; `None` leaves that answer to
 /// the file. On Windows both have no effect.
 ///
-/// Once `request_stop` is stopped, no attempt writes the create and no router
-/// is started. A stop after the create was written leaves the exchange
-/// running, and the router's answer comes back.
-///
 /// # Errors
 /// Returns [`CliError::IpcUnavailable`] when the environment holds more than
 /// 3 MiB of names and values, and when the router refuses the create or answers
-/// with anything other than the new session. [`CliError::Runtime`] when
-/// `request_stop` stopped the create before it was sent.
+/// with anything other than the new session.
 pub fn request_new_session(
     runtime_directory: &Path,
     profile_name: Option<&str>,
     is_other_user_access_allowed: Option<bool>,
-    request_stop: Option<&TransferStop>,
 ) -> Result<SessionId, CliError> {
     let create_session_request_kind = RouterRequestKind::CreateSession {
         profile: profile_name.map(str::to_string),
@@ -1279,12 +1269,19 @@ pub fn request_new_session(
             std::env::vars_os(),
             runtime_directory,
         )?),
+        is_claim_required: None,
     };
-    match submit_stoppable_router_request(
-        runtime_directory,
-        create_session_request_kind,
-        request_stop,
-    )? {
+    let router_result = submit_router_request(runtime_directory, create_session_request_kind)?;
+    read_created_session_id(router_result)
+}
+
+/// The id a `Created` answer names.
+///
+/// # Errors
+/// [`CliError::IpcUnavailable`] with the refusal for a refused create, and
+/// the unexpected-reply error for an answer of another kind.
+fn read_created_session_id(router_result: RouterResult) -> Result<SessionId, CliError> {
+    match router_result {
         RouterResult::Created(session_address) => Ok(session_address.session_id),
         RouterResult::Error(refusal) => Err(CliError::IpcUnavailable {
             detail: refusal.message,
@@ -1292,5 +1289,140 @@ pub fn request_new_session(
         unexpected_result => {
             Err(talk::ROUTER_PEER_WORDS.build_unexpected_reply_error(&unexpected_result))
         }
+    }
+}
+
+/// The lowest control-plane version whose router ends a session that a
+/// `CreateSession` with `is_claim_required` `Some(true)` started, when the
+/// connection closes before a `ClaimSession`.
+const CLAIMED_SESSION_PROTOCOL_VERSION: u32 = 4;
+
+/// Ask the router to make a new session, as [`request_new_session`] does with
+/// no profile and no other-users answer, and keep the connection that asked as
+/// a [`SessionClaim`]. Starts a router first when none is running.
+///
+/// `request_stop` holds the connection of each attempt. Once it is stopped,
+/// no attempt writes the create and no router is started, and the connection
+/// of a running attempt closes. A router that speaks control-plane version 4
+/// then ends the session it started for the create, as
+/// [`SessionClaim`] states.
+///
+/// # Errors
+/// What [`request_new_session`] gives. [`CliError::Runtime`] reading `the
+/// request was stopped before it was sent` when `request_stop` was stopped
+/// before the create was written. A failure to read the answer after a stop.
+pub fn request_claimed_session(
+    runtime_directory: &Path,
+    request_stop: &TransferStop,
+) -> Result<(SessionId, SessionClaim), CliError> {
+    let create_session_request_kind = RouterRequestKind::CreateSession {
+        profile: None,
+        working_directory: std::env::current_dir().ok(),
+        is_other_user_access_allowed: None,
+        environment: Some(build_session_variables(
+            std::env::vars_os(),
+            runtime_directory,
+        )?),
+        is_claim_required: Some(true),
+    };
+    let check_request_stop = || {
+        if request_stop.get_stop_flag().load(Ordering::SeqCst) {
+            return Err(CliError::Runtime {
+                detail: "the request was stopped before it was sent".to_string(),
+            });
+        }
+        Ok(())
+    };
+    let mut answered_connection: Option<(FrameReader, FrameWriter, u32)> = None;
+    let router_result = submit_router_exchange(
+        runtime_directory,
+        |connection, router_endpoint| {
+            check_request_stop()?;
+            let connection_closer = connection
+                .create_connection_closer()
+                .map_err(build_ipc_unavailable_error)?;
+            request_stop.register_attempt_connection_closer(connection_closer);
+            let Some((mut response_reader, mut request_writer)) =
+                send_router_hello(connection, router_endpoint, None)?
+            else {
+                return Ok(None);
+            };
+            if let Err(ipc_error) =
+                send_router_request(&mut request_writer, &create_session_request_kind)
+            {
+                return find_failure_before_hello_answer(ipc_error, None);
+            }
+            let Some(hello_answer) = receive_router_hello_answer(&mut response_reader, None)?
+            else {
+                return Ok(None);
+            };
+            let router_result = receive_router_result(&mut response_reader, None)?;
+            answered_connection = Some((
+                response_reader,
+                request_writer,
+                hello_answer.protocol_version,
+            ));
+            Ok(Some(router_result))
+        },
+        check_request_stop,
+    )?;
+    let session_id = read_created_session_id(router_result)?;
+    let (response_reader, request_writer, protocol_version) =
+        answered_connection.expect("the connection that read the Created answer is kept");
+    Ok((
+        session_id,
+        SessionClaim {
+            session_id,
+            _response_reader: response_reader,
+            request_writer,
+            is_ended_by_router: protocol_version >= CLAIMED_SESSION_PROTOCOL_VERSION,
+        },
+    ))
+}
+
+/// The connection that asked [`request_claimed_session`] for a session, held
+/// open. A router that speaks control-plane version 4 ends the session when
+/// this drops before [`SessionClaim::claim`], and a due restart of that
+/// router waits until then. A router that speaks 3 ends nothing.
+pub struct SessionClaim {
+    /// The session the router started.
+    session_id: SessionId,
+    /// The read half of the connection, held open until this drops.
+    _response_reader: FrameReader,
+    /// The write half of the connection.
+    request_writer: FrameWriter,
+    /// Whether the router ends the session when this drops unclaimed: the
+    /// router speaks control-plane version 4 or later.
+    is_ended_by_router: bool,
+}
+
+impl SessionClaim {
+    /// Whether the router ends the session when this drops before
+    /// [`SessionClaim::claim`].
+    #[must_use]
+    pub fn is_ended_by_router(&self) -> bool {
+        self.is_ended_by_router
+    }
+
+    /// Keep the session running, and close the connection. Writes
+    /// `ClaimSession`, and reads no answer: the router reads the claim before
+    /// it reads the close. With a router that ends nothing, writes nothing.
+    ///
+    /// # Errors
+    /// [`CliError::IpcUnavailable`] when the claim cannot be written. The
+    /// router then ends the session.
+    pub fn claim(mut self) -> Result<(), CliError> {
+        if !self.is_ended_by_router {
+            return Ok(());
+        }
+        let claim_request = RouterRequest {
+            request_id: 3,
+            request_kind: RouterRequestKind::ClaimSession {
+                session_id: self.session_id,
+            },
+        };
+        self.request_writer
+            .send(&claim_request)
+            .map_err(build_ipc_unavailable_error)
     }
 }

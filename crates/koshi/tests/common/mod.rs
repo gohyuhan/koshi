@@ -1008,6 +1008,7 @@ pub fn create_session(connection: &mut Connection) -> SessionAddress {
             working_directory: None,
             is_other_user_access_allowed: None,
             environment: None,
+            is_claim_required: None,
         },
     ) {
         RouterResult::Created(session_address) => session_address,

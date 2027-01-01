@@ -7,6 +7,7 @@ use koshi_core::ids::ClientId;
 use koshi_ipc::endpoint::compute_socket_address;
 use koshi_ipc::event::SessionEvent;
 use koshi_ipc::protocol::{IpcRequest, IpcRequestKind, IpcResponse, IpcResult};
+use koshi_ipc::router::{RouterResult, SessionAddress};
 use koshi_ipc::transport::Listener;
 use koshi_test_support::fixtures::build_accepted_hello_result;
 use koshi_test_support::fixtures::build_test_runtime_directory;
@@ -15,7 +16,7 @@ use koshi_test_support::fixtures::write_session_endpoint_file;
 
 use super::super::tests::{
     build_input_incoming, build_joined_session, build_local_home, build_test_screen,
-    build_test_uplink, spawn_restarted_session, TEXT_ONLY_ATTACH_SETTINGS,
+    build_test_uplink, serve_stand_in_router, spawn_restarted_session, TEXT_ONLY_ATTACH_SETTINGS,
 };
 use super::*;
 use crate::attach::clipboard_read_request::tests::refuse_every_host_read;
@@ -976,6 +977,7 @@ fn a_started_session_the_terminal_never_showed_is_ended() {
     drop(UnshownStartedSession::from_started_session(
         build_home_in_runtime_directory(runtime_directory.path()),
         session_id,
+        None,
         session_ends.clone(),
     ));
 
@@ -996,6 +998,7 @@ fn dropping_a_started_session_returns_before_its_end_finishes() {
     drop(UnshownStartedSession::from_started_session(
         build_home_in_runtime_directory(runtime_directory.path()),
         session_id,
+        None,
         session_ends.clone(),
     ));
 
@@ -1021,6 +1024,7 @@ fn waiting_for_session_ends_waits_for_an_end_that_a_held_thread_starts() {
         drop(UnshownStartedSession::from_started_session(
             thread_home,
             session_id,
+            None,
             thread_session_ends,
         ));
     });
@@ -1039,6 +1043,7 @@ fn a_started_session_that_already_ended_counts_as_ended() {
     drop(UnshownStartedSession::from_started_session(
         build_home_in_runtime_directory(runtime_directory.path()),
         SessionId::new(),
+        None,
         session_ends.clone(),
     ));
 
@@ -1066,6 +1071,7 @@ fn an_end_that_fails_hands_back_the_command_that_ends_the_session() {
     drop(UnshownStartedSession::from_started_session(
         home,
         session_id,
+        None,
         session_ends.clone(),
     ));
 
@@ -1090,12 +1096,97 @@ fn a_started_session_the_terminal_shows_keeps_running() {
     UnshownStartedSession::from_started_session(
         build_home_in_runtime_directory(runtime_directory.path()),
         session_id,
+        None,
         session_ends.clone(),
     )
     .mark_shown();
 
     assert_eq!(session_ends.wait_for_session_ends(), Vec::<String>::new());
     assert_eq!(command_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+/// A session `session_id` that a stand-in router of `runtime_directory`
+/// started for a claimed create, with the connection that asked for it. The
+/// router records the name of each request it reads.
+fn start_claimed_session(
+    runtime_directory: &std::path::Path,
+    session_id: SessionId,
+) -> (router_client::SessionClaim, Arc<Mutex<Vec<&'static str>>>) {
+    let request_kind_names = serve_stand_in_router(runtime_directory, move |_| {
+        RouterResult::Created(SessionAddress {
+            session_id,
+            session_name: "S-quiet-lake".to_string(),
+            socket_address: "/home/user/session.sock".to_string(),
+            process_id: 5000,
+        })
+    });
+    let (started_session_id, session_claim) =
+        router_client::request_claimed_session(runtime_directory, &TransferStop::default())
+            .expect("the stand-in router starts the session");
+    assert_eq!(started_session_id, session_id);
+    (session_claim, request_kind_names)
+}
+
+#[test]
+fn a_started_session_on_this_machine_the_terminal_never_showed_is_left_to_its_router() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    let command_receiver = start_session_recording_commands(runtime_directory.path(), session_id);
+    let (session_claim, request_kind_names) =
+        start_claimed_session(runtime_directory.path(), session_id);
+    let session_ends = StartedSessionEnds::default();
+
+    drop(UnshownStartedSession::from_started_session(
+        build_home_in_runtime_directory(runtime_directory.path()),
+        session_id,
+        Some(session_claim),
+        session_ends.clone(),
+    ));
+
+    assert!(!session_ends.has_running_thread());
+    assert_eq!(session_ends.wait_for_session_ends(), Vec::<String>::new());
+    assert_eq!(command_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(
+        *request_kind_names
+            .lock()
+            .expect("the list outlives every panic"),
+        vec!["Hello", "CreateSession"]
+    );
+}
+
+#[test]
+fn a_started_session_on_this_machine_the_terminal_shows_is_claimed() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    let (session_claim, request_kind_names) =
+        start_claimed_session(runtime_directory.path(), session_id);
+    let session_ends = StartedSessionEnds::default();
+
+    UnshownStartedSession::from_started_session(
+        build_home_in_runtime_directory(runtime_directory.path()),
+        session_id,
+        Some(session_claim),
+        session_ends.clone(),
+    )
+    .mark_shown();
+
+    let wait_deadline = Instant::now() + TEST_WAIT_DURATION;
+    while request_kind_names
+        .lock()
+        .expect("the list outlives every panic")
+        .len()
+        < 3
+        && Instant::now() < wait_deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        *request_kind_names
+            .lock()
+            .expect("the list outlives every panic"),
+        vec!["Hello", "CreateSession", "ClaimSession"]
+    );
+    assert!(!session_ends.has_running_thread());
 }
 
 #[test]

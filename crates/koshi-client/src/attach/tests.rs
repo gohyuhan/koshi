@@ -535,7 +535,7 @@ fn build_recording_router(runtime_directory: &Path) -> Arc<Mutex<Vec<&'static st
 ///
 /// It serves one connection and records each request before it answers it. A
 /// caller that has its answer finds its request already in the returned list.
-fn serve_stand_in_router(
+pub(super) fn serve_stand_in_router(
     runtime_directory: &Path,
     answer_request: impl Fn(&RouterRequestKind) -> RouterResult + Send + 'static,
 ) -> Arc<Mutex<Vec<&'static str>>> {

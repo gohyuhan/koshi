@@ -5648,6 +5648,7 @@ fn a_request_that_would_wait_is_refused_while_a_restart_is_pending() {
                 working_directory: None,
                 is_other_user_access_allowed: None,
                 environment: None,
+                is_claim_required: None,
             }
         ),
         Ok(restarting_refusal)
@@ -14104,4 +14105,269 @@ fn a_start_sent_again_after_a_router_restart_answers_with_the_session_that_descr
             session_name: "S-quiet-lake".to_string(),
         })))
     );
+}
+
+/// The router socket of a claim test, served by the accept loop, with a
+/// stand-in dispatcher.
+struct ClaimTestRouter {
+    /// Where callers connect.
+    router_socket_address: String,
+    /// The token a Hello presents.
+    router_connection_token: ConnectionToken,
+    /// Set to end the accept loop.
+    is_shutting_down: Arc<AtomicBool>,
+    /// The accept loop.
+    accept_thread: JoinHandle<()>,
+    /// The stand-in dispatcher. Hands back, once every connection ended, the
+    /// id of each `EndUnclaimedSession` with whether its restart hold still
+    /// held the restart, and whether a commit still holds the restart at the
+    /// end.
+    dispatcher_thread: JoinHandle<(Vec<(SessionId, bool)>, bool)>,
+}
+
+impl ClaimTestRouter {
+    /// End the accept loop, wait for every connection to end, and hand back
+    /// what the stand-in dispatcher saw.
+    fn stop(self) -> (Vec<(SessionId, bool)>, bool) {
+        self.is_shutting_down.store(true, Ordering::SeqCst);
+        let _ = Connection::connect(&self.router_socket_address);
+        self.accept_thread.join().expect("the accept loop ends");
+        self.dispatcher_thread
+            .join()
+            .expect("the stand-in dispatcher ends")
+    }
+}
+
+/// Serve the router socket of `runtime_directory` with the accept loop. The
+/// stand-in dispatcher answers a `HoldRestart` with a permit of its own
+/// remote state, refused when `is_restart_due`, and a `CreateSession` with
+/// `Created` naming `created_session_id`.
+fn spawn_claim_test_router(
+    runtime_directory: &Path,
+    created_session_id: SessionId,
+    is_restart_due: bool,
+) -> ClaimTestRouter {
+    let router_socket_address = compute_router_socket_address(runtime_directory);
+    let router_listener =
+        Listener::bind(&router_socket_address).expect("the router socket is bound");
+    let router_connection_token = ConnectionToken::generate();
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    let is_shutting_down = Arc::new(AtomicBool::new(false));
+    let accept_loop_shutdown_flag = Arc::clone(&is_shutting_down);
+    let accepted_connection_token = router_connection_token.clone();
+    let accept_thread = std::thread::spawn(move || {
+        run_router_accept_loop(
+            &router_listener,
+            &accepted_connection_token,
+            &router_events_sender,
+            &accept_loop_shutdown_flag,
+            &build_unread_executable_watch(),
+            &Arc::new(RouterRequestGate::default()),
+            &Arc::new(RouterConfigAccess::from_config_directory(None)),
+        );
+    });
+    let dispatcher_thread = std::thread::spawn(move || {
+        let remote_state = build_no_remote_state();
+        let commit_gate = &remote_state.file_service_write_context.commit_gate;
+        if is_restart_due {
+            commit_gate.close_to_new_commits();
+        }
+        let mut ended_sessions = Vec::new();
+        for router_event in router_events_receiver {
+            match router_event {
+                RouterEvent::HoldRestart { response_sender } => {
+                    let _ = response_sender.send(hold_restart(&remote_state).ok_or_else(|| {
+                        build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())
+                    }));
+                }
+                RouterEvent::Request {
+                    request_kind: RouterRequestKind::CreateSession { .. },
+                    response_sender,
+                    ..
+                } => {
+                    let _ = response_sender.send(RouterResult::Created(SessionAddress {
+                        session_id: created_session_id,
+                        session_name: "S-quiet-lake".to_string(),
+                        socket_address: "/home/user/session.sock".to_string(),
+                        process_id: 5000,
+                    }));
+                }
+                RouterEvent::EndUnclaimedSession {
+                    session_id,
+                    restart_hold,
+                } => {
+                    ended_sessions.push((session_id, commit_gate.has_running_commit()));
+                    drop(restart_hold);
+                }
+                _ => panic!("the connection sends only a hold, a create and an end"),
+            }
+        }
+        (ended_sessions, commit_gate.has_running_commit())
+    });
+    ClaimTestRouter {
+        router_socket_address,
+        router_connection_token,
+        is_shutting_down,
+        accept_thread,
+        dispatcher_thread,
+    }
+}
+
+/// Open a connection to `claim_test_router`, write the Hello and a
+/// `CreateSession` with `is_claim_required` `Some(true)`, and hand back the
+/// connection with the create's answer.
+fn send_claimed_create(claim_test_router: &ClaimTestRouter) -> (Connection, RouterResult) {
+    let mut caller_connection = Connection::connect(&claim_test_router.router_socket_address)
+        .expect("the caller reaches the router");
+    caller_connection
+        .send(&RouterRequest {
+            request_id: 1,
+            request_kind: RouterRequestKind::build_hello_request(
+                claim_test_router.router_connection_token.clone(),
+            ),
+        })
+        .expect("the hello is written");
+    let _: RouterResponse = caller_connection.recv().expect("the hello is answered");
+    caller_connection
+        .send(&RouterRequest {
+            request_id: 2,
+            request_kind: RouterRequestKind::CreateSession {
+                profile: None,
+                working_directory: None,
+                is_other_user_access_allowed: None,
+                environment: None,
+                is_claim_required: Some(true),
+            },
+        })
+        .expect("the create is written");
+    let create_response: RouterResponse = caller_connection.recv().expect("the create is answered");
+    (caller_connection, create_response.answer_result)
+}
+
+/// Write `ClaimSession` for `session_id` on `caller_connection`, and hand
+/// back its answer.
+fn send_claim(caller_connection: &mut Connection, session_id: SessionId) -> RouterResult {
+    caller_connection
+        .send(&RouterRequest {
+            request_id: 3,
+            request_kind: RouterRequestKind::ClaimSession { session_id },
+        })
+        .expect("the claim is written");
+    let claim_response: RouterResponse = caller_connection.recv().expect("the claim is answered");
+    claim_response.answer_result
+}
+
+#[test]
+fn a_session_whose_connection_closes_before_its_claim_is_ended_with_the_restart_held() {
+    let runtime_directory = build_test_runtime_directory();
+    let created_session_id = SessionId::new();
+    let claim_test_router =
+        spawn_claim_test_router(runtime_directory.path(), created_session_id, false);
+
+    let (caller_connection, create_answer) = send_claimed_create(&claim_test_router);
+    drop(caller_connection);
+
+    let RouterResult::Created(session_address) = create_answer else {
+        panic!("expected Created, got {create_answer:?}");
+    };
+    assert_eq!(session_address.session_id, created_session_id);
+    assert_eq!(
+        claim_test_router.stop(),
+        (vec![(created_session_id, true)], false)
+    );
+}
+
+#[test]
+fn a_claimed_session_keeps_running_when_its_connection_closes() {
+    let runtime_directory = build_test_runtime_directory();
+    let created_session_id = SessionId::new();
+    let claim_test_router =
+        spawn_claim_test_router(runtime_directory.path(), created_session_id, false);
+
+    let (mut caller_connection, _) = send_claimed_create(&claim_test_router);
+    let claim_answer = send_claim(&mut caller_connection, created_session_id);
+    drop(caller_connection);
+
+    assert_eq!(claim_answer, RouterResult::SessionClaimed);
+    assert_eq!(claim_test_router.stop(), (Vec::new(), false));
+}
+
+#[test]
+fn a_claim_naming_another_session_is_refused_and_the_started_session_still_ends() {
+    let runtime_directory = build_test_runtime_directory();
+    let created_session_id = SessionId::new();
+    let other_session_id = SessionId::new();
+    let claim_test_router =
+        spawn_claim_test_router(runtime_directory.path(), created_session_id, false);
+
+    let (mut caller_connection, _) = send_claimed_create(&claim_test_router);
+    let claim_answer = send_claim(&mut caller_connection, other_session_id);
+    drop(caller_connection);
+
+    assert_eq!(
+        claim_answer,
+        build_refused_result(format!(
+            "no session {other_session_id} waits for a claim on this connection"
+        ))
+    );
+    assert_eq!(
+        claim_test_router.stop(),
+        (vec![(created_session_id, true)], false)
+    );
+}
+
+#[test]
+fn a_claimed_create_while_a_restart_is_due_is_refused_and_starts_nothing() {
+    let runtime_directory = build_test_runtime_directory();
+    let claim_test_router =
+        spawn_claim_test_router(runtime_directory.path(), SessionId::new(), true);
+
+    let (caller_connection, create_answer) = send_claimed_create(&claim_test_router);
+    drop(caller_connection);
+
+    assert_eq!(
+        create_answer,
+        build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())
+    );
+    assert_eq!(claim_test_router.stop(), (Vec::new(), false));
+}
+
+#[test]
+fn an_unclaimed_session_end_sends_kill_session_and_holds_the_restart_until_it_returns() {
+    let runtime_directory = build_test_runtime_directory();
+    let session_id = SessionId::new();
+    let (command_sender, command_receiver) = mpsc::channel();
+    koshi_test_support::fixtures::spawn_stand_in_session(
+        runtime_directory.path(),
+        session_id,
+        move |_, request_kind| {
+            let koshi_ipc::protocol::IpcRequestKind::SubmitCommand {
+                command_envelope, ..
+            } = request_kind
+            else {
+                return None;
+            };
+            let _ = command_sender.send(command_envelope.command.clone());
+            Some(IpcResult::CommandResult(
+                koshi_core::command::CommandResult::Ok {
+                    command_id: command_envelope.command_id,
+                    emitted_events: Vec::new(),
+                },
+            ))
+        },
+    );
+    let remote_state = build_no_remote_state();
+    let restart_hold = hold_restart(&remote_state).expect("no restart is due");
+
+    start_unclaimed_session_end(runtime_directory.path(), session_id, restart_hold);
+    remote_state
+        .file_service_write_context
+        .commit_gate
+        .close_and_wait_for_commits();
+
+    assert_eq!(
+        command_receiver.try_recv(),
+        Ok(koshi_core::command::Command::KillSession)
+    );
+    assert_eq!(command_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
 }

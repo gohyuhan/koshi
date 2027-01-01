@@ -879,6 +879,15 @@ pub(crate) enum RouterEvent {
         /// [`ROUTER_RESTARTING_MESSAGE`].
         response_sender: Sender<Result<CommitPermit, RouterResult>>,
     },
+    /// End a session that a `CreateSession` with `is_claim_required`
+    /// `Some(true)` started, whose connection closed before a
+    /// `ClaimSession`, as [`start_unclaimed_session_end`] states.
+    EndUnclaimedSession {
+        /// The session to end.
+        session_id: SessionId,
+        /// Keeps a due restart waiting until the end returns.
+        restart_hold: CommitPermit,
+    },
     /// A session server that is a child of this process has exited.
     ChildExited(SessionId),
     /// A child process has exited and the router has reaped it.
@@ -3128,6 +3137,13 @@ struct SessionFolderFollow {
 /// [`answer_connection_request`] states: an answer is written, and no answer closes
 /// the connection.
 ///
+/// A `CreateSession` with `is_claim_required` `Some(true)` is answered as
+/// [`answer_claimed_create`] states. The session it started ends when this
+/// returns before a `ClaimSession` with its id, also when the `Created`
+/// answer cannot be written ([`UnclaimedSession`]). A second such create that
+/// starts a session ends the one before it that waits for its claim. A
+/// `ClaimSession` naming another id is refused.
+///
 /// A `Restarting` answer that has been written is reported to the dispatcher,
 /// and this connection keeps serving until the router ends. A Hello refused for
 /// its protocol version runs
@@ -3149,6 +3165,7 @@ fn serve_router_connection(
     #[cfg(unix)]
     process::block_sigpipe_on_this_thread();
     let mut router_handshake = RouterHandshake::from_connection_token(router_connection_token);
+    let mut unclaimed_session: Option<UnclaimedSession> = None;
     loop {
         let (request_id, request_kind) = match plane::read_next_request::<ControlPlane>(
             &mut connection,
@@ -3199,6 +3216,33 @@ fn serve_router_connection(
                     Err(follow_refusal) => follow_refusal,
                 }
             }
+            RouterRequestKind::ClaimSession { session_id } => match unclaimed_session.take() {
+                Some(claimed_session) if claimed_session.session_id == session_id => {
+                    claimed_session.claim();
+                    RouterResult::SessionClaimed
+                }
+                other_unclaimed_session => {
+                    unclaimed_session = other_unclaimed_session;
+                    build_refused_result(format!(
+                        "no session {session_id} waits for a claim on this connection"
+                    ))
+                }
+            },
+            create_request @ RouterRequestKind::CreateSession {
+                is_claim_required: Some(true),
+                ..
+            } => {
+                let (answer_result, created_unclaimed_session) = answer_claimed_create(
+                    router_events_sender,
+                    admitted_connection,
+                    router_config_access,
+                    create_request,
+                )?;
+                if created_unclaimed_session.is_some() {
+                    unclaimed_session = created_unclaimed_session;
+                }
+                answer_result
+            }
             request_kind => answer_connection_request(
                 router_events_sender,
                 admitted_connection,
@@ -3218,6 +3262,121 @@ fn serve_router_connection(
             // already exiting.
             let _ = router_events_sender.send(RouterEvent::RestartDue);
         }
+    }
+}
+
+/// A session that a `CreateSession` with `is_claim_required` `Some(true)`
+/// started on one connection, not claimed yet. A due restart of the router
+/// waits while this lives. A drop before [`UnclaimedSession::claim`] sends
+/// [`RouterEvent::EndUnclaimedSession`], which ends the session.
+struct UnclaimedSession {
+    /// The session the create started.
+    session_id: SessionId,
+    /// Keeps a due restart waiting. `None` once the session is claimed.
+    restart_hold: Option<CommitPermit>,
+    /// Where the end of the session is asked for.
+    router_events_sender: Sender<RouterEvent>,
+}
+
+impl UnclaimedSession {
+    /// Keep the session running, and let a due restart go on.
+    fn claim(mut self) {
+        self.restart_hold = None;
+    }
+}
+
+impl Drop for UnclaimedSession {
+    fn drop(&mut self) {
+        if let Some(restart_hold) = self.restart_hold.take() {
+            // A send that fails means the dispatcher is gone and the router is
+            // already exiting.
+            let _ = self
+                .router_events_sender
+                .send(RouterEvent::EndUnclaimedSession {
+                    session_id: self.session_id,
+                    restart_hold,
+                });
+        }
+    }
+}
+
+/// Answer `create_request`, a `CreateSession` with `is_claim_required`
+/// `Some(true)`, as [`answer_connection_request`] does, or give `None` when
+/// there is no answer.
+///
+/// The dispatcher first gives a permit that keeps a due restart waiting. A
+/// router whose restart is due refuses with [`ROUTER_RESTARTING_MESSAGE`]
+/// and starts nothing. A `Created` answer comes back with the
+/// [`UnclaimedSession`] that holds the permit. Every other answer comes back
+/// alone, and the permit drops.
+fn answer_claimed_create(
+    router_events_sender: &Sender<RouterEvent>,
+    admitted_connection: &AdmittedRouterConnection,
+    router_config_access: &RouterConfigAccess,
+    create_request: RouterRequestKind,
+) -> Option<(RouterResult, Option<UnclaimedSession>)> {
+    let restart_hold = match admitted_connection.send_to_dispatcher(
+        router_events_sender,
+        Err(build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())),
+        |response_sender| RouterEvent::HoldRestart { response_sender },
+    )? {
+        Ok(restart_hold) => restart_hold,
+        Err(restarting_refusal) => return Some((restarting_refusal, None)),
+    };
+    let answer_result = answer_connection_request(
+        router_events_sender,
+        admitted_connection,
+        router_config_access,
+        create_request,
+    )?;
+    let unclaimed_session = match &answer_result {
+        RouterResult::Created(session_address) => Some(UnclaimedSession {
+            session_id: session_address.session_id,
+            restart_hold: Some(restart_hold),
+            router_events_sender: router_events_sender.clone(),
+        }),
+        _ => None,
+    };
+    Some((answer_result, unclaimed_session))
+}
+
+/// End the session `session_id` of `runtime_directory` with
+/// [`end_session`](koshi_link::session_end::end_session) on a thread of its
+/// own, which holds `restart_hold` until the end returns. A thread that does
+/// not start leaves the end to the dispatcher. A session that no longer runs
+/// counts as ended. Every other failure is logged at warn level.
+fn start_unclaimed_session_end(
+    runtime_directory: &Path,
+    session_id: SessionId,
+    restart_hold: CommitPermit,
+) {
+    let thread_runtime_directory = runtime_directory.to_path_buf();
+    let end_spawn = std::thread::Builder::new()
+        .name("koshi-router-unclaimed-session-end".to_string())
+        .spawn(move || {
+            end_unclaimed_session(&thread_runtime_directory, session_id);
+            drop(restart_hold);
+        });
+    if let Err(spawn_error) = end_spawn {
+        tracing::warn!(
+            %spawn_error,
+            %session_id,
+            "an unclaimed session is ended on the dispatcher"
+        );
+        end_unclaimed_session(runtime_directory, session_id);
+    }
+}
+
+/// End the session `session_id` of `runtime_directory`, as
+/// [`start_unclaimed_session_end`] states.
+fn end_unclaimed_session(runtime_directory: &Path, session_id: SessionId) {
+    match koshi_link::session_end::end_session(runtime_directory, None, session_id, None) {
+        Ok(_) | Err(CliError::SessionNotFound { .. }) => {}
+        Err(end_error) => tracing::warn!(
+            %session_id,
+            %end_error,
+            "a session started for a connection that closed before its claim was not ended"
+        ),
     }
 }
 
@@ -3623,6 +3782,10 @@ fn serve_router_event(
                         build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())
                     }));
         }
+        RouterEvent::EndUnclaimedSession {
+            session_id,
+            restart_hold,
+        } => start_unclaimed_session_end(runtime_directory, session_id, restart_hold),
         RouterEvent::ChildExited(session_id) => {
             if let Some(session_record) = router_sessions.session_registry.get_mut(&session_id) {
                 session_record.has_exit_watcher = false;
@@ -3906,11 +4069,15 @@ fn serve_router_request(
         {
             build_refused_result(ROUTER_RESTARTING_MESSAGE.to_string())
         }
+        RouterRequestKind::ClaimSession { .. } => {
+            unreachable!("the connection thread answers a claim")
+        }
         RouterRequestKind::CreateSession {
             profile,
             working_directory,
             is_other_user_access_allowed,
             environment,
+            is_claim_required: _,
         } => {
             router_sessions
                 .queued_session_creations

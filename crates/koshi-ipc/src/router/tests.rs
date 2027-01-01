@@ -83,9 +83,10 @@ fn the_control_plane_wire_shape_belongs_to_this_protocol_version() {
                 working_directory: None,
                 is_other_user_access_allowed: None,
                 environment: None,
+                is_claim_required: None,
             },
         }),
-        r#"{"request_id":2,"request_kind":{"CreateSession":{"profile":null,"working_directory":null,"is_other_user_access_allowed":null,"environment":null}}}"#
+        r#"{"request_id":2,"request_kind":{"CreateSession":{"profile":null,"working_directory":null,"is_other_user_access_allowed":null,"environment":null,"is_claim_required":null}}}"#
     );
     assert_eq!(
         serialize_test_wire_message(&RouterRequest {
@@ -95,9 +96,10 @@ fn the_control_plane_wire_shape_belongs_to_this_protocol_version() {
                 working_directory: None,
                 is_other_user_access_allowed: None,
                 environment: None,
+                is_claim_required: None,
             },
         }),
-        r#"{"request_id":2,"request_kind":{"CreateSession":{"profile":"dev","working_directory":null,"is_other_user_access_allowed":null,"environment":null}}}"#
+        r#"{"request_id":2,"request_kind":{"CreateSession":{"profile":"dev","working_directory":null,"is_other_user_access_allowed":null,"environment":null,"is_claim_required":null}}}"#
     );
     assert_eq!(
         serialize_test_wire_message(&RouterRequest {
@@ -107,9 +109,10 @@ fn the_control_plane_wire_shape_belongs_to_this_protocol_version() {
                 working_directory: Some(PathBuf::from("/home/dev/api")),
                 is_other_user_access_allowed: None,
                 environment: None,
+                is_claim_required: None,
             },
         }),
-        r#"{"request_id":2,"request_kind":{"CreateSession":{"profile":"dev","working_directory":"/home/dev/api","is_other_user_access_allowed":null,"environment":null}}}"#
+        r#"{"request_id":2,"request_kind":{"CreateSession":{"profile":"dev","working_directory":"/home/dev/api","is_other_user_access_allowed":null,"environment":null,"is_claim_required":null}}}"#
     );
     assert_eq!(
         serialize_test_wire_message(&RouterRequest {
@@ -119,9 +122,32 @@ fn the_control_plane_wire_shape_belongs_to_this_protocol_version() {
                 working_directory: None,
                 is_other_user_access_allowed: Some(true),
                 environment: None,
+                is_claim_required: None,
             },
         }),
-        r#"{"request_id":2,"request_kind":{"CreateSession":{"profile":null,"working_directory":null,"is_other_user_access_allowed":true,"environment":null}}}"#
+        r#"{"request_id":2,"request_kind":{"CreateSession":{"profile":null,"working_directory":null,"is_other_user_access_allowed":true,"environment":null,"is_claim_required":null}}}"#
+    );
+    assert_eq!(
+        serialize_test_wire_message(&RouterRequest {
+            request_id: 2,
+            request_kind: RouterRequestKind::CreateSession {
+                profile: None,
+                working_directory: None,
+                is_other_user_access_allowed: None,
+                environment: None,
+                is_claim_required: Some(true),
+            },
+        }),
+        r#"{"request_id":2,"request_kind":{"CreateSession":{"profile":null,"working_directory":null,"is_other_user_access_allowed":null,"environment":null,"is_claim_required":true}}}"#
+    );
+    assert_eq!(
+        serialize_test_wire_message(&RouterRequest {
+            request_id: 3,
+            request_kind: RouterRequestKind::ClaimSession {
+                session_id: SessionId::from_uuid(build_fixed_test_uuid()),
+            },
+        }),
+        r#"{"request_id":3,"request_kind":{"ClaimSession":{"session_id":"00000000-0000-0000-0000-000000000001"}}}"#
     );
     assert_eq!(
         serialize_test_wire_message(&RouterRequest {
@@ -197,6 +223,13 @@ fn the_control_plane_wire_shape_belongs_to_this_protocol_version() {
             answer_result: RouterResult::Created(build_test_session_address()),
         }),
         r#"{"request_id":2,"answer_result":{"Created":{"session_id":"00000000-0000-0000-0000-000000000001","session_name":"quiet-lake","socket_address":"/run/koshi/session.sock","process_id":4242}}}"#
+    );
+    assert_eq!(
+        serialize_test_wire_message(&RouterResponse {
+            request_id: Some(3),
+            answer_result: RouterResult::SessionClaimed,
+        }),
+        r#"{"request_id":3,"answer_result":"SessionClaimed"}"#
     );
     assert_eq!(
         serialize_test_wire_message(&RouterResponse {
@@ -661,9 +694,17 @@ fn every_request_kind_names_itself_without_its_payload() {
             working_directory: None,
             is_other_user_access_allowed: None,
             environment: None,
+            is_claim_required: None,
         }
         .get_request_kind_name(),
         "CreateSession"
+    );
+    assert_eq!(
+        RouterRequestKind::ClaimSession {
+            session_id: SessionId::new(),
+        }
+        .get_request_kind_name(),
+        "ClaimSession"
     );
     assert_eq!(
         RouterRequestKind::AttachLookup {
@@ -728,6 +769,10 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
             working_directory: None,
             is_other_user_access_allowed: None,
             environment: None,
+            is_claim_required: None,
+        },
+        RouterRequestKind::ClaimSession {
+            session_id: SessionId::new(),
         },
         RouterRequestKind::AttachLookup {
             session_selector: SessionSelector::SessionName("quiet-lake".to_string()),
@@ -781,6 +826,7 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
             RouterResult::Created(build_test_session_address()),
             "Created",
         ),
+        (RouterResult::SessionClaimed, "SessionClaimed"),
         (RouterResult::Found(build_test_session_address()), "Found"),
         (RouterResult::Restarting, "Restarting"),
         (RouterResult::Revoked(vec![TokenScope::HostWide]), "Revoked"),
@@ -1003,6 +1049,7 @@ fn a_request_kind_carrying_a_field_this_build_does_not_know_still_reads() {
                 working_directory: None,
                 is_other_user_access_allowed: None,
                 environment: None,
+                is_claim_required: None,
             },
         }
     );
@@ -1065,7 +1112,7 @@ fn a_request_carrying_an_unknown_field_is_refused() {
 #[test]
 fn a_create_session_carrying_the_other_users_answer_decodes() {
     let decoded: RouterRequest = serde_json::from_str(
-        r#"{"request_id":2,"request_kind":{"CreateSession":{"profile":null,"working_directory":null,"is_other_user_access_allowed":true,"environment":null}}}"#,
+        r#"{"request_id":2,"request_kind":{"CreateSession":{"profile":null,"working_directory":null,"is_other_user_access_allowed":true,"environment":null,"is_claim_required":null}}}"#,
     )
     .expect("a create naming the other-users answer is this version's shape");
 
@@ -1078,6 +1125,7 @@ fn a_create_session_carrying_the_other_users_answer_decodes() {
                 working_directory: None,
                 is_other_user_access_allowed: Some(true),
                 environment: None,
+                is_claim_required: None,
             },
         }
     );
@@ -1101,6 +1149,7 @@ fn a_create_session_naming_no_other_users_answer_leaves_it_to_the_session() {
                 working_directory: None,
                 is_other_user_access_allowed: None,
                 environment: None,
+                is_claim_required: None,
             },
         }
     );
@@ -1209,6 +1258,7 @@ fn an_accepted_hello_opens_the_gate_for_other_requests() {
             working_directory: None,
             is_other_user_access_allowed: None,
             environment: None,
+            is_claim_required: None,
         }),
         Ok(())
     );
@@ -1458,6 +1508,7 @@ fn every_other_kind_is_refused_by_name_before_a_hello_and_served_after_one() {
                 working_directory: None,
                 is_other_user_access_allowed: None,
                 environment: None,
+                is_claim_required: None,
             },
             "CreateSession",
         ),
@@ -1533,6 +1584,7 @@ fn a_request_before_any_hello_is_refused_as_hello_required() {
             working_directory: None,
             is_other_user_access_allowed: None,
             environment: None,
+            is_claim_required: None,
         }),
         Err(IpcErrorPayload {
             code: IpcErrorCode::HelloRequired,
@@ -1632,6 +1684,7 @@ fn a_good_hello_after_a_refusal_opens_the_gate() {
             working_directory: None,
             is_other_user_access_allowed: None,
             environment: None,
+            is_claim_required: None,
         }),
         Ok(())
     );
@@ -1663,6 +1716,7 @@ fn a_refused_hello_on_an_open_gate_leaves_it_open() {
             working_directory: None,
             is_other_user_access_allowed: None,
             environment: None,
+            is_claim_required: None,
         }),
         Ok(())
     );
