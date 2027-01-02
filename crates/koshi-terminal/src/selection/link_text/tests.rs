@@ -898,3 +898,21 @@ fn hidden_text_extends_a_name_that_no_sure_word_end_parts_from_the_cut() {
         );
     }
 }
+
+#[test]
+fn a_plain_url_is_cut_only_by_a_character_that_is_neither_ascii_nor_a_blank() {
+    for (line_text, is_cut) in [
+        ("https://evil.test/\u{430}pple", true),
+        ("https://good.test/caf\u{e9}", true),
+        ("https://good.test/a b", false),
+        ("https://good.test/a\u{3000}b", false),
+        ("https://good.test/a\"", false),
+        ("https://good.test/a", false),
+    ] {
+        assert_eq!(
+            is_url_cut_by_non_ascii_character(line_text, 0),
+            is_cut,
+            "{line_text:?}"
+        );
+    }
+}

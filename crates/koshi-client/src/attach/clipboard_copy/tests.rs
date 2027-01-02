@@ -2,7 +2,8 @@
 //! host clipboard writer and which go out as `OSC 52`, what a failed write and
 //! a worker that ends without an answer write to the terminal, the one copy
 //! that waits behind a running write, the wait at the end of an attachment, and
-//! which environment variables turn the host clipboard writer off.
+//! which environment variables turn the host clipboard writer off, and the
+//! parts of a copy held up to `MAX_HELD_COPY_BYTE_COUNT`.
 //!
 //! No test writes the clipboard of the machine that runs it.
 
@@ -444,4 +445,57 @@ fn a_terminal_is_on_this_machine_outside_every_ssh_login_and_koshi_pane() {
             "{set_variable_name} turns the host clipboard writer off"
         );
     }
+}
+
+#[test]
+fn held_copy_parts_join_in_order_and_leave_nothing_behind() {
+    let mut held_copy_parts = HeldCopyParts::default();
+    held_copy_parts.add_copy_part(b"ab");
+    held_copy_parts.add_copy_part(b"cd");
+
+    assert_eq!(
+        held_copy_parts.take_whole_copy(b"ef".to_vec()),
+        Some(b"abcdef".to_vec())
+    );
+    assert_eq!(held_copy_parts, HeldCopyParts::Held(Vec::new()));
+    assert_eq!(
+        held_copy_parts.take_whole_copy(b"gh".to_vec()),
+        Some(b"gh".to_vec())
+    );
+}
+
+#[test]
+fn a_part_past_the_held_limit_drops_every_held_byte_and_the_copy_it_belongs_to() {
+    let mut held_copy_parts = HeldCopyParts::default();
+    held_copy_parts.add_copy_part(&vec![b'a'; MAX_HELD_COPY_BYTE_COUNT - 1]);
+    held_copy_parts.add_copy_part(b"b");
+    assert_eq!(
+        held_copy_parts,
+        HeldCopyParts::Held(
+            vec![b'a'; MAX_HELD_COPY_BYTE_COUNT - 1]
+                .into_iter()
+                .chain([b'b'])
+                .collect()
+        )
+    );
+
+    held_copy_parts.add_copy_part(b"c");
+    assert_eq!(held_copy_parts, HeldCopyParts::OverLimit);
+    held_copy_parts.add_copy_part(b"d");
+    assert_eq!(held_copy_parts, HeldCopyParts::OverLimit);
+
+    assert_eq!(held_copy_parts.take_whole_copy(b"e".to_vec()), None);
+    assert_eq!(
+        held_copy_parts.take_whole_copy(b"f".to_vec()),
+        Some(b"f".to_vec())
+    );
+}
+
+#[test]
+fn a_last_part_that_takes_the_held_copy_past_the_limit_gives_no_copy() {
+    let mut held_copy_parts = HeldCopyParts::default();
+    held_copy_parts.add_copy_part(&vec![b'a'; MAX_HELD_COPY_BYTE_COUNT]);
+
+    assert_eq!(held_copy_parts.take_whole_copy(b"b".to_vec()), None);
+    assert_eq!(held_copy_parts, HeldCopyParts::Held(Vec::new()));
 }

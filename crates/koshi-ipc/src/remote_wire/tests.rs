@@ -360,9 +360,21 @@ fn a_refusal_without_the_server_range_reads_as_none() {
 }
 
 #[test]
+fn the_grant_connection_limit_message_names_the_limit_per_grant() {
+    assert_eq!(
+        GRANT_CONNECTION_LIMIT_MESSAGE,
+        format!(
+            "this server holds {MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT} remote connections \
+             for this invite; try again when one of them ends"
+        )
+    );
+}
+
+#[test]
 fn only_a_refusal_that_says_nothing_against_the_secret_is_retryable() {
     for (refusal_message, is_retryable) in [
         (CONNECTION_LIMIT_MESSAGE, true),
+        (GRANT_CONNECTION_LIMIT_MESSAGE, true),
         (CONNECTION_NOT_SERVED_MESSAGE, true),
         (ROUTER_RESTARTING_MESSAGE, true),
         (REMOTE_REFUSED, false),

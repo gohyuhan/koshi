@@ -20703,7 +20703,7 @@ fn paint_viewer_chrome(client: &mut Client, mouse_frame: &MouseFrame) -> MouseFr
         &mouse_frame.committed_regions,
     );
     painted_mouse_frame.drawn_notifications =
-        client.build_drawn_notifications(painted_mouse_frame.build_frame_layout());
+        client.build_drawn_notifications(painted_mouse_frame.build_frame_layout(), Instant::now());
     painted_mouse_frame
 }
 
@@ -21643,7 +21643,7 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
         &final_snapshot,
         committed_regions.clone(),
         ViewerChrome::default(),
-        client.build_drawn_notifications(final_frame_layout),
+        client.build_drawn_notifications(final_frame_layout, Instant::now()),
         final_groups.clone(),
     );
     handle_mouse_and_update_pointer_hover(
@@ -21784,6 +21784,7 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
         client.build_drawn_notifications(
             final_snapshot
                 .build_painted_frame_layout(viewer_paint.chrome.clone(), &committed_regions),
+            Instant::now(),
         ),
         pointer_hover_chip_groups.mouse_frame_client_chip_groups,
     );
@@ -21841,7 +21842,7 @@ fn one_frame_with_no_animation_solves_the_chip_groups_once_and_keeps_the_tooltip
         &render_snapshot,
         committed_regions.clone(),
         ViewerChrome::default(),
-        client.build_drawn_notifications(render_frame_layout),
+        client.build_drawn_notifications(render_frame_layout, Instant::now()),
         expected_groups.clone(),
     );
     handle_mouse_and_update_pointer_hover(

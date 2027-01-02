@@ -759,6 +759,7 @@ fn create_file_and_create_folder_answer_the_new_entry_attributes() {
         &FileServiceCall::CreateFile {
             path_names: path_names_of(&file_path, &[]),
             unix_mode: 0o666,
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     assert_eq!(file_answer, attributes_answer(&file_path));
@@ -768,6 +769,7 @@ fn create_file_and_create_folder_answer_the_new_entry_attributes() {
         &FileServiceCall::CreateFolder {
             path_names: path_names_of(&folder_path, &[]),
             unix_mode: 0o777,
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     assert_eq!(folder_answer, unwatched_folder_answer(&folder_path));
@@ -787,6 +789,7 @@ fn create_strips_special_permission_bits() {
         &FileServiceCall::CreateFile {
             path_names: path_names_of(&file_path, &[]),
             unix_mode: 0o4777,
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     assert_eq!(file_answer, attributes_answer(&file_path));
@@ -795,6 +798,7 @@ fn create_strips_special_permission_bits() {
         &FileServiceCall::CreateFolder {
             path_names: path_names_of(&folder_path, &[]),
             unix_mode: 0o1777,
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     assert_eq!(folder_answer, unwatched_folder_answer(&folder_path));
@@ -826,6 +830,7 @@ fn a_create_over_a_standing_name_answers_exists() {
         &FileServiceCall::CreateFile {
             path_names: path_names_of(&file_path, &[]),
             unix_mode: 0o666,
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     assert_eq!(answer, refused_answer(FileServiceRefusal::Exists));
@@ -834,6 +839,7 @@ fn a_create_over_a_standing_name_answers_exists() {
         &FileServiceCall::CreateFolder {
             path_names: path_names_of(&file_path, &[]),
             unix_mode: 0o777,
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     assert_eq!(folder_answer, refused_answer(FileServiceRefusal::Exists));
@@ -851,6 +857,7 @@ fn a_name_of_256_bytes_answers_invalid_name() {
         &FileServiceCall::CreateFile {
             path_names: path_names.clone(),
             unix_mode: 0o666,
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     assert_eq!(answer, refused_answer(FileServiceRefusal::InvalidName));
@@ -868,6 +875,7 @@ fn a_windows_name_with_a_colon_answers_invalid_name() {
         &FileServiceCall::CreateFile {
             path_names,
             unix_mode: 0o666,
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     assert_eq!(answer, refused_answer(FileServiceRefusal::InvalidName));
@@ -886,6 +894,7 @@ fn create_link_with_a_relative_target_inside_the_folder() {
             link_target: CreatedLinkTarget::Relative {
                 target_names: vec!["notes.txt".to_string()],
             },
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     assert_eq!(answer, attributes_answer(&link_path));
@@ -913,6 +922,7 @@ fn create_link_climbing_above_the_root_answers_link_target_not_contained() {
         &FileServiceCall::CreateLink {
             path_names: path_names_of(&link_path, &[]),
             link_target: CreatedLinkTarget::Relative { target_names },
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     assert_eq!(
@@ -1651,6 +1661,7 @@ fn a_case_only_different_name_is_not_found_for_a_write_and_exists_for_a_create()
         &FileServiceCall::CreateFile {
             path_names: other_case_names,
             unix_mode: 0o666,
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     assert_eq!(create_answer, refused_answer(FileServiceRefusal::Exists));
@@ -2652,6 +2663,7 @@ fn a_path_with_a_parent_name_answers_invalid_name_and_changes_nothing() {
         &FileServiceCall::CreateFile {
             path_names: escaping_names,
             unix_mode: 0o666,
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     let delete_answer = exchange_call(
@@ -2709,6 +2721,7 @@ fn a_folder_with_write_and_search_but_no_read_permission_takes_a_create_and_a_sa
         &FileServiceCall::CreateFile {
             path_names: created_names,
             unix_mode: 0o666,
+            create_request_id: CreateRequestId([7; 16]),
         },
     );
     let save_answer = exchange_call_with_bytes(

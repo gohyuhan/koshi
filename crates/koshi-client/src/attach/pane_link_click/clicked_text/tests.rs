@@ -1009,6 +1009,25 @@ fn a_plain_address_is_shown_only_as_it_stands_on_the_screen() {
 }
 
 #[test]
+fn a_plain_address_that_a_character_other_than_ascii_ends_is_not_shown() {
+    assert!(!is_url_shown(
+        "see https://evil.test/\u{430}pple now",
+        8,
+        "https://evil.test/"
+    ));
+    assert!(!is_url_shown(
+        "see https://good.test/caf\u{e9} now",
+        8,
+        "https://good.test/caf"
+    ));
+    assert!(is_url_shown(
+        "see https://good.test/a\u{3000}now",
+        8,
+        "https://good.test/a"
+    ));
+}
+
+#[test]
 fn a_link_that_shows_another_address_than_its_own_names_no_address() {
     let uri = "https://evil.test/a";
     for (link_label, is_shown) in [

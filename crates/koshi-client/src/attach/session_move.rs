@@ -138,10 +138,10 @@ impl ArrivedSession {
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err("it showed no frame".to_string());
+                    return Err("The session showed no frame".to_string());
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("it closed the connection".to_string());
+                    return Err("The session closed the connection".to_string());
                 }
             };
             let is_screen_drawable = match incoming_event {
@@ -149,7 +149,7 @@ impl ArrivedSession {
                     session_event_result,
                     ..
                 } if super::classify_session_event(&session_event_result).is_some() => {
-                    return Err("it closed the connection".to_string());
+                    return Err("The session closed the connection".to_string());
                 }
                 Incoming::Painted {
                     received_painted_frame,
@@ -192,7 +192,7 @@ impl ArrivedSession {
                 }
             }
             .map_err(|image_error| {
-                format!("it sent an image this terminal cannot read: {image_error}")
+                format!("The session sent an image this terminal cannot read: {image_error}")
             })?;
             if !is_screen_drawable {
                 continue;
@@ -493,7 +493,8 @@ pub(super) struct MoveRequest {
 
 /// Why a move failed, and what the person does next.
 pub(super) struct MoveFailure {
-    /// Why, with no period at its end.
+    /// Why, as a sentence that starts with a capital and has no period at its
+    /// end, such as `The session did not answer within 30 seconds`.
     pub(super) reason: String,
     /// What the person does next.
     pub(super) next_step: NextStep,
@@ -553,7 +554,7 @@ fn build_move_failure(dial_error: &CliError, home: &Home) -> MoveFailure {
         _ => build_no_answer_step(home),
     };
     MoveFailure {
-        reason: dial_error.to_string(),
+        reason: format!("The move failed: {dial_error}"),
         next_step,
     }
 }
@@ -584,7 +585,7 @@ fn find_only_session(
         .map_err(|dial_error| build_failure(dial_error.into()))?;
     match remote_session_listing.session_rows.as_slice() {
         [] => Err(MoveFailure {
-            reason: "that server runs no session for you".to_string(),
+            reason: "That server runs no session for you".to_string(),
             next_step: NextStep::Text(format!("Run `koshi --remote {server_label}` to start one.")),
         }),
         [session_row] => Ok(SessionSelector::SessionId(session_row.session_id)),
@@ -595,7 +596,7 @@ fn find_only_session(
                 .collect();
             Err(MoveFailure {
                 reason: format!(
-                    "that server runs {} sessions: {}",
+                    "That server runs {} sessions: {}",
                     session_rows.len(),
                     session_names.join(", ")
                 ),
@@ -646,7 +647,7 @@ fn join_target(
             ),
             (MoveTarget::Session(None), Home::Local { .. }) => {
                 return Err(MoveFailure {
-                    reason: "it names no session".to_string(),
+                    reason: "The move names no session".to_string(),
                     next_step: build_no_answer_step(&move_request.home),
                 })
             }
@@ -812,14 +813,14 @@ fn spawn_move(
                     dial_stop.stop();
                     Err(MoveFailure {
                         reason: format!(
-                            "it did not answer within {} seconds",
+                            "The session did not answer within {} seconds",
                             time_limit.as_secs()
                         ),
                         next_step: no_answer_step,
                     })
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => Err(MoveFailure {
-                    reason: "the join stopped on an internal error".to_string(),
+                    reason: "The join stopped on an internal error".to_string(),
                     next_step: no_answer_step,
                 }),
             };
@@ -998,7 +999,7 @@ impl SessionMover {
                     client,
                     NotificationSeverity::Warning,
                     &end_sentence(&format!(
-                        "Could not move to {target_label}. You are still in this session: {spawn_error}"
+                        "The move could not start: {spawn_error}. You are still in this session, and {target_label} did not open"
                     )),
                 );
             }
@@ -1251,8 +1252,8 @@ impl SessionMover {
                             client,
                             NotificationSeverity::Warning,
                             &format!(
-                                "Could not move to {target_label}: {}. You are still in this \
-                                 session. {next_step}",
+                                "{}. You are still in this session, and {target_label} did not \
+                                 open. {next_step}",
                                 move_failure.reason.trim_end_matches('.'),
                             ),
                         );

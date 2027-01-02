@@ -95,9 +95,9 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -127,10 +127,11 @@ use koshi_ipc::remote_tokens::{is_token_hash_text, TokenScope};
 use koshi_ipc::remote_wire::{
     format_version_refusal, AccessTerm, ForwardCredential, ForwardReturn, RemoteClientFrame,
     RemoteRequest, RemoteRequestAnswer, RemoteServerFrame, RemoteSessionListing,
-    CONNECTION_LIMIT_MESSAGE, CONNECTION_NOT_SERVED_MESSAGE, MAX_ADMISSION_COUNT,
-    MAX_LIVE_TRANSFER_CONNECTION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT, MAX_VERSION_REFUSAL_COUNT,
-    MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION, REMOTE_HELLO_MAX_BYTE_COUNT,
-    REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED, SESSION_NOT_ANSWERING_MESSAGE,
+    CONNECTION_LIMIT_MESSAGE, CONNECTION_NOT_SERVED_MESSAGE, GRANT_CONNECTION_LIMIT_MESSAGE,
+    MAX_ADMISSION_COUNT, MAX_LIVE_TRANSFER_CONNECTION_COUNT, MAX_UNADMITTED_ATTEMPT_COUNT,
+    MAX_VERSION_REFUSAL_COUNT, MIN_REMOTE_PROTOCOL_VERSION, RATE_WINDOW_DURATION,
+    REMOTE_HELLO_MAX_BYTE_COUNT, REMOTE_PROTOCOL_VERSION, REMOTE_REFUSED,
+    SESSION_NOT_ANSWERING_MESSAGE,
 };
 use koshi_ipc::router::{RemotePort, SessionSelector, ROUTER_RESTARTING_MESSAGE};
 use koshi_ipc::tls::{self, TlsReader, TlsWriter};
@@ -154,7 +155,8 @@ use crate::tailscale_invite::{build_collected_invite_code, find_calling_node_id}
 /// longer than this.
 const ADMISSION_WINDOW_DURATION: Duration = Duration::from_secs(10);
 
-/// How many peer addresses the attempt table counts at once.
+/// How many counted addresses ([`compute_counted_address`]) the attempt table
+/// counts at once.
 const MAX_RATE_TABLE_ENTRY_COUNT: usize = 1024;
 
 /// How long the accept loop pauses after a failed accept before trying again.
@@ -472,6 +474,10 @@ pub(crate) enum AdmissionRefusal {
     /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`](crate::router::MAX_LIVE_REMOTE_CONNECTION_COUNT)
     /// connections. The caller gets [`CONNECTION_LIMIT_MESSAGE`].
     ConnectionLimitReached,
+    /// The caller would be admitted, and the router holds
+    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT`](koshi_ipc::remote_wire::MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT) connections under its
+    /// grant. The caller gets [`GRANT_CONNECTION_LIMIT_MESSAGE`].
+    GrantConnectionLimitReached,
     /// The caller would be admitted, and what serves the connection could not be
     /// made. The caller gets [`CONNECTION_NOT_SERVED_MESSAGE`].
     NotServed,
@@ -487,6 +493,7 @@ impl AdmissionRefusal {
         match self {
             AdmissionRefusal::NotAdmitted | AdmissionRefusal::NotChecked => false,
             AdmissionRefusal::ConnectionLimitReached
+            | AdmissionRefusal::GrantConnectionLimitReached
             | AdmissionRefusal::NotServed
             | AdmissionRefusal::RouterRestarting => true,
         }
@@ -689,19 +696,49 @@ impl BoundRemoteListener {
 /// opens. Clones share the counts.
 #[derive(Clone)]
 pub(crate) struct AdmissionLimits {
-    /// The attempts of each peer address.
-    peer_address_rate_table: Arc<Mutex<PeerAddressRateTable>>,
-    /// How many connections wait to present a secret.
-    admission_count: Arc<AtomicUsize>,
+    /// The attempts of each counted address ([`compute_counted_address`]).
+    counted_address_rate_table: Arc<Mutex<CountedAddressRateTable>>,
+    /// The connections that wait to present a secret.
+    waiting_admissions: Arc<Mutex<WaitingAdmissions>>,
 }
 
 impl AdmissionLimits {
     /// Limits that count nothing yet.
     pub(crate) fn new() -> AdmissionLimits {
         AdmissionLimits {
-            peer_address_rate_table: Arc::new(Mutex::new(PeerAddressRateTable::new())),
-            admission_count: Arc::new(AtomicUsize::new(0)),
+            counted_address_rate_table: Arc::new(Mutex::new(CountedAddressRateTable::new())),
+            waiting_admissions: Arc::new(Mutex::new(WaitingAdmissions::default())),
         }
+    }
+}
+
+/// The address that the attempt table and the admission window count for a
+/// connection from `peer_ip_address`: an IPv4 address itself, an IPv4-mapped
+/// IPv6 address as its IPv4 address, and every other IPv6 address as its /64
+/// network, with the low 64 bits zero.
+///
+/// Example: `2001:db8:1:2:aaaa::1` and `2001:db8:1:2:bbbb::9` both count as
+/// `2001:db8:1:2::`.
+fn compute_counted_address(peer_ip_address: IpAddr) -> IpAddr {
+    match peer_ip_address {
+        IpAddr::V4(ipv4_address) => IpAddr::V4(ipv4_address),
+        IpAddr::V6(ipv6_address) => match ipv6_address.to_ipv4_mapped() {
+            Some(ipv4_address) => IpAddr::V4(ipv4_address),
+            None => {
+                let [first_segment, second_segment, third_segment, fourth_segment, ..] =
+                    ipv6_address.segments();
+                IpAddr::V6(std::net::Ipv6Addr::new(
+                    first_segment,
+                    second_segment,
+                    third_segment,
+                    fourth_segment,
+                    0,
+                    0,
+                    0,
+                    0,
+                ))
+            }
+        },
     }
 }
 
@@ -722,13 +759,17 @@ fn build_remote_server_tls_config(certificate_file: &CertificateFile) -> io::Res
 }
 
 /// Accept connections until the listener's stop runs, and give each its own
-/// thread, dropping the ones from an address that already counts
+/// thread, dropping the ones from a counted address
+/// ([`compute_counted_address`]) that already counts
 /// [`MAX_UNADMITTED_ATTEMPT_COUNT`] connections with no verified caller, or
 /// more than [`MAX_VERSION_REFUSAL_COUNT`] version refusals, inside
-/// [`RATE_WINDOW_DURATION`], and the ones that arrive
-/// while [`MAX_ADMISSION_COUNT`] connections are already waiting to present a
-/// secret. A connection dropped for a full admission window does not count
-/// against its address. A failed accept is reported at most once inside
+/// [`RATE_WINDOW_DURATION`]. A served connection enters the admission window
+/// ([`AdmissionSlot::enter_admission`]): while [`MAX_ADMISSION_COUNT`]
+/// connections already wait to present a secret, the oldest connection of the
+/// counted address that holds the most of them is closed, with a warning at
+/// most once per warning interval. A socket that cannot be copied for the
+/// window is closed, with a warning at most once per warning interval. A failed
+/// accept is reported at most once inside
 /// [`LOG_WINDOW_DURATION`](koshi_observability::repeated_warning::LOG_WINDOW_DURATION),
 /// waits [`ACCEPT_RETRY_DELAY_DURATION`], and retries.
 /// Each accepted socket gets `TCP_NODELAY`: each write goes out at once,
@@ -745,10 +786,11 @@ fn run_remote_accept_loop(
     admission_limits: &AdmissionLimits,
 ) {
     let AdmissionLimits {
-        peer_address_rate_table,
-        admission_count,
+        counted_address_rate_table,
+        waiting_admissions,
     } = admission_limits;
     let mut full_admission_warning = WarningRateLimiter::new();
+    let mut socket_copy_warning = WarningRateLimiter::new();
     let mut accept_failure_warning = WarningRateLimiter::new();
     let mut nodelay_failure_warning = WarningRateLimiter::new();
     loop {
@@ -778,45 +820,75 @@ fn run_remote_accept_loop(
             continue;
         }
         let current_time = Instant::now();
-        let Some(admission_slot) = AdmissionSlot::enter_admission(admission_count) else {
-            if full_admission_warning.record_warning_if_due(current_time) {
-                tracing::warn!(
-                    "{MAX_ADMISSION_COUNT} remote connections are waiting to present a secret; \
-                     closing the ones that arrive until some of them finish"
-                );
-            }
-            drop(tcp_stream);
-            continue;
-        };
-        let peer_ip_address = peer_address.ip();
-        let attempt_decision = peer_address_rate_table
+        let counted_address = compute_counted_address(peer_address.ip());
+        let attempt_decision = counted_address_rate_table
             .lock()
-            .expect("peer address rate table")
-            .decide_attempt(peer_ip_address, current_time);
+            .expect("counted address rate table")
+            .decide_attempt(counted_address, current_time);
         let (window_started_at, verified_connection_count) = match attempt_decision {
-            PeerAddressAttemptDecision::Serve {
+            CountedAddressAttemptDecision::Serve {
                 window_started_at,
                 verified_connection_count,
             } => (window_started_at, verified_connection_count),
-            PeerAddressAttemptDecision::DropAndSay => {
+            CountedAddressAttemptDecision::DropAndSay => {
                 tracing::warn!(
-                    %peer_ip_address,
+                    %counted_address,
                     "within {RATE_WINDOW_DURATION:?}, {MAX_UNADMITTED_ATTEMPT_COUNT} remote \
-                     connections from {peer_ip_address} were not admitted, or more than \
+                     connections from {counted_address} were not admitted, or more than \
                      {MAX_VERSION_REFUSAL_COUNT} spoke no common remote protocol version; dropping the \
                      rest until the window passes"
                 );
                 drop(tcp_stream);
                 continue;
             }
-            PeerAddressAttemptDecision::DropInSilence => {
+            CountedAddressAttemptDecision::DropInSilence => {
+                drop(tcp_stream);
+                continue;
+            }
+        };
+        let admission_slot = match AdmissionSlot::enter_admission(
+            waiting_admissions,
+            counted_address,
+            &tcp_stream,
+        ) {
+            Ok(AdmissionEntry {
+                admission_slot,
+                closed_counted_address,
+            }) => {
+                if let Some(closed_counted_address) = closed_counted_address {
+                    if full_admission_warning.record_warning_if_due(current_time) {
+                        tracing::warn!(
+                            %closed_counted_address,
+                            "{MAX_ADMISSION_COUNT} remote connections are waiting to present a \
+                             secret; closing the one from {closed_counted_address} that waited \
+                             longest"
+                        );
+                    }
+                }
+                admission_slot
+            }
+            Err(copy_error) => {
+                if socket_copy_warning.record_warning_if_due(current_time) {
+                    tracing::warn!(
+                        %copy_error,
+                        "a remote connection was closed: its socket could not be copied"
+                    );
+                }
+                counted_address_rate_table
+                    .lock()
+                    .expect("counted address rate table")
+                    .mark_attempt_failed(
+                        counted_address,
+                        window_started_at,
+                        verified_connection_count,
+                    );
                 drop(tcp_stream);
                 continue;
             }
         };
         let counted_attempt = CountedAttempt {
-            peer_address_rate_table: Arc::clone(peer_address_rate_table),
-            peer_ip_address,
+            counted_address_rate_table: Arc::clone(counted_address_rate_table),
+            counted_address,
             window_started_at,
             verified_connection_count,
         };
@@ -838,13 +910,13 @@ fn run_remote_accept_loop(
 }
 
 /// One connection counted in its address's window of the
-/// [`PeerAddressRateTable`] from the moment it is served. It counts as silent
+/// [`CountedAddressRateTable`] from the moment it is served. It counts as silent
 /// until [`mark_failed`](Self::mark_failed) runs.
 struct CountedAttempt {
     /// The table the connection is counted in.
-    peer_address_rate_table: Arc<Mutex<PeerAddressRateTable>>,
+    counted_address_rate_table: Arc<Mutex<CountedAddressRateTable>>,
     /// The address the connection came from.
-    peer_ip_address: IpAddr,
+    counted_address: IpAddr,
     /// When the window the connection is counted in opened.
     window_started_at: Instant,
     /// How many verified callers that window had when this one was served.
@@ -853,14 +925,14 @@ struct CountedAttempt {
 
 impl CountedAttempt {
     /// Count this connection as failed, as
-    /// [`PeerAddressRateTable::mark_attempt_failed`] states. Called at most once
+    /// [`CountedAddressRateTable::mark_attempt_failed`] states. Called at most once
     /// per connection.
     fn mark_failed(&self) {
-        self.peer_address_rate_table
+        self.counted_address_rate_table
             .lock()
-            .expect("peer address rate table")
+            .expect("counted address rate table")
             .mark_attempt_failed(
-                self.peer_ip_address,
+                self.counted_address,
                 self.window_started_at,
                 self.verified_connection_count,
             );
@@ -868,61 +940,149 @@ impl CountedAttempt {
 
     /// Count this connection, which [`mark_failed`](Self::mark_failed) counted,
     /// as a version refusal, as
-    /// [`PeerAddressRateTable::mark_version_refused`] states.
+    /// [`CountedAddressRateTable::mark_version_refused`] states.
     fn mark_version_refused(self) {
-        self.peer_address_rate_table
+        self.counted_address_rate_table
             .lock()
-            .expect("peer address rate table")
-            .mark_version_refused(self.peer_ip_address, self.window_started_at);
+            .expect("counted address rate table")
+            .mark_version_refused(self.counted_address, self.window_started_at);
     }
 
     /// Take this connection, which [`mark_failed`](Self::mark_failed) counted,
     /// out of the count once its caller is verified, as
-    /// [`PeerAddressRateTable::record_verified_caller`] states.
+    /// [`CountedAddressRateTable::record_verified_caller`] states.
     fn record_verified_caller(self) {
-        self.peer_address_rate_table
+        self.counted_address_rate_table
             .lock()
-            .expect("peer address rate table")
-            .record_verified_caller(self.peer_ip_address, self.window_started_at);
+            .expect("counted address rate table")
+            .record_verified_caller(self.counted_address, self.window_started_at);
     }
+}
+
+/// One connection inside the admission window.
+struct WaitingConnection {
+    /// The number the connection took when it entered.
+    admission_number: u64,
+    /// Its counted address ([`compute_counted_address`]).
+    counted_address: IpAddr,
+    /// A copy of its socket, which a shutdown closes for its thread too.
+    tcp_stream: TcpStream,
+}
+
+/// The connections inside the admission window.
+#[derive(Default)]
+struct WaitingAdmissions {
+    /// Each connection inside the window, the one that entered first first. At
+    /// most [`MAX_ADMISSION_COUNT`] long.
+    waiting_connections: Vec<WaitingConnection>,
+    /// The number the next connection takes.
+    next_admission_number: u64,
+}
+
+impl WaitingAdmissions {
+    /// The index of the connection that leaves the full window first: the
+    /// oldest connection of the counted address that holds the most
+    /// connections. Of two such addresses, the one whose oldest connection
+    /// entered first. `None` while the window is empty.
+    ///
+    /// Example: `2001:db8:1:2::` holds 40 connections and `192.0.2.7` holds 1
+    /// that entered first. The oldest connection of `2001:db8:1:2::` leaves.
+    fn find_leaving_connection_index(&self) -> Option<usize> {
+        let mut connection_count_by_address: HashMap<IpAddr, usize> = HashMap::new();
+        for waiting_connection in &self.waiting_connections {
+            *connection_count_by_address
+                .entry(waiting_connection.counted_address)
+                .or_default() += 1;
+        }
+        let highest_connection_count = connection_count_by_address.values().copied().max()?;
+        self.waiting_connections
+            .iter()
+            .position(|waiting_connection| {
+                connection_count_by_address[&waiting_connection.counted_address]
+                    == highest_connection_count
+            })
+    }
+}
+
+/// A connection that entered the admission window, and the counted address of
+/// the connection that was closed to make room for it, if one was.
+struct AdmissionEntry {
+    /// The place of the connection inside the window.
+    admission_slot: AdmissionSlot,
+    /// The counted address of the connection that was closed, or `None` when
+    /// the window had room.
+    closed_counted_address: Option<IpAddr>,
 }
 
 /// One connection inside the admission window, counted while it is there.
 ///
-/// The count drops when this is dropped, whichever way the connection left:
-/// admitted, refused, timed out, or hung up.
+/// The connection leaves the window when this is dropped, whichever way it
+/// left: admitted, refused, timed out, hung up, or closed for a newer
+/// connection.
 struct AdmissionSlot {
-    /// The shared count of connections inside the window.
-    admission_count: Arc<AtomicUsize>,
+    /// The window.
+    waiting_admissions: Arc<Mutex<WaitingAdmissions>>,
+    /// The number the connection took when it entered.
+    admission_number: u64,
 }
 
 impl AdmissionSlot {
-    /// Count one more connection, or `None` when [`MAX_ADMISSION_COUNT`] are
-    /// already inside the window.
-    fn enter_admission(admission_count: &Arc<AtomicUsize>) -> Option<AdmissionSlot> {
-        let is_admission_slot_taken = admission_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |admission_count| {
-                (admission_count < MAX_ADMISSION_COUNT).then_some(admission_count + 1)
-            })
-            .is_ok();
-        if !is_admission_slot_taken {
-            return None;
+    /// Enter the connection of `tcp_stream`, from `counted_address`, into the
+    /// admission window. While [`MAX_ADMISSION_COUNT`] connections are inside,
+    /// the connection of [`WaitingAdmissions::find_leaving_connection_index`]
+    /// leaves the window first, and its socket is shut down in both directions.
+    ///
+    /// # Errors
+    /// The error of the copy of `tcp_stream`. The window stays as it was.
+    fn enter_admission(
+        waiting_admissions: &Arc<Mutex<WaitingAdmissions>>,
+        counted_address: IpAddr,
+        tcp_stream: &TcpStream,
+    ) -> io::Result<AdmissionEntry> {
+        let copied_tcp_stream = tcp_stream.try_clone()?;
+        let mut admissions = waiting_admissions
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner());
+        let mut closed_counted_address = None;
+        if admissions.waiting_connections.len() >= MAX_ADMISSION_COUNT {
+            if let Some(leaving_index) = admissions.find_leaving_connection_index() {
+                let leaving_connection = admissions.waiting_connections.remove(leaving_index);
+                let _ = leaving_connection.tcp_stream.shutdown(Shutdown::Both);
+                closed_counted_address = Some(leaving_connection.counted_address);
+            }
         }
-        Some(AdmissionSlot {
-            admission_count: Arc::clone(admission_count),
+        let admission_number = admissions.next_admission_number;
+        admissions.next_admission_number += 1;
+        admissions.waiting_connections.push(WaitingConnection {
+            admission_number,
+            counted_address,
+            tcp_stream: copied_tcp_stream,
+        });
+        Ok(AdmissionEntry {
+            admission_slot: AdmissionSlot {
+                waiting_admissions: Arc::clone(waiting_admissions),
+                admission_number,
+            },
+            closed_counted_address,
         })
     }
 }
 
 impl Drop for AdmissionSlot {
     fn drop(&mut self) {
-        self.admission_count.fetch_sub(1, Ordering::AcqRel);
+        self.waiting_admissions
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .waiting_connections
+            .retain(|waiting_connection| {
+                waiting_connection.admission_number != self.admission_number
+            });
     }
 }
 
 /// What the rate table says to do with one connection attempt.
 #[derive(Debug, PartialEq, Eq)]
-enum PeerAddressAttemptDecision {
+enum CountedAddressAttemptDecision {
     /// Serve it: this address is inside its limit. The attempt is counted in
     /// the window that opened at `window_started_at`.
     Serve {
@@ -940,7 +1100,7 @@ enum PeerAddressAttemptDecision {
 }
 
 /// What one address has done inside the window it opened.
-struct PeerAddressRateWindow {
+struct CountedAddressRateWindow {
     /// How many connections from that address were served since its last
     /// verified caller, or since `window_started_at` when there was none, and are
     /// not failed. Each one is still open with nothing read from it, or hung up
@@ -972,20 +1132,20 @@ struct PeerAddressRateWindow {
 /// Bounded at [`MAX_RATE_TABLE_ENTRY_COUNT`]. Every check first drops the
 /// addresses whose window has passed; a check that still finds the table full
 /// drops the address whose window opened first.
-struct PeerAddressRateTable {
+struct CountedAddressRateTable {
     /// One window per address.
-    window_by_peer_ip_address: HashMap<IpAddr, PeerAddressRateWindow>,
+    window_by_counted_address: HashMap<IpAddr, CountedAddressRateWindow>,
 }
 
-impl PeerAddressRateTable {
+impl CountedAddressRateTable {
     /// An empty table.
-    fn new() -> PeerAddressRateTable {
-        PeerAddressRateTable {
-            window_by_peer_ip_address: HashMap::new(),
+    fn new() -> CountedAddressRateTable {
+        CountedAddressRateTable {
+            window_by_counted_address: HashMap::new(),
         }
     }
 
-    /// Say what to do with one connection from `peer_ip_address` at
+    /// Say what to do with one connection from `counted_address` at
     /// `current_time`, and count it when it is served.
     ///
     /// A connection is served while its address counts fewer than
@@ -998,41 +1158,41 @@ impl PeerAddressRateTable {
     ///
     /// Example — with [`MAX_UNADMITTED_ATTEMPT_COUNT`] at 10 and no
     /// verified caller, attempts 1 to 10 from one address are
-    /// [`PeerAddressAttemptDecision::Serve`], attempt 11 is
-    /// [`PeerAddressAttemptDecision::DropAndSay`], and attempts 12 onward are
-    /// [`PeerAddressAttemptDecision::DropInSilence`] until the window passes
+    /// [`CountedAddressAttemptDecision::Serve`], attempt 11 is
+    /// [`CountedAddressAttemptDecision::DropAndSay`], and attempts 12 onward are
+    /// [`CountedAddressAttemptDecision::DropInSilence`] until the window passes
     /// or [`record_verified_caller`](Self::record_verified_caller) lowers the count.
     fn decide_attempt(
         &mut self,
-        peer_ip_address: IpAddr,
+        counted_address: IpAddr,
         current_time: Instant,
-    ) -> PeerAddressAttemptDecision {
-        self.window_by_peer_ip_address
-            .retain(|_, peer_address_rate_window| {
-                current_time.duration_since(peer_address_rate_window.window_started_at)
+    ) -> CountedAddressAttemptDecision {
+        self.window_by_counted_address
+            .retain(|_, counted_address_rate_window| {
+                current_time.duration_since(counted_address_rate_window.window_started_at)
                     < RATE_WINDOW_DURATION
             });
-        if self.window_by_peer_ip_address.len() >= MAX_RATE_TABLE_ENTRY_COUNT
+        if self.window_by_counted_address.len() >= MAX_RATE_TABLE_ENTRY_COUNT
             && !self
-                .window_by_peer_ip_address
-                .contains_key(&peer_ip_address)
+                .window_by_counted_address
+                .contains_key(&counted_address)
         {
-            let oldest_peer_ip_address = self
-                .window_by_peer_ip_address
+            let oldest_counted_address = self
+                .window_by_counted_address
                 .iter()
-                .min_by_key(|(_, peer_address_rate_window)| {
-                    peer_address_rate_window.window_started_at
+                .min_by_key(|(_, counted_address_rate_window)| {
+                    counted_address_rate_window.window_started_at
                 })
-                .map(|(peer_ip_address, _)| *peer_ip_address);
-            if let Some(oldest_peer_ip_address) = oldest_peer_ip_address {
-                self.window_by_peer_ip_address
-                    .remove(&oldest_peer_ip_address);
+                .map(|(counted_address, _)| *counted_address);
+            if let Some(oldest_counted_address) = oldest_counted_address {
+                self.window_by_counted_address
+                    .remove(&oldest_counted_address);
             }
         }
-        let peer_address_rate_window = self
-            .window_by_peer_ip_address
-            .entry(peer_ip_address)
-            .or_insert(PeerAddressRateWindow {
+        let counted_address_rate_window = self
+            .window_by_counted_address
+            .entry(counted_address)
+            .or_insert(CountedAddressRateWindow {
                 silent_attempt_count: 0,
                 failed_attempt_count: 0,
                 verified_connection_count: 0,
@@ -1040,61 +1200,61 @@ impl PeerAddressRateTable {
                 is_limit_reported: false,
                 window_started_at: current_time,
             });
-        let unadmitted_attempt_count = peer_address_rate_window.silent_attempt_count
-            + peer_address_rate_window.failed_attempt_count;
+        let unadmitted_attempt_count = counted_address_rate_window.silent_attempt_count
+            + counted_address_rate_window.failed_attempt_count;
         if unadmitted_attempt_count < MAX_UNADMITTED_ATTEMPT_COUNT
-            && peer_address_rate_window.version_refusal_count <= MAX_VERSION_REFUSAL_COUNT
+            && counted_address_rate_window.version_refusal_count <= MAX_VERSION_REFUSAL_COUNT
         {
-            peer_address_rate_window.silent_attempt_count += 1;
-            return PeerAddressAttemptDecision::Serve {
-                window_started_at: peer_address_rate_window.window_started_at,
-                verified_connection_count: peer_address_rate_window.verified_connection_count,
+            counted_address_rate_window.silent_attempt_count += 1;
+            return CountedAddressAttemptDecision::Serve {
+                window_started_at: counted_address_rate_window.window_started_at,
+                verified_connection_count: counted_address_rate_window.verified_connection_count,
             };
         }
-        if peer_address_rate_window.is_limit_reported {
-            return PeerAddressAttemptDecision::DropInSilence;
+        if counted_address_rate_window.is_limit_reported {
+            return CountedAddressAttemptDecision::DropInSilence;
         }
-        peer_address_rate_window.is_limit_reported = true;
-        PeerAddressAttemptDecision::DropAndSay
+        counted_address_rate_window.is_limit_reported = true;
+        CountedAddressAttemptDecision::DropAndSay
     }
 
-    /// Count one served connection from `peer_ip_address` as failed instead of
+    /// Count one served connection from `counted_address` as failed instead of
     /// silent. `window_started_at` and `verified_connection_count` are the ones
-    /// [`PeerAddressAttemptDecision::Serve`] gave it. A connection served before
+    /// [`CountedAddressAttemptDecision::Serve`] gave it. A connection served before
     /// the last verified caller already left the silent count, and joins the
     /// failed one alone. Nothing changes when the window it was counted in has passed.
     fn mark_attempt_failed(
         &mut self,
-        peer_ip_address: IpAddr,
+        counted_address: IpAddr,
         window_started_at: Instant,
         verified_connection_count: u32,
     ) {
-        let Some(peer_address_rate_window) =
-            self.find_window_mut(peer_ip_address, window_started_at)
+        let Some(counted_address_rate_window) =
+            self.find_window_mut(counted_address, window_started_at)
         else {
             return;
         };
-        if peer_address_rate_window.verified_connection_count == verified_connection_count {
-            peer_address_rate_window.silent_attempt_count -= 1;
+        if counted_address_rate_window.verified_connection_count == verified_connection_count {
+            counted_address_rate_window.silent_attempt_count -= 1;
         }
-        peer_address_rate_window.failed_attempt_count += 1;
+        counted_address_rate_window.failed_attempt_count += 1;
     }
 
-    /// Count one connection from `peer_ip_address`, which
+    /// Count one connection from `counted_address`, which
     /// [`mark_attempt_failed`](Self::mark_attempt_failed) counted, as a version
     /// refusal instead of a failed attempt. Nothing changes when the window
     /// opened at `window_started_at` has passed.
-    fn mark_version_refused(&mut self, peer_ip_address: IpAddr, window_started_at: Instant) {
-        let Some(peer_address_rate_window) =
-            self.find_window_mut(peer_ip_address, window_started_at)
+    fn mark_version_refused(&mut self, counted_address: IpAddr, window_started_at: Instant) {
+        let Some(counted_address_rate_window) =
+            self.find_window_mut(counted_address, window_started_at)
         else {
             return;
         };
-        peer_address_rate_window.failed_attempt_count -= 1;
-        peer_address_rate_window.version_refusal_count += 1;
+        counted_address_rate_window.failed_attempt_count -= 1;
+        counted_address_rate_window.version_refusal_count += 1;
     }
 
-    /// Take one connection of a verified caller from `peer_ip_address` out of the
+    /// Take one connection of a verified caller from `counted_address` out of the
     /// failed count, where [`mark_attempt_failed`](Self::mark_attempt_failed) put it,
     /// and set the silent count of that address to zero. Every other failed
     /// connection stays counted. Nothing changes when the window opened at
@@ -1105,28 +1265,28 @@ impl PeerAddressRateTable {
     /// connection refused with [`CONNECTION_LIMIT_MESSAGE`] leaves it too. A
     /// connection from the same address that presented a wrong secret stays in
     /// it.
-    fn record_verified_caller(&mut self, peer_ip_address: IpAddr, window_started_at: Instant) {
-        let Some(peer_address_rate_window) =
-            self.find_window_mut(peer_ip_address, window_started_at)
+    fn record_verified_caller(&mut self, counted_address: IpAddr, window_started_at: Instant) {
+        let Some(counted_address_rate_window) =
+            self.find_window_mut(counted_address, window_started_at)
         else {
             return;
         };
-        peer_address_rate_window.failed_attempt_count -= 1;
-        peer_address_rate_window.silent_attempt_count = 0;
-        peer_address_rate_window.verified_connection_count += 1;
+        counted_address_rate_window.failed_attempt_count -= 1;
+        counted_address_rate_window.silent_attempt_count = 0;
+        counted_address_rate_window.verified_connection_count += 1;
     }
 
-    /// The window of `peer_ip_address` that opened at `window_started_at`, or
+    /// The window of `counted_address` that opened at `window_started_at`, or
     /// `None` when that address holds no window or a later one.
     fn find_window_mut(
         &mut self,
-        peer_ip_address: IpAddr,
+        counted_address: IpAddr,
         window_started_at: Instant,
-    ) -> Option<&mut PeerAddressRateWindow> {
-        self.window_by_peer_ip_address
-            .get_mut(&peer_ip_address)
-            .filter(|peer_address_rate_window| {
-                peer_address_rate_window.window_started_at == window_started_at
+    ) -> Option<&mut CountedAddressRateWindow> {
+        self.window_by_counted_address
+            .get_mut(&counted_address)
+            .filter(|counted_address_rate_window| {
+                counted_address_rate_window.window_started_at == window_started_at
             })
     }
 }
@@ -1188,9 +1348,9 @@ enum PreviousReleaseRemoteClientFrame {
 /// connection against its address. A caller that hangs up before it sends a
 /// byte stays silent in that count. Every other caller is marked failed before
 /// it is answered, and leaves the count the moment it is verified, admitted or
-/// not ([`PeerAddressRateTable::record_verified_caller`]). A caller refused for
+/// not ([`CountedAddressRateTable::record_verified_caller`]). A caller refused for
 /// its remote protocol version leaves that count for the count of version
-/// refusals ([`PeerAddressRateTable::mark_version_refused`]); no secret of it
+/// refusals ([`CountedAddressRateTable::mark_version_refused`]); no secret of it
 /// is checked.
 ///
 /// On Unix the thread blocks SIGPIPE on its own signal mask; a write to a peer
@@ -1493,7 +1653,7 @@ struct TransferHelloOpening {
 /// gets the sentence that [`AdmissionRefusal`] names.
 ///
 /// An admitted ticket leaves the admission window and the count of its address,
-/// as an admitted secret does ([`PeerAddressRateTable::record_verified_caller`]). A
+/// as an admitted secret does ([`CountedAddressRateTable::record_verified_caller`]). A
 /// connection over its grant's [`MAX_LIVE_TRANSFER_CONNECTION_COUNT`] gets one
 /// [`RemoteServerFrame::TransferWaiting`] and waits for a free place. Then the
 /// `Welcome` goes out, and the bridge carries the connection, timed by the
@@ -2945,6 +3105,7 @@ fn send_admission_refusal(
     let (refusal_message, refusal_version) = match admission_refusal {
         AdmissionRefusal::NotAdmitted => (REMOTE_REFUSED, Some(settled_remote_protocol_version)),
         AdmissionRefusal::ConnectionLimitReached => (CONNECTION_LIMIT_MESSAGE, None),
+        AdmissionRefusal::GrantConnectionLimitReached => (GRANT_CONNECTION_LIMIT_MESSAGE, None),
         AdmissionRefusal::NotChecked | AdmissionRefusal::NotServed => {
             (CONNECTION_NOT_SERVED_MESSAGE, None)
         }

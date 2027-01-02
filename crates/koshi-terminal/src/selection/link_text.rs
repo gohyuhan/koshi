@@ -664,6 +664,20 @@ pub fn find_url_at(line_text: &str, clicked_byte_index: usize) -> Option<&str> {
     None
 }
 
+/// Whether the plain URL that starts at the byte `url_start` of `line_text`
+/// ends at a character that is neither ASCII nor a blank.
+///
+/// Example: `https://evil.test/аpple`, with a Cyrillic `а`, gives `true`: the
+/// plain URL there is `https://evil.test/`. `https://good.test/a b` gives
+/// `false`.
+#[must_use]
+pub fn is_url_cut_by_non_ascii_character(line_text: &str, url_start: usize) -> bool {
+    line_text[url_start..]
+        .chars()
+        .find(|character| !is_url_character(*character))
+        .is_some_and(|end_character| !end_character.is_ascii() && !end_character.is_whitespace())
+}
+
 /// Whether a plain URL may hold `character`: U+0021 to U+007E, other than
 /// `<`, `>`, `"`, `'`, `` ` ``, `{`, `}`, `|`, `\` and `^`.
 fn is_url_character(character: char) -> bool {

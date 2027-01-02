@@ -170,6 +170,7 @@ pub const RATE_WINDOW_DURATION: Duration = Duration::from_secs(60);
 pub const MAX_VERSION_REFUSAL_COUNT: u32 = 60;
 
 /// How many connections from one address may be inside the admission window,
+/// an IPv6 address counting as its /64 network,
 /// or have left it without being admitted, inside [`RATE_WINDOW_DURATION`]
 /// before the server closes the rest before their TLS handshake: 10.
 ///
@@ -189,9 +190,11 @@ pub const MAX_UNADMITTED_ATTEMPT_COUNT: u32 = 10;
 /// across every address: 64.
 ///
 /// A connection is counted from the moment the server accepts it until its
-/// secret is admitted or it goes away. One arriving over this count is closed
-/// without a handshake. An admitted connection is not counted here; the
-/// server's limit on live remote connections counts it instead.
+/// secret is admitted or it goes away. When one arrives over this count, the
+/// server closes the oldest waiting connection of the address that holds the
+/// most, an IPv6 address counting as its /64 network, without a handshake. An
+/// admitted connection is not counted here; the server's limits on live remote
+/// connections count it instead.
 pub const MAX_ADMISSION_COUNT: usize = 64;
 
 /// The one sentence every refusal carries: a wrong secret, a revoked one, an
@@ -209,7 +212,9 @@ pub const MAX_ADMISSION_COUNT: usize = 64;
 /// [`ROUTER_RESTARTING_MESSAGE`],
 /// an attach to a session that does not answer carries
 /// [`SESSION_NOT_ANSWERING_MESSAGE`], an admitted secret on a full server
-/// carries [`CONNECTION_LIMIT_MESSAGE`], and a connection that the server could
+/// carries [`CONNECTION_LIMIT_MESSAGE`], an admitted secret whose grant holds
+/// [`MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT`] connections carries
+/// [`GRANT_CONNECTION_LIMIT_MESSAGE`], and a connection that the server could
 /// not check or serve carries [`CONNECTION_NOT_SERVED_MESSAGE`].
 pub const REMOTE_REFUSED: &str = "this server did not admit the connection";
 
@@ -219,6 +224,17 @@ pub const REMOTE_REFUSED: &str = "this server did not admit the connection";
 pub const CONNECTION_LIMIT_MESSAGE: &str =
     "this server holds as many remote connections as it can; try again when one of them ends";
 
+/// How many remote connections the server holds admitted at once under one
+/// grant: 32. Attach, transfer, forward, file service and waiting connections
+/// all count.
+pub const MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT: usize = 32;
+
+/// The sentence a caller gets when its secret is admitted and the server
+/// already holds [`MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT`] connections
+/// under the same grant.
+pub const GRANT_CONNECTION_LIMIT_MESSAGE: &str =
+    "this server holds 32 remote connections for this invite; try again when one of them ends";
+
 /// The sentence a caller gets when the server could not read its grants, could
 /// not make what serves the connection, or is stopping. It says nothing about the
 /// secret.
@@ -227,7 +243,7 @@ pub const CONNECTION_NOT_SERVED_MESSAGE: &str =
 
 /// Whether `refusal_message` is a refusal that says nothing against the secret, and
 /// that the same dial may not get again: [`CONNECTION_LIMIT_MESSAGE`],
-/// [`CONNECTION_NOT_SERVED_MESSAGE`] and
+/// [`GRANT_CONNECTION_LIMIT_MESSAGE`], [`CONNECTION_NOT_SERVED_MESSAGE`] and
 /// [`ROUTER_RESTARTING_MESSAGE`].
 ///
 /// [`REMOTE_REFUSED`] gives `false`.
@@ -235,6 +251,7 @@ pub const CONNECTION_NOT_SERVED_MESSAGE: &str =
 pub fn is_retryable_refusal(refusal_message: &str) -> bool {
     [
         CONNECTION_LIMIT_MESSAGE,
+        GRANT_CONNECTION_LIMIT_MESSAGE,
         CONNECTION_NOT_SERVED_MESSAGE,
         ROUTER_RESTARTING_MESSAGE,
     ]
@@ -677,7 +694,9 @@ pub enum RemoteServerFrame {
         /// for an attach that arrives while the router is about to restart;
         /// [`SESSION_NOT_ANSWERING_MESSAGE`] for an attach to a session that
         /// does not answer; [`CONNECTION_LIMIT_MESSAGE`] for an admitted secret
-        /// on a full server; or [`CONNECTION_NOT_SERVED_MESSAGE`] for a
+        /// on a full server; [`GRANT_CONNECTION_LIMIT_MESSAGE`] for an admitted
+        /// secret whose grant holds as many connections as it may; or
+        /// [`CONNECTION_NOT_SERVED_MESSAGE`] for a
         /// connection that the server could not check or serve.
         message: String,
         /// The remote protocol version the server settled from the Hello

@@ -301,9 +301,21 @@ pub(crate) struct ViewerOpenQuestion {
     /// The question's text:
     /// `pane …a1b2 on desk asks to open zoommtg://join?id=1`.
     pub(crate) question_text: String,
-    /// The URL scheme that `Always` adds to `open-url-schemes`, or `None`
-    /// when the question offers no `Always`.
-    pub(crate) trusted_url_scheme: Option<String>,
+    /// Why the request asks.
+    pub(crate) ask_reason: ViewerOpenAskReason,
+}
+
+/// Why one open request asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ViewerOpenAskReason {
+    /// A URL scheme that `open-url-schemes` does not list is the one reason,
+    /// and `Always` adds it there.
+    UntrustedUrlScheme(String),
+    /// Loopback ports that this terminal does not forward yet are the one
+    /// reason.
+    UnforwardedPorts,
+    /// Any other reason, or more than one.
+    Other,
 }
 
 /// The plan for the open request of `targets` with `options` in
@@ -391,6 +403,7 @@ pub(crate) fn build_viewer_open_plan(
     unforwarded_ports.retain(|port| !(open_situation.is_port_forwarded)(*port));
     unforwarded_ports.sort_unstable();
     unforwarded_ports.dedup();
+    let should_ask_without_ports = should_ask;
     should_ask |= !unforwarded_ports.is_empty();
     if let (Some(first_target), Some(option_name)) = (
         targets.first(),
@@ -409,9 +422,12 @@ pub(crate) fn build_viewer_open_plan(
             unforwarded_ports,
         });
     }
-    let trusted_url_scheme = match untrusted_url_schemes.as_slice() {
-        [only_url_scheme] if !should_ask => Some(only_url_scheme.clone()),
-        _ => None,
+    let ask_reason = match untrusted_url_schemes.as_slice() {
+        [only_url_scheme] if !should_ask => {
+            ViewerOpenAskReason::UntrustedUrlScheme(only_url_scheme.clone())
+        }
+        [] if !should_ask_without_ports => ViewerOpenAskReason::UnforwardedPorts,
+        _ => ViewerOpenAskReason::Other,
     };
     let question_text = match (open_situation.clicked_target, targets.first()) {
         (Some(clicked_target), Some(target)) => format_clicked_question_text(
@@ -432,7 +448,7 @@ pub(crate) fn build_viewer_open_plan(
     Ok(ViewerOpenPlan {
         open_question: Some(ViewerOpenQuestion {
             question_text,
-            trusted_url_scheme,
+            ask_reason,
         }),
         unforwarded_ports,
     })

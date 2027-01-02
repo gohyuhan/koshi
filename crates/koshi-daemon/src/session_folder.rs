@@ -53,9 +53,9 @@ use std::time::{Duration, Instant};
 
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::file_service::{
-    CreatedLinkTarget, EntryTimes, FileEntryKind, FileServiceAttributes, FileServiceEntry,
-    FileServiceRefusal, FileServiceWatchRecord, FolderWatchState, SmallFilesOfFolder,
-    MAX_CALL_RECORD_BYTE_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
+    CreateRequestId, CreatedLinkTarget, EntryTimes, FileEntryKind, FileServiceAttributes,
+    FileServiceEntry, FileServiceRefusal, FileServiceWatchRecord, FolderWatchState,
+    SmallFilesOfFolder, MAX_CALL_RECORD_BYTE_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
 };
 use koshi_ipc::forward_stream::StreamSocket;
 use koshi_ipc::protocol::ConnectionToken;
@@ -835,6 +835,8 @@ struct SharedSessionFolder {
     is_server_unreachable: AtomicBool,
     /// Whether a connection ended and no dial followed it yet.
     is_redial_due: AtomicBool,
+    /// Whether a dial attempt failed since the last connection stood.
+    has_dial_attempt_failed_since_connection: AtomicBool,
     /// When the outbox sender dials again after a dial that desk refused for
     /// its release, or `None` when the last dial got another answer.
     release_refused_redial_at: Mutex<Option<Instant>>,
@@ -1160,7 +1162,7 @@ impl SharedSessionFolder {
                         &path_names,
                         local_attributes.unix_mode,
                         waiting_names::read_unix_time(),
-                        false,
+                        None,
                     )
                     .map_err(outbox_error_to_session)?;
             }
@@ -1642,6 +1644,32 @@ impl SharedSessionFolder {
         })
     }
 
+    /// Whether a rename over the file `to_path_names` replaces a version other
+    /// than the served version of the file ([`KeptEntries::find_served_file`]).
+    /// `replaced_attributes` is the file that stands there, and `None` without
+    /// one. A replaced file with the identity of `source_attributes` is the
+    /// renamed file itself, and gives `false`. Example: an app reads
+    /// `notes.txt` at `version-1`, desk then holds `version-2`, and the app
+    /// renames `notes.txt.new` over `notes.txt`: `true`.
+    fn is_replaced_file_changed_since_served(
+        &self,
+        to_path_names: &[String],
+        source_attributes: &FileServiceAttributes,
+        replaced_attributes: Option<&FileServiceAttributes>,
+    ) -> bool {
+        let Some(replaced_attributes) = replaced_attributes else {
+            return false;
+        };
+        let is_renamed_file = !source_attributes.entry_identity_key.is_empty()
+            && replaced_attributes.entry_identity_key == source_attributes.entry_identity_key;
+        if is_renamed_file {
+            return false;
+        }
+        lock(&self.kept_entries)
+            .find_served_file(to_path_names)
+            .is_some_and(|served_file| served_file.file_version != replaced_attributes.file_version)
+    }
+
     /// The connection to desk that stands now, or `None` while none stands.
     fn find_live_connection(&self) -> Option<LiveConnection> {
         match &*lock(&self.connection_slot) {
@@ -1670,15 +1698,33 @@ impl SharedSessionFolder {
         self: &Arc<Self>,
         call_start: Instant,
     ) -> Result<LiveConnection, SessionFolderError> {
-        self.wait_for_connection(call_start, false)
+        self.wait_for_connection(call_start, false, false)
+    }
+
+    /// [`ensure_live_connection`](Self::ensure_live_connection) for a call that
+    /// the state folder can answer. Ends at once with
+    /// [`SessionFolderError::Unreachable`] while no connection stands and a dial
+    /// attempt failed since the last connection. A dial of this call ends at its
+    /// first failed attempt, and the outbox sender dials on. Example: after a
+    /// restart with no network, the first read of the folder root gets
+    /// `Unreachable` as soon as the connect fails, not after the wait window.
+    fn ensure_live_connection_for_held_answer(
+        self: &Arc<Self>,
+        call_start: Instant,
+    ) -> Result<LiveConnection, SessionFolderError> {
+        self.wait_for_connection(call_start, false, true)
     }
 
     /// [`ensure_live_connection`](Self::ensure_live_connection), which with
-    /// `should_dial_unreachable` dials a desk that did not answer the last dial.
+    /// `should_dial_unreachable` dials a desk that did not answer the last dial,
+    /// and with `has_held_answer` waits as
+    /// [`ensure_live_connection_for_held_answer`](Self::ensure_live_connection_for_held_answer)
+    /// does.
     fn wait_for_connection(
         self: &Arc<Self>,
         call_start: Instant,
         should_dial_unreachable: bool,
+        has_held_answer: bool,
     ) -> Result<LiveConnection, SessionFolderError> {
         let deadline = call_start + UNREACHABLE_READ_WAIT_DURATION;
         self.release_refusal_of_replaced_secret();
@@ -1704,6 +1750,14 @@ impl SharedSessionFolder {
                 }
                 ConnectionSlot::GrantRefused { .. } => unreachable!(),
                 ConnectionSlot::Idle | ConnectionSlot::Dialing
+                    if has_held_answer
+                        && self
+                            .has_dial_attempt_failed_since_connection
+                            .load(Ordering::SeqCst) =>
+                {
+                    return Err(SessionFolderError::Unreachable);
+                }
+                ConnectionSlot::Idle | ConnectionSlot::Dialing
                     if !should_dial_unreachable
                         && self.is_server_unreachable.load(Ordering::SeqCst) =>
                 {
@@ -1715,7 +1769,7 @@ impl SharedSessionFolder {
                     }
                     *slot = ConnectionSlot::Dialing;
                     drop(slot);
-                    return self.dial_as_dialer(call_start, deadline);
+                    return self.dial_as_dialer(call_start, deadline, has_held_answer);
                 }
                 ConnectionSlot::Dialing => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2391,11 +2445,16 @@ impl SharedSessionFolder {
 
     /// Dial one connection for the caller that holds `Dialing`:
     /// dial, save the reached address, learn roots, open the watch,
-    /// publish `Live`, with backoff inside the call's wait window.
+    /// publish `Live`, with backoff inside the call's wait window. Each failed
+    /// attempt sets `has_dial_attempt_failed_since_connection` and wakes the
+    /// waiters. With `should_end_at_failed_attempt`, the first failed attempt
+    /// returns the slot to `Idle`, wakes the outbox sender to dial, and ends
+    /// the call with [`SessionFolderError::Unreachable`].
     fn dial_as_dialer(
         self: &Arc<Self>,
         call_start: Instant,
         deadline: Instant,
+        should_end_at_failed_attempt: bool,
     ) -> Result<LiveConnection, SessionFolderError> {
         let mut backoff_seconds: u64 = 1;
         loop {
@@ -2458,6 +2517,15 @@ impl SharedSessionFolder {
                 Err(_) => None,
             };
             let Some(admitted_connection) = admitted_connection else {
+                self.has_dial_attempt_failed_since_connection
+                    .store(true, Ordering::SeqCst);
+                self.connection_slot_changed.notify_all();
+                if should_end_at_failed_attempt && !self.is_closed.load(Ordering::SeqCst) {
+                    self.set_slot_idle();
+                    self.is_redial_due.store(true, Ordering::SeqCst);
+                    self.wake_outbox_sender();
+                    return Err(SessionFolderError::Unreachable);
+                }
                 if self.is_closed.load(Ordering::SeqCst) || self.is_past_deadline(call_start) {
                     return Err(self.end_unanswered_dial());
                 }
@@ -2528,6 +2596,8 @@ impl SharedSessionFolder {
                 connection: Arc::clone(&admitted_connection),
                 connection_generation,
             };
+            self.has_dial_attempt_failed_since_connection
+                .store(false, Ordering::SeqCst);
             drop(connection_slot);
             self.connection_slot_changed.notify_all();
             tracing::info!("the file service connection dialed");
@@ -2987,6 +3057,7 @@ impl SessionFolder {
             change_queue,
             is_server_unreachable: AtomicBool::new(false),
             is_redial_due: AtomicBool::new(false),
+            has_dial_attempt_failed_since_connection: AtomicBool::new(false),
             release_refused_redial_at: Mutex::new(None),
             hidden_name_folders: Mutex::new(BTreeSet::new()),
             signal_listener: OnceLock::new(),
@@ -3296,26 +3367,40 @@ impl SessionFolder {
         call_start: Instant,
     ) -> Result<FolderListing, SessionFolderError> {
         match self.list_reachable_folder_at(folder_entry_id, folder_path_names, call_start) {
-            Err(SessionFolderError::Unreachable) => {
-                let held_listing = self.present_listing(
-                    folder_path_names,
-                    FolderListing {
-                        entries: self.list_held_names(folder_path_names),
-                        unrepresentable_entry_names: Vec::new(),
-                        is_partial: true,
-                    },
-                );
-                if held_listing.entries.is_empty() {
-                    return Err(SessionFolderError::Unreachable);
-                }
-                Ok(held_listing)
-            }
+            Err(SessionFolderError::Unreachable) => self
+                .present_held_listing(folder_path_names, self.list_held_names(folder_path_names)),
             desk_answer => desk_answer,
         }
     }
 
+    /// The partial listing of the folder `folder_path_names` from `held_names`,
+    /// the names that lead to files of the state folder.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::Unreachable`] when the listing shows no name.
+    fn present_held_listing(
+        &self,
+        folder_path_names: &[String],
+        held_names: Vec<FileServiceEntry>,
+    ) -> Result<FolderListing, SessionFolderError> {
+        let held_listing = self.present_listing(
+            folder_path_names,
+            FolderListing {
+                entries: held_names,
+                unrepresentable_entry_names: Vec::new(),
+                is_partial: true,
+            },
+        );
+        if held_listing.entries.is_empty() {
+            return Err(SessionFolderError::Unreachable);
+        }
+        Ok(held_listing)
+    }
+
     /// The listing of the folder `folder_entry_id`, from the kept entries or
-    /// from desk.
+    /// from desk. While no connection stands, the names that lead to files of
+    /// the state folder answer once a dial attempt fails
+    /// ([`SharedSessionFolder::ensure_live_connection_for_held_answer`]).
     ///
     /// # Errors
     /// The refused and connection errors of the module rules.
@@ -3345,10 +3430,27 @@ impl SessionFolder {
                     },
                 ));
             }
+            let held_names = if self.shared.is_link_down() {
+                self.list_held_names(folder_path_names)
+            } else {
+                Vec::new()
+            };
+            let connect_result = if held_names.is_empty() {
+                self.shared.ensure_live_connection(call_start)
+            } else {
+                self.shared
+                    .ensure_live_connection_for_held_answer(call_start)
+            };
             let LiveConnection {
                 connection,
                 connection_generation,
-            } = self.shared.ensure_live_connection(call_start)?;
+            } = match connect_result {
+                Ok(live_connection) => live_connection,
+                Err(SessionFolderError::Unreachable) if !held_names.is_empty() => {
+                    return self.present_held_listing(folder_path_names, held_names);
+                }
+                Err(connect_error) => return Err(connect_error),
+            };
             if folder_entry_id == ROOT_ENTRY_ID && self.shared.is_drive_root_kind() {
                 return self.drive_root_listing(call_start);
             }
@@ -4013,14 +4115,13 @@ impl SessionFolder {
         self.run_after_sends(None, |_| {
             self.create_server_entry(
                 path_names,
-                FileEntryKind::RegularFile,
-                |live_connection, _| {
+                |live_connection, _, create_request_id| {
                     live_connection
                         .connection
-                        .create_file(path_names, unix_mode)
+                        .create_file(path_names, unix_mode, create_request_id)
                 },
-                |is_create_unanswered| {
-                    self.queue_file_creation(path_names, unix_mode, is_create_unanswered)
+                |unanswered_create_request_id| {
+                    self.queue_file_creation(path_names, unix_mode, unanswered_create_request_id)
                 },
             )
         })
@@ -4112,11 +4213,10 @@ impl SessionFolder {
         let (path_names, _change_ticket) = self.start_create(parent_entry_id, entry_name)?;
         let attributes = self.create_server_entry(
             &path_names,
-            FileEntryKind::SymbolicLink,
-            |live_connection, _| {
+            |live_connection, _, create_request_id| {
                 live_connection
                     .connection
-                    .create_link(&path_names, link_target)
+                    .create_link(&path_names, link_target, create_request_id)
             },
             |_| Ok(None),
         )?;
@@ -4135,11 +4235,10 @@ impl SessionFolder {
     ) -> Result<FileServiceAttributes, SessionFolderError> {
         self.create_server_entry(
             path_names,
-            FileEntryKind::RegularFile,
-            |live_connection, _| {
+            |live_connection, _, create_request_id| {
                 live_connection
                     .connection
-                    .create_file(path_names, unix_mode)
+                    .create_file(path_names, unix_mode, create_request_id)
             },
             |_| Ok(None),
         )
@@ -4154,11 +4253,12 @@ impl SessionFolder {
     ) -> Result<FileServiceAttributes, SessionFolderError> {
         self.create_server_entry(
             path_names,
-            FileEntryKind::Directory,
-            |live_connection, started| {
-                let folder = live_connection
-                    .connection
-                    .create_folder(path_names, unix_mode)?;
+            |live_connection, started, create_request_id| {
+                let folder = live_connection.connection.create_folder(
+                    path_names,
+                    unix_mode,
+                    create_request_id,
+                )?;
                 let folder_attributes = folder.folder_attributes.clone();
                 if folder.change_watch_number.is_some() {
                     lock(&self.shared.kept_entries).store_listing_answer(
@@ -4178,58 +4278,51 @@ impl SessionFolder {
         )
     }
 
-    /// Run `create_entry`, which creates `path_names` on desk with the kind
-    /// `entry_kind`, and keep the attributes it answers. A call whose connection
-    /// ended runs again on the next connection, inside one wait window. An entry
-    /// of that kind that stands then is the created one. A file must be empty for
-    /// that.
+    /// Run `create_entry`, which creates `path_names` on desk, and keep the
+    /// attributes it answers. Each run of the call carries one create request
+    /// id, which this call picks. A call whose connection ended runs again on
+    /// the next connection, inside one wait window, and desk answers the entry
+    /// that an earlier run made
+    /// ([`FileServiceCall::CreateFile`](koshi_ipc::file_service::FileServiceCall::CreateFile)).
+    /// Any other entry that stands there answers `Exists`.
     ///
-    /// `create_entry` takes the connection and the stamp of the kept entries
-    /// before the call.
+    /// `create_entry` takes the connection, the stamp of the kept entries
+    /// before the call, and the create request id.
     ///
     /// `queue_entry` creates the entry in the outbox, or gives `None`. It runs
     /// as [`SharedSessionFolder::route_change`] states, and after a call that
-    /// gave no answer. Its argument is whether such a call ran.
+    /// gave no answer. Its argument is the create request id once such a call
+    /// ran, and `None` before.
+    ///
+    /// # Errors
+    /// [`SessionFolderError::StateFolder`] when no create request id can be
+    /// made, and the errors of [`Self::create_file`].
     fn create_server_entry(
         &self,
         path_names: &[String],
-        entry_kind: FileEntryKind,
         create_entry: impl Fn(
             &LiveConnection,
             u64,
+            CreateRequestId,
         ) -> Result<FileServiceAttributes, FileServiceCallError>,
-        queue_entry: impl Fn(bool) -> Result<Option<FileServiceAttributes>, SessionFolderError>,
+        queue_entry: impl Fn(
+            Option<CreateRequestId>,
+        ) -> Result<Option<FileServiceAttributes>, SessionFolderError>,
     ) -> Result<FileServiceAttributes, SessionFolderError> {
-        let is_created_entry = |attributes: &FileServiceAttributes| {
-            attributes.entry_kind == entry_kind
-                && (entry_kind != FileEntryKind::RegularFile || attributes.file_length_bytes == 0)
-        };
+        let create_request_id = waiting_names::generate_create_request_id()?;
         let call_start = Instant::now();
         let mut has_lost_answer = false;
         loop {
+            let unanswered_create_request_id = has_lost_answer.then_some(create_request_id);
             let live_connection =
-                match self
-                    .shared
-                    .route_change(&[path_names], call_start, || queue_entry(has_lost_answer))?
-                {
+                match self.shared.route_change(&[path_names], call_start, || {
+                    queue_entry(unanswered_create_request_id)
+                })? {
                     ChangeRoute::Outbox(attributes) => return Ok(attributes),
                     ChangeRoute::Desk(live_connection) => live_connection,
                 };
             let started = lock(&self.shared.kept_entries).read_stamp();
-            let create_result = match create_entry(&live_connection, started) {
-                Err(FileServiceCallError::Refused(FileServiceRefusal::Exists))
-                    if has_lost_answer =>
-                {
-                    read_standing_attributes(&live_connection.connection, path_names).and_then(
-                        |standing_attributes| {
-                            standing_attributes
-                                .filter(is_created_entry)
-                                .ok_or(FileServiceCallError::Refused(FileServiceRefusal::Exists))
-                        },
-                    )
-                }
-                create_result => create_result,
-            };
+            let create_result = create_entry(&live_connection, started, create_request_id);
             match create_result {
                 Ok(attributes) => {
                     lock(&self.shared.kept_entries).settle_own_change(
@@ -4249,7 +4342,9 @@ impl SessionFolder {
                         .shared
                         .handle_call_error(call_error, live_connection.connection_generation);
                     if matches!(session_error, Some(SessionFolderError::Unreachable)) {
-                        if let Some(attributes) = queue_entry(has_lost_answer)? {
+                        let unanswered_create_request_id =
+                            has_lost_answer.then_some(create_request_id);
+                        if let Some(attributes) = queue_entry(unanswered_create_request_id)? {
                             return Ok(attributes);
                         }
                     }
@@ -4654,6 +4749,17 @@ impl SessionFolder {
                     continue;
                 }
             };
+            if shared.is_replaced_file_changed_since_served(
+                to_path_names,
+                &source_attributes,
+                replaced_attributes.as_ref(),
+            ) {
+                let Some(attributes) = queue_rename(sent_rename, has_lost_answer)? else {
+                    return Err(SessionFolderError::Refused(FileServiceRefusal::Changed));
+                };
+                shared.wake_outbox_sender();
+                return Ok(attributes);
+            }
             let path_guards = shared.spool.lock_all_path_guards();
             if shared
                 .local_store
@@ -6656,6 +6762,12 @@ impl SessionFolder {
     /// base version, the base length and the base mode of the edit. The base is
     /// selected and the edit committed under one path guard. A desk lookup runs
     /// without the guard and must still be current on return.
+    ///
+    /// The base is the edit that waits for the file, else the served version of
+    /// the file ([`KeptEntries::find_served_file`]), else the version on desk.
+    /// Example: an app reads `version-1`, desk then holds `version-2`, and the
+    /// app writes: the edit starts from `version-1`, and its send finds the file
+    /// changed on desk.
     fn edit_file(
         &self,
         entry_id: u64,
@@ -6689,12 +6801,23 @@ impl SessionFolder {
                 let is_current = read_path_names == path_names
                     && lock(&self.shared.kept_entries).is_path_unchanged(&path_names, started);
                 if is_current {
-                    return edit_spool(
-                        &path_names,
-                        &attributes.file_version,
-                        attributes.file_length_bytes,
-                        Some(attributes.unix_mode),
-                    );
+                    let served_file = lock(&self.shared.kept_entries)
+                        .find_served_file(&path_names)
+                        .cloned();
+                    return match served_file {
+                        Some(served_file) => edit_spool(
+                            &path_names,
+                            &served_file.file_version,
+                            served_file.file_length_bytes,
+                            Some(served_file.unix_mode),
+                        ),
+                        None => edit_spool(
+                            &path_names,
+                            &attributes.file_version,
+                            attributes.file_length_bytes,
+                            Some(attributes.unix_mode),
+                        ),
+                    };
                 }
             }
             drop(path_guard);
@@ -6893,7 +7016,9 @@ impl SessionFolder {
     }
 
     /// The stored name and the attributes of the entry at `path`, from the kept
-    /// entries, a waiting edit, or desk.
+    /// entries, a waiting edit, or desk. While no connection stands, the state
+    /// folder answers a path that it holds once a dial attempt fails
+    /// ([`SharedSessionFolder::ensure_live_connection_for_held_answer`]).
     ///
     /// # Errors
     /// The refused and connection errors of the module rules.
@@ -6935,15 +7060,29 @@ impl SessionFolder {
                     }
                 }
             }
+            let mut held_attributes = None;
             if self.shared.is_link_down() {
                 if let Some(base_attributes) = self.shared.outbox.describe_base_file(path) {
                     return Ok((name, base_attributes));
                 }
+                held_attributes = self.find_held_attributes(path);
             }
+            let connect_result = match &held_attributes {
+                Some(_) => self
+                    .shared
+                    .ensure_live_connection_for_held_answer(call_start),
+                None => self.shared.ensure_live_connection(call_start),
+            };
             let LiveConnection {
                 connection,
                 connection_generation,
-            } = self.shared.ensure_live_connection(call_start)?;
+            } = match (connect_result, held_attributes) {
+                (Ok(live_connection), _) => live_connection,
+                (Err(SessionFolderError::Unreachable), Some(held_attributes)) => {
+                    return Ok((name, held_attributes));
+                }
+                (Err(connect_error), _) => return Err(connect_error),
+            };
             if path.is_empty() && self.shared.is_drive_root_kind() {
                 return Ok((name, synthetic_drive_root_attributes()));
             }
@@ -7260,6 +7399,7 @@ impl SessionFolder {
                 return Err(SessionFolderError::Unreachable);
             }
             let mut covered_ranges: Vec<std::ops::Range<u64>> = Vec::new();
+            let mut served_attributes: Option<FileServiceAttributes> = None;
             let local_edits_from_guard = {
                 let _path_guard = self.shared.spool.path_guard(path_names);
                 match self.shared.describe_local_edits(path_names) {
@@ -7297,6 +7437,7 @@ impl SessionFolder {
                     (Some(edit), base_length, base_version, logical_length)
                 }
                 None if attempt_count > MAX_ONE_VERSION_ATTEMPT_COUNT => {
+                    lock(&self.shared.kept_entries).forget_served_file(path_names);
                     return self.read_present_range(
                         path_names,
                         start_offset_byte_count,
@@ -7324,8 +7465,9 @@ impl SessionFolder {
                         continue 'attempt;
                     }
                     let base_length = attributes.file_length_bytes;
-                    let base_version = attributes.file_version;
+                    let base_version = attributes.file_version.clone();
                     let logical_length = attributes.file_length_bytes;
+                    served_attributes = Some(attributes);
                     (None, base_length, base_version, logical_length)
                 }
             };
@@ -7333,6 +7475,7 @@ impl SessionFolder {
                 .saturating_add(byte_count)
                 .min(logical_length);
             if start_offset_byte_count >= end_byte {
+                self.record_served_read(path_names, served_attributes.as_ref());
                 return Ok(());
             }
             let base_end_byte = end_byte.min(base_length);
@@ -7401,7 +7544,21 @@ impl SessionFolder {
                     continue 'attempt;
                 }
             }
+            self.record_served_read(path_names, served_attributes.as_ref());
             return Ok(());
+        }
+    }
+
+    /// Keep `served_attributes` as the served version of the file at
+    /// `path_names` ([`KeptEntries::record_served_file`]): the version whose
+    /// bytes a read that used no local edit gave. `None` keeps nothing.
+    fn record_served_read(
+        &self,
+        path_names: &[String],
+        served_attributes: Option<&FileServiceAttributes>,
+    ) {
+        if let Some(served_attributes) = served_attributes {
+            lock(&self.shared.kept_entries).record_served_file(path_names, served_attributes);
         }
     }
 
@@ -7868,7 +8025,7 @@ fn run_outbox_sender(shared: Arc<SharedSessionFolder>) {
             || (shared.is_server_unreachable.load(Ordering::SeqCst)
                 && release_refused_redial_at.is_none_or(|redial_at| redial_at <= Instant::now()));
         if is_dial_due {
-            if let Err(dial_error) = shared.wait_for_connection(Instant::now(), true) {
+            if let Err(dial_error) = shared.wait_for_connection(Instant::now(), true, false) {
                 tracing::info!("the file service was not dialed again: {dial_error}");
             }
         }

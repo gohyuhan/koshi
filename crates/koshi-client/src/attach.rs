@@ -1251,6 +1251,7 @@ impl<B: Backend> Screen<B> {
         let drawn_notifications = client.build_drawn_notifications(
             mouse_frame_snapshot
                 .build_painted_frame_layout(painted_viewer_chrome.clone(), &committed_regions),
+            current_time,
         );
         let mouse_frame = MouseFrame::from_snapshot(
             mouse_frame_snapshot,
@@ -1478,6 +1479,7 @@ impl<B: Backend> Screen<B> {
         let drawn_notifications = client.build_drawn_notifications(
             mouse_frame_snapshot
                 .build_painted_frame_layout(painted_viewer_chrome.clone(), &self.committed_regions),
+            current_time,
         );
         Some(MouseFrame::from_snapshot(
             mouse_frame_snapshot,
@@ -3429,7 +3431,9 @@ impl Uplink {
     /// `viewer_open_requests`
     /// ([`ViewerOpenRequests::note_open_forwards_settled`](viewer_open_request::ViewerOpenRequests::note_open_forwards_settled)).
     /// The forwards of an open request from an earlier connection change
-    /// nothing.
+    /// nothing. Then each request whose question asks only to forward ports
+    /// that this terminal forwards now opens
+    /// ([`ViewerOpenRequests::open_requests_of_forwarded_ports`](viewer_open_request::ViewerOpenRequests::open_requests_of_forwarded_ports)).
     fn handle_forward_worker_report(
         &mut self,
         client: &mut Client,
@@ -3467,6 +3471,12 @@ impl Uplink {
                 post_forward_notice(client, &forward_notice);
             }
         }
+        let forwarded_port_reader = self.forwarded_port_reader.clone();
+        viewer_open_requests.open_requests_of_forwarded_ports(self, client, |port| {
+            forwarded_port_reader
+                .as_ref()
+                .is_some_and(|port_reader| port_reader.find_localhost_port(port).is_some())
+        });
     }
 
     /// Report whether the client's terminal has keyboard focus
@@ -5333,9 +5343,10 @@ fn is_other_account(owner_user_id: u32) -> bool {
 ///
 /// A clipboard copy is the bytes of every `ClipboardCopyPart` read on the
 /// current connection since its last `ClipboardCopyRequested`, then that
-/// event's bytes. A new connection drops the parts held from the connection
-/// before it. Example: the parts `ab` and `cd`, then `ClipboardCopyRequested`
-/// `ef`, copy `abcdef` once. A loop that ends waits for the write of this
+/// event's bytes ([`clipboard_copy::HeldCopyParts`]). A copy longer than
+/// [`clipboard_copy::MAX_HELD_COPY_BYTE_COUNT`] reaches no clipboard. A new connection drops
+/// the parts held from the connection before it. Example: the parts `ab` and
+/// `cd`, then `ClipboardCopyRequested` `ef`, copy `abcdef` once. A loop that ends waits for the write of this
 /// machine's clipboard that runs and for the one that waits, at most 5 seconds
 /// each.
 ///
@@ -5444,11 +5455,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
     // answer, so these are the cells the next move for the same border must not
     // ask for a second time.
     let mut sent_border_moves: Vec<SentBorderMove> = Vec::new();
-    // The bytes of every `ClipboardCopyPart` read on the current connection
-    // since its last `ClipboardCopyRequested`. The next
-    // `ClipboardCopyRequested` puts them before its own bytes. A new
-    // connection starts with none.
-    let mut held_copy_bytes: Vec<u8> = Vec::new();
+    // The parts of the copy that the next `ClipboardCopyRequested` ends. A
+    // new connection starts with none.
+    let mut held_copy_parts = clipboard_copy::HeldCopyParts::default();
     // A remote home sends a `Ping` at once, then every third of the link
     // timeout on whichever link the loop holds; a local home sends none.
     let remote_link_timeout_ms = uplink.remote_link_timeout_ms;
@@ -6010,7 +6019,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         // The first bytes of a long copy wait for the
                         // `ClipboardCopyRequested` that ends it.
                         Ok(SessionEvent::ClipboardCopyPart { copied_bytes }) => {
-                            held_copy_bytes.extend_from_slice(&copied_bytes);
+                            held_copy_parts.add_copy_part(&copied_bytes);
                         }
                         Ok(SessionEvent::ClipboardCopyRequested {
                             clipboard_targets,
@@ -6018,28 +6027,28 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                             copy_request_id,
                             ..
                         }) => {
-                            // A copy that came in one event moves on as it is.
-                            let whole_copy_bytes = if held_copy_bytes.is_empty() {
-                                copied_bytes
-                            } else {
-                                held_copy_bytes.extend_from_slice(&copied_bytes);
-                                std::mem::take(&mut held_copy_bytes)
-                            };
                             let is_own_copy = copy_request_id.is_some_and(|copy_request_id| {
                                 client.take_sent_copy_request_id(copy_request_id)
                             });
                             let is_copy_allowed = is_own_copy
                                 || uplink.sent_viewer_consent.can_server_write_clipboard;
-                            if is_copy_allowed {
-                                clipboard_read_requests.record_session_clipboard_copy(
-                                    &clipboard_targets,
-                                    &whole_copy_bytes,
-                                );
-                                clipboard_copies.take_clipboard_copy(
-                                    terminal_writer,
-                                    &clipboard_targets,
-                                    whole_copy_bytes,
-                                );
+                            match held_copy_parts.take_whole_copy(copied_bytes) {
+                                Some(whole_copy_bytes) if is_copy_allowed => {
+                                    clipboard_read_requests.record_session_clipboard_copy(
+                                        &clipboard_targets,
+                                        &whole_copy_bytes,
+                                    );
+                                    clipboard_copies.take_clipboard_copy(
+                                        terminal_writer,
+                                        &clipboard_targets,
+                                        whole_copy_bytes,
+                                    );
+                                }
+                                Some(_) => {}
+                                None => tracing::warn!(
+                                    "a clipboard copy longer than {} bytes reached no clipboard",
+                                    clipboard_copy::MAX_HELD_COPY_BYTE_COUNT
+                                ),
                             }
                         }
                         // `koshi actions run` asked this viewer to run one
@@ -6567,7 +6576,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             last_mouse_frame = None;
             current_connection_index += 1;
             uplink.image_cache.clear_image_cache();
-            held_copy_bytes = Vec::new();
+            held_copy_parts = clipboard_copy::HeldCopyParts::default();
             let (reader, link_check) =
                 start_link_check(joined_session.reader, joined_session.local_address);
             uplink.link_check = link_check;
@@ -10367,12 +10376,16 @@ fn handle_terminal_input_event(
                         uplink.answer_send_enter_question(client, false);
                     }
                     if let Some(mouse_actions) = client
-                        .handle_notification_toast_mouse(mouse_input, mouse_frame)
+                        .handle_notification_toast_mouse(mouse_input, mouse_frame, read_at)
                         .or_else(|| {
                             client.handle_floating_pane_tray_mouse(mouse_input, mouse_frame)
                         })
                         .or_else(|| {
-                            client.handle_notification_center_mouse(mouse_input, mouse_frame)
+                            client.handle_notification_center_mouse(
+                                mouse_input,
+                                mouse_frame,
+                                read_at,
+                            )
                         })
                     {
                         queue_mouse_actions(pending_mouse_actions, mouse_actions);

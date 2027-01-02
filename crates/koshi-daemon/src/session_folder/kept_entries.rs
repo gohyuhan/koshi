@@ -54,11 +54,25 @@ const MAX_HELD_RECORD_COUNT: usize = 1024;
 /// The most link targets kept.
 const MAX_KEPT_LINK_TARGET_COUNT: usize = 4096;
 
+/// The most files whose served version is kept. At the limit, the file kept
+/// longest goes.
+const MAX_SERVED_FILE_COUNT: usize = 4096;
+
 /// The most entries of a folder that desk lists for one missing name.
 pub(crate) const MAX_LISTED_ENTRY_COUNT_ON_MISS: u64 = 2048;
 
 /// The most folders that one search for small files goes through.
 const MAX_SEARCHED_FOLDER_COUNT: usize = 4096;
+
+/// The version of a regular file whose bytes a read on this machine gave, or
+/// that the viewer's own last change left, with the length and the mode of that
+/// version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServedFile {
+    pub file_version: String,
+    pub file_length_bytes: u64,
+    pub unix_mode: u32,
+}
 
 /// One regular file that fits one cache block, as its listing holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,6 +406,13 @@ pub(crate) struct KeptEntries {
     link_target_by_path: BTreeMap<Vec<String>, KeptLinkTarget>,
     /// The changes of the names of the kept listings, over all folders.
     name_change_count: u64,
+    /// The served version of each file, with the stamp it was kept at. A new
+    /// edit of the file starts from it.
+    served_file_by_path: BTreeMap<Vec<String>, (u64, ServedFile)>,
+    /// The paths of `served_file_by_path` by their stamp, oldest first.
+    served_path_by_stamp: BTreeMap<u64, Vec<String>>,
+    /// The stamp the next served file is kept at.
+    next_served_stamp: u64,
 }
 
 impl KeptEntries {
@@ -1523,7 +1544,8 @@ impl KeptEntries {
     /// that made the change started at `started` on the connection
     /// `generation`. When another change crossed the call and says something
     /// else, desk is asked at the next use of the entry, and `attributes` are
-    /// its last known state.
+    /// its last known state. The served version of `path` becomes
+    /// `attributes` ([`record_served_file`](Self::record_served_file)).
     pub(crate) fn settle_own_change(
         &mut self,
         path: &[String],
@@ -1531,6 +1553,10 @@ impl KeptEntries {
         generation: u64,
         started: u64,
     ) {
+        match attributes {
+            Some(attributes) => self.record_served_file(path, attributes),
+            None => self.forget_served_file(path),
+        }
         let changed_state = match attributes {
             Some(attributes) => KeptEntryState::Present(attributes.clone()),
             None => KeptEntryState::Absent,
@@ -1556,6 +1582,57 @@ impl KeptEntries {
             }
             None => self.remove_entry(path),
         }
+    }
+
+    /// Keep `attributes` as the served version of the regular file at `path`:
+    /// the version whose bytes the last read on this machine gave, or that the
+    /// viewer's own last change left. Attributes of another entry kind forget
+    /// the served version of `path`. At [`MAX_SERVED_FILE_COUNT`] files, the
+    /// file kept longest goes.
+    pub(crate) fn record_served_file(
+        &mut self,
+        path: &[String],
+        attributes: &FileServiceAttributes,
+    ) {
+        self.forget_served_file(path);
+        if attributes.entry_kind != FileEntryKind::RegularFile {
+            return;
+        }
+        let served_stamp = self.next_served_stamp;
+        self.next_served_stamp += 1;
+        self.served_file_by_path.insert(
+            path.to_vec(),
+            (
+                served_stamp,
+                ServedFile {
+                    file_version: attributes.file_version.clone(),
+                    file_length_bytes: attributes.file_length_bytes,
+                    unix_mode: attributes.unix_mode,
+                },
+            ),
+        );
+        self.served_path_by_stamp
+            .insert(served_stamp, path.to_vec());
+        while self.served_file_by_path.len() > MAX_SERVED_FILE_COUNT {
+            let Some((_, oldest_path)) = self.served_path_by_stamp.pop_first() else {
+                break;
+            };
+            self.served_file_by_path.remove(&oldest_path);
+        }
+    }
+
+    /// Forget the served version of the file at `path`.
+    pub(crate) fn forget_served_file(&mut self, path: &[String]) {
+        if let Some((served_stamp, _)) = self.served_file_by_path.remove(path) {
+            self.served_path_by_stamp.remove(&served_stamp);
+        }
+    }
+
+    /// The served version of the file at `path`, or `None` when none is kept.
+    pub(crate) fn find_served_file(&self, path: &[String]) -> Option<&ServedFile> {
+        self.served_file_by_path
+            .get(path)
+            .map(|(_, served_file)| served_file)
     }
 
     /// Keep `attributes` as the last known state of the entry at `path`, which

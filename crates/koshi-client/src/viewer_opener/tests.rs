@@ -294,7 +294,7 @@ fn a_port_that_is_forwarded_already_asks_nothing() {
                                 http://localhost:5173/ and forward localhost port 5173 on this \
                                 machine"
                     .to_string(),
-                trusted_url_scheme: None,
+                ask_reason: ViewerOpenAskReason::UnforwardedPorts,
             }),
             unforwarded_ports: vec![5173],
         })
@@ -320,7 +320,7 @@ fn a_misleading_url_asks_and_offers_no_always() {
             Ok(ViewerOpenPlan {
                 open_question: Some(ViewerOpenQuestion {
                     question_text: format!("pane …a1b2 on desk asks to open {shown_text}"),
-                    trusted_url_scheme: None,
+                    ask_reason: ViewerOpenAskReason::Other,
                 }),
                 unforwarded_ports: Vec::new(),
             }),
@@ -356,7 +356,7 @@ fn the_sixth_target_in_ten_seconds_asks_with_no_always() {
             question_text: "pane …a1b2 asks to open https://example.com. That makes more than 5 \
                             in 10 seconds"
                 .to_string(),
-            trusted_url_scheme: None,
+            ask_reason: ViewerOpenAskReason::Other,
         })
     );
     assert_eq!(
@@ -365,7 +365,7 @@ fn the_sixth_target_in_ten_seconds_asks_with_no_always() {
             question_text: "pane …a1b2 asks to open zoommtg://join?id=1. That makes more than 5 \
                             in 10 seconds"
                 .to_string(),
-            trusted_url_scheme: None,
+            ask_reason: ViewerOpenAskReason::Other,
         })
     );
 }
@@ -404,7 +404,7 @@ fn a_loopback_url_and_a_loopback_redirect_uri_name_their_ports() {
         Ok(ViewerOpenPlan {
             open_question: Some(ViewerOpenQuestion {
                 question_text: "pane …a1b2 on desk asks to open https://github.com/login?redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb&x=1, http://localhost:5173/app, http://[::1]:8080/again and forward localhost ports 5173, 8080 on this machine".to_string(),
-                trusted_url_scheme: None,
+                ask_reason: ViewerOpenAskReason::UnforwardedPorts,
             }),
             unforwarded_ports: vec![5173, 8080],
         })
@@ -440,7 +440,7 @@ fn an_untrusted_scheme_asks_and_offers_to_trust_it() {
         Ok(ViewerOpenPlan {
             open_question: Some(ViewerOpenQuestion {
                 question_text: "pane …a1b2 on desk asks to open https://example.com, zoommtg://join?id=1, ZOOMMTG://join?id=2".to_string(),
-                trusted_url_scheme: Some("zoommtg".to_string()),
+                ask_reason: ViewerOpenAskReason::UntrustedUrlScheme("zoommtg".to_string()),
             }),
             unforwarded_ports: Vec::new(),
         })
@@ -463,7 +463,7 @@ fn two_untrusted_schemes_ask_with_no_offer_to_trust() {
                 question_text:
                     "pane …a1b2 on desk asks to open zoommtg://join?id=1, vscode://file/x"
                         .to_string(),
-                trusted_url_scheme: None,
+                ask_reason: ViewerOpenAskReason::Other,
             }),
             unforwarded_ports: Vec::new(),
         })
@@ -485,7 +485,7 @@ fn a_file_with_an_application_asks_and_names_the_application() {
             open_question: Some(ViewerOpenQuestion {
                 question_text: "pane …a1b2 on desk asks to open desk's file /home/user/run.sh, zoommtg://x in Terminal"
                     .to_string(),
-                trusted_url_scheme: None,
+                ask_reason: ViewerOpenAskReason::Other,
             }),
             unforwarded_ports: Vec::new(),
         })
@@ -513,7 +513,7 @@ fn a_file_or_a_folder_always_asks() {
             Ok(ViewerOpenPlan {
                 open_question: Some(ViewerOpenQuestion {
                     question_text: question_text.to_string(),
-                    trusted_url_scheme: None,
+                    ask_reason: ViewerOpenAskReason::Other,
                 }),
                 unforwarded_ports: Vec::new(),
             })
@@ -536,7 +536,7 @@ fn an_https_url_with_an_application_asks() {
             open_question: Some(ViewerOpenQuestion {
                 question_text: "pane …a1b2 on desk asks to open https://example.com in Script<U+001B>[2J Editor"
                     .to_string(),
-                trusted_url_scheme: None,
+                ask_reason: ViewerOpenAskReason::Other,
             }),
             unforwarded_ports: Vec::new(),
         })

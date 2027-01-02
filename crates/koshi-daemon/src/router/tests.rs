@@ -8862,43 +8862,67 @@ fn a_machine_with_no_token_store_admits_no_remote_connection() {
     );
 }
 
+/// Register admitted connections in `remote_state`, each under a grant of its
+/// own, until it holds `connection_count`. Hands back the caller ends.
+fn fill_admitted_connections_under_other_grants(
+    remote_state: &mut RemoteState,
+    connection_count: usize,
+) -> Vec<TcpStream> {
+    let mut caller_streams = Vec::new();
+    while remote_state.admitted_remote_connections.len() < connection_count {
+        let (caller_stream, served_stream) = build_loopback_connection_pair();
+        let remote_connection_id = remote_state.next_remote_connection_id;
+        remote_state.next_remote_connection_id += 1;
+        remote_state
+            .admitted_remote_connections
+            .push(AdmittedRemoteConnection {
+                token_hash: format!("{remote_connection_id:064x}"),
+                tcp_stream: served_stream,
+                remote_connection_id,
+                granted_identity: "bob".to_string(),
+                has_whole_machine_grant: true,
+                grant_period: GrantPeriod {
+                    issued_at: SystemTime::UNIX_EPOCH,
+                    expires_at: None,
+                },
+                connection_role: RemoteConnectionRole::Admitted,
+            });
+        caller_streams.push(caller_stream);
+    }
+    caller_streams
+}
+
 #[test]
 fn a_full_list_of_admitted_connections_admits_nothing_more() {
-    // One valid secret, admitted MAX_LIVE_REMOTE_CONNECTION_COUNT times, then refused.
     koshi_host::open_file_limit::raise_open_file_limit(None);
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
     let token_store_path = resolve_token_store_path(&data_directory);
-
     let connection_token = build_token_store_with_alice_grant(&token_store_path);
-
     let mut remote_state = build_no_remote_state();
-    for admission_index in 0..MAX_LIVE_REMOTE_CONNECTION_COUNT {
-        let (caller_stream, served_stream) = build_loopback_connection_pair();
-        let connection_admission = admit_remote_token(
+    let _filler_caller_streams = fill_admitted_connections_under_other_grants(
+        &mut remote_state,
+        MAX_LIVE_REMOTE_CONNECTION_COUNT - 1,
+    );
+
+    let (caller_stream, _served_stream) = build_loopback_connection_pair();
+    assert_eq!(
+        admit_remote_token(
             Some(&token_store_path),
             &mut remote_state,
             &connection_token,
             caller_stream,
-        );
-        assert_eq!(
-            connection_admission,
-            Ok(RemoteConnectionAdmission {
-                scope: TokenScope::HostWide,
-                granted_identity: "alice".to_string(),
-                remote_connection_id: admission_index as u64,
-                access_term: None,
-            }),
-            "admission {admission_index} of {MAX_LIVE_REMOTE_CONNECTION_COUNT} takes the next number"
-        );
-        drop(served_stream);
-    }
-    assert_eq!(
-        remote_state.admitted_remote_connections.len(),
-        MAX_LIVE_REMOTE_CONNECTION_COUNT
+        ),
+        Ok(RemoteConnectionAdmission {
+            scope: TokenScope::HostWide,
+            granted_identity: "alice".to_string(),
+            remote_connection_id: (MAX_LIVE_REMOTE_CONNECTION_COUNT - 1) as u64,
+            access_term: None,
+        }),
+        "the last place takes the next number"
     );
 
-    let (caller_stream, served_stream) = build_loopback_connection_pair();
+    let (caller_stream, _served_stream) = build_loopback_connection_pair();
     assert_eq!(
         admit_remote_token(
             Some(&token_store_path),
@@ -8909,7 +8933,6 @@ fn a_full_list_of_admitted_connections_admits_nothing_more() {
         Err(AdmissionRefusal::ConnectionLimitReached),
         "a good secret arriving at a full list is refused"
     );
-    drop(served_stream);
     assert_eq!(
         remote_state.admitted_remote_connections.len(),
         MAX_LIVE_REMOTE_CONNECTION_COUNT,
@@ -8922,30 +8945,95 @@ fn a_full_list_of_admitted_connections_admits_nothing_more() {
 }
 
 #[test]
+fn a_grant_holding_its_connection_limit_is_refused_and_another_grant_is_admitted() {
+    koshi_host::open_file_limit::raise_open_file_limit(None);
+    let runtime_directory = build_test_runtime_directory();
+    let data_directory = runtime_directory.path().join("data");
+    let token_store_path = resolve_token_store_path(&data_directory);
+    let alice_token = build_token_store_with_alice_grant(&token_store_path);
+    let bob_token = grant_token_for_test(&token_store_path, "bob", TokenScope::HostWide);
+    let mut remote_state = build_no_remote_state();
+    let mut held_served_streams = Vec::new();
+    for admission_index in 0..MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT {
+        let (caller_stream, served_stream) = build_loopback_connection_pair();
+        assert_eq!(
+            admit_remote_token(
+                Some(&token_store_path),
+                &mut remote_state,
+                &alice_token,
+                caller_stream,
+            )
+            .map(|connection_admission| connection_admission.remote_connection_id),
+            Ok(admission_index as u64)
+        );
+        held_served_streams.push(served_stream);
+    }
+
+    let (caller_stream, _served_stream) = build_loopback_connection_pair();
+    assert_eq!(
+        admit_remote_token(
+            Some(&token_store_path),
+            &mut remote_state,
+            &alice_token,
+            caller_stream,
+        ),
+        Err(AdmissionRefusal::GrantConnectionLimitReached)
+    );
+    assert_eq!(
+        forward_admission_refusal(
+            &mut remote_state,
+            Some(&token_store_path),
+            ForwardCredential::GrantSecret(alice_token.clone()),
+        ),
+        AdmissionRefusal::GrantConnectionLimitReached
+    );
+    assert_eq!(
+        remote_state
+            .admit_file_service_connection(
+                false,
+                Some(&token_store_path),
+                alice_token,
+                build_loopback_connection_pair().0,
+            )
+            .map(|file_service_admission| file_service_admission.remote_connection_id),
+        Err(AdmissionRefusal::GrantConnectionLimitReached)
+    );
+    assert_eq!(
+        remote_state.admitted_remote_connections.len(),
+        MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT
+    );
+
+    let (caller_stream, _served_stream) = build_loopback_connection_pair();
+    assert_eq!(
+        admit_remote_token(
+            Some(&token_store_path),
+            &mut remote_state,
+            &bob_token,
+            caller_stream,
+        ),
+        Ok(RemoteConnectionAdmission {
+            scope: TokenScope::HostWide,
+            granted_identity: "bob".to_string(),
+            remote_connection_id: MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT as u64,
+            access_term: None,
+        })
+    );
+}
+
+#[test]
 fn a_connection_that_ends_makes_room_for_the_next_one() {
     // A `RemoveConnection` question drops a registration and frees its place.
     koshi_host::open_file_limit::raise_open_file_limit(None);
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
     let token_store_path = resolve_token_store_path(&data_directory);
-
     let connection_token = build_token_store_with_alice_grant(&token_store_path);
-
     let mut remote_state = build_no_remote_state();
-    let mut first_remote_connection_id = None;
-    for _ in 0..MAX_LIVE_REMOTE_CONNECTION_COUNT {
-        let (caller_stream, served_stream) = build_loopback_connection_pair();
-        let connection_admission = admit_remote_token(
-            Some(&token_store_path),
-            &mut remote_state,
-            &connection_token,
-            caller_stream,
-        )
-        .expect("the list starts empty");
-        first_remote_connection_id.get_or_insert(connection_admission.remote_connection_id);
-        drop(served_stream);
-    }
-    let (caller_stream, served_stream) = build_loopback_connection_pair();
+    let _filler_caller_streams = fill_admitted_connections_under_other_grants(
+        &mut remote_state,
+        MAX_LIVE_REMOTE_CONNECTION_COUNT,
+    );
+    let (caller_stream, _served_stream) = build_loopback_connection_pair();
     assert_eq!(
         admit_remote_token(
             Some(&token_store_path),
@@ -8955,10 +9043,7 @@ fn a_connection_that_ends_makes_room_for_the_next_one() {
         ),
         Err(AdmissionRefusal::ConnectionLimitReached)
     );
-    drop(served_stream);
 
-    let ended_remote_connection_id =
-        first_remote_connection_id.expect("a full list has a first connection");
     serve_remote_admission(
         runtime_directory.path(),
         Some(&token_store_path),
@@ -8966,7 +9051,7 @@ fn a_connection_that_ends_makes_room_for_the_next_one() {
         &mut remote_state,
         &build_unread_router_events_sender(),
         AdmissionAsk::RemoveConnection {
-            remote_connection_id: ended_remote_connection_id,
+            remote_connection_id: 0,
         },
     );
     assert_eq!(
@@ -8974,16 +9059,14 @@ fn a_connection_that_ends_makes_room_for_the_next_one() {
         MAX_LIVE_REMOTE_CONNECTION_COUNT - 1
     );
 
-    let (caller_stream, served_stream) = build_loopback_connection_pair();
-    let connection_admission = admit_remote_token(
-        Some(&token_store_path),
-        &mut remote_state,
-        &connection_token,
-        caller_stream,
-    );
-    drop(served_stream);
+    let (caller_stream, _served_stream) = build_loopback_connection_pair();
     assert_eq!(
-        connection_admission,
+        admit_remote_token(
+            Some(&token_store_path),
+            &mut remote_state,
+            &connection_token,
+            caller_stream,
+        ),
         Ok(RemoteConnectionAdmission {
             scope: TokenScope::HostWide,
             granted_identity: "alice".to_string(),
@@ -11067,9 +11150,10 @@ fn a_description_refused_while_the_session_restarts_records_it_as_restarting() {
     );
 }
 
-/// When the grant handed to `ada` stops working: second 5000 of the clock.
+/// When the grant handed to `ada` stops working: second 4 000 000 000 of the
+/// clock, in 2096.
 fn build_ada_grant_expires_at() -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(5_000)
+    SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000_000)
 }
 
 /// Remote access holding one connection, registered under `0`, that the
@@ -11210,6 +11294,81 @@ fn an_attach_mints_a_ticket_that_admits_a_transfer_connection_under_its_grant() 
     assert_eq!(remote_state.next_remote_connection_id, 2);
 }
 
+/// [`build_remote_state_with_one_admitted_caller`] whose grant reached its end
+/// time, attached to [`build_transfer_test_located_session`]. Hands back the
+/// state, the caller end of the attach, and the ticket the attach minted.
+fn build_remote_state_with_an_ended_grant_attach() -> (RemoteState, TcpStream, ConnectionToken) {
+    let (mut remote_state, attach_caller_stream) = build_remote_state_with_one_admitted_caller();
+    let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
+    remote_state.admitted_remote_connections[0]
+        .grant_period
+        .expires_at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(5_000));
+    (remote_state, attach_caller_stream, transfer_ticket)
+}
+
+#[test]
+fn the_ticket_of_an_attach_whose_grant_ended_opens_no_transfer_and_no_forward_connection() {
+    let (mut remote_state, _attach_caller_stream, transfer_ticket) =
+        build_remote_state_with_an_ended_grant_attach();
+    let (_caller_stream, served_stream) = build_loopback_connection_pair();
+
+    let transfer_result =
+        remote_state.admit_transfer_ticket(false, &transfer_ticket, served_stream);
+    let forward_refusal = forward_admission_refusal(
+        &mut remote_state,
+        None,
+        ForwardCredential::TransferTicket(transfer_ticket),
+    );
+
+    assert_eq!(
+        transfer_result.map(|transfer_admission| transfer_admission.remote_connection_id),
+        Err(AdmissionRefusal::NotAdmitted)
+    );
+    assert_eq!(forward_refusal, AdmissionRefusal::NotAdmitted);
+    assert_eq!(remote_state.admitted_remote_connections.len(), 1);
+    assert_eq!(remote_state.next_remote_connection_id, 1);
+}
+
+#[test]
+fn a_forward_registered_after_the_end_of_its_grant_is_refused_and_records_nothing() {
+    let (mut remote_state, _attach_caller_stream, _transfer_ticket) =
+        build_remote_state_with_an_ended_grant_attach();
+    let carrier_engine =
+        ForwardStreamEngine::try_new(ForwardStreamRole::Router, connect_forward_end)
+            .expect("the engine wake sockets create");
+
+    let register_answer = remote_state.register_forward(
+        &"g".repeat(64),
+        &carrier_engine,
+        true,
+        koshi_ipc::forward_stream::ForwardControlAskRequest::Register {
+            direction: koshi_ipc::forward_stream::ForwardDirection::ViewerListen,
+            listen_end: koshi_ipc::forward_stream::ForwardListenEnd::Tcp {
+                bind_address: None,
+                port: 0,
+            },
+            connect_end: koshi_ipc::forward_stream::ForwardConnectEnd::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 5432,
+            },
+        },
+    );
+
+    assert_eq!(
+        register_answer,
+        koshi_ipc::forward_stream::ForwardControlAnswer::RegisterRefused(
+            koshi_ipc::forward_stream::ForwardRegisterRefusal::AccessEnded
+        )
+    );
+    assert_eq!(
+        remote_state.forward_records.list_forward_rows(
+            &ForwardRecordVisibility::Grant("g".repeat(64)),
+            Some(&carrier_engine),
+        ),
+        Vec::new()
+    );
+}
+
 #[test]
 fn a_ticket_no_live_attach_holds_is_refused_and_registers_nothing() {
     let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
@@ -11232,12 +11391,10 @@ fn a_ticket_presented_while_the_router_holds_its_connection_limit_is_refused() {
     koshi_host::open_file_limit::raise_open_file_limit(None);
     let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
     let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
-    let mut held_caller_streams = Vec::new();
-    while remote_state.admitted_remote_connections.len() < MAX_LIVE_REMOTE_CONNECTION_COUNT {
-        let (_transfer_admission, caller_stream) =
-            admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
-        held_caller_streams.push(caller_stream);
-    }
+    let _filler_caller_streams = fill_admitted_connections_under_other_grants(
+        &mut remote_state,
+        MAX_LIVE_REMOTE_CONNECTION_COUNT,
+    );
     let (_caller_stream, served_stream) = build_loopback_connection_pair();
 
     let admission_result =
@@ -11254,6 +11411,45 @@ fn a_ticket_presented_while_the_router_holds_its_connection_limit_is_refused() {
 }
 
 #[test]
+fn a_ticket_presented_while_its_grant_holds_its_connection_limit_is_refused() {
+    koshi_host::open_file_limit::raise_open_file_limit(None);
+    let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
+    let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
+    let mut held_caller_streams = Vec::new();
+    while remote_state.admitted_remote_connections.len()
+        < MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT
+    {
+        let (_transfer_admission, caller_stream) =
+            admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
+        held_caller_streams.push(caller_stream);
+    }
+    let next_remote_connection_id = remote_state.next_remote_connection_id;
+
+    assert_eq!(
+        remote_state
+            .admit_transfer_ticket(false, &transfer_ticket, build_loopback_connection_pair().0)
+            .map(|transfer_admission| transfer_admission.remote_connection_id),
+        Err(AdmissionRefusal::GrantConnectionLimitReached)
+    );
+    assert_eq!(
+        forward_admission_refusal(
+            &mut remote_state,
+            None,
+            ForwardCredential::TransferTicket(transfer_ticket),
+        ),
+        AdmissionRefusal::GrantConnectionLimitReached
+    );
+    assert_eq!(
+        remote_state.admitted_remote_connections.len(),
+        MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT
+    );
+    assert_eq!(
+        remote_state.next_remote_connection_id,
+        next_remote_connection_id
+    );
+}
+
+#[test]
 fn a_full_router_names_its_limit_only_to_a_caller_that_it_would_admit() {
     koshi_host::open_file_limit::raise_open_file_limit(None);
     let runtime_directory = build_test_runtime_directory();
@@ -11266,12 +11462,10 @@ fn a_full_router_names_its_limit_only_to_a_caller_that_it_would_admit() {
     );
     let (mut remote_state, _attach_caller_stream) = build_remote_state_with_one_admitted_caller();
     let transfer_ticket = attach_transfer_test_caller(&mut remote_state);
-    let mut held_caller_streams = Vec::new();
-    while remote_state.admitted_remote_connections.len() < MAX_LIVE_REMOTE_CONNECTION_COUNT {
-        let (_transfer_admission, caller_stream) =
-            admit_transfer_test_connection(&mut remote_state, &transfer_ticket);
-        held_caller_streams.push(caller_stream);
-    }
+    let _filler_caller_streams = fill_admitted_connections_under_other_grants(
+        &mut remote_state,
+        MAX_LIVE_REMOTE_CONNECTION_COUNT,
+    );
     let next_remote_connection_id = remote_state.next_remote_connection_id;
 
     for (connection_token, listing_refusal, whole_machine_refusal) in [

@@ -2278,3 +2278,48 @@ fn each_change_of_the_names_of_a_folder_changes_its_shown_modified_time() {
     );
     assert_eq!(read_shown_time(&kept_entries), 50);
 }
+
+#[test]
+fn a_served_file_follows_the_last_read_and_the_own_changes_of_its_path() {
+    let mut kept = watched_store();
+    let notes_path = path_names(&["notes.txt"]);
+    let served_file = |file_version: &str| ServedFile {
+        file_version: file_version.to_string(),
+        file_length_bytes: 11,
+        unix_mode: 0o644,
+    };
+    assert_eq!(kept.find_served_file(&notes_path), None);
+
+    kept.record_served_file(&notes_path, &make_attributes("v1"));
+    assert_eq!(kept.find_served_file(&notes_path), Some(&served_file("v1")));
+
+    let started = kept.read_stamp();
+    kept.settle_own_change(&notes_path, Some(&make_attributes("v2")), 1, started);
+    assert_eq!(kept.find_served_file(&notes_path), Some(&served_file("v2")));
+
+    kept.settle_own_change(&notes_path, None, 1, kept.read_stamp());
+    assert_eq!(kept.find_served_file(&notes_path), None);
+
+    kept.record_served_file(&notes_path, &make_attributes("v3"));
+    kept.record_served_file(&notes_path, &make_folder_attributes("v4"));
+    assert_eq!(kept.find_served_file(&notes_path), None);
+}
+
+#[test]
+fn served_file_4097_evicts_the_file_kept_longest() {
+    let mut kept = watched_store();
+    for file_index in 0..=MAX_SERVED_FILE_COUNT {
+        kept.record_served_file(
+            &path_names(&[&format!("file-{file_index}")]),
+            &make_attributes("v1"),
+        );
+    }
+    assert_eq!(kept.served_file_by_path.len(), MAX_SERVED_FILE_COUNT);
+    assert_eq!(kept.served_path_by_stamp.len(), MAX_SERVED_FILE_COUNT);
+    assert_eq!(kept.find_served_file(&path_names(&["file-0"])), None);
+    assert_eq!(
+        kept.find_served_file(&path_names(&["file-1"]))
+            .map(|served_file| served_file.file_version.as_str()),
+        Some("v1")
+    );
+}

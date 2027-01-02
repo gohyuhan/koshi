@@ -840,10 +840,10 @@ than half a second says so in a notification. A move to another session while
 one runs takes its place. To stay, run `koshi join` with the session that is on
 the screen, or open it in the session list: the move is cancelled. `koshi detach` ends the move too. If the
 session cannot be joined, or does not show a frame within 30 seconds, you stay
-where you are and a warning says why, such as `Could not move to session work:
-it did not answer within 30 seconds. You are still in this session. To see the
-sessions that run, press Alt+o.` The last sentence names the next step that
-fits the failure. The [session list](keybinding.md#session-list) moves the
+where you are and a warning says why, reason first, such as `The session did not
+answer within 30 seconds. You are still in this session, and session work did
+not open. To see the sessions that run, press Alt+o.` The last sentence names the
+next step that fits the failure. The [session list](keybinding.md#session-list) moves the
 terminal too, and asks no question. An upload, a download or a
 question that the left session still had is named in a warning on the new screen.
 
@@ -1419,8 +1419,9 @@ only.
   modules are 4 to 10 pixels, as large as the terminal holds with one row left
   for the cursor. koshi asks the terminal which protocol it shows and how large
   its cells are, and waits at most 300 ms for the answer.
-- On every other terminal, or when the picture does not fit at 4 pixels a
-  module, the QR code is text, as the points below state.
+- On every other terminal, in a tmux pane (`TMUX` is set), or when the
+  picture does not fit at 4 pixels a module, the QR code is text, as the points
+  below state.
 - The text drawing is black on white by the 256-color indexes 16 and 231. The
   theme of the terminal does not change it. koshi keeps these colors when
   `NO_COLOR` is set. A camera needs dark modules on a light background. A
@@ -1853,6 +1854,15 @@ the access that it has:
 koshi: this server holds as many remote connections as it can; try again when one of them ends (server 100.101.102.103:7654)
 ```
 
+`desk` holds at most 128 remote connections, and at most 32 of them for one
+invite. Attach, transfer, forward, file service and waiting connections all
+count. A connection over the 32 of its invite gets this message, and `laptop`
+keeps the access that it has:
+
+```text
+koshi: this server holds 32 remote connections for this invite; try again when one of them ends (server 100.101.102.103:7654)
+```
+
 Only `koshi join` takes an invite. Every other command with `--remote` needs a
 saved server.
 
@@ -1928,7 +1938,10 @@ koshi: IPC unavailable: the certificate laptop.local:7654 presented is not the e
 A serving machine closes a connection before its TLS handshake finishes when
 its koshi restarts or stops, when 64 other connections wait to present a
 secret, and when the address the connection comes from opened 10 connections
-in 60 seconds that were not admitted. A connection of a koshi release that
+in 60 seconds that were not admitted. Every address of one IPv6 /64 network
+counts as one address. When a connection arrives while 64 wait, the machine
+closes the oldest waiting connection of the address that holds the most of
+them, and the new connection waits in its place. A connection of a koshi release that
 speaks no common remote protocol version counts apart: the machine closes the
 address after more than 60 of them in 60 seconds. For such a connection, koshi
 reads no secret. When a secret is accepted, its
@@ -1936,13 +1949,14 @@ connection leaves that count, and so does every connection from that address
 that sent nothing, such as the ones a server with several addresses does not
 use. The connection leaves the count too when the machine accepts the secret
 and then refuses the connection, because it holds as many remote connections as
-it can or because its koshi is about to restart. A connection that presented a
+it can, because it holds 32 for the same invite, or because its koshi is about
+to restart. A connection that presented a
 wrong secret stays counted for the 60 seconds. The connecting side cannot tell
 these cases apart, nor tell them from another program on that port that closes the
 connection. The refusal names all of them:
 
 ```text
-koshi: IPC unavailable: the connection to laptop.local:7654 closed during the TLS handshake. a koshi server closes a connection this way when it restarts or stops, when 64 others wait to present a secret, and when the address it comes from opened, in 60 seconds, 10 that were not admitted or more than 60 from another koshi release with no valid secret. dial again in 60 seconds. if it keeps happening, run `koshi doctor` on that machine to check that koshi serves that port
+koshi: IPC unavailable: the connection to laptop.local:7654 closed during the TLS handshake. a koshi server closes a connection this way when it restarts or stops, when 64 others wait to present a secret and the address it comes from holds the most of them, and when the address it comes from opened, in 60 seconds, 10 that were not admitted or more than 60 from another koshi release with no valid secret. dial again in 60 seconds. if it keeps happening, run `koshi doctor` on that machine to check that koshi serves that port
 ```
 
 The store lives on the connecting machine and is readable only by its owner.
@@ -2179,7 +2193,9 @@ Access to desk ends in 2h 24m. After that, a lost link does not come back. To ke
 ```
 
 A terminal that is connected when its access ends keeps working until its link
-drops. Then `desk` refuses it. The new code replaces the old access, and a connected
+drops. Then `desk` refuses it. From the end on, `desk` starts nothing new for
+it: a new forward, a dropped file and a download are refused, and the forwards
+that started before the end keep working. The new code replaces the old access, and a connected
 terminal moves to it on its own. The card counts the time on this machine, so the
 clocks of the two machines can differ. With access to one session, the card names
 `koshi invite --session quiet-lake`.
@@ -2311,7 +2327,7 @@ forward:
 | `-L` on a Unix socket or a named pipe | asks, with `Allow once` and `Deny` |
 | `-R` to a port that `allow-forward-targets` lists | starts it |
 | `-R` to another port, such as `-R 3000` | asks, with `Allow once`, `Always` and `Deny` |
-| `-R` to the ssh agent of its machine | refuses it |
+| `-R` to the ssh agent of its machine | refuses it; for a Unix socket, after you allow it |
 | `-R` to another Unix socket or named pipe | asks, with `Allow once` and `Deny` |
 
 The question names the pane, the server and the exact target. `Allow once` starts
@@ -2346,10 +2362,12 @@ socket or a pipe before you allow its forward:
 
 `koshi forward` in the pane waits for both questions. An agent behind a TCP port
 is not checked. To share the agent, run `koshi forward ssh-agent` as the next
-section describes. A socket path that the terminal cannot read is refused. A
-forward to a socket connects to the path that its symbolic links lead to when you
-run the command, and the question shows that path. A socket in a session folder
-is refused.
+section describes. A forward to a socket connects to the path that its symbolic
+links lead to when you run the command, and the question shows that path. A
+socket path that the terminal cannot read, a socket in a session folder, and the
+ssh agent are refused after you allow the forward. A path that the terminal
+cannot read shows in the question as the pane gave it. The pane gets the same
+question whether or not the path exists on your machine.
 
 When `allow-remote-actions` turns off, the terminal ends every forward that panes
 started, and the open connections close.
@@ -2665,7 +2683,9 @@ leave a file whose name starts with `.koshi-partial-`. Run it while the folder o
 is not mounted. While it is mounted, open the files under `~/koshi/<server>`.
 
 Some apps save a new file and rename it over the old one. While the server is
-connected, the rename waits until the server has the new file.
+connected, the rename waits until the server has the new file. If the old file
+changed on the server since the app read it, the rename takes effect in the
+folder at once, and the card above asks what to do.
 
 One message in each attached terminal says where your files stand, and a newer
 one takes its place: `report.pdf → desk · saved` after a save, `12 files → desk
@@ -3084,7 +3104,9 @@ target. Otherwise it exits 1 and prints the reason of the first failure.
    a link whose scheme `open-url-schemes` names, open at once. Every other
    link, every file and folder, a request that names an app, a request that
    forwards a loopback port, a link that can hide where it goes, and more than
-   5 targets in 10 seconds ask the person at that terminal first. A link with a
+   5 targets in 10 seconds ask the person at that terminal first. A question that
+   asks only to forward loopback ports goes when the terminal forwards those
+   ports by itself, and the link opens. A link with a
    space, a control character or a host that starts with `-` is refused. The
    question goes when `koshi open` ends. When a file or folder can run a
    program on that terminal, a second question follows, such as `pane …a1b2 on

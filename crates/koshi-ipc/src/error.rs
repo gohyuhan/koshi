@@ -208,14 +208,16 @@ pub enum IpcError {
     /// reset, an abort, a broken pipe or a socket no longer connected.
     ///
     /// The message names the three cases in which a koshi server closes a
-    /// connection that way, with [`MAX_ADMISSION_COUNT`] (64),
+    /// connection that way: it restarts or stops; [`MAX_ADMISSION_COUNT`] (64)
+    /// others wait and the address of the connection holds the most of them;
+    /// or the address reached its limits. It carries [`MAX_ADMISSION_COUNT`],
     /// [`MAX_UNADMITTED_ATTEMPT_COUNT`] (10), [`MAX_VERSION_REFUSAL_COUNT`] (60)
     /// and [`RATE_WINDOW_DURATION`] in seconds (60), then the next steps: dial again once that time has passed,
     /// and run `koshi doctor` on that machine if it keeps happening.
     #[error(
         "the connection to {server_address} closed during the TLS handshake. a koshi server \
          closes a connection this way when it restarts or stops, when {} others wait to \
-         present a secret, and when the address it comes from opened, in {} seconds, {} that \
+         present a secret and the address it comes from holds the most of them, and when the address it comes from opened, in {} seconds, {} that \
          were not admitted or more than {} from another koshi release with no valid secret. dial again in {} seconds. if it keeps happening, run `koshi \
          doctor` on that machine to check that koshi serves that port",
         MAX_ADMISSION_COUNT,

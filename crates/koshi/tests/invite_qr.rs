@@ -114,3 +114,116 @@ fn an_invite_with_qr_draws_the_code_only_on_a_terminal_that_holds_it() {
     );
     assert!(!small_text.contains(QR_LINE_COLORS), "{small_text:?}");
 }
+
+/// What `koshi invite --qr` writes to a pseudo terminal of 130 by 70 that is
+/// its controlling terminal, with `environment_variables` added to the
+/// environment that [`build_koshi_child_environment`] gives. The command exits
+/// with code `0`.
+#[cfg(unix)]
+fn run_invite_qr_on_controlling_terminal(
+    home_directory: &std::path::Path,
+    environment_variables: &[(&str, &str)],
+) -> String {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::mpsc::{self, Sender};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use common::{build_koshi_child_environment, TerminalOutput};
+    use koshi_core::ids::PaneId;
+    use koshi_core::process::{ExitStatus as PaneExitStatus, PtySize, ShellKind, SpawnSpec};
+    use koshi_pty::backend::state::{PtyBackend, PtySink};
+    use koshi_pty::portable::PortablePtyBackend;
+
+    struct TerminalRecorder {
+        terminal_output: Arc<TerminalOutput>,
+        exit_status_sender: Sender<PaneExitStatus>,
+    }
+
+    impl PtySink for TerminalRecorder {
+        fn accept_output_bytes(&self, _pane_id: PaneId, output_bytes: Vec<u8>) -> bool {
+            self.terminal_output.append_output_bytes(&output_bytes);
+            true
+        }
+
+        fn accept_exit_status(&self, _pane_id: PaneId, exit_status: PaneExitStatus) {
+            let _ = self.exit_status_sender.send(exit_status);
+        }
+    }
+
+    let (child_environment_variables, removed_variable_names) =
+        build_koshi_child_environment(home_directory);
+    let environment_variables: BTreeMap<String, String> = child_environment_variables
+        .iter()
+        .map(|(variable_name, variable_value)| {
+            (
+                variable_name.to_string_lossy().into_owned(),
+                variable_value.to_string_lossy().into_owned(),
+            )
+        })
+        .chain(
+            environment_variables
+                .iter()
+                .map(|(variable_name, variable_value)| {
+                    ((*variable_name).to_string(), (*variable_value).to_string())
+                }),
+        )
+        .collect();
+    let terminal_output = Arc::new(TerminalOutput::default());
+    let (exit_status_sender, exit_status_receiver) = mpsc::channel();
+    let pty_backend = PortablePtyBackend::with_pty_sink(Arc::new(TerminalRecorder {
+        terminal_output: Arc::clone(&terminal_output),
+        exit_status_sender,
+    }));
+    pty_backend
+        .spawn_pane(
+            PaneId::new(),
+            SpawnSpec {
+                program: PathBuf::from(env!("CARGO_BIN_EXE_koshi")),
+                arguments: vec!["invite".to_string(), "--qr".to_string()],
+                working_directory: Some(home_directory.to_path_buf()),
+                environment_variables,
+                environment_variable_removals: removed_variable_names
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                shell_kind: ShellKind::Other("koshi".to_string()),
+            },
+            PtySize {
+                column_count: 130,
+                row_count: 70,
+            },
+        )
+        .expect("the koshi binary starts");
+    let exit_status = exit_status_receiver
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the command exits");
+    assert!(
+        matches!(exit_status, PaneExitStatus::ExitCode(0)),
+        "the command ended with {exit_status:?}"
+    );
+    // The last line of a drawing is the bottom of its quiet zone.
+    terminal_output.wait_for_output_bytes("showed the end of the QR code", |output_bytes| {
+        String::from_utf8_lossy(output_bytes).contains("\x1b[0m\r\n")
+    });
+    String::from_utf8_lossy(&terminal_output.read_output_bytes()).into_owned()
+}
+
+/// On its controlling terminal, koshi asks about pictures outside tmux, and in
+/// a tmux pane asks nothing and draws the code as text.
+#[cfg(unix)]
+#[test]
+fn an_invite_with_qr_in_a_tmux_pane_draws_text_and_asks_nothing() {
+    let machine = InvitingMachine::new();
+
+    let plain_text = run_invite_qr_on_controlling_terminal(machine.home_directory.path(), &[]);
+    let tmux_text = run_invite_qr_on_controlling_terminal(
+        machine.home_directory.path(),
+        &[("TMUX", "/tmp/tmux-1000/default,5000,0")],
+    );
+
+    assert!(plain_text.contains("\x1b[c"), "{plain_text:?}");
+    assert!(tmux_text.contains(QR_LINE_COLORS), "{tmux_text:?}");
+    assert!(!tmux_text.contains("\x1b[c"), "{tmux_text:?}");
+}

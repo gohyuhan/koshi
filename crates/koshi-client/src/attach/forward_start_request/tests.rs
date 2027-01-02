@@ -1273,3 +1273,47 @@ fn only_an_answer_of_the_agent_protocol_with_its_length_is_an_agent() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_socket_path_that_cannot_be_read_asks_first_and_is_refused_once_allowed() {
+    let (_socket_directory, real_directory) = create_socket_folder();
+    let missing_path = real_directory.join("missing.sock");
+    let missing_path = missing_path.to_str().expect("text");
+    let plain_file_path = real_directory.join("notes.txt");
+    fs::write(&plain_file_path, b"notes").expect("the plain file writes");
+    let under_file_path = plain_file_path.join("x");
+    let under_file_path = under_file_path.to_str().expect("text");
+    let mut viewer = TestForwardViewer::new();
+
+    viewer.take_socket_request(7, missing_path);
+    viewer.take_socket_request(8, under_file_path);
+    assert_eq!(
+        viewer.list_questions(),
+        vec![
+            (build_socket_question_text(missing_path), 7),
+            (build_socket_question_text(under_file_path), 8),
+        ]
+    );
+    assert_eq!(viewer.take_refusals(), vec![]);
+
+    viewer.answer(7, ForwardStartAnswer::AllowOnce);
+    viewer.answer(8, ForwardStartAnswer::Deny);
+    assert_eq!(viewer.take_started_forwards(), vec![]);
+    assert_eq!(
+        viewer.take_refusals(),
+        vec![
+            (
+                7,
+                format!(
+                    "{missing_path} on the machine of that terminal cannot be read: No such file \
+                     or directory (os error 2)"
+                )
+            ),
+            (
+                8,
+                "the person at that terminal denied the forward".to_string()
+            ),
+        ]
+    );
+}

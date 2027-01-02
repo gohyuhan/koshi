@@ -11,6 +11,9 @@
 //! macOS too when its bytes are not UTF-8, and when the write fails or takes 5
 //! seconds. It then names `c`, or no target when the copy names none.
 //!
+//! A copy longer than [`MAX_HELD_COPY_BYTE_COUNT`] arrives as parts
+//! ([`HeldCopyParts`]) and reaches no clipboard.
+//!
 //! One worker thread writes at a time. A copy for the clipboard that arrives
 //! while it writes waits, and a newer one takes its place. Example: the copies
 //! `one`, `two` and `three` arrive while `one` is written. `two` is never
@@ -29,6 +32,68 @@ use super::Incoming;
 /// The longest time one write of this machine's clipboard runs before it is
 /// stopped.
 const HOST_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The most bytes of one clipboard copy that the client holds and puts on a
+/// clipboard: 67108864 (64 MiB).
+pub(super) const MAX_HELD_COPY_BYTE_COUNT: usize = 64 * 1024 * 1024;
+
+/// The bytes of every `ClipboardCopyPart` read on the current connection since
+/// its last `ClipboardCopyRequested`.
+///
+/// Example: the parts `ab` and `cd`, then `ClipboardCopyRequested` `ef`, give
+/// the copy `abcdef`. A part that takes the held bytes past
+/// [`MAX_HELD_COPY_BYTE_COUNT`] drops every held byte, and the copy that the
+/// next `ClipboardCopyRequested` ends gives no bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HeldCopyParts {
+    /// The bytes of the parts read, in order, at most
+    /// [`MAX_HELD_COPY_BYTE_COUNT`].
+    Held(Vec<u8>),
+    /// A part took the copy past [`MAX_HELD_COPY_BYTE_COUNT`]. Later parts
+    /// are dropped as they arrive.
+    OverLimit,
+}
+
+impl Default for HeldCopyParts {
+    fn default() -> Self {
+        HeldCopyParts::Held(Vec::new())
+    }
+}
+
+impl HeldCopyParts {
+    /// Add `part_bytes` behind the held bytes. When the held bytes and
+    /// `part_bytes` together are more than [`MAX_HELD_COPY_BYTE_COUNT`], drop
+    /// every held byte and become [`HeldCopyParts::OverLimit`]. Changes nothing
+    /// on [`HeldCopyParts::OverLimit`].
+    pub(super) fn add_copy_part(&mut self, part_bytes: &[u8]) {
+        let HeldCopyParts::Held(held_bytes) = self else {
+            return;
+        };
+        if held_bytes.len() + part_bytes.len() > MAX_HELD_COPY_BYTE_COUNT {
+            *self = HeldCopyParts::OverLimit;
+            return;
+        }
+        held_bytes.extend_from_slice(part_bytes);
+    }
+
+    /// The whole copy that `last_bytes` ends: the held bytes, then
+    /// `last_bytes`. `None` on [`HeldCopyParts::OverLimit`], and when the
+    /// whole copy is longer than [`MAX_HELD_COPY_BYTE_COUNT`]. Leaves no held
+    /// byte either way.
+    pub(super) fn take_whole_copy(&mut self, last_bytes: Vec<u8>) -> Option<Vec<u8>> {
+        let HeldCopyParts::Held(mut held_bytes) = std::mem::take(self) else {
+            return None;
+        };
+        if held_bytes.is_empty() {
+            return Some(last_bytes);
+        }
+        if held_bytes.len() + last_bytes.len() > MAX_HELD_COPY_BYTE_COUNT {
+            return None;
+        }
+        held_bytes.extend_from_slice(&last_bytes);
+        Some(held_bytes)
+    }
+}
 
 /// Writes a text to this machine's clipboard by a deadline, and hands back
 /// whether the clipboard took it.

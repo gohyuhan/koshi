@@ -175,9 +175,15 @@ struct FakeDeskChanges {
     /// `delete notes.txt`.
     calls: Mutex<Vec<String>>,
     /// How the next create, rename or delete loses its answer. A create whose
-    /// answer is lost leaves an empty file, and each create after it is refused
-    /// with `Exists`.
+    /// answer is lost leaves an empty file, which `created_file` records, and
+    /// each create after it is refused with `Exists`.
     lost_answer: Mutex<Option<LostAnswer>>,
+    /// The create request id and the path of the create whose answer was lost.
+    /// A create or a `FindCreatedFile` with that id and path gives the file
+    /// while its version is `created-version`.
+    created_file: Mutex<Option<(CreateRequestId, Vec<String>)>>,
+    /// The create request id of each create call, in order.
+    create_request_ids: Mutex<Vec<CreateRequestId>>,
     late_rename: Mutex<Option<LateRename>>,
     renamed_paths: Mutex<Vec<(Vec<String>, Vec<String>)>>,
     deleted_paths: Mutex<Vec<Vec<String>>>,
@@ -204,6 +210,27 @@ struct FakeDeskChanges {
     answered_small_file_count: Mutex<Option<usize>>,
     /// How long desk takes before the first answer of a small files call.
     small_file_answer_delay: Mutex<Duration>,
+}
+
+/// The attributes at `path_names` of the fake desk when the create
+/// `create_request_id` made the file there ([`FakeDeskChanges::created_file`])
+/// and its version is still `created-version`, or `None`.
+fn find_fake_created_file(
+    file_changes: &FakeDeskChanges,
+    path_attributes: &Mutex<HashMap<Vec<String>, Option<FileServiceAttributes>>>,
+    create_request_id: CreateRequestId,
+    path_names: &[String],
+) -> Option<FileServiceAttributes> {
+    let is_created_path = lock(&file_changes.created_file).as_ref()
+        == Some(&(create_request_id, path_names.to_vec()));
+    if !is_created_path {
+        return None;
+    }
+    lock(path_attributes)
+        .get(path_names)
+        .cloned()
+        .flatten()
+        .filter(|attributes| attributes.file_version == "created-version")
 }
 
 impl FakeDeskChanges {
@@ -667,9 +694,30 @@ fn serve_fake_desk_connection(
                                 },
                             );
                         }
-                        FileServiceCall::CreateFile { path_names, .. } => {
+                        FileServiceCall::CreateFile {
+                            path_names,
+                            create_request_id,
+                            ..
+                        } => {
                             call_file_changes.note_call("create", &path_names);
                             call_file_changes.hold_change();
+                            lock(&call_file_changes.create_request_ids).push(create_request_id);
+                            if let Some(created_attributes) = find_fake_created_file(
+                                &call_file_changes,
+                                &call_path_attributes,
+                                create_request_id,
+                                &path_names,
+                            ) {
+                                write_answer_record(
+                                    &mut stream_socket,
+                                    FileServiceAnswer::Attributes {
+                                        entry_name: path_names.last().cloned().unwrap_or_default(),
+                                        attributes: created_attributes,
+                                        parent_folder: None,
+                                    },
+                                );
+                                return;
+                            }
                             let create_refusal = lock(&call_file_changes.create_refusal).clone();
                             if let Some(refusal) = create_refusal {
                                 write_answer_record(
@@ -680,6 +728,8 @@ fn serve_fake_desk_connection(
                             }
                             let created_attributes = make_file_attributes("created-version", 0, "");
                             if let Some(lost_answer) = lock(&call_file_changes.lost_answer).take() {
+                                *lock(&call_file_changes.created_file) =
+                                    Some((create_request_id, path_names.clone()));
                                 lock(&call_path_attributes)
                                     .insert(path_names, Some(created_attributes));
                                 *lock(&call_file_changes.create_refusal) =
@@ -774,6 +824,28 @@ fn serve_fake_desk_connection(
                                     replaced_version: Some(
                                         known_version.unwrap_or_else(|| "version-1".to_string()),
                                     ),
+                                },
+                            };
+                            write_answer_record(&mut stream_socket, answer);
+                        }
+                        FileServiceCall::FindCreatedFile {
+                            path_names,
+                            create_request_id,
+                        } => {
+                            call_file_changes.note_call("find created", &path_names);
+                            let answer = match find_fake_created_file(
+                                &call_file_changes,
+                                &call_path_attributes,
+                                create_request_id,
+                                &path_names,
+                            ) {
+                                Some(created_attributes) => FileServiceAnswer::Attributes {
+                                    entry_name: path_names.last().cloned().unwrap_or_default(),
+                                    attributes: created_attributes,
+                                    parent_folder: None,
+                                },
+                                None => FileServiceAnswer::Refused {
+                                    refusal: FileServiceRefusal::NotFound,
                                 },
                             };
                             write_answer_record(&mut stream_socket, answer);
@@ -1609,6 +1681,52 @@ fn a_call_ends_at_its_deadline_while_a_server_with_a_pending_join_does_not_answe
 }
 
 #[test]
+fn a_folder_with_a_waiting_edit_answers_at_once_while_the_dial_of_desk_fails() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = SavedServer {
+        server_addresses: ServerAddresses::from_single_address("127.0.0.1:1".to_string()),
+        ..make_saved_server(Some(TEST_FINGERPRINT.to_string()))
+    };
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    stop_outbox_sender(&folder);
+    store_outbox_edit(
+        &folder,
+        &["notes.txt".to_string()],
+        1,
+        b"X",
+        &OutboxEntryState::WaitingToSend,
+    );
+    let started_at = Instant::now();
+
+    let root_attributes = folder
+        .read_entry_attributes(ROOT_ENTRY_ID)
+        .expect("the root answers");
+    let listing = folder.list_folder(ROOT_ENTRY_ID).expect("the root lists");
+    *lock(&folder.shared.connection_slot) = ConnectionSlot::Dialing;
+    let root_attributes_during_dial = folder
+        .read_entry_attributes(ROOT_ENTRY_ID)
+        .expect("the root answers during a dial of another caller");
+    folder.shared.set_slot_idle();
+
+    let call_duration = started_at.elapsed();
+    assert!(
+        call_duration < Duration::from_secs(5),
+        "the calls took {call_duration:?}"
+    );
+    assert_eq!(root_attributes.entry_kind, FileEntryKind::Directory);
+    assert_eq!(root_attributes_during_dial, root_attributes);
+    let entry_names: Vec<&str> = listing
+        .entries
+        .iter()
+        .map(|entry| entry.entry_name.as_str())
+        .collect();
+    assert_eq!((entry_names, listing.is_partial), (vec!["notes.txt"], true));
+    assert!(folder.shared.is_redial_due.load(Ordering::SeqCst));
+    folder.close();
+}
+
+#[test]
 fn a_folder_that_dials_past_a_dead_address_saves_the_one_it_reached() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let fake_desk = spawn_fake_desk("version-1");
@@ -1672,7 +1790,7 @@ fn dial_after_first_refusal(
     let dial_error_texts = [(); 2].map(|()| {
         folder
             .shared
-            .wait_for_connection(Instant::now(), true)
+            .wait_for_connection(Instant::now(), true, false)
             .err()
             .map(|dial_error| dial_error.to_string().replace(&desk_address, "desk:7654"))
     });
@@ -1742,7 +1860,9 @@ fn the_outbox_sender_waits_after_a_refusal_for_the_release() {
         &make_fake_desk_saved_server(&fake_desk),
     )
     .expect("the folder opens");
-    let first_dial = folder.shared.wait_for_connection(Instant::now(), true);
+    let first_dial = folder
+        .shared
+        .wait_for_connection(Instant::now(), true, false);
     assert!(first_dial.is_err());
 
     // This desk admits the next dial, and the sender does not make one.
@@ -3610,7 +3730,7 @@ fn a_mode_change_that_desk_refuses_waits_and_is_not_reported_as_saved() {
 }
 
 #[test]
-fn a_new_file_whose_mode_desk_refuses_on_the_empty_file_there_waits() {
+fn a_new_file_after_a_lost_create_leaves_an_empty_file_that_its_create_did_not_make_and_waits() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let path_names = vec!["new.txt".to_string()];
     let fake_desk = spawn_fake_desk_with_path_attributes(
@@ -3622,11 +3742,10 @@ fn a_new_file_whose_mode_desk_refuses_on_the_empty_file_there_waits() {
     );
     let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
     *lock(&fake_desk.file_changes.create_refusal) = Some(FileServiceRefusal::Exists);
-    *lock(&fake_desk.file_changes.attributes_refusal) = Some(FileServiceRefusal::PermissionDenied);
     folder
         .shared
         .outbox
-        .create_file(&path_names, 0o600, 1, true)
+        .create_file(&path_names, 0o600, 1, Some(CreateRequestId([7; 16])))
         .expect("the new file lands");
     let entry_number = folder.list_outbox_entries()[0].entry_number;
 
@@ -3634,13 +3753,19 @@ fn a_new_file_whose_mode_desk_refuses_on_the_empty_file_there_waits() {
 
     assert_eq!(
         folder.list_outbox_entries()[0].outbox_state,
-        OutboxEntryState::Refused {
-            refusal_reason: SaveRefusalReason::PermissionDenied,
-        }
+        OutboxEntryState::ChangedOnDesk
+    );
+    assert_eq!(
+        *lock(&fake_desk.file_changes.create_request_ids),
+        [CreateRequestId([7; 16])]
     );
     assert_eq!(
         *lock(&fake_desk.file_changes.attributes_known_versions),
-        [Some("version-1".to_string())]
+        Vec::<Option<String>>::new()
+    );
+    assert_eq!(
+        *lock(&fake_desk.file_changes.deleted_paths),
+        Vec::<Vec<String>>::new()
     );
     folder.close();
 }
@@ -3661,7 +3786,7 @@ fn a_new_file_leaves_an_empty_file_that_another_program_made_on_desk_and_waits()
     folder
         .shared
         .outbox
-        .create_file(&path_names, 0o600, 1, false)
+        .create_file(&path_names, 0o600, 1, None)
         .expect("the new file lands");
     let entry_number = folder.list_outbox_entries()[0].entry_number;
 
@@ -3695,7 +3820,7 @@ fn a_new_file_whose_create_answer_is_lost_takes_the_empty_file_that_the_create_m
     folder
         .shared
         .outbox
-        .create_file(&path_names, 0o600, 1, false)
+        .create_file(&path_names, 0o600, 1, None)
         .expect("the new file lands");
     let entry_number = folder.list_outbox_entries()[0].entry_number;
     *lock(&fake_desk.file_changes.lost_answer) = Some(LostAnswer::LinkEnds);
@@ -3704,11 +3829,14 @@ fn a_new_file_whose_create_answer_is_lost_takes_the_empty_file_that_the_create_m
 
     let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
     assert_eq!(snapshot.meta.entry_kind, OutboxEntryKind::Edit);
-    assert_eq!(snapshot.meta.base_version, "version-2");
+    assert_eq!(snapshot.meta.base_version, "created-version");
     assert_eq!(snapshot.meta.desk_may_hold, None);
+    let create_request_ids = lock(&fake_desk.file_changes.create_request_ids).clone();
+    assert_eq!(create_request_ids.len(), 2);
+    assert_eq!(create_request_ids[0], create_request_ids[1]);
     assert_eq!(
         *lock(&fake_desk.file_changes.attributes_known_versions),
-        [Some("created-version".to_string())]
+        Vec::<Option<String>>::new()
     );
     folder.close();
 }
@@ -3722,7 +3850,7 @@ fn a_new_file_whose_create_answer_cannot_be_read_takes_the_empty_file_at_the_nex
     folder
         .shared
         .outbox
-        .create_file(&path_names, 0o600, 1, false)
+        .create_file(&path_names, 0o600, 1, None)
         .expect("the new file lands");
     let entry_number = folder.list_outbox_entries()[0].entry_number;
     *lock(&fake_desk.file_changes.lost_answer) = Some(LostAnswer::AnswerIsMalformed);
@@ -3733,18 +3861,24 @@ fn a_new_file_whose_create_answer_cannot_be_read_takes_the_empty_file_at_the_nex
         matches!(send_result, Err(SessionFolderError::MalformedAnswer { .. })),
         "{send_result:?}"
     );
+    let first_create_request_id = lock(&fake_desk.file_changes.create_request_ids)[0];
     let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
-    assert_eq!(snapshot.meta.desk_may_hold, Some(DeskMayHold::CreatedFile));
+    assert_eq!(
+        snapshot.meta.desk_may_hold,
+        Some(DeskMayHold::CreatedFile {
+            create_request_id: first_create_request_id,
+        })
+    );
 
     send_one_outbox_entry(&folder.shared, entry_number).expect("the second send ends");
 
     let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
     assert_eq!(snapshot.meta.entry_kind, OutboxEntryKind::Edit);
-    assert_eq!(snapshot.meta.base_version, "version-2");
+    assert_eq!(snapshot.meta.base_version, "created-version");
     assert_eq!(snapshot.meta.desk_may_hold, None);
     assert_eq!(
-        *lock(&fake_desk.file_changes.attributes_known_versions),
-        [Some("created-version".to_string())]
+        *lock(&fake_desk.file_changes.create_request_ids),
+        [first_create_request_id, first_create_request_id]
     );
     folder.close();
 }
@@ -3781,7 +3915,7 @@ fn a_new_file_whose_create_was_never_sent_leaves_an_empty_file_that_another_prog
     folder
         .shared
         .outbox
-        .create_file(&path_names, 0o600, 1, false)
+        .create_file(&path_names, 0o600, 1, None)
         .expect("the new file lands");
     let entry_number = folder.list_outbox_entries()[0].entry_number;
     // The closed connection ends the create before its request is written, and
@@ -3832,7 +3966,7 @@ fn a_create_that_was_never_sent_is_refused_by_an_empty_file_that_another_program
 }
 
 #[test]
-fn a_lost_create_answer_is_recorded_when_desk_refuses_the_mode_of_the_empty_file() {
+fn a_lost_create_that_desk_no_longer_finds_waits_as_changed_and_keeps_its_create_request_id() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let path_names = vec!["new.txt".to_string()];
     let fake_desk = spawn_fake_desk("version-1");
@@ -3840,26 +3974,120 @@ fn a_lost_create_answer_is_recorded_when_desk_refuses_the_mode_of_the_empty_file
     folder
         .shared
         .outbox
-        .create_file(&path_names, 0o600, 1, false)
+        .create_file(&path_names, 0o600, 1, None)
         .expect("the new file lands");
     let entry_number = folder.list_outbox_entries()[0].entry_number;
-    *lock(&fake_desk.file_changes.lost_answer) = Some(LostAnswer::LinkEnds);
-    *lock(&fake_desk.file_changes.attributes_refusal) = Some(FileServiceRefusal::PermissionDenied);
+    *lock(&fake_desk.file_changes.lost_answer) = Some(LostAnswer::AnswerIsMalformed);
+    let send_result = send_one_outbox_entry(&folder.shared, entry_number);
+    assert!(
+        matches!(send_result, Err(SessionFolderError::MalformedAnswer { .. })),
+        "{send_result:?}"
+    );
+    let first_create_request_id = lock(&fake_desk.file_changes.create_request_ids)[0];
+    *lock(&fake_desk.file_changes.created_file) = None;
+
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the second send ends");
+
+    assert_eq!(
+        folder.list_outbox_entries()[0].outbox_state,
+        OutboxEntryState::ChangedOnDesk
+    );
+    let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
+    assert_eq!(
+        snapshot.meta.desk_may_hold,
+        Some(DeskMayHold::CreatedFile {
+            create_request_id: first_create_request_id,
+        })
+    );
+    assert_eq!(
+        *lock(&fake_desk.file_changes.create_request_ids),
+        [first_create_request_id, first_create_request_id]
+    );
+    assert_eq!(
+        *lock(&fake_desk.file_changes.attributes_known_versions),
+        Vec::<Option<String>>::new()
+    );
+    folder.close();
+}
+
+#[test]
+fn a_deleted_new_file_deletes_the_empty_file_that_its_lost_create_made() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["new.txt".to_string()];
+    let fake_desk = spawn_fake_desk_with_path_attributes(
+        "version-1",
+        HashMap::from([(
+            path_names.clone(),
+            Some(make_file_attributes("created-version", 0, "new.txt")),
+        )]),
+    );
+    *lock(&fake_desk.file_changes.created_file) =
+        Some((CreateRequestId([7; 16]), path_names.clone()));
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    folder
+        .shared
+        .outbox
+        .create_file(&path_names, 0o600, 1, Some(CreateRequestId([7; 16])))
+        .expect("the new file lands");
+    folder
+        .shared
+        .outbox
+        .delete_file(
+            &path_names,
+            &make_file_attributes("created-version", 0, "new.txt"),
+            2,
+            false,
+        )
+        .expect("the new file is deleted");
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the send ends");
+
+    assert_eq!(*lock(&fake_desk.file_changes.deleted_paths), [path_names]);
+    assert_eq!(folder.list_outbox_entries(), Vec::new());
+    folder.close();
+}
+
+#[test]
+fn a_deleted_new_file_leaves_an_empty_file_that_its_lost_create_did_not_make() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["app.lock".to_string()];
+    let fake_desk = spawn_fake_desk_with_path_attributes(
+        "version-1",
+        HashMap::from([(
+            path_names.clone(),
+            Some(make_file_attributes("version-1", 0, "app.lock")),
+        )]),
+    );
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    folder
+        .shared
+        .outbox
+        .create_file(&path_names, 0o600, 1, Some(CreateRequestId([7; 16])))
+        .expect("the new file lands");
+    folder
+        .shared
+        .outbox
+        .delete_file(
+            &path_names,
+            &make_file_attributes("version-1", 0, "app.lock"),
+            2,
+            false,
+        )
+        .expect("the new file is deleted");
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
 
     send_one_outbox_entry(&folder.shared, entry_number).expect("the send ends");
 
     assert_eq!(
-        folder.list_outbox_entries()[0].outbox_state,
-        OutboxEntryState::Refused {
-            refusal_reason: SaveRefusalReason::PermissionDenied,
-        }
+        *lock(&fake_desk.file_changes.deleted_paths),
+        Vec::<Vec<String>>::new()
     );
-    let snapshot = folder.shared.outbox.snapshot(entry_number).unwrap();
-    assert_eq!(snapshot.meta.desk_may_hold, Some(DeskMayHold::CreatedFile));
     assert_eq!(
-        *lock(&fake_desk.file_changes.attributes_known_versions),
-        [Some("created-version".to_string())]
+        *lock(&fake_desk.file_changes.calls),
+        ["find created app.lock".to_string()]
     );
+    assert_eq!(folder.list_outbox_entries(), Vec::new());
     folder.close();
 }
 
@@ -6095,7 +6323,7 @@ fn a_waiting_name_change_that_desk_reports_before_its_answer_is_no_change_for_th
         ),
         (
             "new.txt",
-            |outbox, path_names| outbox.create_file(path_names, 0o644, 1, false),
+            |outbox, path_names| outbox.create_file(path_names, 0o644, 1, None),
             make_name_record(
                 "new.txt",
                 EntryChangeKind::Created,
@@ -7273,7 +7501,7 @@ fn a_rename_of_a_new_file_that_desk_does_not_have_waits_for_its_send() {
     folder
         .shared
         .outbox
-        .create_file(&["new.txt".to_string()], 0o600, 1, false)
+        .create_file(&["new.txt".to_string()], 0o600, 1, None)
         .expect("the new file lands");
     let entry_id = assign_root_entry_id(&folder, "new.txt");
 
@@ -7462,5 +7690,104 @@ fn a_file_that_was_saved_and_renamed_is_read_with_no_call() {
         ["create notes.lock", "save notes.lock", "rename notes.lock"]
     );
     assert_eq!(fake_desk.range_read_count.load(Ordering::SeqCst), 0);
+    folder.close();
+}
+
+#[test]
+fn an_edit_starts_from_the_version_that_the_last_read_gave_after_desk_changed_the_file() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_files(&["notes.txt"]);
+    let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+    let path = vec!["notes.txt".to_string()];
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+    let reply = FileRangeAnswer {
+        head_file_version: "version-1".into(),
+        trailer_file_version: "version-1".into(),
+        byte_count_read: 4,
+    };
+    assert!(folder
+        .shared
+        .cache_fetched_range_if_whole(&path, "version-1", &reply, 4, 0, b"abcd"));
+    let mut read_bytes = Vec::new();
+    folder
+        .read_file_range(entry_id, 0, 4, &mut read_bytes)
+        .expect("the read ends");
+    assert_eq!(read_bytes, b"abcd");
+
+    store_kept_file_attributes(&folder, "notes.txt", 7, "version-2");
+    folder
+        .write_file_range(entry_id, 0, b"WX")
+        .expect("the write ends");
+
+    let spooled = folder
+        .shared
+        .spool
+        .describe(&path)
+        .expect("the edit is spooled");
+    assert_eq!(
+        (
+            spooled.base_version.as_str(),
+            spooled.base_file_length_bytes
+        ),
+        ("version-1", 4)
+    );
+    folder.close();
+}
+
+#[test]
+fn a_rename_over_a_file_that_desk_changed_since_the_last_read_waits_in_the_outbox() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_with_known_file(state_directory.path(), &fake_desk, "version-1");
+    let path = vec!["notes.txt".to_string()];
+    let notes_id = assign_root_entry_id(&folder, "notes.txt");
+    let reply = FileRangeAnswer {
+        head_file_version: "version-1".into(),
+        trailer_file_version: "version-1".into(),
+        byte_count_read: 4,
+    };
+    assert!(folder
+        .shared
+        .cache_fetched_range_if_whole(&path, "version-1", &reply, 4, 0, b"abcd"));
+    let mut read_bytes = Vec::new();
+    folder
+        .read_file_range(notes_id, 0, 4, &mut read_bytes)
+        .expect("the read ends");
+    assert_eq!(read_bytes, b"abcd");
+    store_kept_file_attributes(&folder, "notes.txt", 7, "version-2");
+    let new_id = folder
+        .create_file(ROOT_ENTRY_ID, "notes.new", 0o644)
+        .expect("the file is made")
+        .entry_id;
+    folder
+        .write_file_range(new_id, 0, b"WXYZ")
+        .expect("the write lands");
+    folder.sync_file(new_id).expect("the file syncs");
+    let entry_number = folder.list_outbox_entries()[0].entry_number;
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the create ends");
+    send_one_outbox_entry(&folder.shared, entry_number).expect("the save ends");
+    assert_eq!(folder.list_outbox_entries().len(), 0);
+
+    folder
+        .rename_entry(new_id, ROOT_ENTRY_ID, "notes.txt", None)
+        .expect("the rename takes place");
+
+    let (_, outbox_meta) = folder
+        .shared
+        .outbox
+        .find_entry_meta(&path)
+        .expect("the edit of notes.txt waits");
+    assert_eq!(
+        (
+            &outbox_meta.entry_kind,
+            outbox_meta.base_version.as_str(),
+            outbox_meta.base_file_length_bytes
+        ),
+        (&OutboxEntryKind::Edit, "version-1", 4)
+    );
+    assert_eq!(
+        *lock(&fake_desk.file_changes.calls),
+        ["create notes.new", "save notes.new"]
+    );
     folder.close();
 }

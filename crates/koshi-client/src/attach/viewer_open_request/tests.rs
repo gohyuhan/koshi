@@ -1696,3 +1696,64 @@ fn a_program_found_after_permission_ended_is_denied() {
         vec![build_refusal_kind(7, target, ViewerOpenRefusal::Denied)]
     );
 }
+
+#[test]
+fn a_question_that_asks_only_to_forward_a_port_goes_and_opens_once_the_port_is_forwarded() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.take_open_request(
+        &build_remote_home(),
+        7,
+        vec![build_url_target("http://localhost:5173/")],
+    );
+    assert_eq!(test_viewer_open.list_entries().len(), 1);
+
+    test_viewer_open
+        .viewer_open_requests
+        .open_requests_of_forwarded_ports(
+            &mut test_viewer_open.uplink,
+            &mut test_viewer_open.client,
+            |port| port == 5173,
+        );
+
+    assert_eq!(test_viewer_open.list_entries(), Vec::new());
+    assert_eq!(
+        test_viewer_open.receive_finished_open(),
+        (7, ViewerOpenOutcome::Opened, None)
+    );
+    assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
+}
+
+#[test]
+fn a_question_with_another_reason_or_a_port_still_unforwarded_stays() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.take_open_request(
+        &build_remote_home(),
+        7,
+        vec![
+            build_url_target("http://localhost:5173/"),
+            build_url_target("zoommtg://join?id=1"),
+        ],
+    );
+    test_viewer_open.take_open_request(
+        &build_remote_home(),
+        8,
+        vec![
+            build_url_target("http://localhost:5173/"),
+            build_url_target("http://localhost:8080/"),
+        ],
+    );
+    let asked_entries = test_viewer_open.list_entries();
+    assert_eq!(asked_entries.len(), 2);
+
+    test_viewer_open
+        .viewer_open_requests
+        .open_requests_of_forwarded_ports(
+            &mut test_viewer_open.uplink,
+            &mut test_viewer_open.client,
+            |port| port == 5173,
+        );
+
+    assert_eq!(test_viewer_open.list_entries(), asked_entries);
+    assert!(test_viewer_open.has_no_finished_open());
+    assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
+}

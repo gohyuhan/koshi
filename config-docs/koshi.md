@@ -201,7 +201,9 @@ that the terminal wrapped onto the next row is read whole. An address that a
 program broke onto two lines itself ends at the end of the first line. An
 address opens as one that `koshi open` sends: the same addresses are refused, and
 the same ones ask first. An address of a port of `desk`, such as
-`http://localhost:5173`, asks before koshi forwards the port.
+`http://localhost:5173`, asks before koshi forwards the port. If koshi forwards
+that port by itself while the question waits, the question goes and the address
+opens.
 
 **Paths.**
 
@@ -238,7 +240,10 @@ print anything. `Open` opens, and `Deny` opens nothing.
   name, such as the line number that `rg` prints, when the text changed as you
   clicked, when a part of the name is or may be off your screen, and when the
   name is a part of a longer text in quotes. A name may go on off your screen
-  when it touches a floating pane, an image or an edge of the view.
+  when it touches a floating pane, an image or an edge of the view. An address
+  that a character other than plain ASCII or a blank ends asks too: a click on
+  `https://evil.test/аpple`, with a Cyrillic `а`, asks
+  `Open https://evil.test/? The text you clicked may name another address.`
 - Opening it can run a program. Your terminal reads the real file on your own
   machine just before it opens it, with every link followed. A file can run a
   program when its name ends like a program, a shortcut or a disk image, such
@@ -290,6 +295,13 @@ A toast slides in from the side edge of its corner in 1 s, stays in place for
 each of the three parts takes 0.5 s. A part that slides and has more than 0.5 s
 left then ends in 0.5 s. With `reduced-motion #true`, the toast
 appears and goes in one frame, and it stays in place as long.
+
+An answer button that lets something happen, such as `Save`, `Open` or
+`Allow once`, takes a click only after its toast or the notification center
+has stayed in one place for 0.4 s. An earlier click on it does nothing. A
+refusal, such as `Deny`, takes a click at once. Example: a toast with
+`Allow once` appears under the pointer as you click a pane. The click does
+nothing, and the question stays.
 
 With `attention-bell #true`, a toast about a program that reports `blocked`
 ([`attention`](#attention)) writes one `BEL` (`0x07`) to this terminal as it
@@ -932,7 +944,9 @@ in the pane's operator terminal. The copy keeps the clipboards it names: `c` for
 the clipboard, `p` for the primary selection, `q` for the secondary selection,
 `s` for the selection, and `0` to `7` for the cut buffers. The copy keeps the
 decoded bytes unchanged, UTF-8 text or not: `ESC ] 52 ; c ; /w== BEL` copies the
-one byte `0xff`. A copy longer than `max-copy-bytes` reaches no terminal.
+one byte `0xff`. A copy longer than `max-copy-bytes` reaches no terminal. The
+koshi in the operator terminal takes a copy of at most 67108864 bytes (64 MiB)
+from a session. A longer copy reaches no clipboard on that machine.
 
 The koshi in the operator terminal puts the copy on the clipboard in one of two
 ways:

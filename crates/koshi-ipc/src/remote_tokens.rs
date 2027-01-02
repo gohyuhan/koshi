@@ -199,6 +199,14 @@ impl GrantPeriod {
             lifetime_ms: count_milliseconds_since(self.issued_at),
         })
     }
+
+    /// Whether the grant stopped working on its own at `current_time`: it has
+    /// an end, and `current_time` is at the end or past it.
+    #[must_use]
+    pub fn has_ended_at(&self, current_time: SystemTime) -> bool {
+        self.expires_at
+            .is_some_and(|expires_at| current_time >= expires_at)
+    }
 }
 
 /// One grant as a caller may see it: every field of a [`TokenRecord`] except

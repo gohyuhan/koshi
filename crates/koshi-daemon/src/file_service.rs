@@ -30,7 +30,7 @@ use koshi_ipc::file_service::{
     MAX_SUBFOLDER_ENTRY_COUNT,
 };
 
-#[cfg(target_os = "macos")]
+pub(crate) mod created_entries;
 #[cfg(target_os = "macos")]
 mod macos_entry_attributes;
 pub(crate) mod watch;
@@ -282,17 +282,40 @@ fn dispatch_call(
         FileServiceCall::CreateFile {
             path_names,
             unix_mode,
+            create_request_id,
         } => serve_name_change_outcome(
             server,
-            write::serve_create_file_call(&server.write_context, path_names, *unix_mode),
+            write::serve_create_file_call(
+                &server.write_context,
+                path_names,
+                *unix_mode,
+                *create_request_id,
+            ),
+            stream_socket,
+        ),
+        FileServiceCall::FindCreatedFile {
+            path_names,
+            create_request_id,
+        } => serve_name_change_outcome(
+            server,
+            write::serve_find_created_file_call(
+                &server.write_context,
+                path_names,
+                *create_request_id,
+            ),
             stream_socket,
         ),
         FileServiceCall::CreateFolder {
             path_names,
             unix_mode,
+            create_request_id,
         } => {
-            let outcome =
-                write::serve_create_folder_call(&server.write_context, path_names, *unix_mode);
+            let outcome = write::serve_create_folder_call(
+                &server.write_context,
+                path_names,
+                *unix_mode,
+                *create_request_id,
+            );
             let outcome = match outcome {
                 write::CallServeOutcome::Answered(FileServiceAnswer::Attributes {
                     attributes,
@@ -323,9 +346,15 @@ fn dispatch_call(
         FileServiceCall::CreateLink {
             path_names,
             link_target,
+            create_request_id,
         } => serve_name_change_outcome(
             server,
-            write::serve_create_link_call(&server.write_context, path_names, link_target),
+            write::serve_create_link_call(
+                &server.write_context,
+                path_names,
+                link_target,
+                *create_request_id,
+            ),
             stream_socket,
         ),
         FileServiceCall::Delete {

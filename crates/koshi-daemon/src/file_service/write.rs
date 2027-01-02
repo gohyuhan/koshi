@@ -1,6 +1,7 @@
 //! File service writes and name changes: the commit gate, change
 //! folders, and the serving of `WriteSessionFile`, `CreateFile`,
-//! `CreateFolder`, `SetAttributes`, `CreateLink`, `Delete` and `Rename`.
+//! `CreateFolder`, `FindCreatedFile`, `SetAttributes`, `CreateLink`,
+//! `Delete` and `Rename`.
 //!
 //! Every change call checks its whole path with
 //! [`validate_path_names`] before any lookup, opens the parent folder
@@ -17,11 +18,12 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 
 use koshi_ipc::file_service::{
-    validate_written_ranges, CreatedLinkTarget, EntryTime, EntryTimes, FileServiceAnswer,
-    FileServiceRefusal, NotWritableReason, WrittenRange,
+    validate_written_ranges, CreateRequestId, CreatedLinkTarget, EntryTime, EntryTimes,
+    FileServiceAnswer, FileServiceRefusal, NotWritableReason, WrittenRange,
 };
 use koshi_storage::disk_sync::{sync_file, SyncStrength};
 
+use super::created_entries::{CreatedEntries, CreatedEntry};
 use super::watch::ConnectionChangeQueue;
 use super::write_journal::{
     JournaledWriteStep, RecordedFileIdentity, RecordedModeChange, ReplayOutcome, WriteJournal,
@@ -259,6 +261,8 @@ pub(crate) struct FileServiceWriteContext {
     /// The pending records for each file identity, including records
     /// from other journal folders.
     restore_holds: Mutex<HashMap<String, Vec<PathBuf>>>,
+    /// The entries that create calls made, by create request id.
+    created_entries: CreatedEntries,
 }
 
 impl FileServiceWriteContext {
@@ -346,6 +350,7 @@ pub(crate) fn create_write_context(
     Arc::new(FileServiceWriteContext {
         write_journal,
         restore_holds: Mutex::new(restore_holds),
+        created_entries: CreatedEntries::default(),
         commit_gate: Arc::new(FileServiceCommitGate {
             gate_state: Mutex::new(CommitGateState {
                 is_closed_to_new_commits: false,
@@ -2029,10 +2034,17 @@ fn attributes_answer_for_path(path_names: &[String]) -> CallServeOutcome {
 }
 
 /// Serve one call that creates an entry: resolve the target, take a
-/// commit permit, create the entry, and answer its attributes.
+/// commit permit, create the entry, and answer its attributes. The made
+/// entry is recorded under `create_request_id`.
+///
+/// An entry that stands at the path answers `Exists`, unless an earlier call
+/// with `create_request_id` made it ([`CreatedEntry::is_entry_of`]): then
+/// the call answers its attributes. A call with `create_request_id` waits
+/// while another call with that id runs.
 fn serve_create_entry_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
+    create_request_id: CreateRequestId,
     create_entry: impl FnOnce(&ChangeTarget) -> Result<(), FileServiceRefusal>,
 ) -> CallServeOutcome {
     let change_target = match resolve_change_target(path_names) {
@@ -2042,10 +2054,65 @@ fn serve_create_entry_call(
     let Some(_commit_permit) = write_context.commit_gate.start_commit(&[]) else {
         return CallServeOutcome::StreamEnded;
     };
-    match create_entry(&change_target) {
-        Ok(()) => attributes_answer_for_path(path_names),
-        Err(refusal) => CallServeOutcome::Refused(refusal),
+    let created_entries = &write_context.created_entries;
+    let earlier_entry = created_entries.start_create(create_request_id);
+    let (outcome, recorded_entry) = match create_entry(&change_target) {
+        Ok(()) => match read_entry_attributes(path_names) {
+            Ok((entry_name, attributes)) => (
+                CallServeOutcome::Answered(FileServiceAnswer::Attributes {
+                    entry_name,
+                    parent_folder: None,
+                    attributes: attributes.clone(),
+                }),
+                Some(CreatedEntry::from_attributes(path_names, &attributes)),
+            ),
+            Err(refusal) => (CallServeOutcome::Refused(refusal), earlier_entry),
+        },
+        Err(FileServiceRefusal::Exists) => {
+            let outcome = answer_created_entry(path_names, earlier_entry.as_ref())
+                .unwrap_or(CallServeOutcome::Refused(FileServiceRefusal::Exists));
+            (outcome, earlier_entry)
+        }
+        Err(refusal) => (CallServeOutcome::Refused(refusal), earlier_entry),
+    };
+    created_entries.end_create(create_request_id, recorded_entry);
+    outcome
+}
+
+/// The attributes answer of the entry at `path_names` when it is
+/// `created_entry` ([`CreatedEntry::is_entry_of`]), or `None`.
+fn answer_created_entry(
+    path_names: &[String],
+    created_entry: Option<&CreatedEntry>,
+) -> Option<CallServeOutcome> {
+    let created_entry = created_entry?;
+    let (entry_name, attributes) = read_entry_attributes(path_names).ok()?;
+    created_entry
+        .is_entry_of(path_names, &attributes)
+        .then_some(CallServeOutcome::Answered(FileServiceAnswer::Attributes {
+            entry_name,
+            attributes,
+            parent_folder: None,
+        }))
+}
+
+/// Serve one `FindCreatedFile` call: the attributes of the entry that a
+/// create call with `create_request_id` made at `path_names`, while it
+/// stands ([`CreatedEntry::is_entry_of`]). Any other case answers
+/// `NotFound`. Waits while a create call with that id runs.
+pub(crate) fn serve_find_created_file_call(
+    write_context: &FileServiceWriteContext,
+    path_names: &[String],
+    create_request_id: CreateRequestId,
+) -> CallServeOutcome {
+    if let Err(refusal) = validate_path_names(path_names, has_drive_roots()) {
+        return CallServeOutcome::Refused(refusal);
     }
+    let created_entry = write_context
+        .created_entries
+        .find_created_entry(create_request_id);
+    answer_created_entry(path_names, created_entry.as_ref())
+        .unwrap_or(CallServeOutcome::Refused(FileServiceRefusal::NotFound))
 }
 
 /// Serve one `CreateFile` call.
@@ -2053,14 +2120,20 @@ pub(crate) fn serve_create_file_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
     unix_mode: u32,
+    create_request_id: CreateRequestId,
 ) -> CallServeOutcome {
-    serve_create_entry_call(write_context, path_names, |change_target| {
-        create_file_in_change_folder(
-            &change_target.change_folder,
-            &change_target.entry_name,
-            unix_mode,
-        )
-    })
+    serve_create_entry_call(
+        write_context,
+        path_names,
+        create_request_id,
+        |change_target| {
+            create_file_in_change_folder(
+                &change_target.change_folder,
+                &change_target.entry_name,
+                unix_mode,
+            )
+        },
+    )
 }
 
 /// Serve one `CreateFolder` call.
@@ -2068,14 +2141,20 @@ pub(crate) fn serve_create_folder_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
     unix_mode: u32,
+    create_request_id: CreateRequestId,
 ) -> CallServeOutcome {
-    serve_create_entry_call(write_context, path_names, |change_target| {
-        create_folder_in_change_folder(
-            &change_target.change_folder,
-            &change_target.entry_name,
-            unix_mode,
-        )
-    })
+    serve_create_entry_call(
+        write_context,
+        path_names,
+        create_request_id,
+        |change_target| {
+            create_folder_in_change_folder(
+                &change_target.change_folder,
+                &change_target.entry_name,
+                unix_mode,
+            )
+        },
+    )
 }
 
 /// The mode that the entry of `entry_stat` gets from a `SetAttributes` call
@@ -2388,6 +2467,7 @@ pub(crate) fn serve_create_link_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
     link_target: &CreatedLinkTarget,
+    create_request_id: CreateRequestId,
 ) -> CallServeOutcome {
     if let Err(refusal) = validate_path_names(path_names, has_drive_roots()) {
         return CallServeOutcome::Refused(refusal);
@@ -2397,14 +2477,19 @@ pub(crate) fn serve_create_link_call(
             Ok(resolved) => resolved,
             Err(refusal) => return CallServeOutcome::Refused(refusal),
         };
-    serve_create_entry_call(write_context, path_names, |change_target| {
-        create_link_in_change_folder(
-            &change_target.change_folder,
-            &change_target.entry_name,
-            &target_text,
-            resolved_absolute_names.as_deref(),
-        )
-    })
+    serve_create_entry_call(
+        write_context,
+        path_names,
+        create_request_id,
+        |change_target| {
+            create_link_in_change_folder(
+                &change_target.change_folder,
+                &change_target.entry_name,
+                &target_text,
+                resolved_absolute_names.as_deref(),
+            )
+        },
+    )
 }
 
 #[cfg(unix)]

@@ -769,6 +769,106 @@ fn save_refusal_reason_describes_every_variant() {
 }
 
 #[test]
+fn an_entry_readable_again_after_a_newer_entry_took_its_path_lists_as_unreadable_and_opens() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox_folder = temp_directory.path().join("outbox");
+    let path_names = finished_write(temp_directory.path()).path_names;
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox opens");
+    let (older_entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the entry lands");
+    drop(outbox);
+    let data_file_path = outbox_folder.join(format!("{older_entry_number}.data"));
+    let moved_data_file_path = temp_directory.path().join("moved.data");
+    std::fs::rename(&data_file_path, &moved_data_file_path).expect("the data moves away");
+    std::fs::create_dir(&data_file_path).expect("a folder takes the data name");
+
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox opens without the data");
+    let unreadable_entries = outbox.list_entries();
+    assert_eq!(unreadable_entries.len(), 1);
+    assert_eq!(unreadable_entries[0].entry_number, older_entry_number);
+    assert_eq!(unreadable_entries[0].path_names, path_names);
+    assert!(matches!(
+        &unreadable_entries[0].outbox_state,
+        OutboxEntryState::Unreadable { reason_text }
+            if reason_text.starts_with("the outbox entry data could not be read: ")
+    ));
+    let (newer_entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the newer entry lands");
+    assert_eq!(newer_entry_number, older_entry_number + 1);
+    drop(outbox);
+    std::fs::remove_dir(&data_file_path).expect("the folder goes");
+    std::fs::rename(&moved_data_file_path, &data_file_path).expect("the data comes back");
+
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox opens with both entries");
+    let listed_entries: Vec<(u64, Vec<String>, OutboxEntryState)> = outbox
+        .list_entries()
+        .into_iter()
+        .map(|summary| {
+            (
+                summary.entry_number,
+                summary.path_names,
+                summary.outbox_state,
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed_entries,
+        vec![
+            (
+                older_entry_number,
+                path_names.clone(),
+                OutboxEntryState::Unreadable {
+                    reason_text: "a newer edit of this file waits in the outbox".to_string(),
+                },
+            ),
+            (
+                newer_entry_number,
+                path_names.clone(),
+                OutboxEntryState::WaitingToSend,
+            ),
+        ]
+    );
+    assert_eq!(
+        outbox
+            .find_entry_by_path(&path_names)
+            .map(|outbox_entry| outbox_entry.entry_number),
+        Some(newer_entry_number)
+    );
+    outbox
+        .remove_entry(newer_entry_number)
+        .expect("the newer entry is discarded");
+    drop(outbox);
+
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox reopens");
+    let listed_entries: Vec<(u64, OutboxEntryState)> = outbox
+        .list_entries()
+        .into_iter()
+        .map(|summary| (summary.entry_number, summary.outbox_state))
+        .collect();
+    assert_eq!(
+        listed_entries,
+        vec![(older_entry_number, OutboxEntryState::WaitingToSend)]
+    );
+    assert_eq!(
+        outbox
+            .snapshot(older_entry_number)
+            .expect("the older entry reads")
+            .finished_write
+            .range_bytes()
+            .expect("its bytes read"),
+        b"hi"
+    );
+}
+
+#[test]
 fn outbox_discards_a_damaged_unreadable_entry() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
     let meta_file_path = temp_directory.path().join("1.meta");

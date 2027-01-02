@@ -21,7 +21,8 @@ use koshi_renderer::hit_test::find_pane_content_rect;
 use koshi_renderer::snapshot::{GridView, MouseFrame, PaneSnapshot, RenderSnapshot};
 use koshi_terminal::grid::state::RowEnd;
 use koshi_terminal::selection::link_text::{
-    can_hidden_text_extend, find_url_at, is_part_of_longer_text, list_file_paths_at, LineCuts,
+    can_hidden_text_extend, find_url_at, is_part_of_longer_text, is_url_cut_by_non_ascii_character,
+    list_file_paths_at, LineCuts,
 };
 use koshi_terminal::state::MAX_HYPERLINK_URI_BYTE_COUNT;
 use koshi_terminal::style::Style;
@@ -428,8 +429,10 @@ impl ClickedText {
     /// - A clicked cell with an OSC 8 link: the link's URI is `uri`, and the
     ///   text in the clicked cell's style shows no other address
     ///   ([`is_other_address_shown`]).
-    /// - Any other cell: `uri` is the plain URL at the click, and no text off
-    ///   the screen may make it longer ([`can_hidden_text_extend`]).
+    /// - Any other cell: `uri` is the plain URL at the click, no character that
+    ///   is neither ASCII nor a blank ends it
+    ///   ([`is_url_cut_by_non_ascii_character`]), and no text off the screen may
+    ///   make it longer ([`can_hidden_text_extend`]).
     pub(super) fn is_url_shown(&self, uri: &str, has_windows_paths: bool) -> bool {
         match &self.clicked_link {
             ClickedLink::UnknownUri => false,
@@ -442,6 +445,7 @@ impl ClickedText {
                     && self.text.match_indices(uri).any(|(url_start, _)| {
                         let url_range = url_start..url_start + uri.len();
                         url_range.contains(&self.clicked_byte_index)
+                            && !is_url_cut_by_non_ascii_character(&self.text, url_start)
                             && !self.can_hidden_text_extend(&url_range, has_windows_paths)
                     })
             }

@@ -55,8 +55,8 @@ use super::forward_worker::ForwardWorkerJob;
 use super::pane_link_click::{format_clicked_failure_text, post_clicked_failure, ClickedTarget};
 use super::{Home, Incoming, Uplink};
 use crate::viewer_opener::{
-    build_viewer_open_plan, format_program_question_text, ProgramTarget, ViewerOpenAttempt,
-    ViewerOpenPlan, ViewerOpenQuestion, ViewerOpenSituation, UNASKED_OPEN_LIMIT,
+    build_viewer_open_plan, format_program_question_text, ProgramTarget, ViewerOpenAskReason,
+    ViewerOpenAttempt, ViewerOpenPlan, ViewerOpenQuestion, ViewerOpenSituation, UNASKED_OPEN_LIMIT,
     UNASKED_OPEN_WINDOW_DURATION,
 };
 use crate::{Client, ViewerOpenAnswer};
@@ -205,10 +205,9 @@ struct WaitingViewerOpen {
 /// What a waiting request waits for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ViewerOpenWaitingStep {
-    /// The person's answer to its question. `trusted_url_scheme` is the
-    /// scheme that `Always` trusts, or `None` when the question offers no
-    /// `Always`.
-    Asking { trusted_url_scheme: Option<String> },
+    /// The person's answer to its question, which asks for `ask_reason`.
+    /// Only [`ViewerOpenAskReason::UntrustedUrlScheme`] offers `Always`.
+    Asking { ask_reason: ViewerOpenAskReason },
     /// The person's answer to the question that says the targets at
     /// `program_paths` can run a program. A worker saw them; no forward and
     /// no count of recent opens follows `Open`.
@@ -556,13 +555,13 @@ impl ViewerOpenRequests {
             &open_question.question_text,
             unforwarded_ports,
             ViewerOpenWaitingStep::Asking {
-                trusted_url_scheme: open_question.trusted_url_scheme,
+                ask_reason: open_question.ask_reason,
             },
         );
     }
 
     /// Post `question_text` and hold `viewer_open_job` in `waiting_step`. Only
-    /// an `Asking` step with a trusted scheme offers `Always`. A request of a
+    /// an `Asking` step for an untrusted scheme offers `Always`. A request of a
     /// pane's program that finds no room for the question is refused with
     /// [`ViewerOpenRefusal::QuestionLimitReached`], and one whose question one
     /// notification does not hold whole with
@@ -580,7 +579,7 @@ impl ViewerOpenRequests {
         let has_always = matches!(
             waiting_step,
             ViewerOpenWaitingStep::Asking {
-                trusted_url_scheme: Some(_)
+                ask_reason: ViewerOpenAskReason::UntrustedUrlScheme(_)
             }
         );
         let is_question_posted = client.post_open_request_notification(
@@ -648,9 +647,13 @@ impl ViewerOpenRequests {
                     waiting_open.viewer_open_job.approved_program_paths = program_paths;
                     self.send_to_opener_worker(uplink, client, waiting_open.viewer_open_job);
                 }
-                ViewerOpenWaitingStep::Asking { trusted_url_scheme } => {
-                    if viewer_open_answer == ViewerOpenAnswer::AlwaysOpen {
-                        waiting_open.viewer_open_job.url_scheme_to_trust = trusted_url_scheme;
+                ViewerOpenWaitingStep::Asking { ask_reason } => {
+                    if let (
+                        ViewerOpenAnswer::AlwaysOpen,
+                        ViewerOpenAskReason::UntrustedUrlScheme(url_scheme),
+                    ) = (viewer_open_answer, ask_reason)
+                    {
+                        waiting_open.viewer_open_job.url_scheme_to_trust = Some(url_scheme);
                     }
                     self.continue_open(
                         uplink,
@@ -661,6 +664,47 @@ impl ViewerOpenRequests {
                 }
                 ViewerOpenWaitingStep::Forwarding => {}
             }
+        }
+    }
+
+    /// Open each request whose question asks only to forward loopback ports
+    /// ([`ViewerOpenAskReason::UnforwardedPorts`]) once `is_port_forwarded`
+    /// gives `true` for each of those ports: its question goes, and the
+    /// request goes on as after `Open`.
+    ///
+    /// Example: `koshi open http://localhost:5173` waits on its question, and
+    /// the automatic forward of port `5173` starts: the question goes, and the
+    /// link opens.
+    pub(super) fn open_requests_of_forwarded_ports(
+        &mut self,
+        uplink: &mut Uplink,
+        client: &mut Client,
+        is_port_forwarded: impl Fn(u16) -> bool,
+    ) {
+        let forwarded_request_ids: Vec<u64> = self
+            .waiting_open_by_request_id
+            .iter()
+            .filter(|(_, waiting_open)| {
+                waiting_open.waiting_step
+                    == ViewerOpenWaitingStep::Asking {
+                        ask_reason: ViewerOpenAskReason::UnforwardedPorts,
+                    }
+                    && waiting_open
+                        .unforwarded_ports
+                        .iter()
+                        .all(|port| is_port_forwarded(*port))
+            })
+            .map(|(open_on_viewer_request_id, _)| *open_on_viewer_request_id)
+            .collect();
+        for open_on_viewer_request_id in forwarded_request_ids {
+            let Some(waiting_open) = self
+                .waiting_open_by_request_id
+                .remove(&open_on_viewer_request_id)
+            else {
+                continue;
+            };
+            client.remove_open_request_notification(open_on_viewer_request_id);
+            self.continue_open(uplink, client, waiting_open.viewer_open_job, Vec::new());
         }
     }
 

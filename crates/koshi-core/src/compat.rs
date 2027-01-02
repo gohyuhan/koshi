@@ -272,7 +272,11 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 ///   the range bytes of a write call. The router sends the bytes of a
 ///   background call stream only while no foreground stream has bytes to send.
 ///   `RaiseStreamUrgency` makes a background call stream that the viewer
-///   opened foreground.
+///   opened foreground. `CreateFile`, `CreateFolder` and `CreateLink` carry
+///   a create request id, and `FindCreatedFile` gives the entry that a create
+///   with that id made.
+/// - A `Refused` frame can carry the sentence of a grant that holds as many
+///   live connections as it may.
 /// - `RedeemInvite` opens a connection that uses an invite: it names the
 ///   remote protocol versions, the one-time secret of the invite code, the
 ///   name of the device, the hash of the secret the device keeps, and the
@@ -294,7 +298,8 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 ///   and the viewer's `Goodbye`.
 /// - The forward record frames a forward connection carries after its
 ///   `ForwardAdmitted`: register, list and close asks and their answers,
-///   and the record-ended notice. A stream open carries the id of the
+///   and the record-ended notice. A register ask of a grant past its end
+///   time is refused with `AccessEnded`. A stream open carries the id of the
 ///   forward record it belongs to, and each side opens streams: the
 ///   viewer odd identifiers, the router even ones.
 ///

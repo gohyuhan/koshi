@@ -258,6 +258,8 @@ pub enum SessionEvent {
     /// The client holds them until the
     /// [`ClipboardCopyRequested`](Self::ClipboardCopyRequested) that follows.
     /// A client whose link to the session drops discards the bytes it holds.
+    /// A client holds at most 67108864 bytes (64 MiB) of one copy: a part past
+    /// that drops every byte held, and the copy reaches no clipboard.
     ///
     /// Example: a copy of 30000000 bytes arrives as two `ClipboardCopyPart`
     /// frames of 12582747 bytes, then one `ClipboardCopyRequested` frame of

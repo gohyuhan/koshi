@@ -112,6 +112,23 @@ pub struct SmallFilesOfFolder {
     pub file_names: Vec<String>,
 }
 
+/// The id of one create of an entry: 16 random bytes that the viewer picks
+/// once per create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CreateRequestId(pub [u8; 16]);
+
+impl CreateRequestId {
+    /// A new id of 16 random bytes.
+    ///
+    /// # Errors
+    /// The error of the system random source.
+    pub fn generate() -> Result<CreateRequestId, getrandom::Error> {
+        let mut random_bytes = [0; 16];
+        getrandom::fill(&mut random_bytes)?;
+        Ok(CreateRequestId(random_bytes))
+    }
+}
+
 /// One call a viewer makes on a file service connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileServiceCall {
@@ -182,19 +199,40 @@ pub enum FileServiceCall {
         /// saved.
         entry_times: EntryTimes,
     },
-    /// Create one empty regular file.
+    /// Create one empty regular file. A call whose `create_request_id` the
+    /// serving machine recorded for a create of this path
+    /// ([`FindCreatedFile`](Self::FindCreatedFile)) answers the attributes of
+    /// the recorded file while that file stands unchanged.
     CreateFile {
         /// The file's path: names from a root.
         path_names: Vec<String>,
         /// The permission bits the caller asks for.
         unix_mode: u32,
+        /// The id of the create, the same in each call that asks again
+        /// after a call that got no answer.
+        create_request_id: CreateRequestId,
     },
-    /// Create one folder.
+    /// Create one folder. A call whose `create_request_id` the serving
+    /// machine recorded for a create of this path answers the recorded folder
+    /// while it stands.
     CreateFolder {
         /// The folder's path: names from a root.
         path_names: Vec<String>,
         /// The permission bits the caller asks for.
         unix_mode: u32,
+        /// The id of the create, as in [`CreateFile`](Self::CreateFile).
+        create_request_id: CreateRequestId,
+    },
+    /// Give the attributes of the entry that a create call with
+    /// `create_request_id` made at `path_names`, when the serving machine
+    /// recorded that create and the entry stands there: the same entry, and
+    /// for a file or a link the same version. Any other case answers
+    /// `NotFound`.
+    FindCreatedFile {
+        /// The entry's path: names from a root.
+        path_names: Vec<String>,
+        /// The id that the create call carried.
+        create_request_id: CreateRequestId,
     },
     /// Set the permission bits, the times, or both of one entry. A link is
     /// changed itself, never its target.
@@ -218,12 +256,16 @@ pub enum FileServiceCall {
         /// The times the caller asks for.
         entry_times: EntryTimes,
     },
-    /// Create one symbolic link.
+    /// Create one symbolic link. A call whose `create_request_id` the
+    /// serving machine recorded for a create of this path answers the
+    /// recorded link while it stands unchanged.
     CreateLink {
         /// The link's path: names from a root.
         path_names: Vec<String>,
         /// What the link points at.
         link_target: CreatedLinkTarget,
+        /// The id of the create, as in [`CreateFile`](Self::CreateFile).
+        create_request_id: CreateRequestId,
     },
     /// Delete one entry: a file or a link that still stands at
     /// `deleted_version`, or an empty folder.
@@ -341,8 +383,8 @@ pub enum FileServiceAnswer {
         /// one empty name list.
         root_path_name_lists: Vec<Vec<String>>,
     },
-    /// Answers `ReadAttributes`. It also answers CreateFile,
-    /// CreateLink and Rename with the entry after the change.
+    /// Answers `ReadAttributes` and `FindCreatedFile`. It also answers
+    /// CreateFile, CreateLink and Rename with the entry after the change.
     Attributes {
         /// The entry's name as the serving machine stores it.
         entry_name: String,

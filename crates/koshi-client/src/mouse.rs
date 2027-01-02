@@ -89,8 +89,10 @@ use crate::{
 pub(crate) mod tests;
 
 /// How long after a press a second press still counts as a double click, and a
-/// third as a triple.
-const DOUBLE_CLICK_THRESHOLD_DURATION: Duration = Duration::from_millis(400);
+/// third as a triple. An answer that lets something happen takes a press only
+/// once the painted frames have drawn its toast or its center this long at one
+/// place.
+pub(crate) const DOUBLE_CLICK_THRESHOLD_DURATION: Duration = Duration::from_millis(400);
 
 /// How often the view scrolls while a selection drag is held past a pane's top
 /// or bottom edge.

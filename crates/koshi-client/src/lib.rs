@@ -85,7 +85,9 @@ use koshi_ipc::transfer::TransferId;
 use koshi_layout::placement::PlacedTabLayout;
 use koshi_observability::cleanup::TerminalCleanupGuard;
 use koshi_renderer::border_glyphs::BorderGlyphSet;
-use koshi_renderer::notification::WaitingEditChoice;
+use koshi_renderer::notification::{
+    NotificationCardRow, NotificationCenterLayout, NotificationToastLayout, WaitingEditChoice,
+};
 use koshi_renderer::placement::{PlacedPreview, PlacementPreviewError};
 use koshi_renderer::prompt_card::PromptCardButton;
 use koshi_renderer::region::solve_core_regions;
@@ -326,6 +328,21 @@ struct ReadCardRows {
     is_whole: bool,
 }
 
+/// Where a painted frame drew the notification center: its layout, and the
+/// card each body row drew ([`DrawnNotifications::center_card_rows`](koshi_renderer::snapshot::DrawnNotifications::center_card_rows)).
+type CenterPlacement = (NotificationCenterLayout, Arc<[Option<NotificationCardRow>]>);
+
+/// What the painted frames drew, and when they began to draw it: the newest
+/// painted frame and each frame painted since `drawn_since` drew
+/// `drawn_placement`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SteadyPlacement<Placement> {
+    /// What the frames drew.
+    drawn_placement: Placement,
+    /// When the first of those frames was painted.
+    drawn_since: Instant,
+}
+
 /// What the terminal shows of the notification center, as the last frame
 /// written to it draws it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -552,6 +569,12 @@ pub struct Client {
     painted_notification_center: PaintedNotificationCenter,
     /// How far the selected card of the center was on the screen.
     read_card_rows: Option<ReadCardRows>,
+    /// The number and the layout of the toast the painted frames drew, or
+    /// `None` while the newest painted frame drew no toast.
+    steady_toast_placement: Option<SteadyPlacement<(u64, NotificationToastLayout)>>,
+    /// The layout and the card rows of the notification center the painted
+    /// frames drew, or `None` while the newest painted frame drew no center.
+    steady_center_placement: Option<SteadyPlacement<CenterPlacement>>,
     /// The read times of this terminal's input events, shared with its input
     /// thread: no input timer is judged at the clock while an event the thread
     /// read is still on its way.
@@ -755,6 +778,8 @@ impl Client {
             pending_key_sequence: None,
             painted_notification_center: PaintedNotificationCenter::Absent,
             read_card_rows: None,
+            steady_toast_placement: None,
+            steady_center_placement: None,
             input_read_clock: Arc::default(),
             last_mouse_press: None,
             mouse_capture: None,

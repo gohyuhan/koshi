@@ -211,7 +211,7 @@ fn repaint_mouse_frame(client: &mut Client, mouse_frame: &MouseFrame) -> MouseFr
         ..mouse_frame.clone()
     };
     painted_mouse_frame.drawn_notifications =
-        client.build_drawn_notifications(painted_mouse_frame.build_frame_layout());
+        client.build_drawn_notifications(painted_mouse_frame.build_frame_layout(), Instant::now());
     painted_mouse_frame
 }
 
