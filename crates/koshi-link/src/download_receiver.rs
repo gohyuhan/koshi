@@ -1141,10 +1141,10 @@ pub fn receive_requested_download(
     link_timeout_ms: Option<u32>,
     report_held_byte_count: impl FnMut(u64),
 ) -> Result<Vec<String>, DownloadReceiveError> {
-    if let Some(unnamed_path) = remote_paths
-        .iter()
-        .find(|remote_path| list_requested_names(remote_path).is_empty())
-    {
+    if let Some(unnamed_path) = remote_paths.iter().find(|remote_path| {
+        find_requested_name(remote_path, OsFamily::Posix).is_none()
+            && find_requested_name(remote_path, OsFamily::Windows).is_none()
+    }) {
         return Err(DownloadReceiveError::UnnamedPath {
             remote_path: sanitize_reported_text(unnamed_path),
         });
@@ -1161,11 +1161,15 @@ pub fn receive_requested_download(
         &download_receiving.work_progress,
     )?;
     let download_answer = read_download_answer(frame_reader)?;
-    let IpcResult::DownloadListed { transfer_entries } = download_answer else {
+    let IpcResult::DownloadListed {
+        transfer_entries,
+        session_os_family,
+    } = download_answer
+    else {
         return Err(build_unexpected_answer_error(&download_answer));
     };
     if let Some(unrequested_text) =
-        find_unrequested_top_level_entry(remote_paths, &transfer_entries)
+        find_unrequested_top_level_entry(remote_paths, session_os_family, &transfer_entries)
     {
         return Err(fail_transfer(
             &mut frame_writer,
@@ -1209,53 +1213,54 @@ pub fn receive_requested_download(
     Ok(saved_names)
 }
 
-/// The names that the session may give the top-level entry of `remote_path`:
-/// its last name after the last `/`, and its last name after the last `/` or
-/// `\`, once each. Trailing separators and trailing `.` names are dropped
-/// first. Empty for a path that ends in no name, or in `..`.
+/// The name that a session on a `session_os_family` system gives the
+/// top-level entry of `remote_path`: its last name after the last `/`, and on
+/// Windows after the last `/` or `\`. Trailing separators and trailing `.`
+/// names are dropped first. `None` for a path that ends in no name, or in
+/// `..`.
 ///
-/// Example: `docs/report.pdf/` gives `["report.pdf"]`, `C:\Users\a\x.txt`
-/// gives `["C:\Users\a\x.txt", "x.txt"]`, and `.` gives `[]`.
-fn list_requested_names(remote_path: &str) -> Vec<&str> {
+/// Example: `docs/report.pdf/` gives `report.pdf` on both systems,
+/// `/srv/backup\.bash_profile` gives `backup\.bash_profile` on POSIX and
+/// `.bash_profile` on Windows, and `.` gives `None`.
+fn find_requested_name(remote_path: &str, session_os_family: OsFamily) -> Option<&str> {
+    let separators: &[char] = match session_os_family {
+        OsFamily::Posix => &['/'],
+        OsFamily::Windows => &['/', '\\'],
+    };
     let mut named_path = remote_path;
     loop {
-        let trimmed_path = named_path.trim_end_matches(['/', '\\']);
-        let without_dot_name = trimmed_path
-            .strip_suffix("/.")
-            .or_else(|| trimmed_path.strip_suffix("\\."));
-        match without_dot_name {
-            Some(shorter_path) => named_path = shorter_path,
-            None => {
+        let trimmed_path = named_path.trim_end_matches(separators);
+        match trimmed_path.strip_suffix('.') {
+            Some(shorter_path) if shorter_path.ends_with(separators) => named_path = shorter_path,
+            _ => {
                 named_path = trimmed_path;
                 break;
             }
         }
     }
-    let mut requested_names = Vec::new();
-    for separators in [&['/'][..], &['/', '\\'][..]] {
-        let last_name = match named_path.rfind(separators) {
-            Some(separator_index) => &named_path[separator_index + 1..],
-            None => named_path,
-        };
-        let is_name = !last_name.is_empty() && last_name != "." && last_name != "..";
-        if is_name && !requested_names.contains(&last_name) {
-            requested_names.push(last_name);
-        }
+    let last_name = match named_path.rfind(separators) {
+        Some(separator_index) => &named_path[separator_index + 1..],
+        None => named_path,
+    };
+    if last_name.is_empty() || last_name == "." || last_name == ".." {
+        return None;
     }
-    requested_names
+    Some(last_name)
 }
 
 /// A text that names what the top-level entries of `transfer_entries` hold
 /// and `remote_paths` did not ask for, or `None` when they match. The entries
-/// match when the `n`-th top-level entry is named for the `n`-th path
-/// ([`list_requested_names`]), or carries the free name
-/// ([`pick_free_name`]) of one of those names after the top-level names
-/// before it, and there are as many top-level entries as paths.
+/// match when the `n`-th top-level entry carries the name that a session on a
+/// `session_os_family` system gives the `n`-th path
+/// ([`find_requested_name`]), or the free name ([`pick_free_name`]) of that
+/// name after the top-level names before it, and there are as many top-level
+/// entries as paths.
 ///
 /// Example: `["report.pdf"]` with the top-level entry `.bash_profile` gives
 /// `Some(".bash_profile")`.
 fn find_unrequested_top_level_entry(
     remote_paths: &[String],
+    session_os_family: OsFamily,
     transfer_entries: &[TransferEntry],
 ) -> Option<String> {
     let top_level_names: Vec<&str> = transfer_entries
@@ -1272,9 +1277,8 @@ fn find_unrequested_top_level_entry(
     }
     let mut taken_lowercase_names: HashSet<String> = HashSet::new();
     for (top_level_name, remote_path) in top_level_names.iter().zip(remote_paths) {
-        let is_requested = list_requested_names(remote_path)
-            .into_iter()
-            .any(|requested_name| {
+        let is_requested =
+            find_requested_name(remote_path, session_os_family).is_some_and(|requested_name| {
                 pick_free_name(requested_name, &taken_lowercase_names) == *top_level_name
             });
         if !is_requested {

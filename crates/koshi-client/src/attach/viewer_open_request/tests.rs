@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use koshi_core::notification::{fit_notification_text, NotificationSeverity, NotificationSubject};
 use koshi_ipc::protocol::IpcRequest;
+use koshi_ipc::transfer::OsFamily;
 
 use super::*;
 use crate::attach::pane_link_click::ClickedTarget;
@@ -1144,6 +1145,7 @@ fn build_clicked_file(file_name: &str, is_named_on_screen: bool) -> ClickedTarge
             server_reference: "laptop.local:7654".to_string(),
             is_named_on_screen,
             session_path: Some(format!("/home/user/{file_name}")),
+            session_os_family: OsFamily::Posix,
         },
     }
 }

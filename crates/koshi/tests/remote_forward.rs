@@ -2413,19 +2413,28 @@ fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerSc
             Duration::from_millis(100),
         ) {
             has_viewer_port_refused_throughout = false;
-            if first_connect_elapsed_after_ready.is_none() {
+            let is_first_connect = first_connect_elapsed_after_ready.is_none();
+            if is_first_connect {
                 first_connect_elapsed_after_ready =
                     Some(Instant::now().duration_since(listener_ready_at));
-                forwarded_connect_ends =
-                    list_viewer_record_connect_ends(&test_session, &granted_token, listen_port);
             }
             client_stream
                 .set_read_timeout(Some(Duration::from_millis(500)))
                 .expect("set the read timeout");
             let mut read_bytes = vec![0u8; ready_bytes.len()];
-            if client_stream.read_exact(&mut read_bytes).is_ok() && read_bytes == ready_bytes {
+            let has_read_ready_bytes =
+                client_stream.read_exact(&mut read_bytes).is_ok() && read_bytes == ready_bytes;
+            if has_read_ready_bytes {
                 first_read_elapsed_after_ready =
                     Some(Instant::now().duration_since(listener_ready_at));
+            }
+            // The forward list is read after the read attempt, while the
+            // connection stays open.
+            if is_first_connect {
+                forwarded_connect_ends =
+                    list_viewer_record_connect_ends(&test_session, &granted_token, listen_port);
+            }
+            if has_read_ready_bytes {
                 break;
             }
         }
@@ -2504,7 +2513,8 @@ fn a_pane_program_listening_port_is_forwarded_to_the_viewer_by_itself() {
         };
         assert!(
             first_read_elapsed < Duration::from_secs(2),
-            "the listener's bytes arrived {first_read_elapsed:?} after the program listened; terminal tail: {}",
+            "the listener's bytes arrived {first_read_elapsed:?} after the program listened, the first connection {:?}; terminal tail: {}",
+            outcome.first_connect_elapsed_after_ready,
             outcome.terminal_output_tail
         );
     }

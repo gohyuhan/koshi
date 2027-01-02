@@ -1636,6 +1636,9 @@ pub enum IpcResult {
     DownloadListed {
         /// The files and folders, parents before their children.
         transfer_entries: Vec<TransferEntry>,
+        /// The system the session runs on, which says how each requested path
+        /// names its last file or folder. An answer without it fails to decode.
+        session_os_family: OsFamily,
     },
     /// Answers [`IpcRequestKind::OfferDownload`],
     /// [`IpcRequestKind::OpenDownload`] and

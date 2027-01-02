@@ -1,7 +1,9 @@
 //! The id table of one session folder: one 64-bit id per session
 //! machine path an app reached, the use order that evicts the
-//! longest-unused leaf, and the append-only `ids` file that carries
-//! the table across a router restart.
+//! longest-unused leaf, the append-only `ids` file that carries
+//! the table across a router restart, and the served version of each
+//! file with an id, which the append-only `served-versions` file beside
+//! `ids` carries across a router restart.
 //!
 //! Ids come from a counter that only grows. Within one state folder
 //! an id is never reused. Touching an id stamps it and every
@@ -11,9 +13,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use koshi_ipc::file_service::validate_path_names;
+use koshi_ipc::file_service::{validate_path_names, FileEntryKind, FileServiceAttributes};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -33,6 +35,43 @@ const REWRITE_LINE_SLACK_COUNT: usize = 1024;
 /// The lowest counter value a recovered table starts from:
 /// 2 to the 62.
 const RECOVERED_COUNTER_MINIMUM: u64 = 1 << 62;
+
+/// The name of the file beside the `ids` file that keeps the served version
+/// of each file with an id.
+const SERVED_VERSIONS_FILE_NAME: &str = "served-versions";
+
+/// The version of a regular file whose bytes a read on this machine gave, or
+/// that the viewer's own last change left, with the length and the mode of that
+/// version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServedFile {
+    pub file_version: String,
+    pub file_length_bytes: u64,
+    pub unix_mode: u32,
+}
+
+/// One line of the `served-versions` file that keeps the served version of
+/// the file `served_entry_id`.
+#[derive(Serialize)]
+struct ServedLine<'a> {
+    served_entry_id: u64,
+    file_version: &'a str,
+    file_length_bytes: u64,
+    unix_mode: u32,
+}
+
+/// One line of the `served-versions` file that drops the served version of
+/// the file `forgotten_entry_id`.
+#[derive(Serialize)]
+struct ForgottenLine {
+    forgotten_entry_id: u64,
+}
+
+/// The path of the `served-versions` file beside the `ids` file at
+/// `ids_file_path`.
+pub(crate) fn resolve_served_versions_file_path(ids_file_path: &Path) -> PathBuf {
+    ids_file_path.with_file_name(SERVED_VERSIONS_FILE_NAME)
+}
 
 /// One id's place in the tree: its parent id and its name in the
 /// parent folder.
@@ -64,9 +103,9 @@ struct LeaveLine {
     left_entry_id: u64,
 }
 
-/// Open the append handle of the `ids` file: create it mode 0600 on
-/// Unix, then append.
-pub(crate) fn open_append_file(ids_file_path: &Path) -> io::Result<File> {
+/// Open the append handle of the `ids` or the `served-versions` file at
+/// `file_path`: create it mode 0600 on Unix, then append.
+pub(crate) fn open_append_file(file_path: &Path) -> io::Result<File> {
     let mut open_options = OpenOptions::new();
     open_options.create(true).append(true).write(true);
     #[cfg(unix)]
@@ -74,7 +113,7 @@ pub(crate) fn open_append_file(ids_file_path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         open_options.mode(0o600);
     }
-    open_options.open(ids_file_path)
+    open_options.open(file_path)
 }
 
 /// The id table of one session folder, with its `ids` file.
@@ -102,6 +141,15 @@ pub(crate) struct IdTable {
     /// `use_stamp_by_entry_id`, so the longest-unused leaf is
     /// the first non-root entry.
     entry_id_by_use_stamp: BTreeMap<u64, u64>,
+    /// The served version of each live id that keeps one. An id that leaves
+    /// the table leaves this map too.
+    served_file_by_entry_id: HashMap<u64, ServedFile>,
+    /// Lines the `served-versions` file holds: appended lines plus the lines
+    /// of the last whole rewrite.
+    served_line_count_in_file: usize,
+    /// Served and forgotten lines queued for the next append to the
+    /// `served-versions` file.
+    pending_served_lines: Vec<String>,
 }
 
 /// The outcome of replaying the `ids` file.
@@ -118,9 +166,14 @@ impl IdTable {
     /// empties the table, rewrites the file whole, and starts the
     /// counter at a random value in `[2^62, 2^63)`.
     ///
+    /// The served versions then load from the `served-versions` file beside
+    /// it ([`load_served_versions`](Self::load_served_versions)). A table
+    /// that started empty after a malformed line keeps no served version, and
+    /// its `served-versions` file is rewritten empty.
+    ///
     /// # Errors
     /// The `io` error of reading, truncating, rewriting or opening
-    /// the file, or of drawing the recovered counter.
+    /// either file, or of drawing the recovered counter.
     pub(crate) fn open(ids_file_path: &Path) -> io::Result<IdTable> {
         let mut table = IdTable {
             record_by_entry_id: HashMap::new(),
@@ -132,32 +185,18 @@ impl IdTable {
             line_count_in_file: 0,
             pending_append_lines: Vec::new(),
             entry_id_by_use_stamp: BTreeMap::new(),
+            served_file_by_entry_id: HashMap::new(),
+            served_line_count_in_file: 0,
+            pending_served_lines: Vec::new(),
         };
-        let file_content = match std::fs::read_to_string(ids_file_path) {
-            Ok(content) => content,
-            Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(read_error) => return Err(read_error),
-        };
-        let is_terminated = file_content.is_empty() || file_content.ends_with('\n');
-        let mut line_texts: Vec<&str> = file_content.lines().collect();
-        if !is_terminated {
-            // A write cut by a process end: the final partial line is
-            // dropped, and the file is cut back to the last whole line
-            // so the next append starts on a line boundary.
-            line_texts.pop();
-            let whole_byte_count = file_content
-                .rfind('\n')
-                .map(|newline_index| newline_index + 1)
-                .unwrap_or(0);
-            OpenOptions::new()
-                .write(true)
-                .open(ids_file_path)?
-                .set_len(whole_byte_count as u64)?;
-        }
+        let file_content = read_whole_line_text(ids_file_path)?;
+        let line_texts: Vec<&str> = file_content.lines().collect();
         table.line_count_in_file = line_texts.len();
+        let served_versions_file_path = resolve_served_versions_file_path(ids_file_path);
         match table.replay_lines(&line_texts) {
             ReplayOutcome::Loaded { next_entry_id } => {
                 table.next_entry_id = next_entry_id;
+                table.load_served_versions(&served_versions_file_path)?;
             }
             ReplayOutcome::Malformed { line_number } => {
                 tracing::warn!(
@@ -172,8 +211,9 @@ impl IdTable {
                 table.clear_records();
                 table.next_entry_id = recovered_counter;
                 let (rewrite_text, rewrite_line_count) = table.render_rewrite_text();
-                write_rewritten_ids_file(ids_file_path, &rewrite_text)?;
+                write_rewritten_file(ids_file_path, &rewrite_text)?;
                 table.line_count_in_file = rewrite_line_count;
+                write_rewritten_file(&served_versions_file_path, "")?;
             }
         }
         table.insert_root_if_absent();
@@ -268,6 +308,88 @@ impl IdTable {
         ReplayOutcome::Loaded { next_entry_id }
     }
 
+    /// Load the served versions from the `served-versions` file at
+    /// `served_versions_file_path`. A missing file keeps none. A line for an id
+    /// that the table does not hold is skipped. A malformed line drops every
+    /// served version and rewrites the file empty.
+    ///
+    /// # Errors
+    /// The `io` error of reading, truncating or rewriting the file.
+    fn load_served_versions(&mut self, served_versions_file_path: &Path) -> io::Result<()> {
+        let file_content = read_whole_line_text(served_versions_file_path)?;
+        let line_texts: Vec<&str> = file_content.lines().collect();
+        match self.replay_served_lines(&line_texts) {
+            Ok(()) => self.served_line_count_in_file = line_texts.len(),
+            Err(line_number) => {
+                tracing::warn!(
+                    "the session folder served versions are unreadable at line {line_number}; \
+                     every file counts as unread"
+                );
+                self.served_file_by_entry_id.clear();
+                write_rewritten_file(served_versions_file_path, "")?;
+                self.served_line_count_in_file = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replay `line_texts` of the `served-versions` file in order. Gives the
+    /// 1-based number of the first line that does not parse or validate.
+    fn replay_served_lines(&mut self, line_texts: &[&str]) -> Result<(), usize> {
+        for (line_index, line_text) in line_texts.iter().enumerate() {
+            let line_number = line_index + 1;
+            let parsed_line: Value = serde_json::from_str(line_text).map_err(|_| line_number)?;
+            let line_object = parsed_line.as_object().ok_or(line_number)?;
+            let mut key_names: Vec<&str> = line_object.keys().map(String::as_str).collect();
+            key_names.sort_unstable();
+            if key_names
+                == [
+                    "file_length_bytes",
+                    "file_version",
+                    "served_entry_id",
+                    "unix_mode",
+                ]
+            {
+                let (
+                    Some(served_entry_id),
+                    Some(file_version),
+                    Some(file_length_bytes),
+                    Some(unix_mode),
+                ) = (
+                    line_object["served_entry_id"].as_u64(),
+                    line_object["file_version"].as_str(),
+                    line_object["file_length_bytes"].as_u64(),
+                    line_object["unix_mode"]
+                        .as_u64()
+                        .and_then(|unix_mode| u32::try_from(unix_mode).ok()),
+                )
+                else {
+                    return Err(line_number);
+                };
+                if self.record_by_entry_id.contains_key(&served_entry_id) {
+                    self.served_file_by_entry_id.insert(
+                        served_entry_id,
+                        ServedFile {
+                            file_version: file_version.to_string(),
+                            file_length_bytes,
+                            unix_mode,
+                        },
+                    );
+                }
+                continue;
+            }
+            if key_names == ["forgotten_entry_id"] {
+                let forgotten_entry_id = line_object["forgotten_entry_id"]
+                    .as_u64()
+                    .ok_or(line_number)?;
+                self.served_file_by_entry_id.remove(&forgotten_entry_id);
+                continue;
+            }
+            return Err(line_number);
+        }
+        Ok(())
+    }
+
     /// Whether every record's parent chain reaches the root with no
     /// cycle and no unknown parent.
     fn has_rooted_parent_chains(&self) -> bool {
@@ -300,6 +422,8 @@ impl IdTable {
         self.entry_id_by_use_stamp.clear();
         self.next_use_stamp = 0;
         self.pending_append_lines.clear();
+        self.served_file_by_entry_id.clear();
+        self.pending_served_lines.clear();
     }
 
     /// Insert the root record when the table holds none.
@@ -331,12 +455,13 @@ impl IdTable {
         self.next_use_stamp += 1;
     }
 
-    /// Remove one record, its name index entry, its use stamp, and its
-    /// place in its parent's child set. A parent child set left empty is
-    /// removed. The record's own child set stays. Returns the removed
-    /// record.
+    /// Remove one record, its name index entry, its use stamp, its served
+    /// version, and its place in its parent's child set. A parent child set
+    /// left empty is removed. The record's own child set stays. Returns the
+    /// removed record.
     fn remove_record(&mut self, entry_id: u64) -> Option<IdRecord> {
         let record = self.record_by_entry_id.remove(&entry_id)?;
+        self.served_file_by_entry_id.remove(&entry_id);
         self.entry_id_by_parent_and_name
             .remove(&(record.parent_entry_id, record.entry_name.clone()));
         if let Some(child_entry_ids) = self
@@ -535,9 +660,10 @@ impl IdTable {
     }
 
     /// Move `entry_id` and its descendants under `new_parent_entry_id`
-    /// with `new_entry_name`. A different id at that name is removed with
-    /// its descendants. Returns the removed ids, or `None` when
-    /// `entry_id` is the root or the table holds no such id.
+    /// with `new_entry_name`. The moved id keeps its served version. A
+    /// different id at that name is removed with its descendants. Returns the
+    /// removed ids, or `None` when `entry_id` is the root or the table holds
+    /// no such id.
     pub(crate) fn move_entry_id(
         &mut self,
         entry_id: u64,
@@ -548,6 +674,7 @@ impl IdTable {
             return None;
         }
         let standing_entry_id = self.find_entry_id(new_parent_entry_id, new_entry_name);
+        let served_file = self.served_file_by_entry_id.remove(&entry_id);
         self.remove_record(entry_id);
         let leave_line = LeaveLine {
             left_entry_id: entry_id,
@@ -563,6 +690,9 @@ impl IdTable {
             _ => Vec::new(),
         };
         self.insert_record(entry_id, new_parent_entry_id, new_entry_name);
+        if let Some(served_file) = served_file {
+            self.served_file_by_entry_id.insert(entry_id, served_file);
+        }
         let assign_line = AssignLine {
             entry_id,
             parent_entry_id: new_parent_entry_id,
@@ -618,6 +748,142 @@ impl IdTable {
         self.pending_append_lines.clear();
     }
 
+    /// The served version of the file at `path_names`, names from the root:
+    /// the version whose bytes the last read on this machine gave, or that the
+    /// viewer's own last change left. `None` when the path has no id or its id
+    /// keeps none.
+    pub(crate) fn find_served_file(&self, path_names: &[String]) -> Option<&ServedFile> {
+        let entry_id = self.find_entry_id_by_path(path_names)?;
+        self.served_file_by_entry_id.get(&entry_id)
+    }
+
+    /// Keep `attributes` as the served version of the regular file at
+    /// `path_names`. Attributes of another entry kind forget its served
+    /// version. A path with no id keeps nothing. A change queues one line for
+    /// the `served-versions` file.
+    pub(crate) fn record_served_file(
+        &mut self,
+        path_names: &[String],
+        attributes: &FileServiceAttributes,
+    ) {
+        let Some(entry_id) = self.find_entry_id_by_path(path_names) else {
+            return;
+        };
+        if attributes.entry_kind != FileEntryKind::RegularFile {
+            self.forget_served_entry(entry_id);
+            return;
+        }
+        let served_file = ServedFile {
+            file_version: attributes.file_version.clone(),
+            file_length_bytes: attributes.file_length_bytes,
+            unix_mode: attributes.unix_mode,
+        };
+        if self.served_file_by_entry_id.get(&entry_id) == Some(&served_file) {
+            return;
+        }
+        let served_line = ServedLine {
+            served_entry_id: entry_id,
+            file_version: &served_file.file_version,
+            file_length_bytes: served_file.file_length_bytes,
+            unix_mode: served_file.unix_mode,
+        };
+        self.pending_served_lines.push(format!(
+            "{}\n",
+            serde_json::to_string(&served_line).unwrap_or_default()
+        ));
+        self.served_file_by_entry_id.insert(entry_id, served_file);
+    }
+
+    /// Keep `attributes` as the served version of the file at `path_names`
+    /// ([`record_served_file`](Self::record_served_file)) only when its served
+    /// version is `served_version`. Every other served version stays, and a
+    /// path with no served version keeps none.
+    ///
+    /// Example: an app read `version-1`, desk then holds `version-2`, and a
+    /// mode change answers the version it kept as `version-2`: the served
+    /// version stays `version-1`, so the app's next save finds the file
+    /// changed on desk.
+    pub(crate) fn record_served_file_if_served_at(
+        &mut self,
+        path_names: &[String],
+        attributes: &FileServiceAttributes,
+        served_version: &str,
+    ) {
+        let is_served_at = self
+            .find_served_file(path_names)
+            .is_some_and(|served_file| served_file.file_version == served_version);
+        if is_served_at {
+            self.record_served_file(path_names, attributes);
+        }
+    }
+
+    /// Forget the served version of the file at `path_names`. A change queues
+    /// one line for the `served-versions` file.
+    pub(crate) fn forget_served_file(&mut self, path_names: &[String]) {
+        if let Some(entry_id) = self.find_entry_id_by_path(path_names) {
+            self.forget_served_entry(entry_id);
+        }
+    }
+
+    /// Forget the served version of `entry_id`, and queue its forgotten line
+    /// when it kept one.
+    fn forget_served_entry(&mut self, entry_id: u64) {
+        if self.served_file_by_entry_id.remove(&entry_id).is_none() {
+            return;
+        }
+        let forgotten_line = ForgottenLine {
+            forgotten_entry_id: entry_id,
+        };
+        self.pending_served_lines.push(format!(
+            "{}\n",
+            serde_json::to_string(&forgotten_line).unwrap_or_default()
+        ));
+    }
+
+    /// Take the queued lines of the `served-versions` file. The caller writes
+    /// them under its append lock, outside the id lock.
+    pub(crate) fn take_pending_served_lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_served_lines)
+    }
+
+    /// Count `appended_line_count` lines the caller wrote to the
+    /// `served-versions` file. Returns whether the file holds more than twice
+    /// the served count plus the slack, so the caller rewrites it whole.
+    pub(crate) fn note_served_lines_appended(&mut self, appended_line_count: usize) -> bool {
+        self.served_line_count_in_file += appended_line_count;
+        self.served_line_count_in_file
+            > 2 * self.served_file_by_entry_id.len() + REWRITE_LINE_SLACK_COUNT
+    }
+
+    /// Render every served version as the whole text of the `served-versions`
+    /// file, one served line per file, and drop the queued lines, which the
+    /// text holds. Returns the text and its line count. The caller writes and
+    /// renames the text, then calls
+    /// [`note_served_rewritten`](Self::note_served_rewritten).
+    pub(crate) fn render_served_rewrite_text(&mut self) -> (String, usize) {
+        self.pending_served_lines.clear();
+        let mut file_text = String::new();
+        for (entry_id, served_file) in &self.served_file_by_entry_id {
+            let served_line = ServedLine {
+                served_entry_id: *entry_id,
+                file_version: &served_file.file_version,
+                file_length_bytes: served_file.file_length_bytes,
+                unix_mode: served_file.unix_mode,
+            };
+            file_text.push_str(&format!(
+                "{}\n",
+                serde_json::to_string(&served_line).unwrap_or_default()
+            ));
+        }
+        (file_text, self.served_file_by_entry_id.len())
+    }
+
+    /// Note a whole rewrite of the `served-versions` file that holds
+    /// `rewritten_line_count` lines.
+    pub(crate) fn note_served_rewritten(&mut self, rewritten_line_count: usize) {
+        self.served_line_count_in_file = rewritten_line_count;
+    }
+
     /// Render the whole table as rewrite text: a counter line,
     /// then one assign line per live record in ascending use
     /// order. Returns the text and its line count. The caller
@@ -651,24 +917,52 @@ impl IdTable {
     }
 }
 
-/// Write `file_text` to `ids.new` beside `ids_file_path` (mode 0600
-/// on Unix), then rename it over `ids_file_path`.
+/// The text of the file at `file_path` up to its last whole line. A missing
+/// file gives an empty text. A file whose last line has no newline, as a write
+/// cut by a process end leaves it, is cut back to its last whole line, so the
+/// next append starts on a line boundary.
+///
+/// # Errors
+/// The `io` error of reading or truncating the file.
+fn read_whole_line_text(file_path: &Path) -> io::Result<String> {
+    let mut file_content = match std::fs::read_to_string(file_path) {
+        Ok(content) => content,
+        Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(read_error) => return Err(read_error),
+    };
+    if file_content.is_empty() || file_content.ends_with('\n') {
+        return Ok(file_content);
+    }
+    let whole_byte_count = file_content
+        .rfind('\n')
+        .map(|newline_index| newline_index + 1)
+        .unwrap_or(0);
+    OpenOptions::new()
+        .write(true)
+        .open(file_path)?
+        .set_len(whole_byte_count as u64)?;
+    file_content.truncate(whole_byte_count);
+    Ok(file_content)
+}
+
+/// Write `file_text` to `<name>.new` beside `file_path` (mode 0600 on
+/// Unix), then rename it over `file_path`.
 ///
 /// # Errors
 /// The `io` error of writing or renaming.
-pub(crate) fn write_rewritten_ids_file(ids_file_path: &Path, file_text: &str) -> io::Result<()> {
-    let new_ids_file_path = ids_file_path.with_extension("new");
+pub(crate) fn write_rewritten_file(file_path: &Path, file_text: &str) -> io::Result<()> {
+    let new_file_path = file_path.with_extension("new");
     {
-        let mut new_ids_options = OpenOptions::new();
-        new_ids_options.create(true).truncate(true).write(true);
+        let mut new_file_options = OpenOptions::new();
+        new_file_options.create(true).truncate(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            new_ids_options.mode(0o600);
+            new_file_options.mode(0o600);
         }
-        let mut new_ids_file = new_ids_options.open(&new_ids_file_path)?;
-        new_ids_file.write_all(file_text.as_bytes())?;
-        new_ids_file.sync_all()?;
+        let mut new_file = new_file_options.open(&new_file_path)?;
+        new_file.write_all(file_text.as_bytes())?;
+        new_file.sync_all()?;
     }
-    std::fs::rename(&new_ids_file_path, ids_file_path)
+    std::fs::rename(&new_file_path, file_path)
 }

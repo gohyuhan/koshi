@@ -183,5 +183,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes fuse3
 
+      # Prints a progress line every 20 outages. On macOS, the RPC counts of
+      # the NFS client before and after the run give the answers that took the
+      # whole 10-second wait (TimedOut) and the requests sent again (Retries).
       - name: 200 outages under a mounted session folder
-        run: cargo test -p koshi --all-features --locked --test mounted_session_folder -- --ignored --exact no_call_in_the_mounted_folder_fails_with_an_io_error_over_200_outages
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then nfsstat -c | grep -A1 TimedOut; fi
+          test_exit_code=0
+          cargo test -p koshi --all-features --locked --test mounted_session_folder -- --ignored --exact no_call_in_the_mounted_folder_fails_with_an_io_error_over_200_outages --nocapture || test_exit_code=$?
+          if [ "$RUNNER_OS" = "macOS" ]; then nfsstat -c | grep -A1 TimedOut; fi
+          exit "$test_exit_code"

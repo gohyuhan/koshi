@@ -7791,3 +7791,85 @@ fn a_rename_over_a_file_that_desk_changed_since_the_last_read_waits_in_the_outbo
     );
     folder.close();
 }
+
+#[test]
+fn a_served_version_comes_back_after_the_folder_closes_and_opens_again() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let path_names = vec!["notes.txt".to_string()];
+    let fake_desk = spawn_fake_desk_with_path_attributes(
+        "version-1",
+        HashMap::from([(
+            path_names.clone(),
+            Some(make_file_attributes("version-1", 4, "")),
+        )]),
+    );
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let entry_id = assign_root_entry_id(&folder, "notes.txt");
+    let mut read_bytes = Vec::new();
+    folder
+        .read_file_range(entry_id, 0, 4, &mut read_bytes)
+        .expect("the read lands");
+    folder.close();
+    drop(folder);
+
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+
+    assert_eq!(
+        folder.shared.find_served_file(&path_names),
+        Some(ServedFile {
+            file_version: "version-1".to_string(),
+            file_length_bytes: 4,
+            unix_mode: 0o644,
+        })
+    );
+    folder.close();
+}
+
+#[test]
+fn a_rename_moves_the_served_version_only_from_the_version_it_started_at_with_the_same_bytes() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk("version-1");
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let to_path_names = vec!["notes.bak".to_string()];
+    assign_root_entry_id(&folder, "notes.bak");
+    let read_attributes = make_file_attributes("version-1", 4, "");
+    for (source_attributes, answered_attributes, expected_version) in [
+        (
+            make_file_attributes("version-2", 4, ""),
+            make_file_attributes("version-2-renamed", 4, ""),
+            "version-1",
+        ),
+        (
+            read_attributes.clone(),
+            make_file_attributes("version-1-renamed", 9, ""),
+            "version-1",
+        ),
+        (
+            read_attributes.clone(),
+            make_file_attributes("version-1-renamed", 4, ""),
+            "version-1-renamed",
+        ),
+    ] {
+        folder
+            .shared
+            .record_served_file(&to_path_names, &read_attributes);
+
+        folder.shared.settle_renamed_served_file(
+            &to_path_names,
+            &source_attributes,
+            &answered_attributes,
+        );
+
+        assert_eq!(
+            folder
+                .shared
+                .find_served_file(&to_path_names)
+                .map(|served_file| served_file.file_version),
+            Some(expected_version.to_string()),
+            "{} renamed as {}",
+            source_attributes.file_version,
+            answered_attributes.file_version
+        );
+    }
+    folder.close();
+}

@@ -73,6 +73,9 @@ pub struct Surface {
 /// - The `Attached` answer carries `session_os_family`: whether the session
 ///   runs on Windows or on a POSIX system. An `Attached` without the field
 ///   fails to decode. 6 has no such field.
+/// - The `DownloadListed` answer carries `session_os_family`, and the caller
+///   checks each top-level name it lists by the path rule of that system. A
+///   `DownloadListed` without the field fails to decode. 6 has no such field.
 /// - The `SetViewerConsent` request says what the attached client lets the
 ///   session do on its machine, changed after the attach. 6 has no such
 ///   request.
@@ -642,7 +645,9 @@ pub const FILE_SERVICE_WRITE_JOURNAL_FORMAT: Surface = Surface {
 /// The session folder state: `session-folders/<server key>` under the
 /// per-user state folder, mode 0700. The folder holds a `format` file
 /// whose text is the format number and a newline, an `ids` file with
-/// one entry id per reached session machine path, a `cache` folder
+/// one entry id per reached session machine path, a `served-versions` file
+/// with the version of each file with an id that a read or an own change left
+/// (JSON lines, one per change), a `cache` folder
 /// with the read byte ranges, a `spool` folder and an `outbox` folder,
 /// each holding numbered `<n>.meta` (JSON) and `<n>.data` (write log)
 /// pairs, a `local-store` folder for viewer-own files, and an

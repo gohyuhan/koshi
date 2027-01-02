@@ -73,6 +73,7 @@ use koshi_link::file_service_client::{
     ListedFolder,
 };
 use koshi_link::remote_client::{prepare_saved_server, SavedServerHandle};
+use koshi_observability::repeated_warning::WarningRateLimiter;
 use koshi_paths::file_lock::LockedFile;
 use koshi_storage::disk_sync::{sync_file, SyncStrength};
 use serde::{Deserialize, Serialize};
@@ -100,7 +101,7 @@ use change_events::ChangeEvents;
 pub use change_events::{SessionMachineChange, SessionMachineChangeKind};
 use change_queue::ChangeQueue;
 use folder_walk::FolderWalks;
-use id_table::IdTable;
+use id_table::{IdTable, ServedFile};
 use kept_entries::{
     KeptEntries, KeptEntryPlan, KeptListPlan, SmallFile, MAX_LISTED_ENTRY_COUNT_ON_MISS,
 };
@@ -782,6 +783,18 @@ struct ReadAheadCalls {
 }
 
 /// The shared state of one `SessionFolder`.
+/// The append side of the `served-versions` file.
+struct ServedVersionsWriter {
+    /// The append handle, or `None` before the first append and after a
+    /// rewrite or a failed write.
+    append_file: Option<std::fs::File>,
+    /// Whether the file misses a line that a failed write dropped. The next
+    /// write then rewrites the file whole.
+    is_file_behind: bool,
+    /// The limit on warnings about failed writes.
+    write_failure_warning: WarningRateLimiter,
+}
+
 struct SharedSessionFolder {
     saved_server_handle: SavedServerHandle,
     expected_certificate_fingerprint: String,
@@ -795,6 +808,10 @@ struct SharedSessionFolder {
     id_append_lock: Mutex<Option<std::fs::File>>,
     /// The path of the `ids` file.
     ids_file_path: PathBuf,
+    /// The append side of the `served-versions` file.
+    served_versions_writer: Mutex<ServedVersionsWriter>,
+    /// The path of the `served-versions` file.
+    served_versions_file_path: PathBuf,
     id_state_error: Mutex<Option<String>>,
     range_cache: RangeCache,
     /// Each block that a call fetches, with the claim of that call.
@@ -868,6 +885,16 @@ pub(super) fn map_path_under(
 
 /// Delete the folder `folder_path` with everything in it. A missing folder
 /// changes nothing.
+/// Whether `answered_attributes` has the length and the modified time of
+/// `source_attributes`: a file that desk renamed with no change of its bytes.
+fn has_same_file_content(
+    source_attributes: &FileServiceAttributes,
+    answered_attributes: &FileServiceAttributes,
+) -> bool {
+    answered_attributes.file_length_bytes == source_attributes.file_length_bytes
+        && answered_attributes.modified_time_unix_ns == source_attributes.modified_time_unix_ns
+}
+
 fn remove_folder_if_present(folder_path: &Path) -> io::Result<()> {
     match std::fs::remove_dir_all(folder_path) {
         Err(remove_error) if remove_error.kind() != io::ErrorKind::NotFound => Err(remove_error),
@@ -1449,6 +1476,7 @@ impl SharedSessionFolder {
         self.local_store.clear();
         for state_file_path in [
             self.ids_file_path.clone(),
+            self.served_versions_file_path.clone(),
             self.state_folder_path.join(UNOWNED_SPOOL_WRITES_FILE_NAME),
         ] {
             match std::fs::remove_file(&state_file_path) {
@@ -1645,7 +1673,7 @@ impl SharedSessionFolder {
     }
 
     /// Whether a rename over the file `to_path_names` replaces a version other
-    /// than the served version of the file ([`KeptEntries::find_served_file`]).
+    /// than the served version of the file ([`IdTable::find_served_file`]).
     /// `replaced_attributes` is the file that stands there, and `None` without
     /// one. A replaced file with the identity of `source_attributes` is the
     /// renamed file itself, and gives `false`. Example: an app reads
@@ -1665,8 +1693,7 @@ impl SharedSessionFolder {
         if is_renamed_file {
             return false;
         }
-        lock(&self.kept_entries)
-            .find_served_file(to_path_names)
+        self.find_served_file(to_path_names)
             .is_some_and(|served_file| served_file.file_version != replaced_attributes.file_version)
     }
 
@@ -2986,6 +3013,7 @@ impl SessionFolder {
         remove_folder_if_present(&state_folder_path.join(WHOLE_EDITS_FOLDER_NAME))
             .map_err(SessionFolderError::StateFolder)?;
         let ids_file_path = state_folder_path.join("ids");
+        let served_versions_file_path = id_table::resolve_served_versions_file_path(&ids_file_path);
         let id_table = IdTable::open(&ids_file_path).map_err(SessionFolderError::StateFolder)?;
         let ids_append_file =
             id_table::open_append_file(&ids_file_path).map_err(SessionFolderError::StateFolder)?;
@@ -3023,6 +3051,12 @@ impl SessionFolder {
             id_table: Arc::clone(&id_table),
             id_append_lock: Mutex::new(Some(ids_append_file)),
             ids_file_path,
+            served_versions_writer: Mutex::new(ServedVersionsWriter {
+                append_file: None,
+                is_file_behind: false,
+                write_failure_warning: WarningRateLimiter::new(),
+            }),
+            served_versions_file_path,
             id_state_error: Mutex::new(None),
             range_cache,
             in_flight_range_fetches: Mutex::new(HashMap::new()),
@@ -3672,13 +3706,22 @@ impl SessionFolder {
         self.shared.change_queue.close();
     }
 
-    /// Join background threads and compact the id file. The caller holds the state lease write guard.
+    /// Join background threads and compact the `served-versions` file and the
+    /// id file. The caller holds the state lease write guard.
     fn finish_stopping_handles(&self) {
         self.shared.join_watch_reader();
         self.shared.join_read_ahead_threads();
         if let Some(sender_handle) = lock(&self.shared.sender_thread_handle).take() {
             let _ = sender_handle.join();
         }
+        let mut served_versions_writer = lock(&self.shared.served_versions_writer);
+        if let Err(write_error) = self
+            .shared
+            .rewrite_served_versions_file(&mut served_versions_writer)
+        {
+            tracing::warn!("the session folder served versions did not compact: {write_error}");
+        }
+        drop(served_versions_writer);
         lock(&self.shared.id_append_lock).take();
         if lock(&self.shared.id_state_error).is_some() {
             tracing::warn!("the session folder ids remain untouched after a failed restore");
@@ -3686,7 +3729,7 @@ impl SessionFolder {
         }
         let (snapshot, _) = lock(&self.shared.id_table).render_rewrite_text();
         if let Err(write_error) =
-            id_table::write_rewritten_ids_file(&self.shared.ids_file_path, &snapshot)
+            id_table::write_rewritten_file(&self.shared.ids_file_path, &snapshot)
         {
             tracing::warn!("the session folder ids did not compact: {write_error}");
         }
@@ -4049,15 +4092,19 @@ impl SessionFolder {
                     &answer.attributes,
                 )?;
             }
-            let mut kept = lock(&self.shared.kept_entries);
-            kept.settle_own_attributes_change(
+            lock(&self.shared.kept_entries).settle_own_change(
                 &path_names,
-                &answer.attributes,
-                answer.replaced_version.as_deref(),
+                Some(&answer.attributes),
                 connection_generation,
                 started,
             );
-            drop(kept);
+            if let Some(replaced_version) = &answer.replaced_version {
+                self.shared.record_served_file_if_served_at(
+                    &path_names,
+                    &answer.attributes,
+                    replaced_version,
+                );
+            }
             drop(path_guard);
             return Ok(self.present_attributes(&path_names, answer.attributes));
         }
@@ -4096,6 +4143,14 @@ impl SessionFolder {
         }
         let attributes = self.create_named_file(&path_names, unix_mode)?;
         let entry_id = self.shared.assign_entry_id(parent_entry_id, entry_name)?;
+        if self
+            .shared
+            .outbox
+            .entry_meta_for_path(&path_names)
+            .is_none()
+        {
+            self.shared.record_served_file(&path_names, &attributes);
+        }
         Ok(FoundEntry {
             entry_id,
             attributes: self.present_attributes(&path_names, attributes),
@@ -4498,6 +4553,7 @@ impl SessionFolder {
                 connection_generation,
                 started,
             );
+            self.shared.forget_served_file(&path_names);
             self.shared
                 .spool
                 .remove_subtree(&path_names)
@@ -6319,8 +6375,7 @@ impl SharedSessionFolder {
         outbox_reservation: outbox::OutboxSubtreeReservation,
     ) -> Result<(), SessionFolderError> {
         let source_attributes = &pending_rename.source_attributes;
-        let has_same_content = attributes.file_length_bytes == source_attributes.file_length_bytes
-            && attributes.modified_time_unix_ns == source_attributes.modified_time_unix_ns;
+        let has_same_content = has_same_file_content(source_attributes, attributes);
         let replaced_version = &source_attributes.file_version;
         let new_version = if has_same_content {
             &attributes.file_version
@@ -6378,7 +6433,13 @@ impl SharedSessionFolder {
             pending_rename.new_parent_entry_id,
             &pending_rename.new_entry_name,
             pending_rename.replaced_entry_id,
-        )
+        )?;
+        self.settle_renamed_served_file(
+            &pending_rename.to_path_names,
+            source_attributes,
+            attributes,
+        );
+        Ok(())
     }
 
     /// Move the cached blocks of the file that `pending_rename` moved to its new
@@ -6471,6 +6532,138 @@ impl SharedSessionFolder {
         self.persist_pending_id_lines_locked(&mut writer)
     }
 
+    /// The served version of the file at `path_names`
+    /// ([`IdTable::find_served_file`]).
+    fn find_served_file(&self, path_names: &[String]) -> Option<ServedFile> {
+        lock(&self.id_table).find_served_file(path_names).cloned()
+    }
+
+    /// Keep `attributes` as the served version of the file at `path_names`
+    /// ([`IdTable::record_served_file`]), and write the change to the
+    /// `served-versions` file ([`persist_served_lines`](Self::persist_served_lines)).
+    fn record_served_file(&self, path_names: &[String], attributes: &FileServiceAttributes) {
+        lock(&self.id_table).record_served_file(path_names, attributes);
+        self.persist_served_lines();
+    }
+
+    /// Keep `attributes` as the served version of the file at `path_names`
+    /// only when its served version is `served_version`
+    /// ([`IdTable::record_served_file_if_served_at`]), and write the change to
+    /// the `served-versions` file.
+    fn record_served_file_if_served_at(
+        &self,
+        path_names: &[String],
+        attributes: &FileServiceAttributes,
+        served_version: &str,
+    ) {
+        lock(&self.id_table).record_served_file_if_served_at(
+            path_names,
+            attributes,
+            served_version,
+        );
+        self.persist_served_lines();
+    }
+
+    /// Forget the served version of the file at `path_names`
+    /// ([`IdTable::forget_served_file`]), and write the change to the
+    /// `served-versions` file.
+    fn forget_served_file(&self, path_names: &[String]) {
+        lock(&self.id_table).forget_served_file(path_names);
+        self.persist_served_lines();
+    }
+
+    /// Settle the served version of the file that the viewer's own rename put
+    /// at `to_path_names`, which desk answered with `attributes`. The served
+    /// version moves to `attributes` only when it is the version the rename
+    /// started from, `source_attributes`, and the renamed file kept the length
+    /// and the modified time of that version ([`has_same_file_content`]).
+    /// Every other served version stays.
+    ///
+    /// Example: an app read `notes.txt` at `version-1`, desk then holds
+    /// `version-2`, and the app renames `notes.txt` to `notes.bak`: the
+    /// served version of `notes.bak` stays `version-1`, so the app's next save
+    /// finds the file changed on desk.
+    fn settle_renamed_served_file(
+        &self,
+        to_path_names: &[String],
+        source_attributes: &FileServiceAttributes,
+        attributes: &FileServiceAttributes,
+    ) {
+        if has_same_file_content(source_attributes, attributes) {
+            self.record_served_file_if_served_at(
+                to_path_names,
+                attributes,
+                &source_attributes.file_version,
+            );
+        }
+    }
+
+    /// Append the queued lines of the `served-versions` file, with no disk
+    /// sync, and rewrite the file whole when it grows past its limit or when a
+    /// failed write left it behind. A failed write goes to the log at most once
+    /// per warning interval. The served versions stay in memory, and the next
+    /// write rewrites the file whole.
+    fn persist_served_lines(&self) {
+        let mut writer = lock(&self.served_versions_writer);
+        let lines = lock(&self.id_table).take_pending_served_lines();
+        if lines.is_empty() && !writer.is_file_behind {
+            return;
+        }
+        if let Err(write_error) = self.write_served_lines(&mut writer, &lines) {
+            writer.is_file_behind = true;
+            writer.append_file = None;
+            if writer
+                .write_failure_warning
+                .record_warning_if_due(Instant::now())
+            {
+                tracing::warn!(%write_error, "the session folder served versions were not written");
+            }
+        }
+    }
+
+    /// Append `lines` to the `served-versions` file through `writer`, or
+    /// rewrite the file whole when it is behind or grows past its limit.
+    ///
+    /// # Errors
+    /// The `io` error of opening, writing or rewriting the file.
+    fn write_served_lines(
+        &self,
+        writer: &mut ServedVersionsWriter,
+        lines: &[String],
+    ) -> io::Result<()> {
+        if !writer.is_file_behind {
+            if writer.append_file.is_none() {
+                writer.append_file =
+                    Some(id_table::open_append_file(&self.served_versions_file_path)?);
+            }
+            let append_file = writer
+                .append_file
+                .as_mut()
+                .expect("the served versions append file is open");
+            append_file.write_all(lines.concat().as_bytes())?;
+            let needs_rewrite = lock(&self.id_table).note_served_lines_appended(lines.len());
+            if !needs_rewrite {
+                return Ok(());
+            }
+        }
+        self.rewrite_served_versions_file(writer)
+    }
+
+    /// Rewrite the `served-versions` file whole from the served versions in
+    /// the id table ([`IdTable::render_served_rewrite_text`]). The next append
+    /// opens the new file.
+    ///
+    /// # Errors
+    /// The `io` error of writing or renaming the file.
+    fn rewrite_served_versions_file(&self, writer: &mut ServedVersionsWriter) -> io::Result<()> {
+        writer.append_file = None;
+        let (file_text, line_count) = lock(&self.id_table).render_served_rewrite_text();
+        id_table::write_rewritten_file(&self.served_versions_file_path, &file_text)?;
+        lock(&self.id_table).note_served_rewritten(line_count);
+        writer.is_file_behind = false;
+        Ok(())
+    }
+
     /// Restore the id table from the durable file after a failed id write.
     fn restore_id_table_after_write_failure(&self) -> Result<(), SessionFolderError> {
         match IdTable::open(&self.ids_file_path) {
@@ -6518,7 +6711,7 @@ impl SharedSessionFolder {
         let (snapshot, line_count) = table.render_rewrite_text();
         drop(table);
         let previous_writer = writer.take();
-        let rewrite_result = id_table::write_rewritten_ids_file(&self.ids_file_path, &snapshot);
+        let rewrite_result = id_table::write_rewritten_file(&self.ids_file_path, &snapshot);
         if rewrite_result.is_ok() {
             lock(&self.id_table).note_rewritten(line_count);
             return Ok(());
@@ -6765,7 +6958,7 @@ impl SessionFolder {
     /// without the guard and must still be current on return.
     ///
     /// The base is the edit that waits for the file, else the served version of
-    /// the file ([`KeptEntries::find_served_file`]), else the version on desk.
+    /// the file ([`IdTable::find_served_file`]), else the version on desk.
     /// Example: an app reads `version-1`, desk then holds `version-2`, and the
     /// app writes: the edit starts from `version-1`, and its send finds the file
     /// changed on desk.
@@ -6802,9 +6995,7 @@ impl SessionFolder {
                 let is_current = read_path_names == path_names
                     && lock(&self.shared.kept_entries).is_path_unchanged(&path_names, started);
                 if is_current {
-                    let served_file = lock(&self.shared.kept_entries)
-                        .find_served_file(&path_names)
-                        .cloned();
+                    let served_file = self.shared.find_served_file(&path_names);
                     return match served_file {
                         Some(served_file) => edit_spool(
                             &path_names,
@@ -7438,7 +7629,7 @@ impl SessionFolder {
                     (Some(edit), base_length, base_version, logical_length)
                 }
                 None if attempt_count > MAX_ONE_VERSION_ATTEMPT_COUNT => {
-                    lock(&self.shared.kept_entries).forget_served_file(path_names);
+                    self.shared.forget_served_file(path_names);
                     return self.read_present_range(
                         path_names,
                         start_offset_byte_count,
@@ -7551,7 +7742,7 @@ impl SessionFolder {
     }
 
     /// Keep `served_attributes` as the served version of the file at
-    /// `path_names` ([`KeptEntries::record_served_file`]): the version whose
+    /// `path_names` ([`IdTable::record_served_file`]): the version whose
     /// bytes a read that used no local edit gave. `None` keeps nothing.
     fn record_served_read(
         &self,
@@ -7559,7 +7750,8 @@ impl SessionFolder {
         served_attributes: Option<&FileServiceAttributes>,
     ) {
         if let Some(served_attributes) = served_attributes {
-            lock(&self.shared.kept_entries).record_served_file(path_names, served_attributes);
+            self.shared
+                .record_served_file(path_names, served_attributes);
         }
     }
 
@@ -8174,6 +8366,7 @@ fn finish_outbox_save(
                 saved_file.connection_generation,
                 saved_file.started,
             );
+            shared.record_served_file(path, &saved_file.attributes);
             saved_file.attributes.file_version.as_str()
         }
         None => {

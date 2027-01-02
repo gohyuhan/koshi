@@ -117,7 +117,10 @@ fn spawn_fake_session(
                 connection
                     .send(&IpcResponse {
                         request_id: Some(2),
-                        answer_result: IpcResult::DownloadListed { transfer_entries },
+                        answer_result: IpcResult::DownloadListed {
+                            transfer_entries,
+                            session_os_family: OsFamily::get_own(),
+                        },
                     })
                     .expect("answer the request");
                 let Ok(TransferReceiverFrame::HeldPrefixes { held_prefixes }) = connection.recv()
@@ -771,22 +774,96 @@ fn a_requested_path_that_ends_in_no_name_is_refused_before_the_request() {
 }
 
 #[test]
-fn requested_names_are_the_last_name_after_a_slash_and_after_either_separator() {
-    assert_eq!(list_requested_names("report.pdf"), ["report.pdf"]);
-    assert_eq!(list_requested_names("docs/report.pdf/"), ["report.pdf"]);
-    assert_eq!(list_requested_names("docs/./"), ["docs"]);
-    assert_eq!(
-        list_requested_names("C:\\Users\\a\\x.txt"),
-        ["C:\\Users\\a\\x.txt", "x.txt"]
-    );
-    assert_eq!(list_requested_names("/home/user/a\\b"), ["a\\b", "b"]);
-    for unnamed_path in [".", "/", "", "docs/..", "..", "./"] {
+fn the_requested_name_is_the_last_name_by_the_path_rule_of_the_session_system() {
+    for session_os_family in [OsFamily::Posix, OsFamily::Windows] {
         assert_eq!(
-            list_requested_names(unnamed_path),
-            Vec::<&str>::new(),
-            "{unnamed_path}"
+            find_requested_name("report.pdf", session_os_family),
+            Some("report.pdf")
         );
+        assert_eq!(
+            find_requested_name("docs/report.pdf/", session_os_family),
+            Some("report.pdf")
+        );
+        assert_eq!(
+            find_requested_name("docs/./", session_os_family),
+            Some("docs")
+        );
+        for unnamed_path in [".", "/", "", "docs/..", "..", "./"] {
+            assert_eq!(
+                find_requested_name(unnamed_path, session_os_family),
+                None,
+                "{unnamed_path} on {session_os_family:?}"
+            );
+        }
     }
+    assert_eq!(
+        find_requested_name("C:\\Users\\a\\x.txt", OsFamily::Windows),
+        Some("x.txt")
+    );
+    assert_eq!(
+        find_requested_name("C:\\Users\\a\\x.txt", OsFamily::Posix),
+        Some("C:\\Users\\a\\x.txt")
+    );
+    assert_eq!(
+        find_requested_name("/srv/backup\\.bash_profile", OsFamily::Posix),
+        Some("backup\\.bash_profile")
+    );
+    assert_eq!(
+        find_requested_name("/srv/backup\\.bash_profile", OsFamily::Windows),
+        Some(".bash_profile")
+    );
+    assert_eq!(find_requested_name("docs\\..", OsFamily::Windows), None);
+    assert_eq!(
+        find_requested_name("docs\\..", OsFamily::Posix),
+        Some("docs\\..")
+    );
+    assert_eq!(find_requested_name("a\\.", OsFamily::Posix), Some("a\\."));
+    assert_eq!(find_requested_name("a\\.", OsFamily::Windows), Some("a"));
+}
+
+#[test]
+fn a_top_level_entry_of_a_posix_session_carries_the_name_after_the_last_slash_only() {
+    let build_file_entry = |relative_path: &str| TransferEntry {
+        relative_path: relative_path.to_string(),
+        entry_kind: TransferEntryKind::File,
+        byte_count: 1,
+        is_owner_executable: false,
+        modified_unix_ms: None,
+    };
+    let remote_paths = ["/srv/backup\\.bash_profile".to_string()];
+
+    assert_eq!(
+        find_unrequested_top_level_entry(
+            &remote_paths,
+            OsFamily::Posix,
+            &[build_file_entry(".bash_profile")]
+        ),
+        Some(".bash_profile".to_string())
+    );
+    assert_eq!(
+        find_unrequested_top_level_entry(
+            &remote_paths,
+            OsFamily::Posix,
+            &[build_file_entry("backup\\.bash_profile")]
+        ),
+        None
+    );
+    assert_eq!(
+        find_unrequested_top_level_entry(
+            &remote_paths,
+            OsFamily::Windows,
+            &[build_file_entry(".bash_profile")]
+        ),
+        None
+    );
+    assert_eq!(
+        find_unrequested_top_level_entry(
+            &remote_paths,
+            OsFamily::Windows,
+            &[build_file_entry("backup\\.bash_profile")]
+        ),
+        Some("backup\\.bash_profile".to_string())
+    );
 }
 
 #[test]
@@ -803,6 +880,7 @@ fn a_top_level_entry_matches_its_path_or_the_free_name_of_a_repeated_name() {
     assert_eq!(
         find_unrequested_top_level_entry(
             &remote_paths,
+            OsFamily::Posix,
             &[
                 build_file_entry("report.pdf"),
                 build_file_entry("report (2).pdf")
@@ -813,12 +891,17 @@ fn a_top_level_entry_matches_its_path_or_the_free_name_of_a_repeated_name() {
     assert_eq!(
         find_unrequested_top_level_entry(
             &remote_paths,
+            OsFamily::Posix,
             &[build_file_entry("report.pdf"), build_file_entry(".bashrc")]
         ),
         Some(".bashrc".to_string())
     );
     assert_eq!(
-        find_unrequested_top_level_entry(&remote_paths, &[build_file_entry("report.pdf")]),
+        find_unrequested_top_level_entry(
+            &remote_paths,
+            OsFamily::Posix,
+            &[build_file_entry("report.pdf")]
+        ),
         Some("1 top-level entries for 2 paths".to_string())
     );
 }
@@ -1302,6 +1385,7 @@ fn a_retried_requested_download_restarts_a_partial_file_whose_bytes_changed_afte
                 request_id: Some(2),
                 answer_result: IpcResult::DownloadListed {
                     transfer_entries: report_entries,
+                    session_os_family: OsFamily::get_own(),
                 },
             })
             .expect("answer");
@@ -1408,6 +1492,7 @@ fn a_requested_download_naming_a_link_timeout_writes_keepalive_frames_after_its_
                 request_id: Some(2),
                 answer_result: IpcResult::DownloadListed {
                     transfer_entries: transfer_inventory.list_transfer_entries().to_vec(),
+                    session_os_family: OsFamily::get_own(),
                 },
             })
             .expect("answer the request");

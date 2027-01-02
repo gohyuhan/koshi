@@ -1,5 +1,5 @@
 //! Tests for the id table: assignment, touch order, eviction, load,
-//! and the `ids` file.
+//! the `ids` file, the served versions, and the `served-versions` file.
 
 use std::path::PathBuf;
 
@@ -283,7 +283,7 @@ fn rewrite_whole_file_holds_live_ids_in_use_order() {
     let third_id = test_table.table.assign_entry_id(ROOT_ENTRY_ID, "c.rs");
     test_table.table.touch_entry(first_id);
     let (rewrite_text, rewrite_line_count) = test_table.table.render_rewrite_text();
-    write_rewritten_ids_file(&test_table.ids_file_path, &rewrite_text).expect("the rewrite runs");
+    write_rewritten_file(&test_table.ids_file_path, &rewrite_text).expect("the rewrite runs");
     test_table.table.note_rewritten(rewrite_line_count);
     let file_text = std::fs::read_to_string(&test_table.ids_file_path).expect("the ids file reads");
     let mut entry_ids_in_order: Vec<u64> = Vec::new();
@@ -419,4 +419,332 @@ fn move_over_a_folder_removes_the_replaced_subtree_and_reload_keeps_the_moved_id
         Some(vec!["destination".to_string()])
     );
     assert_eq!(reloaded.get_path_names(replaced_child_id), None);
+}
+
+/// The attributes of a regular file of 11 bytes, mode 0644, at
+/// `file_version`.
+fn build_file_attributes(file_version: &str) -> FileServiceAttributes {
+    FileServiceAttributes {
+        entry_kind: FileEntryKind::RegularFile,
+        file_length_bytes: 11,
+        file_version: file_version.to_string(),
+        unix_mode: 0o644,
+        modified_time_unix_ns: 42,
+        entry_identity_key: String::new(),
+    }
+}
+
+/// The served version of `build_file_attributes(file_version)`.
+fn build_served_file(file_version: &str) -> ServedFile {
+    ServedFile {
+        file_version: file_version.to_string(),
+        file_length_bytes: 11,
+        unix_mode: 0o644,
+    }
+}
+
+/// The path names of `names`.
+fn build_path_names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_string()).collect()
+}
+
+/// Append the pending `ids` lines and the pending served lines of
+/// `test_table` to their files.
+fn append_every_pending_line(test_table: &mut TestIdTable) {
+    append_pending_lines(
+        &test_table.ids_file_path,
+        &test_table.table.take_pending_append_lines(),
+    );
+    append_pending_lines(
+        &resolve_served_versions_file_path(&test_table.ids_file_path),
+        &test_table.table.take_pending_served_lines(),
+    );
+}
+
+#[test]
+fn a_served_version_follows_the_last_record_a_forget_and_a_folder() {
+    let mut test_table = open_test_table();
+    let notes_path = build_path_names(&["notes.txt"]);
+    assert_eq!(test_table.table.find_served_file(&notes_path), None);
+    test_table
+        .table
+        .record_served_file(&notes_path, &build_file_attributes("v1"));
+    assert_eq!(test_table.table.find_served_file(&notes_path), None);
+    assert!(test_table.table.take_pending_served_lines().is_empty());
+
+    test_table.table.assign_entry_id(ROOT_ENTRY_ID, "notes.txt");
+    test_table
+        .table
+        .record_served_file(&notes_path, &build_file_attributes("v1"));
+    assert_eq!(
+        test_table.table.find_served_file(&notes_path),
+        Some(&build_served_file("v1"))
+    );
+    test_table
+        .table
+        .record_served_file(&notes_path, &build_file_attributes("v1"));
+    assert_eq!(test_table.table.take_pending_served_lines().len(), 1);
+
+    test_table.table.forget_served_file(&notes_path);
+    assert_eq!(test_table.table.find_served_file(&notes_path), None);
+    test_table
+        .table
+        .record_served_file(&notes_path, &build_file_attributes("v2"));
+    test_table.table.record_served_file(
+        &notes_path,
+        &FileServiceAttributes {
+            entry_kind: FileEntryKind::Directory,
+            ..build_file_attributes("v3")
+        },
+    );
+    assert_eq!(test_table.table.find_served_file(&notes_path), None);
+    assert_eq!(test_table.table.take_pending_served_lines().len(), 3);
+}
+
+#[test]
+fn a_served_version_moves_on_a_change_only_from_the_version_it_started_at() {
+    let mut test_table = open_test_table();
+    let read_path = build_path_names(&["notes.txt"]);
+    let unread_path = build_path_names(&["other.txt"]);
+    test_table.table.assign_entry_id(ROOT_ENTRY_ID, "notes.txt");
+    test_table.table.assign_entry_id(ROOT_ENTRY_ID, "other.txt");
+    test_table
+        .table
+        .record_served_file(&read_path, &build_file_attributes("version-1"));
+
+    test_table.table.record_served_file_if_served_at(
+        &read_path,
+        &build_file_attributes("version-2-mode"),
+        "version-2",
+    );
+    assert_eq!(
+        test_table.table.find_served_file(&read_path),
+        Some(&build_served_file("version-1"))
+    );
+    test_table.table.record_served_file_if_served_at(
+        &unread_path,
+        &build_file_attributes("version-1-mode"),
+        "version-1",
+    );
+    assert_eq!(test_table.table.find_served_file(&unread_path), None);
+
+    test_table.table.record_served_file_if_served_at(
+        &read_path,
+        &build_file_attributes("version-1-mode"),
+        "version-1",
+    );
+    assert_eq!(
+        test_table.table.find_served_file(&read_path),
+        Some(&build_served_file("version-1-mode"))
+    );
+}
+
+#[test]
+fn a_served_version_stays_with_its_id_through_a_move_and_leaves_with_its_id() {
+    let mut test_table = open_test_table();
+    let notes_id = test_table.table.assign_entry_id(ROOT_ENTRY_ID, "notes.txt");
+    let other_id = test_table.table.assign_entry_id(ROOT_ENTRY_ID, "other.txt");
+    test_table.table.record_served_file(
+        &build_path_names(&["notes.txt"]),
+        &build_file_attributes("v1"),
+    );
+    test_table.table.record_served_file(
+        &build_path_names(&["other.txt"]),
+        &build_file_attributes("v9"),
+    );
+
+    test_table
+        .table
+        .move_entry_id(notes_id, ROOT_ENTRY_ID, "other.txt")
+        .expect("the id moves");
+
+    assert_eq!(
+        test_table
+            .table
+            .find_served_file(&build_path_names(&["other.txt"])),
+        Some(&build_served_file("v1"))
+    );
+    assert!(!test_table
+        .table
+        .served_file_by_entry_id
+        .contains_key(&other_id));
+    test_table.table.remove_entry_subtree(notes_id);
+    assert!(test_table.table.served_file_by_entry_id.is_empty());
+}
+
+#[test]
+fn the_first_of_4097_read_files_keeps_its_served_version() {
+    let mut test_table = open_test_table();
+    for file_index in 0..=4096 {
+        let file_name = format!("file-{file_index}");
+        test_table.table.assign_entry_id(ROOT_ENTRY_ID, &file_name);
+        test_table.table.record_served_file(
+            &build_path_names(&[&file_name]),
+            &build_file_attributes(&format!("v{file_index}")),
+        );
+    }
+
+    assert_eq!(
+        test_table
+            .table
+            .find_served_file(&build_path_names(&["file-0"])),
+        Some(&build_served_file("v0"))
+    );
+    assert_eq!(test_table.table.served_file_by_entry_id.len(), 4097);
+}
+
+#[test]
+fn the_served_versions_come_back_after_a_reopen_and_a_line_of_a_gone_id_is_skipped() {
+    let mut test_table = open_test_table();
+    test_table.table.assign_entry_id(ROOT_ENTRY_ID, "kept.txt");
+    let forgotten_id = test_table
+        .table
+        .assign_entry_id(ROOT_ENTRY_ID, "forgotten.txt");
+    let gone_id = test_table.table.assign_entry_id(ROOT_ENTRY_ID, "gone.txt");
+    for (file_name, file_version) in [
+        ("kept.txt", "v1"),
+        ("forgotten.txt", "v2"),
+        ("gone.txt", "v3"),
+        ("kept.txt", "v4"),
+    ] {
+        test_table.table.record_served_file(
+            &build_path_names(&[file_name]),
+            &build_file_attributes(file_version),
+        );
+    }
+    test_table
+        .table
+        .forget_served_file(&build_path_names(&["forgotten.txt"]));
+    test_table.table.remove_entry_subtree(gone_id);
+    append_every_pending_line(&mut test_table);
+
+    let reopened_table = IdTable::open(&test_table.ids_file_path).expect("the table opens");
+
+    assert_eq!(
+        reopened_table.find_served_file(&build_path_names(&["kept.txt"])),
+        Some(&build_served_file("v4"))
+    );
+    assert_eq!(
+        reopened_table.find_served_file(&build_path_names(&["forgotten.txt"])),
+        None
+    );
+    assert!(!reopened_table
+        .served_file_by_entry_id
+        .contains_key(&forgotten_id));
+    assert!(!reopened_table
+        .served_file_by_entry_id
+        .contains_key(&gone_id));
+    assert_eq!(reopened_table.served_file_by_entry_id.len(), 1);
+    assert_eq!(reopened_table.served_line_count_in_file, 5);
+}
+
+#[test]
+fn a_cut_last_served_line_is_dropped_and_the_file_ends_on_its_last_whole_line() {
+    let mut test_table = open_test_table();
+    test_table.table.assign_entry_id(ROOT_ENTRY_ID, "notes.txt");
+    test_table.table.record_served_file(
+        &build_path_names(&["notes.txt"]),
+        &build_file_attributes("v1"),
+    );
+    append_every_pending_line(&mut test_table);
+    let served_versions_file_path = resolve_served_versions_file_path(&test_table.ids_file_path);
+    let whole_text = std::fs::read_to_string(&served_versions_file_path).expect("the file reads");
+    append_pending_lines(
+        &served_versions_file_path,
+        &["{\"served_entry_id\":2,\"file_vers".to_string()],
+    );
+
+    let reopened_table = IdTable::open(&test_table.ids_file_path).expect("the table opens");
+
+    assert_eq!(
+        reopened_table.find_served_file(&build_path_names(&["notes.txt"])),
+        Some(&build_served_file("v1"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(&served_versions_file_path).expect("the file reads"),
+        whole_text
+    );
+}
+
+#[test]
+fn a_malformed_served_versions_file_drops_every_served_version_and_keeps_every_id() {
+    let mut test_table = open_test_table();
+    let notes_id = test_table.table.assign_entry_id(ROOT_ENTRY_ID, "notes.txt");
+    test_table.table.record_served_file(
+        &build_path_names(&["notes.txt"]),
+        &build_file_attributes("v1"),
+    );
+    append_every_pending_line(&mut test_table);
+    let served_versions_file_path = resolve_served_versions_file_path(&test_table.ids_file_path);
+    append_pending_lines(
+        &served_versions_file_path,
+        &["{\"served_entry_id\":\"two\"}\n".to_string()],
+    );
+
+    let reopened_table = IdTable::open(&test_table.ids_file_path).expect("the table opens");
+
+    assert_eq!(
+        reopened_table.find_entry_id_by_path(&build_path_names(&["notes.txt"])),
+        Some(notes_id)
+    );
+    assert!(reopened_table.served_file_by_entry_id.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&served_versions_file_path).expect("the file reads"),
+        ""
+    );
+}
+
+#[test]
+fn an_id_table_that_starts_empty_after_a_malformed_line_keeps_no_served_version() {
+    let mut test_table = open_test_table();
+    test_table.table.assign_entry_id(ROOT_ENTRY_ID, "notes.txt");
+    test_table.table.record_served_file(
+        &build_path_names(&["notes.txt"]),
+        &build_file_attributes("v1"),
+    );
+    append_every_pending_line(&mut test_table);
+    append_pending_lines(&test_table.ids_file_path, &["not json\n".to_string()]);
+
+    let reopened_table = IdTable::open(&test_table.ids_file_path).expect("the table opens");
+
+    assert!(reopened_table.served_file_by_entry_id.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(resolve_served_versions_file_path(&test_table.ids_file_path))
+            .expect("the file reads"),
+        ""
+    );
+}
+
+#[test]
+fn a_served_versions_file_rewrites_whole_past_twice_its_served_count_and_the_slack() {
+    let mut test_table = open_test_table();
+    test_table.table.assign_entry_id(ROOT_ENTRY_ID, "notes.txt");
+    let notes_path = build_path_names(&["notes.txt"]);
+    test_table
+        .table
+        .record_served_file(&notes_path, &build_file_attributes("v1"));
+    assert!(!test_table
+        .table
+        .note_served_lines_appended(2 + REWRITE_LINE_SLACK_COUNT));
+    assert!(test_table.table.note_served_lines_appended(1));
+
+    test_table
+        .table
+        .record_served_file(&notes_path, &build_file_attributes("v2"));
+    let (rewrite_text, rewrite_line_count) = test_table.table.render_served_rewrite_text();
+    test_table.table.note_served_rewritten(rewrite_line_count);
+
+    assert_eq!(
+        rewrite_text,
+        format!(
+            "{{\"served_entry_id\":{},\"file_version\":\"v2\",\"file_length_bytes\":11,\"unix_mode\":420}}\n",
+            test_table
+                .table
+                .find_entry_id_by_path(&notes_path)
+                .expect("notes.txt has an id")
+        )
+    );
+    assert_eq!(rewrite_line_count, 1);
+    assert!(test_table.table.take_pending_served_lines().is_empty());
+    assert_eq!(test_table.table.served_line_count_in_file, 1);
 }

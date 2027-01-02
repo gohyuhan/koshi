@@ -702,6 +702,7 @@ fn the_plan_asks_about_a_clicked_file_only_for_what_the_screen_and_the_name_show
         server_reference: "desk".to_string(),
         is_named_on_screen: true,
         session_path: None,
+        session_os_family: OsFamily::Posix,
     };
     for file_name in ["setup.command", "notes.md"] {
         assert_eq!(
@@ -1036,6 +1037,7 @@ fn a_program_question_names_the_server_the_session_path_and_where_a_link_leads()
         server_reference: "desk".to_string(),
         is_named_on_screen: true,
         session_path: Some("/home/user/run".to_string()),
+        session_os_family: OsFamily::Posix,
     };
     assert_eq!(
         format_program_question_text(
@@ -1065,6 +1067,7 @@ fn a_clicked_address_takes_the_checks_of_an_address_a_pane_opens() {
             server_reference: "desk".to_string(),
             is_named_on_screen,
             session_path: None,
+            session_os_family: OsFamily::Posix,
         };
         build_viewer_open_plan(
             &ViewerOpenSituation {

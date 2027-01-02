@@ -1,5 +1,6 @@
 //! Device-query replies: the handlers for Device Attributes (DA1 `CSI c`,
-//! DA2 `CSI > c`, DA3 `CSI = c`), Device Status Report (DSR `CSI 5/6 n` and
+//! DA2 `CSI > c`, DA3 `CSI = c`), the terminal name and version (XTVERSION
+//! `CSI > q`), Device Status Report (DSR `CSI 5/6 n` and
 //! the DEC forms `CSI ? Ps n` — cursor position, printer, UDK, keyboard,
 //! locator, macro space, checksum, data integrity, multi-session), and mode
 //! reports (DECRQM `CSI ? Ps $ p`, ANSI RQM `CSI Ps $ p`).
@@ -8,7 +9,7 @@
 //! queue; the runtime drains the queue and writes it back into the pane's
 //! PTY. Reply formats follow the xterm control-sequence reference (DECRPM
 //! values, the DA parameter lists, the page-less DECXCPR form, the DECRPTUI
-//! unit-id report) and, for the printer status, the DEC VT510 manual's "no
+//! unit-id report, the XTVERSION report) and, for the printer status, the DEC VT510 manual's "no
 //! printer" report.
 
 use crate::state::{MouseEncoding, MouseTracking, Screen, TerminalState};
@@ -235,6 +236,19 @@ impl TerminalState {
         }
         self.device_query_replies
             .extend_from_slice(b"\x1bP!|00000000\x1b\\");
+    }
+
+    /// Reply to XTVERSION (`CSI > q` / `CSI > 0 q`): queue
+    /// `DCS > | koshi VERSION ST`, where `VERSION` is this crate's version.
+    /// Version `0.7.0` queues `ESC P > | koshi 0.7.0 ESC \`. A nonzero
+    /// parameter gets no reply.
+    pub(super) fn report_terminal_version(&mut self, csi_parameters: &vte::Params) {
+        if get_first_parameter_number(csi_parameters).unwrap_or(0) != 0 {
+            return;
+        }
+        let device_reply_bytes = format!("\x1bP>|koshi {}\x1b\\", env!("CARGO_PKG_VERSION"));
+        self.device_query_replies
+            .extend_from_slice(device_reply_bytes.as_bytes());
     }
 
     /// Reply to a DEC-form Device Status Report (`CSI ? Ps n`):

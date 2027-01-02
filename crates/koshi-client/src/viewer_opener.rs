@@ -41,6 +41,7 @@ use koshi_ipc::protocol::{
     ViewerOpenOptions, ViewerOpenOutcome, ViewerOpenRefusal, ViewerOpenTarget,
 };
 use koshi_ipc::router::{RouterRequestKind, RouterResult};
+use koshi_ipc::transfer::OsFamily;
 use koshi_link::ipc_client;
 use koshi_link::remote_client::SavedServerHandle;
 use koshi_link::router_client::submit_router_request;
@@ -262,6 +263,8 @@ pub(crate) struct ClickedTargetFacts {
     /// The path of a file or folder target on the session machine, such as
     /// `/home/user/run.sh`, or `None` for a URL.
     pub(crate) session_path: Option<String>,
+    /// The system the session runs on, which says how `session_path` reads.
+    pub(crate) session_os_family: OsFamily,
 }
 
 /// What the plan of one open request reads about this terminal, beside the

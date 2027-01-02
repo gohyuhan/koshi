@@ -170,19 +170,6 @@ fn a_paste_equal_to_the_clipboard_text_up_to_line_ends_and_trailing_blanks_is_th
 }
 
 #[test]
-fn resolve_path_os_family_reads_a_drive_or_a_share_as_windows() {
-    assert_eq!(
-        resolve_path_os_family("C:\\Users\\user\\a.png"),
-        OsFamily::Windows
-    );
-    assert_eq!(
-        resolve_path_os_family("\\\\server\\share\\a.png"),
-        OsFamily::Windows
-    );
-    assert_eq!(resolve_path_os_family("/home/user/a.png"), OsFamily::Posix);
-}
-
-#[test]
 fn format_quoted_path_writes_each_quoting_of_each_family() {
     let posix_path = "/a b/it's $x.txt";
     assert_eq!(
@@ -268,7 +255,13 @@ fn a_paste_rewritten_for_a_session_of_the_same_family_keeps_each_word_quoting_an
     ];
 
     assert_eq!(
-        rewrite_paste_with_remote_paths(pasted_text, &pasted_paths, &remote_paths, OsFamily::Posix),
+        rewrite_paste_with_remote_paths(
+            pasted_text,
+            &pasted_paths,
+            &remote_paths,
+            OsFamily::Posix,
+            OsFamily::Posix
+        ),
         "cp '/home/user/uploads/x/My Docs' /home/user/uploads/x/a\\ b.log done"
     );
 }
@@ -290,7 +283,8 @@ fn a_paste_rewritten_for_a_session_of_another_family_takes_the_session_quoting()
             pasted_text,
             &pasted_paths,
             &remote_paths,
-            OsFamily::Windows
+            OsFamily::Windows,
+            OsFamily::Posix
         ),
         "/home/user/.local/state/koshi/uploads/20261127T100000Z-3f9a0c1d/my\\ file.png"
     );
@@ -305,15 +299,20 @@ fn a_rewritten_path_holding_the_end_of_a_bracketed_paste_cannot_end_it() {
     }];
     let remote_paths = vec!["/home/user/x_[201~".to_string()];
 
-    let rewritten_text =
-        rewrite_paste_with_remote_paths("/tmp/a", &pasted_paths, &remote_paths, OsFamily::Posix);
+    let rewritten_text = rewrite_paste_with_remote_paths(
+        "/tmp/a",
+        &pasted_paths,
+        &remote_paths,
+        OsFamily::Posix,
+        OsFamily::Posix,
+    );
 
     assert_eq!(rewritten_text, "/home/user/x_\\[201\\~");
     assert!(!rewritten_text.contains('\u{1b}'));
 }
 
 #[test]
-fn a_windows_path_holding_a_shell_expanded_character_is_found_and_a_posix_one_is_not() {
+fn a_shell_expanded_character_is_found_only_in_a_path_of_a_windows_session() {
     for expanded_path in [
         "C:\\up\\50%off.txt",
         "C:\\up\\a%PATH%b.txt",
@@ -322,19 +321,24 @@ fn a_windows_path_holding_a_shell_expanded_character_is_found_and_a_posix_one_is
         "\\\\server\\share\\$x.txt",
     ] {
         assert!(
-            has_windows_shell_expanded_character(expanded_path),
+            has_windows_shell_expanded_character(expanded_path, OsFamily::Windows),
             "{expanded_path:?}"
         );
     }
-    for plain_path in [
-        "C:\\up\\report&whoami.txt",
-        "C:\\up\\a b.txt",
+    for plain_path in ["C:\\up\\report&whoami.txt", "C:\\up\\a b.txt"] {
+        assert!(
+            !has_windows_shell_expanded_character(plain_path, OsFamily::Windows),
+            "{plain_path:?}"
+        );
+    }
+    for posix_path in [
         "/home/user/50%off.txt",
         "/home/user/$x.txt",
+        "C:\\up\\50%off.txt",
     ] {
         assert!(
-            !has_windows_shell_expanded_character(plain_path),
-            "{plain_path:?}"
+            !has_windows_shell_expanded_character(posix_path, OsFamily::Posix),
+            "{posix_path:?}"
         );
     }
 }

@@ -406,7 +406,7 @@ impl SessionFolder {
                     outbox_meta.base_unix_mode,
                 )),
                 None => replaced_attributes.as_ref().map(|attributes| {
-                    match lock(&shared.kept_entries).find_served_file(to_path_names) {
+                    match shared.find_served_file(to_path_names) {
                         Some(served_file) => (
                             served_file.file_version.clone(),
                             served_file.file_length_bytes,
@@ -714,6 +714,7 @@ fn create_file_on_desk(
             live_connection.connection_generation,
             started,
         );
+        shared.record_served_file(path_names, &attributes);
         Ok(Ok(attributes))
     });
     let is_file_on_desk = matches!(create_outcome, Ok(Ok(_)));
@@ -835,6 +836,7 @@ fn move_file_on_desk(
             );
         }
         drop(kept_entries);
+        shared.settle_renamed_served_file(to_path_names, &moved_file.attributes, &attributes);
         Ok(MoveOutcome::Moved(attributes))
     })
 }
@@ -933,6 +935,7 @@ pub(super) fn send_deletion(
                             live_connection.connection_generation,
                             started,
                         );
+                        shared.forget_served_file(path_names);
                         Ok(Ok(()))
                     }
                     Err(FileServiceCallError::Refused(refusal)) => Ok(Err(refusal)),

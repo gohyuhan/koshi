@@ -1,4 +1,5 @@
-//! Unit tests for device-query replies: DA1/DA2/DA3 identity bytes, DSR
+//! Unit tests for device-query replies: DA1/DA2/DA3 identity bytes, the
+//! XTVERSION name and version, DSR
 //! operating status, CPR/DECXCPR cursor position, the DEC-form DSR family
 //! (printer/UDK/keyboard/locator/macro/checksum/integrity/session), DECRQM/RQM
 //! mode reports, version packing, and reply-queue accumulation and draining.
@@ -89,6 +90,36 @@ fn compute_version_number_cuts_a_prerelease_or_build_suffix() {
 #[test]
 fn da2_with_a_nonzero_parameter_gets_no_reply() {
     assert_eq!(collect_device_replies_for(b"\x1b[>1c"), b"");
+}
+
+#[test]
+fn xtversion_reports_the_koshi_name_and_this_build_version() {
+    let expected_device_reply_text = format!("\x1bP>|koshi {}\x1b\\", env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        collect_device_replies_for(b"\x1b[>q"),
+        expected_device_reply_text.as_bytes()
+    );
+    assert_eq!(
+        collect_device_replies_for(b"\x1b[>0q"),
+        expected_device_reply_text.as_bytes()
+    );
+}
+
+#[test]
+fn xtversion_with_a_nonzero_parameter_gets_no_reply() {
+    assert_eq!(collect_device_replies_for(b"\x1b[>1q"), b"");
+}
+
+#[test]
+fn xtversion_reply_comes_before_the_reply_to_a_following_da1() {
+    let expected_device_reply_text = format!(
+        "\x1bP>|koshi {}\x1b\\\x1b[?62;22c",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(
+        collect_device_replies_for(b"\x1b[>0q\x1b[c"),
+        expected_device_reply_text.as_bytes()
+    );
 }
 
 #[test]

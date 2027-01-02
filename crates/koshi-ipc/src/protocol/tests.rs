@@ -692,6 +692,7 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
                 is_owner_executable: false,
                 modified_unix_ms: Some(0),
             }],
+            session_os_family: OsFamily::Windows,
         },
         IpcResult::DownloadRefused {
             download_refusal: crate::transfer::DownloadRefusal::SeveralClientsCanReceive {
