@@ -1938,7 +1938,7 @@ fn unwritable_id_snapshot_stops_id_publication() {
     )
     .unwrap();
     let path = &folder.shared.ids_file_path;
-    *lock(&folder.shared.id_append_lock) = Some(std::fs::File::open(path).unwrap());
+    lock(&folder.shared.id_file_writers).ids_append_file = Some(std::fs::File::open(path).unwrap());
     let blocked_path = path.with_extension("new");
     std::fs::create_dir(&blocked_path).unwrap();
     for entry_name in ["a", "a", "b"] {
@@ -1960,7 +1960,7 @@ fn failed_append_open_leaves_no_unsaved_id() {
     .unwrap();
     let ids_path = folder.shared.ids_file_path.clone();
     let saved_ids = std::fs::read(&ids_path).unwrap();
-    *lock(&folder.shared.id_append_lock) = None;
+    lock(&folder.shared.id_file_writers).ids_append_file = None;
     std::fs::remove_file(&ids_path).unwrap();
     std::fs::create_dir(&ids_path).unwrap();
     assert!(matches!(
@@ -1978,6 +1978,64 @@ fn failed_append_open_leaves_no_unsaved_id() {
         folder.shared.resolve_entry_path_names(entry_id).unwrap(),
         ["a".to_string()]
     );
+}
+
+#[test]
+fn failed_id_write_restores_the_id_table_and_keeps_served_versions() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = SessionFolder::open(
+        directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .unwrap();
+    let notes_path_names = vec!["notes.txt".to_string()];
+    let other_path_names = vec!["other.txt".to_string()];
+    let notes_entry_id = folder
+        .shared
+        .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
+        .unwrap();
+    let served_versions_file_path = folder.shared.served_versions_file_path.clone();
+    std::fs::write(&served_versions_file_path, "").unwrap();
+    lock(&folder.shared.id_file_writers)
+        .served_versions
+        .append_file = Some(std::fs::File::open(&served_versions_file_path).unwrap());
+    folder
+        .shared
+        .record_served_file(&notes_path_names, &make_file_attributes("version-1", 4, ""));
+    let ids_path = folder.shared.ids_file_path.clone();
+    lock(&folder.shared.id_file_writers).ids_append_file =
+        Some(std::fs::File::open(&ids_path).unwrap());
+    let blocked_path = ids_path.with_extension("new");
+    std::fs::create_dir(&blocked_path).unwrap();
+    assert!(matches!(
+        folder.shared.assign_entry_id(ROOT_ENTRY_ID, "other.txt"),
+        Err(SessionFolderError::StateFolder(_))
+    ));
+    std::fs::remove_dir(&blocked_path).unwrap();
+    let expected_served_file = ServedFile {
+        file_version: "version-1".to_string(),
+        file_length_bytes: 4,
+        unix_mode: 0o644,
+    };
+    assert_eq!(
+        folder.shared.find_served_file(&notes_path_names),
+        Some(expected_served_file.clone())
+    );
+    assert_eq!(folder.shared.find_served_file(&other_path_names), None);
+    let reopened_table = IdTable::open(&ids_path).unwrap();
+    assert_eq!(
+        reopened_table.find_entry_id(ROOT_ENTRY_ID, "notes.txt"),
+        Some(notes_entry_id)
+    );
+    assert_eq!(
+        reopened_table.find_entry_id(ROOT_ENTRY_ID, "other.txt"),
+        None
+    );
+    assert_eq!(
+        reopened_table.find_served_file(&notes_path_names),
+        Some(&expected_served_file)
+    );
+    assert_eq!(reopened_table.find_served_file(&other_path_names), None);
 }
 
 #[test]
