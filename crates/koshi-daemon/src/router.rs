@@ -138,7 +138,10 @@ use koshi_ipc::endpoint::{
     ServerProgramFile,
 };
 use koshi_ipc::error::{IpcError, RemoteFile};
-use koshi_ipc::forward_stream::{ForwardStreamEngine, ForwardStreamRole};
+use koshi_ipc::forward_stream::{
+    ForwardControlAnswer, ForwardControlAskRequest, ForwardRegisterRefusal, ForwardStreamEngine,
+    ForwardStreamRole,
+};
 use koshi_ipc::plane::{self, RequestDisposition};
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, RemoteCaller};
 use koshi_ipc::remote_invites::InviteRequest;
@@ -153,14 +156,14 @@ use koshi_ipc::remote_tokens::{
 };
 use koshi_ipc::remote_wire::{
     ForwardCredential, ForwardReturn, RemoteSessionListing, RemoteSessionRow, SessionStartRefusal,
-    StartedSession, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
+    StartedSession, MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT, MAX_LIVE_TRANSFER_CONNECTION_COUNT,
 };
 use koshi_ipc::router::{
     compute_router_socket_address, is_bound_to_configured_address, resolve_router_endpoint_path,
-    resolve_router_lock_path, resolve_router_program_file_path, ControlPlane, RemoteAddressSave,
-    RemoteListenSetting, RemotePort, RemotePortClosedReason, RouterConfigFile, RouterHandshake,
-    RouterRequestKind, RouterResponse, RouterResult, SessionAddress, SessionSelector,
-    SessionServerReady, SessionServerStartDetails, DEFAULT_REMOTE_LISTEN_PORT,
+    resolve_router_lock_path, resolve_router_program_file_path, ControlPlane, RemoteAccessStatus,
+    RemoteAddressSave, RemoteListenSetting, RemotePort, RemotePortClosedReason, RouterConfigFile,
+    RouterHandshake, RouterRequestKind, RouterResponse, RouterResult, SessionAddress,
+    SessionSelector, SessionServerReady, SessionServerStartDetails, DEFAULT_REMOTE_LISTEN_PORT,
     ROUTER_PROTOCOL_VERSION, ROUTER_RESTARTING_MESSAGE,
 };
 use koshi_ipc::session_folder::SessionFolderChange;
@@ -1354,12 +1357,26 @@ impl RemoteState {
     ///
     /// # Errors
     /// [`AdmissionRefusal::RouterRestarting`] with `is_restart_pending`.
-    /// [`AdmissionRefusal::ConnectionLimitReached`] while the router holds
-    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT`] connections. The log gets a warning when
-    /// `full_capacity_warning` allows one.
-    fn check_can_register(&mut self, is_restart_pending: bool) -> Result<(), AdmissionRefusal> {
+    /// [`AdmissionRefusal::GrantConnectionLimitReached`] while the router holds
+    /// [`MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT`] connections under
+    /// `token_hash`. [`AdmissionRefusal::ConnectionLimitReached`] while the
+    /// router holds [`MAX_LIVE_REMOTE_CONNECTION_COUNT`] connections. The log
+    /// gets a warning when `full_capacity_warning` allows one.
+    fn check_can_register(
+        &mut self,
+        is_restart_pending: bool,
+        token_hash: &str,
+    ) -> Result<(), AdmissionRefusal> {
         if is_restart_pending {
             return Err(AdmissionRefusal::RouterRestarting);
+        }
+        let grant_connection_count = self
+            .admitted_remote_connections
+            .iter()
+            .filter(|remote_connection| remote_connection.token_hash == token_hash)
+            .count();
+        if grant_connection_count >= MAX_LIVE_REMOTE_CONNECTION_COUNT_PER_GRANT {
+            return Err(AdmissionRefusal::GrantConnectionLimitReached);
         }
         if self.admitted_remote_connections.len() < MAX_LIVE_REMOTE_CONNECTION_COUNT {
             return Ok(());
@@ -1396,21 +1413,19 @@ impl RemoteState {
         is_whole_machine_required: bool,
         is_restart_pending: bool,
     ) -> Result<(String, AdmittedGrant), AdmissionRefusal> {
-        let token_store = require_token_store_path(token_store_path)
-            .and_then(load_token_store)
-            .map_err(|refusal_result| {
-                tracing::warn!(?refusal_result, "a remote secret could not be checked");
-                AdmissionRefusal::NotChecked
-            })?;
         let used_at = SystemTime::now();
-        let admitted_grant = token_store
-            .find_token_grant(connection_token, used_at)
-            .filter(|admitted_grant| {
-                !is_whole_machine_required || admitted_grant.token_scope == TokenScope::HostWide
-            })
-            .ok_or(AdmissionRefusal::NotAdmitted)?;
-        self.check_can_register(is_restart_pending)?;
+        let admitted_grant = find_secret_grant(token_store_path, connection_token, used_at)
+            .and_then(|admitted_grant| {
+                let is_scope_enough = !is_whole_machine_required
+                    || admitted_grant.token_scope == TokenScope::HostWide;
+                if is_scope_enough {
+                    Ok(admitted_grant)
+                } else {
+                    Err(AdmissionRefusal::NotAdmitted)
+                }
+            })?;
         let token_hash = hash_connection_token(connection_token);
+        self.check_can_register(is_restart_pending, &token_hash)?;
         if let Some(token_use_writer) = &self.token_use_writer {
             token_use_writer.record_token_use(token_hash.clone(), used_at);
         }
@@ -1427,8 +1442,9 @@ impl RemoteState {
     /// [`Self::assign_transfer_role`] gives it.
     ///
     /// # Errors
-    /// [`AdmissionRefusal::NotAdmitted`] when no live attach holds the ticket, and
-    /// what [`Self::check_can_register`] gives with `is_restart_pending` for a
+    /// [`AdmissionRefusal::NotAdmitted`] when no live attach holds the ticket or
+    /// the grant of that attach reached its end time, and what
+    /// [`Self::check_can_register`] gives with `is_restart_pending` for a
     /// ticket that one holds.
     fn admit_transfer_ticket(
         &mut self,
@@ -1447,6 +1463,9 @@ impl RemoteState {
             }
         }
         let (ticket_attach, attach_ticket) = matched_attach.ok_or(AdmissionRefusal::NotAdmitted)?;
+        if ticket_attach.grant_period.has_ended_at(SystemTime::now()) {
+            return Err(AdmissionRefusal::NotAdmitted);
+        }
         let located_session = attach_ticket.located_session.clone();
         let link_timeout_ms = attach_ticket.link_timeout_ms;
         let token_hash = ticket_attach.token_hash.clone();
@@ -1454,7 +1473,7 @@ impl RemoteState {
         let has_whole_machine_grant = ticket_attach.has_whole_machine_grant;
         let grant_period = ticket_attach.grant_period;
         let ticket_attach_connection_id = ticket_attach.remote_connection_id;
-        self.check_can_register(is_restart_pending)?;
+        self.check_can_register(is_restart_pending, &token_hash)?;
         let (connection_role, transfer_place_wait) =
             self.assign_transfer_role(&token_hash, Some(ticket_attach_connection_id));
         let remote_connection_id = self.next_remote_connection_id;
@@ -1491,7 +1510,8 @@ impl RemoteState {
     /// connection of its grant.
     ///
     /// A grant secret admits only with a whole-machine scope. A transfer
-    /// ticket admits only from a live attach whose grant is whole-machine.
+    /// ticket admits only from a live attach whose grant is whole-machine and
+    /// has not reached its end time.
     /// A return token that matches an away or a live entry of the same grant
     /// takes that entry's engine back; anything else is a first dial with a
     /// fresh engine. Every admission mints a new resume token. The
@@ -1542,7 +1562,9 @@ impl RemoteState {
                 let Some(ticket_attach) = matched_attach else {
                     return Err(AdmissionRefusal::NotAdmitted);
                 };
-                if !ticket_attach.has_whole_machine_grant {
+                if !ticket_attach.has_whole_machine_grant
+                    || ticket_attach.grant_period.has_ended_at(SystemTime::now())
+                {
                     return Err(AdmissionRefusal::NotAdmitted);
                 }
                 let granted = (
@@ -1550,7 +1572,7 @@ impl RemoteState {
                     ticket_attach.granted_identity.clone(),
                     ticket_attach.grant_period,
                 );
-                self.check_can_register(is_restart_pending)?;
+                self.check_can_register(is_restart_pending, &granted.0)?;
                 granted
             }
         };
@@ -1676,6 +1698,36 @@ impl RemoteState {
             grant_token_hash: grant_token_hash.clone(),
             has_whole_machine_grant: true,
         })
+    }
+
+    /// Register the forward that `ask` names on `carrier_engine` for the grant
+    /// `grant_token_hash`, as [`ForwardRecordRegistry::register_forward`] does. A
+    /// grant with a connection whose grant reached its end time gets
+    /// [`ForwardRegisterRefusal::AccessEnded`], and no record.
+    fn register_forward(
+        &mut self,
+        grant_token_hash: &str,
+        carrier_engine: &ForwardStreamEngine,
+        has_whole_machine_grant: bool,
+        ask: ForwardControlAskRequest,
+    ) -> ForwardControlAnswer {
+        let current_time = SystemTime::now();
+        let has_access_ended = self
+            .admitted_remote_connections
+            .iter()
+            .any(|remote_connection| {
+                remote_connection.token_hash == grant_token_hash
+                    && remote_connection.grant_period.has_ended_at(current_time)
+            });
+        if has_access_ended {
+            return ForwardControlAnswer::RegisterRefused(ForwardRegisterRefusal::AccessEnded);
+        }
+        self.forward_records.register_forward(
+            grant_token_hash,
+            carrier_engine,
+            has_whole_machine_grant,
+            ask,
+        )
     }
 
     /// Admit a file service connection under a whole-machine grant.
@@ -3959,9 +4011,13 @@ fn finish_session_folder_open(
                 remote_state
                     .session_folder_service
                     .register_mounted_folder(mount_key.to_string(), mounted_folder);
+                let waiting_edit_count = remote_state
+                    .session_folder_service
+                    .count_waiting_edits(mount_key);
                 for response_sender in open_waiters {
                     let _ = response_sender.send(RouterResult::SessionFolderOpened {
                         mount_path: mount_path.clone(),
+                        waiting_edit_count,
                     });
                 }
                 return;
@@ -3996,9 +4052,13 @@ fn finish_session_folder_open(
                     remote_state
                         .session_folder_service
                         .register_mounted_folder(mount_key.to_string(), mounted_folder);
+                    let waiting_edit_count = remote_state
+                        .session_folder_service
+                        .count_waiting_edits(mount_key);
                     for response_sender in open_waiters {
                         let _ = response_sender.send(RouterResult::SessionFolderOpened {
                             mount_path: mount_path.clone(),
+                            waiting_edit_count,
                         });
                     }
                     for response_sender in close_waiters {
@@ -4191,11 +4251,14 @@ fn serve_router_request(
                     .session_folder_service
                     .plan_open_folder(&data_directory, &server_reference)
                 {
-                    Ok(crate::session_folder_service::FolderOpenPlan::AlreadyMounted(
+                    Ok(crate::session_folder_service::FolderOpenPlan::AlreadyMounted {
                         mount_path,
-                    )) => {
-                        let _ =
-                            response_sender.send(RouterResult::SessionFolderOpened { mount_path });
+                        waiting_edit_count,
+                    }) => {
+                        let _ = response_sender.send(RouterResult::SessionFolderOpened {
+                            mount_path,
+                            waiting_edit_count,
+                        });
                     }
                     Ok(crate::session_folder_service::FolderOpenPlan::Start(
                         prepared_folder_mount,
@@ -4403,6 +4466,14 @@ fn serve_remote_admission(
                 remote_connection_stream,
             ));
         }
+        AdmissionAsk::CheckSecret {
+            connection_token,
+            response_sender,
+        } => {
+            let is_granted_secret =
+                find_secret_grant(token_store_path, &connection_token, SystemTime::now()).is_ok();
+            let _ = response_sender.send(is_granted_secret);
+        }
         AdmissionAsk::ListRows {
             scope,
             response_sender,
@@ -4560,7 +4631,7 @@ fn serve_remote_admission(
             ask,
             response_sender,
         } => {
-            let _ = response_sender.send(remote_state.forward_records.register_forward(
+            let _ = response_sender.send(remote_state.register_forward(
                 &grant_token_hash,
                 &carrier_engine,
                 has_whole_machine_grant,
@@ -4609,6 +4680,30 @@ fn serve_remote_admission(
             remote_connection_id,
         } => remote_state.remove_remote_connection(remote_connection_id),
     }
+}
+
+/// The grant that `connection_token` reaches at `used_at` in the token store at
+/// `token_store_path`. The store is read and not written, and no use is
+/// recorded.
+///
+/// # Errors
+/// [`AdmissionRefusal::NotChecked`] for a store that cannot be read, with the
+/// reason in the log, and [`AdmissionRefusal::NotAdmitted`] for a secret that
+/// reaches no grant.
+fn find_secret_grant(
+    token_store_path: Option<&Path>,
+    connection_token: &ConnectionToken,
+    used_at: SystemTime,
+) -> Result<AdmittedGrant, AdmissionRefusal> {
+    let token_store = require_token_store_path(token_store_path)
+        .and_then(load_token_store)
+        .map_err(|refusal_result| {
+            tracing::warn!(?refusal_result, "a remote secret could not be checked");
+            AdmissionRefusal::NotChecked
+        })?;
+    token_store
+        .find_token_grant(connection_token, used_at)
+        .ok_or(AdmissionRefusal::NotAdmitted)
 }
 
 /// What a presented secret reaches, the label text of the identity its grant
@@ -4772,7 +4867,13 @@ fn build_remote_status_result(
     config_directory: Option<&Path>,
 ) -> RouterResult {
     let serving_remote_listener = remote_state.remote_port_state.get_open_listener();
-    RouterResult::RemoteStatus {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let waiting_edit_counts = remote_state
+        .session_folder_service
+        .list_waiting_edit_counts();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let waiting_edit_counts = Vec::new();
+    RouterResult::RemoteStatus(Box::new(RemoteAccessStatus {
         remote_listen_address: remote_state.remote_port_state.get_listen_address(),
         config_file_path: config_directory
             .map(|config_directory| config_directory.join(APP_CONFIG_FILE_NAME)),
@@ -4782,23 +4883,19 @@ fn build_remote_status_result(
             .is_some_and(is_remote_access_enabled),
         is_listening: serving_remote_listener.is_some(),
         closed_reason: match &remote_state.remote_port_state {
-            RemotePortState::Closed { closed_reason, .. } => Some(Box::new(closed_reason.clone())),
+            RemotePortState::Closed { closed_reason, .. } => Some(closed_reason.clone()),
             RemotePortState::Off { .. } | RemotePortState::Open(_) => None,
         },
         address_watch_error: match &remote_state.address_watch_state {
-            AddressWatchState::Failed { watch_error } => Some(watch_error.as_str().into()),
+            AddressWatchState::Failed { watch_error } => Some(watch_error.clone()),
             AddressWatchState::Unneeded | AddressWatchState::Running { .. } => None,
         },
-        certificate_fingerprint: serving_remote_listener.map(|serving_listener| {
-            serving_listener
-                .identity
-                .certificate_fingerprint
-                .as_str()
-                .into()
-        }),
+        certificate_fingerprint: serving_remote_listener
+            .map(|serving_listener| serving_listener.identity.certificate_fingerprint.clone()),
         remote_connection_count: u32::try_from(remote_state.admitted_remote_connections.len())
             .unwrap_or(u32::MAX),
-    }
+        waiting_edit_counts: Some(waiting_edit_counts),
+    }))
 }
 
 /// The `koshi.kdl` of this router, as the threads that serve its connections

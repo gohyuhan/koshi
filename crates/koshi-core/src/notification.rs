@@ -19,11 +19,41 @@ use uuid::Uuid;
 
 use crate::attention::AttentionReasonKind;
 use crate::ids::{ClientId, PaneId, SessionId};
-use crate::text::sanitize_text_to_byte_count;
+use crate::text::{remove_refused_characters, sanitize_text_to_byte_count};
 
-/// The longest text one entry holds, in bytes: 4096. A longer text is cut at
-/// the last character boundary that fits.
+/// The longest text one entry holds, in bytes: 4096. A longer text is cut as
+/// [`fit_notification_text`] states.
 pub const MAX_NOTIFICATION_TEXT_BYTE_COUNT: usize = 4096;
+
+/// The mark that ends a cut entry text: `…`.
+pub const NOTIFICATION_CUT_MARK: &str = "…";
+
+/// `text` as one entry holds it: every character that
+/// [`sanitize_text_to_byte_count`] removes is removed. A text longer than
+/// [`MAX_NOTIFICATION_TEXT_BYTE_COUNT`] bytes then keeps the characters that
+/// fit in front of [`NOTIFICATION_CUT_MARK`], and ends in that mark.
+///
+/// Example: 5000 `a` → 4093 `a` and `…`, 4096 bytes.
+#[must_use]
+pub fn fit_notification_text(text: &str) -> String {
+    let visible_text = remove_refused_characters(text);
+    if visible_text.len() <= MAX_NOTIFICATION_TEXT_BYTE_COUNT {
+        return visible_text;
+    }
+    let mut fitted_text = sanitize_text_to_byte_count(
+        &visible_text,
+        MAX_NOTIFICATION_TEXT_BYTE_COUNT - NOTIFICATION_CUT_MARK.len(),
+    );
+    fitted_text.push_str(NOTIFICATION_CUT_MARK);
+    fitted_text
+}
+
+/// Whether one entry holds all of `text`: [`fit_notification_text`] cuts
+/// nothing of it.
+#[must_use]
+pub fn is_whole_notification_text(text: &str) -> bool {
+    remove_refused_characters(text).len() <= MAX_NOTIFICATION_TEXT_BYTE_COUNT
+}
 
 /// The most entries one queue holds: 256. The next entry evicts the oldest.
 pub const MAX_QUEUED_NOTIFICATION_COUNT: usize = 256;
@@ -212,7 +242,8 @@ pub struct NotificationEntry {
     /// How loud the entry is.
     pub severity: NotificationSeverity,
     /// The text, at most [`MAX_NOTIFICATION_TEXT_BYTE_COUNT`] bytes, with no
-    /// character that [`sanitize_text_to_byte_count`] removes.
+    /// character that [`sanitize_text_to_byte_count`] removes. A cut text ends
+    /// in [`NOTIFICATION_CUT_MARK`] ([`fit_notification_text`]).
     pub text: String,
     /// When the newest post merged into this entry arrived, on the clock of
     /// the queue's owner.
@@ -348,8 +379,7 @@ impl NotificationQueue {
     /// posts made or changed. `subject` is what the entry reports on, or
     /// `None`.
     ///
-    /// `text` loses every character [`sanitize_text_to_byte_count`] removes
-    /// and is cut to [`MAX_NOTIFICATION_TEXT_BYTE_COUNT`] bytes. When the
+    /// `text` becomes [`fit_notification_text`] of it. When the
     /// newest entry has the same source, severity, text and subject, the posts
     /// merge into it: its `repeat_count` rises by `post_count` and its
     /// `created_at` becomes `created_at`, and no entry is added. Otherwise a
@@ -416,7 +446,7 @@ impl NotificationQueue {
         post_count: NonZeroU32,
         created_at: SystemTime,
     ) -> &NotificationEntry {
-        let sanitized_text = sanitize_text_to_byte_count(text, MAX_NOTIFICATION_TEXT_BYTE_COUNT);
+        let sanitized_text = fit_notification_text(text);
         self.revision += u64::from(post_count.get());
         let is_repeat = self.queued_entries.back().is_some_and(|newest_entry| {
             newest_entry.source == source
@@ -462,9 +492,7 @@ impl NotificationQueue {
     /// the entry the post made or changed. `subject` is what the entry
     /// reports on, or `None`.
     ///
-    /// `text` and `replaced_text` lose every character
-    /// [`sanitize_text_to_byte_count`] removes and are cut to
-    /// [`MAX_NOTIFICATION_TEXT_BYTE_COUNT`] bytes. A post in the place of the
+    /// `text` and `replaced_text` become [`fit_notification_text`] of them. A post in the place of the
     /// newest entry gives that entry `text` and `subject`, raises its
     /// `repeat_count` by 1, and sets its `created_at` to `created_at`. No
     /// entry is added, and the revision rises by 1. Every other post is
@@ -483,8 +511,7 @@ impl NotificationQueue {
         replaced_text: &str,
         created_at: SystemTime,
     ) -> &NotificationEntry {
-        let sanitized_replaced_text =
-            sanitize_text_to_byte_count(replaced_text, MAX_NOTIFICATION_TEXT_BYTE_COUNT);
+        let sanitized_replaced_text = fit_notification_text(replaced_text);
         let is_replacing = self.queued_entries.back().is_some_and(|newest_entry| {
             newest_entry.source == NotificationSource::Core
                 && newest_entry.severity == severity
@@ -498,7 +525,7 @@ impl NotificationQueue {
             .queued_entries
             .back_mut()
             .expect("the entry read above");
-        newest_entry.text = sanitize_text_to_byte_count(text, MAX_NOTIFICATION_TEXT_BYTE_COUNT);
+        newest_entry.text = fit_notification_text(text);
         newest_entry.subject = subject;
         newest_entry.repeat_count = newest_entry.repeat_count.saturating_add(1);
         newest_entry.created_at = created_at;

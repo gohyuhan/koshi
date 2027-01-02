@@ -721,10 +721,12 @@ fn another_users_session_with_the_shown_id_is_joined_in_that_users_folder() {
     };
     assert_eq!(
         move_failure.reason,
-        CliError::SessionNotFound {
-            session_name: format!("1001/{shown_session_id}"),
-        }
-        .to_string()
+        format!(
+            "The move failed: {}",
+            CliError::SessionNotFound {
+                session_name: format!("1001/{shown_session_id}"),
+            }
+        )
     );
     drop(uplink);
     assert_eq!(

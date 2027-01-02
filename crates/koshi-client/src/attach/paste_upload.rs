@@ -60,8 +60,7 @@ use koshi_runtime::transfer_sender::TransferSendError;
 
 use crate::paste_classifier::{
     find_pasted_paths, format_quoted_path, has_windows_shell_expanded_character,
-    is_paste_the_clipboard_text, resolve_path_os_family, rewrite_paste_with_remote_paths,
-    PastedPath, WordQuoting,
+    is_paste_the_clipboard_text, rewrite_paste_with_remote_paths, PastedPath, WordQuoting,
 };
 use crate::{Client, FileUploadAction};
 use koshi_host::clipboard_reader::{read_clipboard_png, read_clipboard_text};
@@ -1398,15 +1397,15 @@ impl Uplink {
     /// folder that holds several entries.
     ///
     /// A frame painted since the paste with a higher move count pastes nothing,
-    /// and posts the `Warning` `Uploaded shot.png, but your view changed, so
-    /// nothing was pasted: <path>`. A Windows path that holds `%`, `$` or
-    /// `` ` `` ([`has_windows_shell_expanded_character`]) pastes nothing, and
-    /// posts the `Warning` `Uploaded 50%off.txt, but a path holds characters a
-    /// Windows shell expands, so nothing was pasted: <path>`. A paste that is
-    /// not sent drops the held input, puts back the lock mode its first held
-    /// lock command changed, and names the dropped keys in the notice:
-    /// `…so nothing was pasted, and the 1 key typed after the paste was
-    /// dropped: <path>` ([`format_dropped_input_clause`]). A path count that
+    /// and posts the `Warning` `Nothing was pasted. Uploaded shot.png, but your
+    /// view changed. The path is `<path>`.`. A path of a Windows session that
+    /// holds `%`, `$` or `` ` `` ([`has_windows_shell_expanded_character`])
+    /// pastes nothing, and posts the `Warning` `Nothing was pasted. Uploaded
+    /// 50%off.txt, but a path holds characters a Windows shell expands. The path
+    /// is `<path>`.`. A paste that is not sent drops the held input, puts back
+    /// the lock mode its first held lock command changed, and names the dropped
+    /// keys in the notice: `Nothing was pasted, and the 1 key typed after the
+    /// paste was dropped. Uploaded …` ([`format_dropped_input_clause`]). A path count that
     /// differs from the upload's top-level entries fails the upload. With no
     /// link, the flow waits to paste until the next link.
     fn paste_remote_paths(&mut self, client: &mut Client, remote_paths: Vec<String>) {
@@ -1451,16 +1450,16 @@ impl Uplink {
                 pasted_paths,
                 &remote_paths,
                 OsFamily::get_own(),
+                self.session_os_family,
             ),
             PasteSource::EmptyPaste { .. } | PasteSource::ClipboardImageAction { .. } => {
-                format_quoted_path(
-                    &remote_paths[0],
-                    WordQuoting::Bare,
-                    resolve_path_os_family(&remote_paths[0]),
-                )
+                format_quoted_path(&remote_paths[0], WordQuoting::Bare, self.session_os_family)
             }
         };
-        let shown_remote_path = sanitize_reported_text(&resolve_shown_remote_path(&remote_paths));
+        let shown_remote_path = sanitize_reported_text(&resolve_shown_remote_path(
+            &remote_paths,
+            self.session_os_family,
+        ));
         let painted_input_pane_moved_by_others_count = upload_flow
             .paste_source
             .get_painted_input_pane_moved_by_others_count();
@@ -1468,9 +1467,9 @@ impl Uplink {
             .get_input_read_clock()
             .get_painted_input_pane_moved_by_others_count()
             > painted_input_pane_moved_by_others_count;
-        let has_expanded_character = remote_paths
-            .iter()
-            .any(|remote_path| has_windows_shell_expanded_character(remote_path));
+        let has_expanded_character = remote_paths.iter().any(|remote_path| {
+            has_windows_shell_expanded_character(remote_path, self.session_os_family)
+        });
         let refusal_reason = if is_view_changed {
             Some("your view changed")
         } else if has_expanded_character {
@@ -1485,9 +1484,9 @@ impl Uplink {
             client.post_core_notification(
                 NotificationSeverity::Warning,
                 &format!(
-                    "Nothing was pasted{}. Uploaded {}, but {refusal_reason}. The path is `{shown_remote_path}`.",
-                    upload_flow.upload_subject,
-                    format_dropped_input_clause(upload_flow.typed_input_count)
+                    "Nothing was pasted{dropped_input_clause}. Uploaded {upload_subject}, but {refusal_reason}. The path is `{shown_remote_path}`.",
+                    dropped_input_clause = format_dropped_input_clause(upload_flow.typed_input_count),
+                    upload_subject = upload_flow.upload_subject,
                 ),
                 NonZeroU32::MIN,
                 SystemTime::now(),
@@ -1662,17 +1661,18 @@ fn count_top_level_entries(upload_inventory: &TransferInventory) -> usize {
         .count()
 }
 
-/// The path a notice names for `remote_paths`: the one path, or the folder
-/// that holds the first of several, cut at its last separator.
-/// `["/u/s/a.png", "/u/s/b.png"]` gives `/u/s`.
-fn resolve_shown_remote_path(remote_paths: &[String]) -> String {
+/// The path a notice names for `remote_paths`, the paths of a session on
+/// `session_os_family`: the one path, or the folder that holds the first of
+/// several, cut at its last separator of that system.
+/// `["/u/s/a.png", "/u/s/b.png"]` on POSIX gives `/u/s`.
+fn resolve_shown_remote_path(remote_paths: &[String], session_os_family: OsFamily) -> String {
     let [first_remote_path, other_remote_paths @ ..] = remote_paths else {
         return String::new();
     };
     if other_remote_paths.is_empty() {
         return first_remote_path.clone();
     }
-    let separators: &[char] = match resolve_path_os_family(first_remote_path) {
+    let separators: &[char] = match session_os_family {
         OsFamily::Posix => &['/'],
         OsFamily::Windows => &['\\', '/'],
     };

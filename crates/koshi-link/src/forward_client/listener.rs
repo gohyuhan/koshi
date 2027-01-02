@@ -279,6 +279,12 @@ impl ActiveForwardListeners {
             .collect()
     }
 
+    /// Whether this set holds no forward.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.listeners.is_empty()
+    }
+
     /// The record ids of the forwards registered on the holder's current
     /// connection.
     #[must_use]

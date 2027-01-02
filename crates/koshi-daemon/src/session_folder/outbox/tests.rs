@@ -769,6 +769,106 @@ fn save_refusal_reason_describes_every_variant() {
 }
 
 #[test]
+fn an_entry_readable_again_after_a_newer_entry_took_its_path_lists_as_unreadable_and_opens() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let outbox_folder = temp_directory.path().join("outbox");
+    let path_names = finished_write(temp_directory.path()).path_names;
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox opens");
+    let (older_entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the entry lands");
+    drop(outbox);
+    let data_file_path = outbox_folder.join(format!("{older_entry_number}.data"));
+    let moved_data_file_path = temp_directory.path().join("moved.data");
+    std::fs::rename(&data_file_path, &moved_data_file_path).expect("the data moves away");
+    std::fs::create_dir(&data_file_path).expect("a folder takes the data name");
+
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox opens without the data");
+    let unreadable_entries = outbox.list_entries();
+    assert_eq!(unreadable_entries.len(), 1);
+    assert_eq!(unreadable_entries[0].entry_number, older_entry_number);
+    assert_eq!(unreadable_entries[0].path_names, path_names);
+    assert!(matches!(
+        &unreadable_entries[0].outbox_state,
+        OutboxEntryState::Unreadable { reason_text }
+            if reason_text.starts_with("the outbox entry data could not be read: ")
+    ));
+    let (newer_entry_number, _) = outbox
+        .merge_finished_write(
+            finished_write(temp_directory.path()),
+            OutboxEntryState::WaitingToSend,
+        )
+        .expect("the newer entry lands");
+    assert_eq!(newer_entry_number, older_entry_number + 1);
+    drop(outbox);
+    std::fs::remove_dir(&data_file_path).expect("the folder goes");
+    std::fs::rename(&moved_data_file_path, &data_file_path).expect("the data comes back");
+
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox opens with both entries");
+    let listed_entries: Vec<(u64, Vec<String>, OutboxEntryState)> = outbox
+        .list_entries()
+        .into_iter()
+        .map(|summary| {
+            (
+                summary.entry_number,
+                summary.path_names,
+                summary.outbox_state,
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed_entries,
+        vec![
+            (
+                older_entry_number,
+                path_names.clone(),
+                OutboxEntryState::Unreadable {
+                    reason_text: "a newer edit of this file waits in the outbox".to_string(),
+                },
+            ),
+            (
+                newer_entry_number,
+                path_names.clone(),
+                OutboxEntryState::WaitingToSend,
+            ),
+        ]
+    );
+    assert_eq!(
+        outbox
+            .find_entry_by_path(&path_names)
+            .map(|outbox_entry| outbox_entry.entry_number),
+        Some(newer_entry_number)
+    );
+    outbox
+        .remove_entry(newer_entry_number)
+        .expect("the newer entry is discarded");
+    drop(outbox);
+
+    let outbox = Outbox::open(&outbox_folder).expect("the outbox reopens");
+    let listed_entries: Vec<(u64, OutboxEntryState)> = outbox
+        .list_entries()
+        .into_iter()
+        .map(|summary| (summary.entry_number, summary.outbox_state))
+        .collect();
+    assert_eq!(
+        listed_entries,
+        vec![(older_entry_number, OutboxEntryState::WaitingToSend)]
+    );
+    assert_eq!(
+        outbox
+            .snapshot(older_entry_number)
+            .expect("the older entry reads")
+            .finished_write
+            .range_bytes()
+            .expect("its bytes read"),
+        b"hi"
+    );
+}
+
+#[test]
 fn outbox_discards_a_damaged_unreadable_entry() {
     let temp_directory = tempfile::tempdir().expect("the temp folder makes");
     let meta_file_path = temp_directory.path().join("1.meta");
@@ -1469,6 +1569,225 @@ fn list_folder_names(folder_path: &Path) -> Vec<std::ffi::OsString> {
         .collect();
     names.sort();
     names
+}
+
+/// Move `draft.md`, whose desk file has 10 bytes, to `other/moved.md`, where
+/// desk refused the rename, and give the copy its whole file on desk at
+/// `moved-1`. Returns the entry number of the copy.
+fn copy_draft_to_other_folder(outbox: &Outbox, source_folder: &Path) -> u64 {
+    let moved_path_names = vec!["other".to_string(), "moved.md".to_string()];
+    outbox
+        .set_file_attributes(
+            &name_file("draft.md"),
+            &make_file_attributes("version-1"),
+            None,
+            EntryTimes::default(),
+        )
+        .expect("the entry lands");
+    outbox
+        .rename_file(
+            &name_file("draft.md"),
+            &moved_path_names,
+            &make_file_attributes("version-1"),
+            None,
+            7,
+            false,
+        )
+        .expect("the rename is stored");
+    let (copy_number, _) = outbox
+        .find_entry_meta(&moved_path_names)
+        .expect("the moved file waits");
+    outbox
+        .mark_moved_file_copied(copy_number)
+        .expect("the copy is marked");
+    outbox
+        .move_whole_edit_to_base(
+            copy_number,
+            &uncovered_write_at(source_folder, moved_path_names.clone()),
+            &moved_path_names,
+            &make_file_attributes("moved-1"),
+        )
+        .expect("the copy gets its file");
+    copy_number
+}
+
+#[test]
+fn a_copied_file_keeps_the_deletion_of_its_old_path_waiting_until_desk_saved_it() {
+    let source_folder = tempfile::tempdir().expect("the source folder makes");
+    let outbox_folder = tempfile::tempdir().expect("the outbox folder makes");
+    let outbox = Outbox::open(outbox_folder.path()).expect("the outbox opens");
+    let copy_number = copy_draft_to_other_folder(&outbox, source_folder.path());
+
+    let copy_snapshot = outbox.snapshot(copy_number).expect("the copy reads");
+    assert_eq!(copy_snapshot.meta.entry_kind, OutboxEntryKind::Edit);
+    assert_eq!(copy_snapshot.meta.base_version, "moved-1");
+    assert_eq!(
+        copy_snapshot
+            .meta
+            .moved_from
+            .map(|moved_file| (moved_file.path_names, moved_file.desk_move)),
+        Some((name_file("draft.md"), DeskMove::Copy))
+    );
+    assert!(outbox.is_moved_away(&name_file("draft.md")));
+
+    let is_copy_done = outbox
+        .finish_save(
+            copy_number,
+            copy_snapshot.revision,
+            &SavedEdit {
+                file_version: "moved-2",
+                file_length_bytes: 12,
+                changed_unix_mode: None,
+                is_mode_saved: true,
+            },
+        )
+        .expect("the save finishes");
+
+    assert!(is_copy_done);
+    assert!(!outbox.is_moved_away(&name_file("draft.md")));
+    assert_eq!(list_kinds(&outbox), [(name_file("draft.md"), true)]);
+}
+
+#[test]
+fn an_ended_copy_gives_the_old_path_back_and_keeps_no_deletion() {
+    let source_folder = tempfile::tempdir().expect("the source folder makes");
+    let outbox_folder = tempfile::tempdir().expect("the outbox folder makes");
+    let outbox = Outbox::open(outbox_folder.path()).expect("the outbox opens");
+    let copy_number = copy_draft_to_other_folder(&outbox, source_folder.path());
+
+    let restored_path_names = outbox.remove_entry(copy_number).expect("the copy ends");
+
+    assert_eq!(restored_path_names, Some(name_file("draft.md")));
+    assert!(outbox.is_empty());
+}
+
+#[test]
+fn an_empty_copied_file_on_desk_keeps_the_deletion_of_its_old_path_waiting() {
+    let outbox_folder = tempfile::tempdir().expect("the outbox folder makes");
+    let outbox = Outbox::open(outbox_folder.path()).expect("the outbox opens");
+    let moved_path_names = vec!["other".to_string(), "moved.md".to_string()];
+    outbox
+        .set_file_attributes(
+            &name_file("draft.md"),
+            &make_file_attributes("version-1"),
+            None,
+            EntryTimes::default(),
+        )
+        .expect("the entry lands");
+    outbox
+        .rename_file(
+            &name_file("draft.md"),
+            &moved_path_names,
+            &make_file_attributes("version-1"),
+            None,
+            7,
+            false,
+        )
+        .expect("the rename is stored");
+    let (copy_number, _) = outbox
+        .find_entry_meta(&moved_path_names)
+        .expect("the moved file waits");
+    outbox
+        .mark_moved_file_copied(copy_number)
+        .expect("the copy is marked");
+
+    outbox
+        .mark_file_on_desk(copy_number, "moved-1", 0, 0o600)
+        .expect("the copy is on desk");
+
+    let copy_meta = outbox.snapshot(copy_number).expect("the copy reads").meta;
+    assert_eq!(copy_meta.entry_kind, OutboxEntryKind::Edit);
+    assert_eq!(
+        copy_meta.moved_from.map(|moved_file| moved_file.desk_move),
+        Some(DeskMove::Copy)
+    );
+    assert!(outbox.is_moved_away(&name_file("draft.md")));
+    assert_eq!(
+        list_kinds(&outbox),
+        [(name_file("draft.md"), true), (moved_path_names, false)]
+    );
+}
+
+#[test]
+fn a_renamed_file_on_desk_removes_the_deletion_of_its_old_path() {
+    let outbox_folder = tempfile::tempdir().expect("the outbox folder makes");
+    let outbox = Outbox::open(outbox_folder.path()).expect("the outbox opens");
+    let moved_path_names = vec!["other".to_string(), "moved.md".to_string()];
+    outbox
+        .set_file_attributes(
+            &name_file("draft.md"),
+            &make_file_attributes("version-1"),
+            None,
+            EntryTimes::default(),
+        )
+        .expect("the entry lands");
+    outbox
+        .rename_file(
+            &name_file("draft.md"),
+            &moved_path_names,
+            &make_file_attributes("version-1"),
+            None,
+            7,
+            false,
+        )
+        .expect("the rename is stored");
+    let (moved_number, _) = outbox
+        .find_entry_meta(&moved_path_names)
+        .expect("the moved file waits");
+
+    outbox
+        .mark_file_on_desk(moved_number, "version-1", 10, 0o600)
+        .expect("the moved file is on desk");
+
+    assert_eq!(
+        outbox
+            .snapshot(moved_number)
+            .expect("it reads")
+            .meta
+            .moved_from,
+        None
+    );
+    assert_eq!(list_kinds(&outbox), [(moved_path_names, false)]);
+}
+
+#[test]
+fn a_second_move_of_a_copied_file_keeps_the_deletion_of_the_first_path_waiting() {
+    let source_folder = tempfile::tempdir().expect("the source folder makes");
+    let outbox_folder = tempfile::tempdir().expect("the outbox folder makes");
+    let outbox = Outbox::open(outbox_folder.path()).expect("the outbox opens");
+    let copy_number = copy_draft_to_other_folder(&outbox, source_folder.path());
+    let moved_path_names = vec!["other".to_string(), "moved.md".to_string()];
+    let again_path_names = vec!["other".to_string(), "again.md".to_string()];
+
+    outbox
+        .rename_file(
+            &moved_path_names,
+            &again_path_names,
+            &make_file_attributes("moved-1"),
+            None,
+            8,
+            false,
+        )
+        .expect("the second rename is stored");
+
+    let again_meta = outbox.snapshot(copy_number).expect("the copy reads").meta;
+    assert_eq!(again_meta.path_names, again_path_names);
+    assert_eq!(
+        again_meta
+            .moved_from
+            .map(|moved_file| (moved_file.path_names, moved_file.desk_move)),
+        Some((name_file("draft.md"), DeskMove::Copy))
+    );
+    assert!(outbox.is_moved_away(&name_file("draft.md")));
+    assert!(!outbox.is_moved_away(&moved_path_names));
+    assert_eq!(
+        list_kinds(&outbox),
+        [
+            (name_file("draft.md"), true),
+            (again_path_names, false),
+            (moved_path_names, true)
+        ]
+    );
 }
 
 #[test]

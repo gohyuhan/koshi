@@ -862,10 +862,12 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
         FileServiceCall::CreateFile {
             path_names: name_list(&["a.txt"]),
             unix_mode: 0o666,
+            create_request_id: CreateRequestId([7; 16]),
         },
         FileServiceCall::CreateFolder {
             path_names: name_list(&["dir"]),
             unix_mode: 0o777,
+            create_request_id: CreateRequestId([7; 16]),
         },
         FileServiceCall::SetAttributes {
             path_names: name_list(&["run.sh"]),
@@ -887,12 +889,18 @@ fn write_and_name_change_calls_round_trip_with_exact_values() {
             link_target: CreatedLinkTarget::Relative {
                 target_names: name_list(&["..", "a.txt"]),
             },
+            create_request_id: CreateRequestId([7; 16]),
+        },
+        FileServiceCall::FindCreatedFile {
+            path_names: name_list(&["a.txt"]),
+            create_request_id: CreateRequestId([9; 16]),
         },
         FileServiceCall::CreateLink {
             path_names: name_list(&["link2"]),
             link_target: CreatedLinkTarget::SessionMachinePath {
                 path_names: name_list(&["home", "user", "a.txt"]),
             },
+            create_request_id: CreateRequestId([7; 16]),
         },
         FileServiceCall::Delete {
             path_names: name_list(&["a.txt"]),

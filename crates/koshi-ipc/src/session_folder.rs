@@ -35,6 +35,15 @@ pub const MAX_SHOWN_RANGE_COUNT: usize = 4;
 /// is larger goes alone.
 const MAX_WAITING_EDITS_BYTE_COUNT: usize = 1024 * 1024;
 
+/// How many edits wait in one mounted session folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderWaitingEditCount {
+    /// The folder's name under `~/koshi`, such as `desk`.
+    pub folder_name: String,
+    /// How many edits of the folder's outbox wait for an answer: `1` or more.
+    pub waiting_edit_count: u32,
+}
+
 /// The state of one session folder, and the event that led to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionFolderChange {
@@ -335,6 +344,26 @@ pub fn resolve_session_folder_state_path(
 ) -> PathBuf {
     resolve_session_folder_states_path(data_directory)
         .join(compute_fnv1a_64_hex(certificate_fingerprint.as_bytes()))
+}
+
+/// Whether the session folder state of `saved_server` under `data_directory`
+/// holds an edit that the server does not have ([`has_stored_edits`]). A saved
+/// server with no certificate fingerprint has no session folder state, and gives
+/// `false`.
+#[must_use]
+pub fn has_saved_server_stored_edits(
+    data_directory: &Path,
+    saved_server: &crate::remote_servers::SavedServer,
+) -> bool {
+    saved_server
+        .certificate_fingerprint
+        .as_deref()
+        .is_some_and(|certificate_fingerprint| {
+            has_stored_edits(&resolve_session_folder_state_path(
+                data_directory,
+                certificate_fingerprint,
+            ))
+        })
 }
 
 /// Whether `state_folder_path`, the state folder of one session folder, holds

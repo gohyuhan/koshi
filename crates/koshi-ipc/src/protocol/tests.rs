@@ -47,6 +47,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 use super::*;
+use koshi_core::clipboard::ClipboardTargets;
 
 /// A token holding a fixed secret.
 fn build_test_connection_token() -> ConnectionToken {
@@ -393,7 +394,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         },
         IpcRequestKind::ClipboardCopy {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
-            clipboard_targets: "c".to_string(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"lo".to_vec(),
             has_local_clipboard_tool: true,
         },
@@ -468,7 +469,7 @@ pub(crate) fn list_every_request_kind() -> Vec<IpcRequestKind> {
         },
         IpcRequestKind::ClipboardRead {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
-            clipboard_targets: "c".to_owned(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             is_read_stand_in: true,
         },
         IpcRequestKind::ClipboardReadAnswer {
@@ -691,6 +692,7 @@ pub(crate) fn list_all_ipc_results() -> Vec<IpcResult> {
                 is_owner_executable: false,
                 modified_unix_ms: Some(0),
             }],
+            session_os_family: OsFamily::Windows,
         },
         IpcResult::DownloadRefused {
             download_refusal: crate::transfer::DownloadRefusal::SeveralClientsCanReceive {
@@ -3738,7 +3740,7 @@ fn build_largest_prepared_clipboard_copy_request(
         request_id: u64::MAX,
         request_kind: IpcRequestKind::Prepare(Box::new(IpcRequestKind::ClipboardCopy {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
-            clipboard_targets: "cpqs01234567".to_string(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"cpqs01234567"),
             copied_bytes: vec![0xff; copied_byte_count],
             has_local_clipboard_tool,
         })),
@@ -4035,6 +4037,7 @@ fn viewer_open_refusal_reasons_all_survive_a_round_trip() {
         ViewerOpenRefusal::ForwardUnavailable,
         ViewerOpenRefusal::InvalidPathNames,
         ViewerOpenRefusal::QuestionLimitReached,
+        ViewerOpenRefusal::QuestionTooLong,
     ];
 
     for refusal in refusal_reasons {

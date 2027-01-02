@@ -19,14 +19,15 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use koshi_ipc::file_service::{
-    EntryTime, EntryTimes, FileEntryKind, FileServiceAttributes, FileServiceRefusal,
+    CreateRequestId, EntryTime, EntryTimes, FileEntryKind, FileServiceAttributes,
+    FileServiceRefusal,
 };
-use koshi_link::file_service_client::FileServiceCallError;
+use koshi_link::file_service_client::{FileServiceCallError, FileServiceConnection};
 
 use super::kept_entries::KeptEntryPlan;
 use super::outbox::{
-    DeskMayHold, MovedFile, OutboxClaim, OutboxEntryKind, OutboxMeta, OutboxSnapshot, ReplacedFile,
-    WaitingName, NEW_FILE_BASE_VERSION,
+    DeskMayHold, DeskMove, MovedFile, OutboxClaim, OutboxEntryKind, OutboxMeta, OutboxSnapshot,
+    ReplacedFile, WaitingName, NEW_FILE_BASE_VERSION,
 };
 use super::write_log::compute_unix_nanoseconds;
 use super::{
@@ -57,10 +58,13 @@ enum KnownName {
 enum MoveOutcome {
     /// Desk has the file at its new path, with these attributes.
     Moved(FileServiceAttributes),
-    /// Desk cannot move the file: it is gone from its old path, another file
-    /// stands there, or the file system does not rename it. The viewer's bytes
-    /// make a new file.
+    /// The file is gone from its old path on desk. The viewer's bytes make a
+    /// new file.
     NeedsNewFile,
+    /// The file stays at its old path, and desk does not rename it, such as
+    /// across two disks. The viewer's bytes make a new file, and the file at
+    /// the old path stays until desk has the new one whole.
+    NeedsCopy,
     /// The person decides.
     Stopped(OutboxEntryState),
 }
@@ -216,9 +220,9 @@ impl SharedSessionFolder {
 impl SessionFolder {
     /// Create the empty file `path_names` with `unix_mode` in the outbox. Gives
     /// its attributes, or `None` with nothing changed when the viewer does not
-    /// know whether the name is free. `is_create_unanswered` is whether a create
-    /// of the path went to desk and got no answer. The caller holds the change
-    /// of the name.
+    /// know whether the name is free. `unanswered_create_request_id` is the id
+    /// of a create of the path that went to desk and got no answer, or `None`.
+    /// The caller holds the change of the name.
     ///
     /// # Errors
     /// - [`SessionFolderError::Refused`] with `Exists` for a name that an entry
@@ -230,7 +234,7 @@ impl SessionFolder {
         &self,
         path_names: &[String],
         unix_mode: u32,
-        is_create_unanswered: bool,
+        unanswered_create_request_id: Option<CreateRequestId>,
     ) -> Result<Option<FileServiceAttributes>, SessionFolderError> {
         let shared = &self.shared;
         let _reservation = shared
@@ -255,7 +259,7 @@ impl SessionFolder {
                 path_names,
                 unix_mode,
                 read_unix_time(),
-                is_create_unanswered,
+                unanswered_create_request_id,
             )
             .map_err(outbox_error_to_session)?;
         shared.read_queued_attributes(path_names).map(Some)
@@ -402,11 +406,18 @@ impl SessionFolder {
                     outbox_meta.base_unix_mode,
                 )),
                 None => replaced_attributes.as_ref().map(|attributes| {
-                    (
-                        attributes.file_version.clone(),
-                        attributes.file_length_bytes,
-                        Some(attributes.unix_mode),
-                    )
+                    match shared.find_served_file(to_path_names) {
+                        Some(served_file) => (
+                            served_file.file_version.clone(),
+                            served_file.file_length_bytes,
+                            Some(served_file.unix_mode),
+                        ),
+                        None => (
+                            attributes.file_version.clone(),
+                            attributes.file_length_bytes,
+                            Some(attributes.unix_mode),
+                        ),
+                    }
                 }),
             };
             let uncovered_write = match &desk_file {
@@ -455,7 +466,6 @@ impl SessionFolder {
                 rename_ids.entry_id,
                 rename_ids.new_parent_entry_id,
                 to_path_names.last().map_or("", String::as_str),
-                rename_ids.replaced_entry_id,
             )?;
             return shared.read_queued_attributes(to_path_names).map(Some);
         }
@@ -540,7 +550,12 @@ pub(super) fn send_new_file(
     call_start: Instant,
 ) -> Result<(), SessionFolderError> {
     let path_names = &snapshot.meta.path_names;
-    if let Some(moved_file) = &snapshot.meta.moved_from {
+    let renamed_file = snapshot
+        .meta
+        .moved_from
+        .as_ref()
+        .filter(|moved_file| moved_file.desk_move == DeskMove::Rename);
+    if let Some(moved_file) = renamed_file {
         match move_file_on_desk(
             shared,
             moved_file,
@@ -554,6 +569,10 @@ pub(super) fn send_new_file(
             MoveOutcome::NeedsNewFile => shared
                 .outbox
                 .clear_moved_from(entry_number)
+                .map_err(outbox_error_to_session)?,
+            MoveOutcome::NeedsCopy => shared
+                .outbox
+                .mark_moved_file_copied(entry_number)
                 .map_err(outbox_error_to_session)?,
             MoveOutcome::Stopped(outbox_state) => {
                 return set_outbox_entry_state_if_revision(
@@ -616,22 +635,25 @@ pub(super) fn send_new_file(
 }
 
 /// Create the empty file of `outbox_meta`, the new file `entry_number`, on
-/// desk. Gives its attributes, or the state that the entry waits in when desk did
-/// not create it. A file that stands at the path is the entry's own, once it has
-/// the mode of the entry, in two cases: `outbox_meta` names it as a file that
-/// desk can hold, or it is an empty regular file and a create of this call got
-/// no answer. Any other file that stands there gives
-/// [`OutboxEntryState::ChangedOnDesk`]. A create that ended before any byte
-/// of its request was written ([`FileServiceCallError::is_unsent`]) counts as
-/// no create.
+/// desk, as one create request id: the id of the create that
+/// `outbox_meta.desk_may_hold` names, else a new one. Desk answers a create
+/// that an earlier call with that id made with that file
+/// ([`FileServiceCall::CreateFile`](koshi_ipc::file_service::FileServiceCall::CreateFile)).
+/// Gives its attributes, or the state that the entry waits in when desk did not
+/// create it. A file that `outbox_meta` names as the file a rename moved to
+/// the path is the entry's own, once it has the mode of the entry. Any other
+/// file that stands there gives [`OutboxEntryState::ChangedOnDesk`]. A create
+/// that ended before any byte of its request was written
+/// ([`FileServiceCallError::is_unsent`]) counts as no create.
 ///
 /// When a create of this call got no answer and the call ends with no file of
-/// the entry on desk, the entry records that desk can hold its empty file
+/// the entry on desk, the entry records the id of that create
 /// ([`super::outbox::Outbox::mark_create_unanswered`]) before the outcome
 /// returns.
 ///
 /// # Errors
-/// The errors of [`run_on_desk`], and an error of that record instead.
+/// The errors of [`run_on_desk`], [`SessionFolderError::StateFolder`] when no
+/// new id can be made, and an error of that record instead.
 fn create_file_on_desk(
     shared: &Arc<SharedSessionFolder>,
     entry_number: u64,
@@ -640,21 +662,24 @@ fn create_file_on_desk(
 ) -> Result<Result<FileServiceAttributes, OutboxEntryState>, SessionFolderError> {
     let path_names = &outbox_meta.path_names;
     let unix_mode = outbox_meta.get_shown_mode().unwrap_or(0o600);
+    let create_request_id = match &outbox_meta.desk_may_hold {
+        Some(DeskMayHold::CreatedFile { create_request_id }) => *create_request_id,
+        Some(DeskMayHold::MovedFile { .. }) | None => generate_create_request_id()?,
+    };
     let _own_name_change = OwnNameChange::begin(shared, vec![path_names.clone()]);
     let mut has_lost_answer = false;
     let create_outcome = run_on_desk(shared, call_start, |live_connection, started| {
         let connection = &live_connection.connection;
-        let attributes = match connection.create_file(path_names, unix_mode) {
+        let attributes = match connection.create_file(path_names, unix_mode, create_request_id) {
             Ok(attributes) => attributes,
             Err(FileServiceCallError::Refused(FileServiceRefusal::Exists)) => {
-                let standing_attributes = read_standing_attributes(connection, path_names)?;
-                let Some(standing_attributes) = standing_attributes.filter(|attributes| {
-                    (has_lost_answer && DeskMayHold::CreatedFile.is_held_file(attributes))
-                        || outbox_meta
-                            .desk_may_hold
-                            .as_ref()
-                            .is_some_and(|desk_may_hold| desk_may_hold.is_held_file(attributes))
-                }) else {
+                let moved_file = match &outbox_meta.desk_may_hold {
+                    Some(desk_may_hold @ DeskMayHold::MovedFile { .. }) => {
+                        find_held_file(connection, path_names, desk_may_hold)?
+                    }
+                    Some(DeskMayHold::CreatedFile { .. }) | None => None,
+                };
+                let Some(standing_attributes) = moved_file else {
                     return Ok(Err(OutboxEntryState::ChangedOnDesk));
                 };
                 if standing_attributes.unix_mode == unix_mode {
@@ -688,16 +713,55 @@ fn create_file_on_desk(
             live_connection.connection_generation,
             started,
         );
+        shared.record_served_file(path_names, &attributes);
         Ok(Ok(attributes))
     });
     let is_file_on_desk = matches!(create_outcome, Ok(Ok(_)));
     if has_lost_answer && !is_file_on_desk {
         shared
             .outbox
-            .mark_create_unanswered(entry_number)
+            .mark_create_unanswered(entry_number, create_request_id)
             .map_err(outbox_error_to_session)?;
     }
     create_outcome
+}
+
+/// The file at `path_names` on desk when it is the file of `desk_may_hold`:
+/// for a created file, the empty regular file that desk finds by the create
+/// request id
+/// ([`FileServiceConnection::find_created_file`]); for a moved file, the
+/// regular file with its non-empty identity key. `None` for every other case.
+///
+/// # Errors
+/// The connection errors of the call.
+fn find_held_file(
+    connection: &FileServiceConnection,
+    path_names: &[String],
+    desk_may_hold: &DeskMayHold,
+) -> Result<Option<FileServiceAttributes>, FileServiceCallError> {
+    let held_attributes = match desk_may_hold {
+        DeskMayHold::CreatedFile { create_request_id } => connection
+            .find_created_file(path_names, *create_request_id)?
+            .filter(|attributes| attributes.file_length_bytes == 0),
+        DeskMayHold::MovedFile { entry_identity_key } => {
+            read_standing_attributes(connection, path_names)?.filter(|attributes| {
+                !entry_identity_key.is_empty()
+                    && *entry_identity_key == attributes.entry_identity_key
+            })
+        }
+    };
+    Ok(held_attributes.filter(|attributes| attributes.entry_kind == FileEntryKind::RegularFile))
+}
+
+/// A new create request id ([`CreateRequestId::generate`]).
+///
+/// # Errors
+/// [`SessionFolderError::StateFolder`] with the error of the system random
+/// source.
+pub(super) fn generate_create_request_id() -> Result<CreateRequestId, SessionFolderError> {
+    CreateRequestId::generate().map_err(|random_error| {
+        SessionFolderError::StateFolder(std::io::Error::other(random_error.to_string()))
+    })
 }
 
 /// Move `moved_file` to `to_path_names` on desk. Another file at its old path
@@ -719,8 +783,7 @@ fn move_file_on_desk(
     run_on_desk(shared, call_start, |live_connection, started| {
         let connection = &live_connection.connection;
         let replaced_file = match desk_may_hold {
-            Some(desk_may_hold) => read_standing_attributes(connection, to_path_names)?
-                .filter(|attributes| desk_may_hold.is_held_file(attributes)),
+            Some(desk_may_hold) => find_held_file(connection, to_path_names, desk_may_hold)?,
             None => None,
         };
         let rename_result = connection.rename_entry(
@@ -751,7 +814,7 @@ fn move_file_on_desk(
                         return Ok(match refusal {
                             FileServiceRefusal::CrossDevice
                             | FileServiceRefusal::RenameUnsupportedByFileSystem => {
-                                MoveOutcome::NeedsNewFile
+                                MoveOutcome::NeedsCopy
                             }
                             refusal => MoveOutcome::Stopped(build_refused_entry_state(refusal)),
                         })
@@ -772,6 +835,7 @@ fn move_file_on_desk(
             );
         }
         drop(kept_entries);
+        shared.settle_renamed_served_file(to_path_names, &moved_file.attributes, &attributes);
         Ok(MoveOutcome::Moved(attributes))
     })
 }
@@ -842,12 +906,10 @@ pub(super) fn send_deletion(
     let _own_name_change = OwnNameChange::begin(shared, vec![path_names.clone()]);
     let mut deleted_version = snapshot.meta.base_version.clone();
     if let Some(desk_may_hold) = &snapshot.meta.desk_may_hold {
-        let standing_attributes = run_on_desk(shared, call_start, |live_connection, _| {
-            read_standing_attributes(&live_connection.connection, path_names)
+        let held_file = run_on_desk(shared, call_start, |live_connection, _| {
+            find_held_file(&live_connection.connection, path_names, desk_may_hold)
         })?;
-        let Some(held_attributes) =
-            standing_attributes.filter(|attributes| desk_may_hold.is_held_file(attributes))
-        else {
+        let Some(held_attributes) = held_file else {
             return shared
                 .outbox
                 .remove_claimed_entry(send_claim)
@@ -872,6 +934,7 @@ pub(super) fn send_deletion(
                             live_connection.connection_generation,
                             started,
                         );
+                        shared.forget_served_file(path_names);
                         Ok(Ok(()))
                     }
                     Err(FileServiceCallError::Refused(refusal)) => Ok(Err(refusal)),

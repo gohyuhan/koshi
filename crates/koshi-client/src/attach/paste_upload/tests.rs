@@ -702,7 +702,7 @@ fn a_finish_after_the_view_changed_pastes_nothing_drops_the_hold_and_puts_back_t
     assert_eq!(
         list_notice_texts(&client),
         vec![
-            "Nothing was pastedclipboard-20261127T100000Z.png. Uploaded , and the 2 keys typed after the paste were dropped, but your view changed. The path is `/srv/up/x/clipboard-20261127T100000Z.png`."
+            "Nothing was pasted, and the 2 keys typed after the paste were dropped. Uploaded clipboard-20261127T100000Z.png, but your view changed. The path is `/srv/up/x/clipboard-20261127T100000Z.png`."
                 .to_string()
         ]
     );
@@ -1608,18 +1608,31 @@ fn the_dropped_upload_notice_counts_one_key_and_several_keys() {
 #[test]
 fn the_shown_remote_path_is_the_one_path_or_the_folder_of_several() {
     assert_eq!(
-        resolve_shown_remote_path(&["/u/s/a.png".to_string()]),
+        resolve_shown_remote_path(&["/u/s/a.png".to_string()], OsFamily::Posix),
         "/u/s/a.png"
     );
     assert_eq!(
-        resolve_shown_remote_path(&["/u/s/a.png".to_string(), "/u/s/b.png".to_string()]),
+        resolve_shown_remote_path(
+            &["/u/s/a.png".to_string(), "/u/s/b.png".to_string()],
+            OsFamily::Posix
+        ),
         "/u/s"
     );
     assert_eq!(
-        resolve_shown_remote_path(&[
-            "C:\\up\\s\\a.png".to_string(),
-            "C:\\up\\s\\b.png".to_string()
-        ]),
+        resolve_shown_remote_path(
+            &["/u/s/a\\b.png".to_string(), "/u/s/c.png".to_string()],
+            OsFamily::Posix
+        ),
+        "/u/s"
+    );
+    assert_eq!(
+        resolve_shown_remote_path(
+            &[
+                "C:\\up\\s\\a.png".to_string(),
+                "C:\\up\\s\\b.png".to_string()
+            ],
+            OsFamily::Windows
+        ),
         "C:\\up\\s"
     );
 }
@@ -1718,6 +1731,7 @@ fn a_finish_with_a_windows_path_a_shell_expands_pastes_nothing_and_drops_the_hol
         },
         Some(build_one_file_inventory("50%off.png", 5)),
     );
+    test_paste_upload.uplink.session_os_family = OsFamily::Windows;
     test_paste_upload
         .uplink
         .hold_upload_input(&mut client, build_held_keys("k"));
@@ -1735,7 +1749,7 @@ fn a_finish_with_a_windows_path_a_shell_expands_pastes_nothing_and_drops_the_hol
     assert_eq!(
         list_notice_texts(&client),
         vec![
-            "Nothing was pasted50%off.png. Uploaded , and the 1 key typed after the paste was dropped, but a path holds characters a Windows shell expands. The path is `C:\\up\\x\\50%off.png`."
+            "Nothing was pasted, and the 1 key typed after the paste was dropped. Uploaded 50%off.png, but a path holds characters a Windows shell expands. The path is `C:\\up\\x\\50%off.png`."
                 .to_string()
         ]
     );

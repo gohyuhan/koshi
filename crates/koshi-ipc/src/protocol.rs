@@ -15,6 +15,7 @@
 //! This module is the vocabulary only. Framing and sockets belong to the
 //! transport layer. The Hello checks belong to [`handshake`](crate::handshake).
 
+use koshi_core::clipboard::ClipboardTargets;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::OnceLock;
@@ -867,7 +868,7 @@ pub enum IpcRequestKind {
         /// The `OSC 52` targets the tool names, such as `c` for the clipboard
         /// and `p` for the primary selection. The session keeps each of `c`,
         /// `p`, `q`, `s` and `0` to `7` once and removes every other byte.
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         /// The bytes of the last part, at most
         /// [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`]. Written as one base64
         /// string.
@@ -976,7 +977,7 @@ pub enum IpcRequestKind {
         pane_id: PaneId,
         /// The OSC 52 clipboard targets the pane requests. Empty names the
         /// clipboard.
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         /// Whether the caller is a clipboard read stand-in that prints the
         /// text the session kept after the last pane copy when the receiving
         /// terminal refuses or cannot receive.
@@ -1635,6 +1636,9 @@ pub enum IpcResult {
     DownloadListed {
         /// The files and folders, parents before their children.
         transfer_entries: Vec<TransferEntry>,
+        /// The system the session runs on, which says how each requested path
+        /// names its last file or folder. An answer without it fails to decode.
+        session_os_family: OsFamily,
     },
     /// Answers [`IpcRequestKind::OfferDownload`],
     /// [`IpcRequestKind::OpenDownload`] and
@@ -1797,6 +1801,9 @@ pub enum ViewerOpenRefusal {
     /// The receiving terminal holds the most questions it keeps, and could not
     /// ask one more.
     QuestionLimitReached,
+    /// The question about the request is longer than one notification of the
+    /// receiving terminal holds, 4096 bytes, so the terminal did not ask it.
+    QuestionTooLong,
 }
 
 /// The scheme of `url_text`: the text before its first `:`, when that text

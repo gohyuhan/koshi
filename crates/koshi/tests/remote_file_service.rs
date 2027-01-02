@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use koshi_core::ids::SessionId;
 use koshi_ipc::endpoint::EndpointFile;
 use koshi_ipc::file_service::{
-    read_file_service_record, CreatedLinkTarget, EntryChangeKind, EntryTimes, FileEntryKind,
-    FileServiceCall, FileServiceEntry, FileServiceRefusal, FileServiceWatchRecord, WrittenRange,
+    read_file_service_record, CreateRequestId, CreatedLinkTarget, EntryChangeKind, EntryTimes,
+    FileEntryKind, FileServiceCall, FileServiceEntry, FileServiceRefusal, FileServiceWatchRecord,
+    WrittenRange,
 };
 use koshi_ipc::forward_stream::{
     split_stream_socket, StreamOpenRefusal, StreamSocket, StreamUrgency,
@@ -888,17 +889,54 @@ fn a_name_change_round_trip_over_tls() {
         .join("made-by-call");
     let connection = dial(&test_session, &granted_token).expect("the connection dials");
     let created_folder = connection
-        .create_folder(&path_names_of(&folder_path), 0o777)
+        .create_folder(
+            &path_names_of(&folder_path),
+            0o777,
+            CreateRequestId([1; 16]),
+        )
         .expect("the folder creates");
     assert_eq!(
         created_folder.folder_attributes.entry_kind,
         FileEntryKind::Directory
     );
+    let created_folder_again = connection
+        .create_folder(
+            &path_names_of(&folder_path),
+            0o777,
+            CreateRequestId([1; 16]),
+        )
+        .expect("the same create answers the created folder");
+    assert_eq!(
+        created_folder_again.folder_attributes.entry_identity_key,
+        created_folder.folder_attributes.entry_identity_key
+    );
     let file_path = folder_path.join("new.txt");
     let file_attributes = connection
-        .create_file(&path_names_of(&file_path), 0o666)
+        .create_file(&path_names_of(&file_path), 0o666, CreateRequestId([2; 16]))
         .expect("the file creates");
     assert_eq!(file_attributes.entry_kind, FileEntryKind::RegularFile);
+    assert_eq!(
+        connection
+            .create_file(&path_names_of(&file_path), 0o666, CreateRequestId([2; 16]))
+            .expect("the same create answers the created file"),
+        file_attributes
+    );
+    assert_eq!(
+        connection
+            .find_created_file(&path_names_of(&file_path), CreateRequestId([2; 16]))
+            .expect("the created file is found"),
+        Some(file_attributes.clone())
+    );
+    assert!(matches!(
+        connection.create_file(&path_names_of(&file_path), 0o666, CreateRequestId([3; 16])),
+        Err(FileServiceCallError::Refused(FileServiceRefusal::Exists))
+    ));
+    assert_eq!(
+        connection
+            .find_created_file(&path_names_of(&file_path), CreateRequestId([3; 16]))
+            .expect("the find answers"),
+        None
+    );
     let renamed_path = folder_path.join("renamed.txt");
     let renamed_attributes = connection
         .rename_entry(
@@ -915,6 +953,7 @@ fn a_name_change_round_trip_over_tls() {
         &CreatedLinkTarget::Relative {
             target_names: vec!["renamed.txt".to_string()],
         },
+        CreateRequestId([4; 16]),
     );
     match link_answer {
         Ok(link_attributes) => assert_eq!(link_attributes.entry_kind, FileEntryKind::SymbolicLink),

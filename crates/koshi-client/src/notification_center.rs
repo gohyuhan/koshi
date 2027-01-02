@@ -20,13 +20,15 @@ use koshi_core::constant::compute_frame_interval;
 use koshi_core::ids::{CommandId, PaneId, SessionId};
 use koshi_core::mouse::{MouseButton, MouseInput, MouseKind, ScrollDirection};
 use koshi_core::notification::{
-    NotificationEntry, NotificationId, NotificationQueue, NotificationSeverity, WaitingEditQuestion,
+    is_whole_notification_text, NotificationEntry, NotificationId, NotificationQueue,
+    NotificationSeverity, WaitingEditQuestion,
 };
 use koshi_ipc::transfer::TransferId;
 use koshi_renderer::notification::{
     compute_notification_panel_column_count, find_drawn_notification_center_layout,
-    find_notification_card_at, find_notification_card_row_range, CardButton, NotificationCardRow,
-    NotificationCenterLayout, QuestionAnswer, QuestionKind, ToastControl, WaitingEditChoice,
+    find_drawn_notification_toast_layout, find_notification_card_at,
+    find_notification_card_row_range, CardButton, NotificationCardRow, NotificationCenterLayout,
+    QuestionAnswer, QuestionKind, ToastControl, WaitingEditChoice,
 };
 use koshi_renderer::snapshot::{
     CommittedRegions, DrawnNotifications, FrameLayout, LinkStatus, MouseFrame, NotificationButton,
@@ -36,13 +38,13 @@ use koshi_renderer::{resolve_hit_region, HitRegion};
 
 use crate::mouse::{
     build_focus_pane_action, build_frame_layout_without_keybinding_hint_popup,
-    build_frame_layout_without_overlays, MouseAction,
+    build_frame_layout_without_overlays, MouseAction, DOUBLE_CLICK_THRESHOLD_DURATION,
 };
 use crate::notification_history::{format_waiting_questions_text, NotificationTakeError};
 use crate::notification_toast::ToastTiming;
 use crate::{
     Client, ClipboardReadAnswer, DownloadAnswer, ForwardStartAnswer, PaintedNotificationCenter,
-    PlacementInputAction, ReadCardRows, ViewerOpenAnswer, ViewerSocketAnswer,
+    PlacementInputAction, ReadCardRows, SteadyPlacement, ViewerOpenAnswer, ViewerSocketAnswer,
 };
 
 impl Client {
@@ -488,17 +490,29 @@ impl Client {
     }
 
     /// Post a warning, arriving at `created_at`, that the question
-    /// `question_text` found no place.
+    /// `question_text` found no place. A `question_text` that one entry does
+    /// not hold whole ([`is_whole_notification_text`]) is named after the
+    /// reason, and the warning ends in `…` where its entry cuts it.
     ///
-    /// Example: `p3 on desk asks to read your clipboard koshi could not ask
-    /// you, because 255 questions wait in this terminal`.
+    /// Examples:
+    /// - `p3 on desk asks to read your clipboard koshi could not ask you,
+    ///   because 255 questions wait in this terminal.`
+    /// - `koshi could not ask you a question longer than one notice holds:
+    ///   p3 on desk asks to open https://a.test/…`
     pub(crate) fn post_unasked_question(&mut self, question_text: &str, created_at: SystemTime) {
-        self.post_core_notification(
-            NotificationSeverity::Warning,
-            &format!(
+        let warning_text = if is_whole_notification_text(question_text) {
+            format!(
                 "{question_text} koshi could not ask you, because {}.",
                 format_waiting_questions_text()
-            ),
+            )
+        } else {
+            format!(
+                "koshi could not ask you a question longer than one notice holds: {question_text}"
+            )
+        };
+        self.post_core_notification(
+            NotificationSeverity::Warning,
+            &warning_text,
             NonZeroU32::MIN,
             created_at,
         );
@@ -514,7 +528,8 @@ impl Client {
     /// Returns `false`, and posts that koshi could not ask
     /// ([`post_unasked_question`](Self::post_unasked_question)), while
     /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
-    /// entries ask a question.
+    /// entries ask a question, and for a `text` that one entry does not hold
+    /// whole.
     #[must_use]
     pub(crate) fn post_open_request_notification(
         &mut self,
@@ -1316,17 +1331,30 @@ impl Client {
     ///   or a submitted placement waits for the session's answer
     ///   ([`is_pane_placement_visible`](Self::is_pane_placement_visible)), and
     ///   while the move chooser or floating pane move mode is on.
+    /// - On an answer, the press gives that answer to the toast's question
+    ///   ([`answer_question_entry`](Self::answer_question_entry)). A press at
+    ///   `current_time` on an answer that lets something happen, such as
+    ///   `Save` or `Allow once`, gives it only when the painted frames drew
+    ///   that answer at the pressed cell of this toast, with the same layout,
+    ///   since [`DOUBLE_CLICK_THRESHOLD_DURATION`] or longer before
+    ///   `current_time`. Any other press on it does nothing. A press on a
+    ///   refusal, such as `Deny`, always gives it.
     ///
-    /// Any press on either control is consumed. Returns `None` for every
-    /// other event, which takes the next mouse path.
+    /// Any press on the toast is consumed. Returns `None` for every other
+    /// event, which takes the next mouse path.
     ///
     /// Example: the frame drew toast `0`, and toast `1` replaced it before
     /// the next paint. A left press on the drawn ` ✕ ` or ` ↗ ` leaves toast
     /// `1` as it is and sends nothing.
+    ///
+    /// Example: a toast with `Allow once` is drawn in place at `0 ms`. A
+    /// press on `Allow once` at `150 ms` does nothing, and a press at
+    /// `400 ms` allows.
     pub(crate) fn handle_notification_toast_mouse(
         &mut self,
         mouse_input: MouseInput,
         mouse_frame: &MouseFrame,
+        current_time: Instant,
     ) -> Option<Vec<MouseAction>> {
         let MouseKind::Press(pressed_button) = mouse_input.mouse_kind else {
             return None;
@@ -1376,7 +1404,29 @@ impl Client {
                 }
                 return Some(Vec::new());
             }
-            HitRegion::NotificationToastQuestionAnswer { question_answer } => Some(question_answer),
+            HitRegion::NotificationToastQuestionAnswer { question_answer } => {
+                let is_answer_steady =
+                    self.steady_toast_placement
+                        .as_ref()
+                        .is_some_and(|steady_placement| {
+                            let (drawn_toast_number, toast_layout) =
+                                &steady_placement.drawn_placement;
+                            let is_answer_drawn_at_press =
+                                toast_layout.question_answer_rects.iter().flatten().any(
+                                    |(drawn_answer, answer_rect)| {
+                                        *drawn_answer == question_answer
+                                            && answer_rect.is_point_inside(mouse_input.position)
+                                    },
+                                );
+                            *drawn_toast_number == toast_number
+                                && is_answer_drawn_at_press
+                                && is_drawn_steadily(steady_placement.drawn_since, current_time)
+                        });
+                if !question_answer.is_refusal() && !is_answer_steady {
+                    return Some(Vec::new());
+                }
+                Some(question_answer)
+            }
             _ => None,
         };
         if let Some(question_answer) = toast_question_answer {
@@ -1435,11 +1485,13 @@ impl Client {
     /// Every other press and wheel tick over the center, and every event over
     /// a center that slides out, does nothing more. Every event the center
     /// takes but a press on a focus button sends nothing. A drag and a release
-    /// return `None`, and a gesture under way goes on.
+    /// return `None`, and a gesture under way goes on. A press arrives at
+    /// `current_time`.
     pub(crate) fn handle_notification_center_mouse(
         &mut self,
         mouse_input: MouseInput,
         mouse_frame: &MouseFrame,
+        current_time: Instant,
     ) -> Option<Vec<MouseAction>> {
         let notification_center = self.notification_history.get_notification_center()?;
         let is_center_open = self.notification_history.is_notification_center_open();
@@ -1460,7 +1512,11 @@ impl Client {
                     HitRegion::NotificationCenterClearAll => self.clear_notifications(),
                     HitRegion::NotificationCenterUndoClear => self.undo_notification_clear(),
                     HitRegion::NotificationCenterBody => {
-                        return Some(self.handle_notification_card_press(mouse_input, mouse_frame));
+                        return Some(self.handle_notification_card_press(
+                            mouse_input,
+                            mouse_frame,
+                            current_time,
+                        ));
                     }
                     _ => {}
                 }
@@ -1501,7 +1557,13 @@ impl Client {
     ///   card has none.
     /// - A press on an answer of a question's card, such as `Save` or `Deny`,
     ///   gives that answer and removes its entry
-    ///   ([`answer_question_entry`](Self::answer_question_entry)).
+    ///   ([`answer_question_entry`](Self::answer_question_entry)). A press at
+    ///   `current_time` on an answer that lets something happen, such as
+    ///   `Save`, does nothing unless the painted frames drew the center with
+    ///   the same layout and the same card rows since
+    ///   [`DOUBLE_CLICK_THRESHOLD_DURATION`] or longer before `current_time`,
+    ///   and every row of the card was on the screen
+    ///   ([`confirm_card_read_for_answer`](Self::confirm_card_read_for_answer)).
     /// - A press on that card's focus button `↗` closes the center and
     ///   returns a `FocusPane` for the pane the card's entry is about and
     ///   this viewer, while the session still holds that pane
@@ -1519,6 +1581,7 @@ impl Client {
         &mut self,
         mouse_input: MouseInput,
         mouse_frame: &MouseFrame,
+        current_time: Instant,
     ) -> Vec<MouseAction> {
         let Some(center_layout) =
             find_drawn_notification_center_layout(mouse_frame.build_frame_layout())
@@ -1543,6 +1606,20 @@ impl Client {
                     .dismiss_merged_entry(card_hit.notification_id);
             }
             Some(CardButton::QuestionAnswer(question_answer)) => {
+                let is_center_steady =
+                    self.steady_center_placement
+                        .as_ref()
+                        .is_some_and(|steady_placement| {
+                            let (drawn_center_layout, drawn_card_rows) =
+                                &steady_placement.drawn_placement;
+                            *drawn_center_layout == center_layout
+                                && *drawn_card_rows
+                                    == mouse_frame.drawn_notifications.center_card_rows
+                                && is_drawn_steadily(steady_placement.drawn_since, current_time)
+                        });
+                if !question_answer.is_refusal() && !is_center_steady {
+                    return Vec::new();
+                }
                 if self.confirm_card_read_for_answer(
                     card_hit.notification_id,
                     question_answer,
@@ -1626,14 +1703,21 @@ impl Client {
     /// Records how far the selected card was on the screen: the rows drawn
     /// with the center in place and no keybinding hint popup over it, joined
     /// to the rows drawn before, while no row between them was skipped.
+    ///
+    /// Records the frame, painted at `painted_at`, as the newest painted
+    /// frame: the toast's number and layout, and the center's layout and card
+    /// rows, keep the time the painted frames began to draw them. A change
+    /// starts that time at `painted_at`.
     #[must_use]
     pub(crate) fn build_drawn_notifications(
         &mut self,
         frame_layout: FrameLayout<'_>,
+        painted_at: Instant,
     ) -> DrawnNotifications {
+        let drawn_center_layout = find_drawn_notification_center_layout(frame_layout.clone());
         let center_card_rows = match (
             frame_layout.viewer_chrome.notification_center.as_ref(),
-            find_drawn_notification_center_layout(frame_layout.clone()),
+            drawn_center_layout,
         ) {
             (Some(notification_center), Some(center_layout)) => {
                 self.notification_history
@@ -1647,13 +1731,24 @@ impl Client {
             _ => Arc::default(),
         };
         self.record_read_card_rows(&frame_layout, &center_card_rows);
+        let toast_number = frame_layout
+            .viewer_chrome
+            .notification_toast
+            .as_ref()
+            .and(self.notification_history.find_shown_toast_number());
+        update_steady_placement(
+            &mut self.steady_toast_placement,
+            toast_number.zip(find_drawn_notification_toast_layout(frame_layout.clone())),
+            painted_at,
+        );
+        update_steady_placement(
+            &mut self.steady_center_placement,
+            drawn_center_layout.map(|center_layout| (center_layout, center_card_rows.clone())),
+            painted_at,
+        );
         DrawnNotifications {
             center_card_rows,
-            toast_number: frame_layout
-                .viewer_chrome
-                .notification_toast
-                .as_ref()
-                .and(self.notification_history.find_shown_toast_number()),
+            toast_number,
         }
     }
 
@@ -1932,6 +2027,36 @@ fn build_center_frame_layout(
     std::sync::Arc::make_mut(&mut frame_layout.viewer_chrome).notification_center =
         Some(notification_center);
     frame_layout
+}
+
+/// Set `steady_placement` to what a frame painted at `painted_at` drew,
+/// `drawn_placement`: a placement equal to the one it holds keeps its
+/// `drawn_since`, another placement starts at `painted_at`, and `None`
+/// clears it.
+fn update_steady_placement<Placement: PartialEq>(
+    steady_placement: &mut Option<SteadyPlacement<Placement>>,
+    drawn_placement: Option<Placement>,
+    painted_at: Instant,
+) {
+    let Some(drawn_placement) = drawn_placement else {
+        *steady_placement = None;
+        return;
+    };
+    let is_same_placement = steady_placement
+        .as_ref()
+        .is_some_and(|steady_placement| steady_placement.drawn_placement == drawn_placement);
+    if !is_same_placement {
+        *steady_placement = Some(SteadyPlacement {
+            drawn_placement,
+            drawn_since: painted_at,
+        });
+    }
+}
+
+/// Whether a placement drawn since `drawn_since` was drawn for
+/// [`DOUBLE_CLICK_THRESHOLD_DURATION`] or longer at `current_time`.
+fn is_drawn_steadily(drawn_since: Instant, current_time: Instant) -> bool {
+    current_time.saturating_duration_since(drawn_since) >= DOUBLE_CLICK_THRESHOLD_DURATION
 }
 
 #[cfg(test)]

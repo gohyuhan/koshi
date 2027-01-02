@@ -35,7 +35,7 @@
 //! succeeds.
 
 use koshi_core::client::ClientOrigin;
-use koshi_core::clipboard::filter_clipboard_targets;
+use koshi_core::clipboard::ClipboardTargets;
 use koshi_core::ids::{ClientId, PaneId};
 use koshi_ipc::protocol::ClipboardCopyRefusal;
 use koshi_terminal::engine::ClipboardCopy;
@@ -44,20 +44,26 @@ use crate::runtime::bus::HostWrite;
 use crate::server::Server;
 
 impl Server {
-    /// Queue `copied_text`, copied in `pane_id`, for the target `c`, the
-    /// clipboard, for `client_id`, as
-    /// [`queue_host_write`](Self::queue_host_write) states. An empty
-    /// `copied_text` still queues the copy. A copy that the client's waiting
-    /// host writes refuse is skipped.
+    /// Queue `copied_text`, copied in `pane_id` for the `Copy` command
+    /// `copy_request_id` of `client_id`, for the target `c`, the clipboard,
+    /// for that client, as [`queue_host_write`](Self::queue_host_write)
+    /// states. An empty `copied_text` still queues the copy. A copy that the
+    /// client's waiting host writes refuse is skipped.
     pub(crate) fn copy_to_clipboard(
         &mut self,
         client_id: ClientId,
         pane_id: PaneId,
         copied_text: String,
+        copy_request_id: u64,
     ) {
         self.queue_host_write(
             client_id,
-            HostWrite::from_clipboard_copy(pane_id, "c", copied_text.into_bytes(), false),
+            HostWrite::from_clipboard_copy(
+                pane_id,
+                &ClipboardTargets::from_target_bytes(b"c"),
+                copied_text.into_bytes(),
+                Some(copy_request_id),
+            ),
         );
     }
 
@@ -113,7 +119,7 @@ impl Server {
                 pane_id,
                 &clipboard_copy.clipboard_targets,
                 clipboard_copy.copied_bytes,
-                true,
+                None,
             );
             self.queue_host_write(client_id, host_write);
         }
@@ -126,8 +132,7 @@ impl Server {
     /// machine with a real clipboard tool and the stand-in runs that tool with
     /// the copy.
     ///
-    /// `clipboard_targets` passes through [`filter_clipboard_targets`]. A
-    /// recipient on another machine, or on this machine when `has_local_clipboard_tool`
+    /// A recipient on another machine, or on this machine when `has_local_clipboard_tool`
     /// is `false`, gets the copy as a host write
     /// ([`queue_host_write`](Self::queue_host_write)). A copy that the
     /// session takes is kept as the session's clipboard text
@@ -138,7 +143,7 @@ impl Server {
     pub(crate) fn route_clipboard_tool_copy(
         &mut self,
         pane_id: PaneId,
-        clipboard_targets: &str,
+        clipboard_targets: &ClipboardTargets,
         copied_bytes: Vec<u8>,
         has_local_clipboard_tool: bool,
     ) -> Result<bool, ClipboardCopyRefusal> {
@@ -167,12 +172,8 @@ impl Server {
         if !self.can_program_write_client_clipboard(client_id) {
             return Err(ClipboardCopyRefusal::ViewerClipboardWritesDisabled { client_label });
         }
-        let host_write = HostWrite::from_clipboard_copy(
-            pane_id,
-            &filter_clipboard_targets(clipboard_targets.as_bytes()),
-            copied_bytes,
-            true,
-        );
+        let host_write =
+            HostWrite::from_clipboard_copy(pane_id, clipboard_targets, copied_bytes, None);
         if self.queue_host_write(client_id, host_write) {
             Ok(true)
         } else {
@@ -217,14 +218,13 @@ impl Server {
     fn record_pane_clipboard_text(
         &mut self,
         pane_id: PaneId,
-        clipboard_targets: &str,
+        clipboard_targets: &ClipboardTargets,
         copied_bytes: &[u8],
     ) {
         if !self.can_take_clipboard_tool_copy(copied_bytes.len()) {
             return;
         }
-        let filtered_targets = filter_clipboard_targets(clipboard_targets.as_bytes());
-        if !filtered_targets.contains('c') {
+        if !clipboard_targets.as_str().contains('c') {
             return;
         }
         let Ok(clipboard_text) = std::str::from_utf8(copied_bytes) else {

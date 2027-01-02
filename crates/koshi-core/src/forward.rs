@@ -153,4 +153,7 @@ pub enum ForwardRegisterRefusal {
     /// from another connection ran between the record's creation and
     /// the answer.
     RecordEndedDuringRegistration,
+    /// The grant of the forward connection reached its end time. The
+    /// forwards it registered before that stay.
+    AccessEnded,
 }

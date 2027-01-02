@@ -1178,6 +1178,7 @@ fn only_refusals_with_no_receiving_terminal_run_the_real_tool() {
         ViewerOpenRefusal::MissingOpener,
         ViewerOpenRefusal::OpenFailed,
         ViewerOpenRefusal::QuestionLimitReached,
+        ViewerOpenRefusal::QuestionTooLong,
         ViewerOpenRefusal::InvalidUrl,
         ViewerOpenRefusal::UnsupportedOption {
             option_name: "application_name".to_string(),

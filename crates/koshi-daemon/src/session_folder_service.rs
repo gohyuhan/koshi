@@ -1,31 +1,21 @@
 //! The router's session folder mounts.
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::{BTreeMap, HashSet};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::mpsc::{Sender, SyncSender};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::{Arc, OnceLock};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Instant;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use koshi_ipc::router::RouterResult;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+use koshi_ipc::session_folder::FolderWaitingEditCount;
 use koshi_ipc::session_folder::{
-    compute_fnv1a_64_hex, has_stored_edits, resolve_session_folder_state_path, SessionFolderChange,
-    SessionFolderEvent, WaitingEdit, WaitingEditAnswer, WaitingEditOutcome, WaitingEditsChange,
+    compute_fnv1a_64_hex, has_saved_server_stored_edits, SessionFolderChange, SessionFolderEvent,
+    WaitingEdit, WaitingEditAnswer, WaitingEditOutcome, WaitingEditsChange,
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use koshi_ipc::transport::ConnectionCloser;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::router::RouterEvent;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::session_folder::{
     build_waiting_edits, OutboxChange, SaveRefusalReason, SessionFolder, SessionFolderError,
     SessionFolderSignal, SessionFolderSignalListener,
@@ -61,8 +51,15 @@ struct MountedFolderRecord {
     mounted_folder: crate::session_folder_mount::MountedSessionFolder,
 }
 
+impl MountedFolderRecord {
+    /// How many edits of the folder's outbox wait for an answer, at most
+    /// `u32::MAX`.
+    fn count_waiting_edits(&self) -> u32 {
+        u32::try_from(self.waiting_edit_by_entry_number.len()).unwrap_or(u32::MAX)
+    }
+}
+
 /// One terminal that follows the session folder of one server.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct FolderFollower {
     follower_number: u64,
     server_identity: String,
@@ -74,37 +71,34 @@ struct FolderFollower {
 /// The router's session folder service.
 #[derive(Default)]
 pub struct SessionFolderService {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     mounted_folder_by_mount_key: std::collections::HashMap<String, MountedFolderRecord>,
     /// Requests waiting for a folder open in progress, by mount name.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     open_waiters_by_server_name: std::collections::HashMap<String, Vec<Sender<RouterResult>>>,
     /// Close requests waiting for a folder open in progress, by mount name.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     close_waiters_by_server_name: std::collections::HashMap<String, Vec<Sender<RouterResult>>>,
     /// The terminals that follow a folder, mounted or not. Their count for a
     /// server is the count of terminals attached to it.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     folder_followers: Vec<FolderFollower>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     next_follower_number: u64,
     /// Set once the mounts that an earlier router left are detached. `None`
     /// when this router detaches none.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     stale_mounts_detached: Option<Arc<OnceLock<()>>>,
 }
 
 /// What opening a saved server's session folder does next.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub enum FolderOpenPlan {
-    /// The folder is already mounted at this path.
-    AlreadyMounted(PathBuf),
+    /// The folder is already mounted.
+    AlreadyMounted {
+        /// Where the folder is mounted.
+        mount_path: PathBuf,
+        /// How many edits of the folder's outbox wait for an answer.
+        waiting_edit_count: u32,
+    },
     /// The folder opens on a worker thread.
     Start(Box<PreparedFolderMount>),
 }
 
 /// The inputs one worker thread needs to mount a saved server's folder.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct PreparedFolderMount {
     /// The folder name under `~/koshi`.
     pub mount_key: String,
@@ -119,7 +113,6 @@ pub struct PreparedFolderMount {
 
 impl SessionFolderService {
     /// Decide how opening `server_reference`'s folder proceeds.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn plan_open_folder(
         &self,
         data_directory: &Path,
@@ -138,9 +131,10 @@ impl SessionFolderService {
                         mounted_folder_record.server_identity == server_identity
                     })
             {
-                return Ok(FolderOpenPlan::AlreadyMounted(
-                    mounted_folder_record.mounted_folder.mount_path.clone(),
-                ));
+                return Ok(FolderOpenPlan::AlreadyMounted {
+                    mount_path: mounted_folder_record.mounted_folder.mount_path.clone(),
+                    waiting_edit_count: mounted_folder_record.count_waiting_edits(),
+                });
             }
             if !crate::session_folder_mount::has_mount_tool() {
                 return Err(missing_mount_tool_message(&mount_key));
@@ -157,7 +151,6 @@ impl SessionFolderService {
     /// Open the folder of `prepared_folder_mount` on a worker thread, and send
     /// the outcome to `response_sender`. A folder that is opening already
     /// takes the sender and starts no second thread.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn start_folder_open(
         &mut self,
         data_directory: &Path,
@@ -210,7 +203,6 @@ impl SessionFolderService {
     /// Open the folder of each saved server whose state folder holds an edit
     /// that the server does not have. A folder that does not open goes to the
     /// log at warn level.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn open_folders_with_waiting_edits(
         &mut self,
         data_directory: &Path,
@@ -225,15 +217,7 @@ impl SessionFolderService {
             }
         };
         for saved_server in &server_store.saved_servers {
-            let has_waiting_edits = saved_server.certificate_fingerprint.as_deref().is_some_and(
-                |certificate_fingerprint| {
-                    has_stored_edits(&resolve_session_folder_state_path(
-                        data_directory,
-                        certificate_fingerprint,
-                    ))
-                },
-            );
-            if !has_waiting_edits {
+            if !has_saved_server_stored_edits(data_directory, saved_server) {
                 continue;
             }
             match self.plan_open_folder(data_directory, saved_server.get_server_reference()) {
@@ -248,7 +232,7 @@ impl SessionFolderService {
                         response_sender,
                     );
                 }
-                Ok(FolderOpenPlan::AlreadyMounted(_)) => {}
+                Ok(FolderOpenPlan::AlreadyMounted { .. }) => {}
                 Err(open_error) => {
                     tracing::warn!(%open_error, "a session folder with waiting edits did not open");
                 }
@@ -257,7 +241,6 @@ impl SessionFolderService {
     }
 
     /// Register a folder the worker thread mounted.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn register_mounted_folder(
         &mut self,
         mount_key: String,
@@ -296,6 +279,36 @@ impl SessionFolderService {
         );
         self.update_attached_terminal_count(&server_identity, Instant::now());
         self.send_whole_folder_state(&server_identity, None);
+    }
+
+    /// How many edits wait in the folder mounted under `mount_key`: `0` when no
+    /// folder is mounted under it.
+    pub fn count_waiting_edits(&self, mount_key: &str) -> u32 {
+        self.mounted_folder_by_mount_key
+            .get(mount_key)
+            .map_or(0, MountedFolderRecord::count_waiting_edits)
+    }
+
+    /// One item per mounted folder in which edits wait, in the order of the
+    /// folder names under `~/koshi`.
+    pub fn list_waiting_edit_counts(&self) -> Vec<FolderWaitingEditCount> {
+        let mut waiting_edit_counts: Vec<FolderWaitingEditCount> = self
+            .mounted_folder_by_mount_key
+            .values()
+            .filter(|mounted_folder_record| {
+                !mounted_folder_record
+                    .waiting_edit_by_entry_number
+                    .is_empty()
+            })
+            .map(|mounted_folder_record| FolderWaitingEditCount {
+                folder_name: mounted_folder_record.mount_key.clone(),
+                waiting_edit_count: mounted_folder_record.count_waiting_edits(),
+            })
+            .collect();
+        waiting_edit_counts.sort_by(|first_count, second_count| {
+            first_count.folder_name.cmp(&second_count.folder_name)
+        });
+        waiting_edit_counts
     }
 
     /// Add a terminal that follows the folder of `server_reference`, and send
@@ -561,7 +574,6 @@ impl SessionFolderService {
     }
 
     /// Add `response_sender` to the open requests waiting under `mount_key`.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn add_open_waiter(&mut self, mount_key: &str, response_sender: Sender<RouterResult>) {
         self.open_waiters_by_server_name
             .entry(mount_key.to_string())
@@ -570,13 +582,11 @@ impl SessionFolderService {
     }
 
     /// Whether a folder open is in progress under `mount_key`.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn has_open_in_progress(&self, mount_key: &str) -> bool {
         self.open_waiters_by_server_name.contains_key(mount_key)
     }
 
     /// Queue a close request behind an open request that is still running.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn add_close_waiter(&mut self, mount_key: &str, response_sender: Sender<RouterResult>) {
         self.close_waiters_by_server_name
             .entry(mount_key.to_string())
@@ -585,7 +595,6 @@ impl SessionFolderService {
     }
 
     /// Remove every waiter for `mount_key` when its open request finishes.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn take_folder_waiters(
         &mut self,
         mount_key: &str,
@@ -601,7 +610,6 @@ impl SessionFolderService {
     }
 
     /// The mount name a saved server's folder uses.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn resolve_mount_key(
         &self,
         data_directory: &Path,
@@ -651,7 +659,6 @@ impl SessionFolderService {
     }
 
     /// Export every mounted folder descriptor for the next router process.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn export_carried_session_folders(
         &self,
         reader_process_id: u32,
@@ -700,7 +707,6 @@ impl SessionFolderService {
 
     /// Rebuild mounted folders from descriptors carried by the previous router.
     /// Each folder sends its signals to `router_events_sender`.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn restore_carried_session_folders(
         &mut self,
         data_directory: &Path,
@@ -723,7 +729,6 @@ impl SessionFolderService {
     /// Start a thread that detaches each session folder mount that no mounted
     /// folder of this router serves, as [`detach_stale_session_folder_mounts`]
     /// states. Each folder that opens from here on waits for it.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn start_stale_mount_detach(&mut self) {
         let served_mount_paths: HashSet<PathBuf> = self
             .mounted_folder_by_mount_key
@@ -746,7 +751,6 @@ impl SessionFolderService {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn restore_carried_session_folder(
         &mut self,
         data_directory: &Path,
@@ -841,7 +845,6 @@ impl SessionFolderService {
     }
 
     /// Unmount every mounted folder whose idle deadline passed.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn unmount_idle_folders(&mut self, now: Instant) {
         let idle_mount_keys: Vec<String> = self
             .mounted_folder_by_mount_key
@@ -862,13 +865,11 @@ impl SessionFolderService {
     }
 
     /// Whether any folder is mounted or opening.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn has_active_folders(&self) -> bool {
         !self.mounted_folder_by_mount_key.is_empty() || !self.open_waiters_by_server_name.is_empty()
     }
 
     /// The earliest idle-unmount deadline of a mounted folder.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn next_idle_unmount_at(&self) -> Option<Instant> {
         self.mounted_folder_by_mount_key
             .values()
@@ -889,7 +890,6 @@ impl SessionFolderService {
     /// # Errors
     /// The text of an unmount the system refused, which leaves the folder
     /// mounted, and of state that could not be removed.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn unmount_folder(&mut self, mount_key: &str, is_forced: bool) -> Result<(), String> {
         let Some(mut mounted_folder_record) = self.mounted_folder_by_mount_key.remove(mount_key)
         else {
@@ -920,7 +920,6 @@ impl SessionFolderService {
 /// [`koshi_paths::resolve_session_folders_directory`] that is not in `served_mount_paths`. A
 /// router that ended without an unmount leaves such a mount. On macOS, the
 /// system first dials the ended router, and the detach takes some seconds.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn detach_stale_session_folder_mounts(served_mount_paths: &HashSet<PathBuf>) {
     let mounted_session_folder_paths = match koshi_paths::resolve_session_folders_directory()
         .and_then(|session_folders_directory| {
@@ -956,7 +955,6 @@ fn detach_stale_session_folder_mounts(served_mount_paths: &HashSet<PathBuf>) {
 /// # Errors
 /// The text of state that could not be removed, and of a watch thread that
 /// panicked.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn end_unmounted_folder(
     mounted_folder: &mut crate::session_folder_mount::MountedSessionFolder,
 ) -> Result<(), String> {
@@ -972,7 +970,6 @@ pub fn end_unmounted_folder(
 
 /// A listener that sends each signal of the folder of `server_identity` to
 /// `router_events_sender`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn build_signal_listener(
     router_events_sender: &Sender<RouterEvent>,
     server_identity: String,
@@ -988,13 +985,11 @@ fn build_signal_listener(
 
 /// The most bytes of a hostname up to its first `.` that goes into the name of
 /// a copy: the limit of one label of a domain name.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_COPY_LABEL_BYTE_COUNT: usize = 63;
 
 /// The label of a copy this machine saves on a server: the hostname up to its
 /// first `.`, such as `laptop` for `laptop.local`, or `copy` when that part has
 /// more than [`MAX_COPY_LABEL_BYTE_COUNT`] bytes or a file name cannot hold it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn resolve_copy_label() -> String {
     let hostname = koshi_pty::working_directory::get_local_hostname().unwrap_or_default();
     let copy_label = hostname.split('.').next().unwrap_or_default();
@@ -1014,7 +1009,6 @@ fn resolve_copy_label() -> String {
 /// # Errors
 /// The text of an answer that did not apply, such as `desk refused it: no
 /// write permission`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn apply_waiting_edit_answer(
     session_folder: &SessionFolder,
     server_reference: &str,
@@ -1046,7 +1040,6 @@ pub fn apply_waiting_edit_answer(
 ///
 /// # Errors
 /// The text of a state folder that could not be written.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn send_waiting_edits(
     session_folder: &SessionFolder,
     sent_edits: &[koshi_ipc::session_folder::SentWaitingEdit],
@@ -1058,7 +1051,6 @@ pub fn send_waiting_edits(
 
 /// The saved-server store under `data_directory`, converted first when it is of
 /// an older format.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn load_server_store(
     data_directory: &Path,
 ) -> Result<koshi_ipc::remote_servers::ServerStore, String> {
@@ -1066,7 +1058,6 @@ fn load_server_store(
         .map_err(|load_error| load_error.to_string())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn saved_server_for_carried_folder(
     server_store: &koshi_ipc::remote_servers::ServerStore,
     server_reference: &str,
@@ -1100,7 +1091,6 @@ fn saved_server_for_carried_folder(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn state_folder_key_of_saved_server(
     saved_server: &koshi_ipc::remote_servers::SavedServer,
 ) -> Option<String> {
@@ -1110,7 +1100,6 @@ fn state_folder_key_of_saved_server(
         .map(|certificate_fingerprint| compute_fnv1a_64_hex(certificate_fingerprint.as_bytes()))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn saved_server_for_reference(
     server_store: &koshi_ipc::remote_servers::ServerStore,
     server_reference: &str,
@@ -1128,7 +1117,6 @@ fn saved_server_for_reference(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn server_identity_of_saved_server(
     saved_server: &koshi_ipc::remote_servers::SavedServer,
 ) -> String {
@@ -1145,7 +1133,6 @@ fn server_identity_of_saved_server(
 /// `config_directory` is read here for the minutes the folder waits with no
 /// attached client before it unmounts. The folder sends its signals to
 /// `router_events_sender`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn open_prepared_folder(
     data_directory: &Path,
     config_directory: Option<&Path>,
@@ -1192,14 +1179,12 @@ pub(crate) fn open_prepared_folder(
     Ok(mounted_folder)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn validate_mount_key(mount_key: &str) -> Result<(), String> {
     koshi_ipc::file_service::validate_path_names(&[mount_key.to_string()], false)
         .map_err(|_| format!("the saved server name {mount_key:?} is not a valid folder name"))?;
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ensure_mount_path_is_directory(mount_path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(mount_path) {
         Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
@@ -1217,12 +1202,10 @@ fn ensure_mount_path_is_directory(mount_path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn session_folder_mount_path(mount_key: &str) -> Result<PathBuf, String> {
     Ok(koshi_paths::resolve_session_folders_directory()?.join(mount_key))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn missing_mount_tool_message(server_name: &str) -> String {
     format!(
         "this machine cannot show the folder of {server_name}: {}",
@@ -1230,7 +1213,6 @@ fn missing_mount_tool_message(server_name: &str) -> String {
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn saved_server_idle_minutes(
     config_directory: Option<&Path>,
     saved_server: &koshi_ipc::remote_servers::SavedServer,

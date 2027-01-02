@@ -298,6 +298,7 @@ mod clipboard_copy;
 mod clipboard_read_request;
 mod forward_start_request;
 mod forward_worker;
+mod host_write_check;
 mod link_check;
 mod local_echo;
 /// Rebuilding the snapshot this terminal paints from the frame the session
@@ -1228,9 +1229,10 @@ impl<B: Backend> Screen<B> {
             .expect("the committed snapshot is pending");
         let displayed_snapshot = displayed_render_snapshot.as_ref().unwrap_or(&snapshot);
         self.committed_regions = committed_regions.clone();
+        let painted_at = Instant::now();
         client.record_painted_notification_center(
             frame_paint.chrome.notification_center.is_some(),
-            Instant::now(),
+            painted_at,
         );
         let painted_viewer_chrome = frame_paint.chrome.clone();
         self.shown_viewer_paint = Some(frame_paint);
@@ -1250,6 +1252,7 @@ impl<B: Backend> Screen<B> {
         let drawn_notifications = client.build_drawn_notifications(
             mouse_frame_snapshot
                 .build_painted_frame_layout(painted_viewer_chrome.clone(), &committed_regions),
+            painted_at,
         );
         let mouse_frame = MouseFrame::from_snapshot(
             mouse_frame_snapshot,
@@ -1460,9 +1463,10 @@ impl<B: Backend> Screen<B> {
             return None;
         }
         self.shown_predicted_echo.clone_from(&self.predicted_echo);
+        let painted_at = Instant::now();
         client.record_painted_notification_center(
             viewer_paint.chrome.notification_center.is_some(),
-            Instant::now(),
+            painted_at,
         );
         let painted_viewer_chrome = viewer_paint.chrome.clone();
         self.shown_viewer_paint = Some(viewer_paint);
@@ -1477,6 +1481,7 @@ impl<B: Backend> Screen<B> {
         let drawn_notifications = client.build_drawn_notifications(
             mouse_frame_snapshot
                 .build_painted_frame_layout(painted_viewer_chrome.clone(), &self.committed_regions),
+            painted_at,
         );
         Some(MouseFrame::from_snapshot(
             mouse_frame_snapshot,
@@ -3428,7 +3433,9 @@ impl Uplink {
     /// `viewer_open_requests`
     /// ([`ViewerOpenRequests::note_open_forwards_settled`](viewer_open_request::ViewerOpenRequests::note_open_forwards_settled)).
     /// The forwards of an open request from an earlier connection change
-    /// nothing.
+    /// nothing. Then each request whose question asks only to forward ports
+    /// that this terminal forwards now opens
+    /// ([`ViewerOpenRequests::open_requests_of_forwarded_ports`](viewer_open_request::ViewerOpenRequests::open_requests_of_forwarded_ports)).
     fn handle_forward_worker_report(
         &mut self,
         client: &mut Client,
@@ -3466,6 +3473,12 @@ impl Uplink {
                 post_forward_notice(client, &forward_notice);
             }
         }
+        let forwarded_port_reader = self.forwarded_port_reader.clone();
+        viewer_open_requests.open_requests_of_forwarded_ports(self, client, |port| {
+            forwarded_port_reader
+                .as_ref()
+                .is_some_and(|port_reader| port_reader.find_localhost_port(port).is_some())
+        });
     }
 
     /// Report whether the client's terminal has keyboard focus
@@ -4992,7 +5005,7 @@ fn attach_terminal(
         );
         client.set_session_id(session_id);
         client.set_session_local(matches!(&home, Home::Local { .. }));
-        client.set_session_list_requestable(
+        client.set_viewer_screen_requestable(
             matches!(&home, Home::Local { .. }) && client_origin.has_session_account_access(),
         );
         client.set_output_terminal(terminal_owner.is_output_terminal());
@@ -5332,9 +5345,10 @@ fn is_other_account(owner_user_id: u32) -> bool {
 ///
 /// A clipboard copy is the bytes of every `ClipboardCopyPart` read on the
 /// current connection since its last `ClipboardCopyRequested`, then that
-/// event's bytes. A new connection drops the parts held from the connection
-/// before it. Example: the parts `ab` and `cd`, then `ClipboardCopyRequested`
-/// `ef`, copy `abcdef` once. A loop that ends waits for the write of this
+/// event's bytes ([`clipboard_copy::HeldCopyParts`]). A copy longer than
+/// [`clipboard_copy::MAX_HELD_COPY_BYTE_COUNT`] reaches no clipboard. A new connection drops
+/// the parts held from the connection before it. Example: the parts `ab` and
+/// `cd`, then `ClipboardCopyRequested` `ef`, copy `abcdef` once. A loop that ends waits for the write of this
 /// machine's clipboard that runs and for the one that waits, at most 5 seconds
 /// each.
 ///
@@ -5443,11 +5457,9 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
     // answer, so these are the cells the next move for the same border must not
     // ask for a second time.
     let mut sent_border_moves: Vec<SentBorderMove> = Vec::new();
-    // The bytes of every `ClipboardCopyPart` read on the current connection
-    // since its last `ClipboardCopyRequested`. The next
-    // `ClipboardCopyRequested` puts them before its own bytes. A new
-    // connection starts with none.
-    let mut held_copy_bytes: Vec<u8> = Vec::new();
+    // The parts of the copy that the next `ClipboardCopyRequested` ends. A
+    // new connection starts with none.
+    let mut held_copy_parts = clipboard_copy::HeldCopyParts::default();
     // A remote home sends a `Ping` at once, then every third of the link
     // timeout on whichever link the loop holds; a local home sends none.
     let remote_link_timeout_ms = uplink.remote_link_timeout_ms;
@@ -5979,42 +5991,66 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                 tracing::warn!(%take_error, "the session's held command rejections were not taken");
                             }
                         }
-                        // Bytes a pane aimed at this terminal, such as an OSC 9
-                        // notification, go to it verbatim.
+                        // A relayed program notification goes to the terminal
+                        // verbatim while this terminal shows them
+                        // (`can_show_relayed_notification`). A withdrawal always
+                        // goes. Bytes of any other shape go nowhere.
                         Ok(SessionEvent::HostWrite { host_write_bytes }) => {
-                            let _ = terminal_writer.write_all(&host_write_bytes);
-                            let _ = terminal_writer.flush();
+                            let is_written =
+                                match host_write_check::find_host_write_kind(&host_write_bytes) {
+                                    Some(host_write_check::HostWriteKind::Withdrawal) => true,
+                                    Some(host_write_check::HostWriteKind::Notification) => {
+                                        can_show_relayed_notification(
+                                            home,
+                                            &uplink.sent_viewer_consent,
+                                        )
+                                    }
+                                    None => {
+                                        tracing::warn!(
+                                        byte_count = host_write_bytes.len(),
+                                        "a host write that is no relayed notification was dropped"
+                                    );
+                                        false
+                                    }
+                                };
+                            if is_written {
+                                let _ = terminal_writer.write_all(&host_write_bytes);
+                                let _ = terminal_writer.flush();
+                            }
                         }
                         // The first bytes of a long copy wait for the
                         // `ClipboardCopyRequested` that ends it.
                         Ok(SessionEvent::ClipboardCopyPart { copied_bytes }) => {
-                            held_copy_bytes.extend_from_slice(&copied_bytes);
+                            held_copy_parts.add_copy_part(&copied_bytes);
                         }
                         Ok(SessionEvent::ClipboardCopyRequested {
                             clipboard_targets,
                             copied_bytes,
-                            is_program_copy,
+                            copy_request_id,
                             ..
                         }) => {
-                            // A copy that came in one event moves on as it is.
-                            let whole_copy_bytes = if held_copy_bytes.is_empty() {
-                                copied_bytes
-                            } else {
-                                held_copy_bytes.extend_from_slice(&copied_bytes);
-                                std::mem::take(&mut held_copy_bytes)
-                            };
-                            let is_copy_allowed = !is_program_copy
+                            let is_own_copy = copy_request_id.is_some_and(|copy_request_id| {
+                                client.take_sent_copy_request_id(copy_request_id)
+                            });
+                            let is_copy_allowed = is_own_copy
                                 || uplink.sent_viewer_consent.can_server_write_clipboard;
-                            if is_copy_allowed {
-                                clipboard_read_requests.record_session_clipboard_copy(
-                                    &clipboard_targets,
-                                    &whole_copy_bytes,
-                                );
-                                clipboard_copies.take_clipboard_copy(
-                                    terminal_writer,
-                                    &clipboard_targets,
-                                    whole_copy_bytes,
-                                );
+                            match held_copy_parts.take_whole_copy(copied_bytes) {
+                                Some(whole_copy_bytes) if is_copy_allowed => {
+                                    clipboard_read_requests.record_session_clipboard_copy(
+                                        &clipboard_targets,
+                                        &whole_copy_bytes,
+                                    );
+                                    clipboard_copies.take_clipboard_copy(
+                                        terminal_writer,
+                                        &clipboard_targets,
+                                        whole_copy_bytes,
+                                    );
+                                }
+                                Some(_) => {}
+                                None => tracing::warn!(
+                                    "a clipboard copy longer than {} bytes reached no clipboard",
+                                    clipboard_copy::MAX_HELD_COPY_BYTE_COUNT
+                                ),
                             }
                         }
                         // `koshi actions run` asked this viewer to run one
@@ -6542,7 +6578,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
             last_mouse_frame = None;
             current_connection_index += 1;
             uplink.image_cache.clear_image_cache();
-            held_copy_bytes = Vec::new();
+            held_copy_parts = clipboard_copy::HeldCopyParts::default();
             let (reader, link_check) =
                 start_link_check(joined_session.reader, joined_session.local_address);
             uplink.link_check = link_check;
@@ -7159,6 +7195,20 @@ fn resolve_config_server_reference(
     find_config_server_name(saved_server.server_name.as_deref())
         .unwrap_or_else(|| saved_server.server_addresses.get_first_address())
         .to_string()
+}
+
+/// Whether this terminal shows a program notification that the session of
+/// `home` relays, as `viewer_consent` says: with
+/// `should_show_system_notifications`, and for a session on another machine
+/// with `can_server_act_on_viewer` too.
+fn can_show_relayed_notification(home: &Home, viewer_consent: &ViewerConsent) -> bool {
+    if !viewer_consent.should_show_system_notifications {
+        return false;
+    }
+    match home {
+        Home::Local { .. } => true,
+        Home::Remote { .. } => viewer_consent.can_server_act_on_viewer,
+    }
 }
 
 /// The saved server of `home` as the store holds it now
@@ -10328,12 +10378,16 @@ fn handle_terminal_input_event(
                         uplink.answer_send_enter_question(client, false);
                     }
                     if let Some(mouse_actions) = client
-                        .handle_notification_toast_mouse(mouse_input, mouse_frame)
+                        .handle_notification_toast_mouse(mouse_input, mouse_frame, read_at)
                         .or_else(|| {
                             client.handle_floating_pane_tray_mouse(mouse_input, mouse_frame)
                         })
                         .or_else(|| {
-                            client.handle_notification_center_mouse(mouse_input, mouse_frame)
+                            client.handle_notification_center_mouse(
+                                mouse_input,
+                                mouse_frame,
+                                read_at,
+                            )
                         })
                     {
                         queue_mouse_actions(pending_mouse_actions, mouse_actions);

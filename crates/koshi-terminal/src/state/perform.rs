@@ -21,7 +21,8 @@
 //!   Rendition: color, bold, underline, …), insert/delete char and line,
 //!   scroll up/down, the DECSTBM scroll region, the DEC private modes
 //!   (alternate screen, cursor visibility, …), the Kitty keyboard flag stack
-//!   sequences, and the device queries (DA1/DA2/DA3, the DSR family, DECRQM),
+//!   sequences, and the device queries (DA1/DA2/DA3, XTVERSION, the DSR
+//!   family, DECRQM),
 //!   whose replies land on the state's reply queue.
 //! - `esc_dispatch` — plain ESC sequences: cursor save/restore, line movement,
 //!   tab-stop setup, terminal reset, the DECALN screen alignment test
@@ -306,7 +307,8 @@ impl vte::Perform for TerminalState {
     /// scroll region setup (DECSTBM), DEC private modes including alternate
     /// screen (`?47`/`?1047`/`?1049`), cursor visibility (`?25`/DECTCEM), mouse
     /// tracking/encoding, bracketed paste, autowrap (`?7`/DECAWM), and the
-    /// device queries (DA1/DA2/DA3, the DSR family, DECRQM/RQM) that queue
+    /// device queries (DA1/DA2/DA3, XTVERSION, the DSR family, DECRQM/RQM)
+    /// that queue
     /// reply bytes for the app.
     fn csi_dispatch(
         &mut self,
@@ -334,7 +336,7 @@ impl vte::Perform for TerminalState {
             return;
         }
 
-        // Device queries (DA1/DA2/DA3, DSR, DECRQM/RQM), DECSCUSR and the
+        // Device queries (DA1/DA2/DA3, XTVERSION, DSR, DECRQM/RQM), DECSCUSR and the
         // Kitty keyboard sequences, matched on the exact (intermediates,
         // action) pair. Each query queues its reply bytes for the runtime to
         // write back into the PTY. This match runs first: the `?`
@@ -348,6 +350,8 @@ impl vte::Perform for TerminalState {
             (b">", 'c') => return self.report_secondary_device_attributes(csi_parameters),
             // DA3 — tertiary device attributes (unit id).
             (b"=", 'c') => return self.report_tertiary_device_attributes(csi_parameters),
+            // XTVERSION — terminal name and version.
+            (b">", 'q') => return self.report_terminal_version(csi_parameters),
             // DSR — operating status (5) / cursor position report (6).
             (b"", 'n') => return self.report_device_status(csi_parameters),
             // DEC-form DSR — cursor position, printer, UDK, keyboard,

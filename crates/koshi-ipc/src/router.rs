@@ -519,6 +519,48 @@ pub struct InvitedTailscaleDevice {
     pub server_ip_addresses: Vec<IpAddr>,
 }
 
+/// What this machine's remote access is set to, as the router answers
+/// [`RouterRequestKind::RemoteStatus`] in [`RouterResult::RemoteStatus`].
+///
+/// A field this build does not know is ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAccessStatus {
+    /// The IP address and port the listener is open on, such as
+    /// `192.0.2.20:7654`. While `is_listening` is `false`, the address the
+    /// port opens on, which `koshi.kdl` named when this router started or at
+    /// the last `koshi invite`, or `None` when this router has none.
+    pub remote_listen_address: Option<SocketAddr>,
+    /// The `koshi.kdl` this router reads its listen address from, such as
+    /// `/home/user/.config/koshi/koshi.kdl`, or `None` when this router has
+    /// no config directory. A koshi 0.5.0 router leaves the field out, which
+    /// reads as `None`.
+    #[serde(default, with = "crate::local_path::optional")]
+    pub config_file_path: Option<PathBuf>,
+    /// Whether the operator has switched remote access on. This is the answer
+    /// they gave, which outlives any one run.
+    pub is_remote_access_enabled: bool,
+    /// Whether this router is holding the port right now.
+    pub is_listening: bool,
+    /// Why the port is closed while remote access is on. `None` while the
+    /// port is open or off, and from a koshi 0.5.0 to 0.7.0 router, which
+    /// leaves the field out.
+    pub closed_reason: Option<RemotePortClosedReason>,
+    /// Why the port does not follow its address, or `None` when it does or
+    /// has no single address. A koshi 0.5.0 to 0.7.0 router leaves the field
+    /// out, which reads as `None`.
+    pub address_watch_error: Option<String>,
+    /// The fingerprint of the certificate the remote listener presents, as 64
+    /// lowercase hex characters, or `None` while the listener is not open.
+    pub certificate_fingerprint: Option<String>,
+    /// How many connections from another machine this router holds admitted
+    /// right now, whether they have attached to a session or not.
+    pub remote_connection_count: u32,
+    /// One item per mounted session folder in which edits wait, in the order
+    /// of the folder names. `None` from a koshi 0.5.0 to 0.7.0 router, which
+    /// leaves the field out.
+    pub waiting_edit_counts: Option<Vec<crate::session_folder::FolderWaitingEditCount>>,
+}
+
 /// The answer to a control-plane request.
 ///
 /// A field this build does not know is ignored.
@@ -571,40 +613,7 @@ pub enum RouterResult {
     },
     /// Answers [`RouterRequestKind::RemoteStatus`]: what this machine's
     /// remote access is set to.
-    RemoteStatus {
-        /// The IP address and port the listener is open on, such as
-        /// `192.0.2.20:7654`. While `is_listening` is `false`, the address the
-        /// port opens on, which `koshi.kdl` named when this router started or
-        /// at the last `koshi invite`, or `None` when this router has none.
-        remote_listen_address: Option<SocketAddr>,
-        /// The `koshi.kdl` this router reads its listen address from, such
-        /// as `/home/user/.config/koshi/koshi.kdl`, or `None` when this router
-        /// has no config directory. A koshi 0.5.0 router leaves the field out,
-        /// which reads as `None`.
-        #[serde(default, with = "crate::local_path::optional")]
-        config_file_path: Option<PathBuf>,
-        /// Whether the operator has switched remote access on. This is the
-        /// answer they gave, which outlives any one run.
-        is_remote_access_enabled: bool,
-        /// Whether this router is holding the port right now.
-        is_listening: bool,
-        /// Why the port is closed while remote access is on. `None` while the
-        /// port is open or off, and from a koshi 0.5.0 to 0.7.0 router, which
-        /// leaves the field out.
-        closed_reason: Option<Box<RemotePortClosedReason>>,
-        /// Why the port does not follow its address, or `None` when it does or
-        /// has no single address. A koshi 0.5.0 to 0.7.0 router leaves the
-        /// field out, which reads as `None`.
-        address_watch_error: Option<Box<str>>,
-        /// The fingerprint of the certificate the remote listener presents,
-        /// as 64 lowercase hex characters, or `None` while the listener is
-        /// not open.
-        certificate_fingerprint: Option<Box<str>>,
-        /// How many connections from another machine this router holds
-        /// admitted right now, whether they have attached to a session or
-        /// not.
-        remote_connection_count: u32,
-    },
+    RemoteStatus(Box<RemoteAccessStatus>),
     /// Answers [`RouterRequestKind::OpenConfiguredRemotePort`]: the remote port
     /// is open.
     RemotePortOpen {
@@ -656,6 +665,8 @@ pub enum RouterResult {
     SessionFolderOpened {
         /// Where the session folder is mounted.
         mount_path: PathBuf,
+        /// How many edits of the folder's outbox wait for an answer.
+        waiting_edit_count: u32,
     },
     /// Answers [`RouterRequestKind::CloseSessionFolder`]: the folder is unmounted.
     SessionFolderClosed,
@@ -958,7 +969,7 @@ impl WireName for RouterResult {
             RouterResult::InviteCreated { .. } => "InviteCreated",
             RouterResult::TailscaleDeviceFound(_) => "TailscaleDeviceFound",
             RouterResult::InvitesCancelled { .. } => "InvitesCancelled",
-            RouterResult::RemoteStatus { .. } => "RemoteStatus",
+            RouterResult::RemoteStatus(_) => "RemoteStatus",
             RouterResult::RemotePortOpen { .. } => "RemotePortOpen",
             RouterResult::RemotePortQuestion { .. } => "RemotePortQuestion",
             RouterResult::RemotePortRefused { .. } => "RemotePortRefused",

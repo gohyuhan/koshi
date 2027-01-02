@@ -7,7 +7,8 @@
 //! - On Windows: Ctrl+C, Ctrl+Break and the close of the console window.
 //!
 //! The first one ends the wait of [`CommandEndWatch::wait`]. The next one ends the
-//! process at once.
+//! process at once. A sender from [`CommandEndWatch::clone_end_sender`] ends the
+//! wait too.
 
 use std::sync::mpsc;
 
@@ -16,6 +17,7 @@ use koshi_link::error::CliError;
 /// A watch for the first signal that asks this process to end. One process starts
 /// one watch.
 pub(crate) struct CommandEndWatch {
+    end_sender: mpsc::Sender<()>,
     end_receiver: mpsc::Receiver<()>,
 }
 
@@ -26,14 +28,23 @@ impl CommandEndWatch {
     /// [`CliError::IpcUnavailable`] when the watch cannot be installed.
     pub(crate) fn start() -> Result<CommandEndWatch, CliError> {
         let (end_sender, end_receiver) = mpsc::channel();
-        watch_end_signals(end_sender).map_err(|watch_error| CliError::IpcUnavailable {
+        watch_end_signals(end_sender.clone()).map_err(|watch_error| CliError::IpcUnavailable {
             detail: format!("could not watch for Ctrl+C: {watch_error}"),
         })?;
-        Ok(CommandEndWatch { end_receiver })
+        Ok(CommandEndWatch {
+            end_sender,
+            end_receiver,
+        })
+    }
+
+    /// A sender whose first send ends [`wait`](Self::wait). A send after the
+    /// end of the wait fails.
+    pub(crate) fn clone_end_sender(&self) -> mpsc::Sender<()> {
+        self.end_sender.clone()
     }
 
     /// Block until a signal asked this process to end since the start of the
-    /// watch.
+    /// watch, or a sender from [`clone_end_sender`](Self::clone_end_sender) sent.
     pub(crate) fn wait(self) {
         let _ = self.end_receiver.recv();
     }

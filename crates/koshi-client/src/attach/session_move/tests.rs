@@ -200,7 +200,10 @@ fn a_target_that_answers_nothing_is_reported_as_slow_and_then_as_failed() {
     let Err(move_failure) = move_result else {
         panic!("the target answered nothing");
     };
-    assert_eq!(move_failure.reason, "it did not answer within 1 seconds");
+    assert_eq!(
+        move_failure.reason,
+        "The session did not answer within 1 seconds"
+    );
     assert_eq!(move_failure.next_step, NextStep::TryAgain);
     assert!(dial_stop.get_stop_flag().load(Ordering::SeqCst));
 }
@@ -518,7 +521,7 @@ fn an_image_chunk_with_no_open_transfer_fails_the_move() {
     assert_eq!(
         arrived_session.read_first_frame(&TransferStop::default()),
         Err(
-            "it sent an image this terminal cannot read: image chunk names transfer 1, which is not open"
+            "The session sent an image this terminal cannot read: image chunk names transfer 1, which is not open"
                 .to_string()
         )
     );
@@ -535,7 +538,7 @@ fn a_target_that_ends_before_its_first_frame_fails_the_move() {
 
     assert_eq!(
         arrived_session.read_first_frame(&TransferStop::default()),
-        Err("it closed the connection".to_string())
+        Err("The session closed the connection".to_string())
     );
 }
 
@@ -718,10 +721,11 @@ fn a_target_that_refuses_the_join_is_named_and_the_session_stays() {
     let notification_texts = list_notification_texts(&client);
     assert_eq!(notification_texts.len(), 1);
     assert!(
-        notification_texts[0].starts_with("Could not move to session work: ")
+        notification_texts[0].starts_with("The move failed: ")
             && notification_texts[0].contains("this session takes no client")
             && notification_texts[0].ends_with(
-                ". You are still in this session. To see the sessions that run, press Alt+o."
+                ". You are still in this session, and session work did not open. To see the \
+                 sessions that run, press Alt+o."
             ),
         "{notification_texts:?}"
     );
@@ -1236,10 +1240,12 @@ fn a_stopped_start_on_this_machine_asks_the_router_for_nothing() {
 
     assert_eq!(
         move_failure.reason,
-        CliError::Runtime {
-            detail: "the request was stopped before it was sent".to_string()
-        }
-        .to_string()
+        format!(
+            "The move failed: {}",
+            CliError::Runtime {
+                detail: "the request was stopped before it was sent".to_string()
+            }
+        )
     );
     assert_eq!(move_failure.next_step, NextStep::TryAgain);
     assert_eq!(

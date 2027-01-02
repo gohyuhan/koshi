@@ -2,11 +2,13 @@
 //! last typed in the pane carries each forward and the command returns
 //! at once. In a shell, this process carries the forwards, prints each
 //! started line, dials again after a dropped link, and runs until a signal
-//! ends it. Its records then leave the server. `list`
+//! ends it, every forward it started ended, or the server refused its secret
+//! for good. Its records then leave the server. `list`
 //! and `close` ask the router: from a pane over the local control plane,
 //! from a shell over a short forward connection under the saved
 //! server's grant secret.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use koshi_core::forward::{
@@ -894,12 +896,43 @@ fn run_viewer_forward_command(
                     command_end_watch = Some(CommandEndWatch::start()?);
                 }
             }
-            if let Some(command_end_watch) = command_end_watch {
-                command_end_watch.wait();
+            match command_end_watch {
+                Some(command_end_watch) => {
+                    wait_for_viewer_forwards_end(command_end_watch, &forward_carrier, &server_label)
+                }
+                None => Ok(()),
             }
-            Ok(())
         }
     }
+}
+
+/// Block until a signal ends `command_end_watch`, or `forward_carrier` holds
+/// no forward any more. A carrier that every forward left prints
+/// `koshi forward: every forward of this command ended` and gives `Ok`.
+///
+/// # Errors
+/// The refusal of the grant secret that ended `forward_carrier`
+/// ([`AttachedForwardCarrier::take_lasting_refusal`]).
+fn wait_for_viewer_forwards_end(
+    command_end_watch: CommandEndWatch,
+    forward_carrier: &AttachedForwardCarrier,
+    server_label: &str,
+) -> Result<(), CliError> {
+    let is_carrier_empty = Arc::new(AtomicBool::new(false));
+    let is_carrier_empty_for_reporter = Arc::clone(&is_carrier_empty);
+    let end_sender = command_end_watch.clone_end_sender();
+    forward_carrier.set_empty_reporter(Arc::new(move || {
+        is_carrier_empty_for_reporter.store(true, Ordering::SeqCst);
+        let _ = end_sender.send(());
+    }));
+    command_end_watch.wait();
+    if let Some(lasting_refusal) = forward_carrier.take_lasting_refusal() {
+        return Err(carrier_forward_cli_error(lasting_refusal, server_label));
+    }
+    if is_carrier_empty.load(Ordering::SeqCst) {
+        eprintln!("koshi forward: every forward of this command ended");
+    }
+    Ok(())
 }
 
 /// The CLI error for one carrier failure.
@@ -987,8 +1020,7 @@ fn run_viewer_forward_open(
                 &same_number_spec(port),
                 server_label,
             )?;
-            CommandEndWatch::start()?.wait();
-            Ok(())
+            wait_for_viewer_forwards_end(CommandEndWatch::start()?, forward_carrier, server_label)
         }
         OpenTarget::Pane(pane_id) => {
             let ports =
@@ -1004,8 +1036,11 @@ fn run_viewer_forward_open(
                         &same_number_spec(*only_port),
                         server_label,
                     )?;
-                    CommandEndWatch::start()?.wait();
-                    Ok(())
+                    wait_for_viewer_forwards_end(
+                        CommandEndWatch::start()?,
+                        forward_carrier,
+                        server_label,
+                    )
                 }
                 several_ports => Err(forward_refusal_error(format!(
                     "pane {pane_id} listens on {}. `koshi forward open <port>` forwards one",

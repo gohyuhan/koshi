@@ -44,12 +44,16 @@ pub struct TerminalPictures {
 ///
 /// `None` when the terminal device does not open, when the terminal proves no
 /// protocol, and when neither the terminal nor the window gives a cell size.
-/// On Unix, also `None`, with no query written, when standard error, the
-/// terminal input or the terminal output is not the controlling terminal of
-/// this process (`tcgetsid` fails on it). On Windows, standard error,
+/// Also `None`, with no query written, while the `TMUX` variable is set, as
+/// it is in a tmux pane. On Unix, also `None`, with no query written, when
+/// standard error, the terminal input or the terminal output is not the
+/// controlling terminal of this process (`tcgetsid` fails on it). On Windows, standard error,
 /// `CONIN$` and `CONOUT$` belong to the one console of the process.
 #[must_use]
 pub fn probe_terminal_pictures() -> Option<TerminalPictures> {
+    if std::env::var_os("TMUX").is_some() {
+        return None;
+    }
     #[cfg(unix)]
     rustix::termios::tcgetsid(rustix::stdio::stderr()).ok()?;
     let (mut terminal, event_source) = TerminalDevice::open_terminal_device().ok()?;

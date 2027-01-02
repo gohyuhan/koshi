@@ -128,6 +128,11 @@ struct HeldForwardStart {
     /// Whether the question says that koshi could not tell whether the socket
     /// is an ssh agent.
     is_agent_unknown_told: bool,
+    /// The refusal that the path of the socket it connects to gave when its
+    /// links were resolved, or `None` for a path that resolved. The question
+    /// then shows the path as the pane gave it, and an allowed forward is
+    /// refused with this sentence.
+    resolution_refusal: Option<String>,
     /// The slot the running probe writes its answer into, or `None` while the
     /// question waits.
     running_probe: Option<Arc<OnceLock<SshAgentProbeAnswer>>>,
@@ -167,6 +172,11 @@ impl ForwardStartRequests {
     /// `home`. Nothing is sent to its socket or pipe. A request number that
     /// waits already changes nothing. A server that the saved-server store
     /// does not give, and a question that finds no place, refuse the forward.
+    ///
+    /// No file of this machine decides the answer before the person answers:
+    /// a socket path that cannot be read, one that leads into a session folder
+    /// and one that leads to the ssh agent get the question, and the forward is
+    /// refused once the person allows it.
     pub(super) fn take_forward_start_request(
         &mut self,
         uplink: &mut Uplink,
@@ -209,13 +219,11 @@ impl ForwardStartRequests {
             .map(|remote_server_config| remote_server_config.allowed_forward_targets.as_slice())
             .unwrap_or_default();
         let server_reference = resolve_config_server_reference(remote_server_config, &saved_server);
-        let requested_forward = match resolve_connect_socket_path(requested_forward) {
-            Ok(requested_forward) => requested_forward,
-            Err(message) => {
-                refuse_forward_start(uplink, forward_start_request_id, &message);
-                return;
-            }
-        };
+        let (requested_forward, resolution_refusal) =
+            match resolve_connect_socket_path(requested_forward.clone()) {
+                Ok(resolved_forward) => (resolved_forward, None),
+                Err(message) => (requested_forward, Some(message)),
+            };
         let (request_text, rememberable_target) = match resolve_forward_start_rule(
             &requested_forward,
             &server_reference,
@@ -243,6 +251,7 @@ impl ForwardStartRequests {
                 rememberable_target,
                 request_text,
                 is_agent_unknown_told: false,
+                resolution_refusal,
                 running_probe: None,
                 deadline: Instant::now(),
             },
@@ -380,6 +389,10 @@ impl ForwardStartRequests {
                     forward_start_request_id,
                     "the person at that terminal denied the forward",
                 );
+                continue;
+            }
+            if let Some(message) = &held.resolution_refusal {
+                refuse_forward_start(uplink, forward_start_request_id, message);
                 continue;
             }
             if let Some(message) =
@@ -596,13 +609,13 @@ fn format_unreadable_path_refusal(path: &str, read_error: &std::io::Error) -> St
 
 /// The rule for `requested_forward` from the server `server_reference`, whose
 /// block allows `allowed_forward_targets`, as the table of this module states.
-/// A forward that [`find_forward_refusal`] refuses is refused.
+/// A forward that [`find_refusal_before_question`] refuses is refused.
 fn resolve_forward_start_rule(
     requested_forward: &RequestedForward,
     server_reference: &str,
     allowed_forward_targets: &[String],
 ) -> ForwardStartRule {
-    if let Some(message) = find_forward_refusal(requested_forward, server_reference) {
+    if let Some(message) = find_refusal_before_question(requested_forward, server_reference) {
         return ForwardStartRule::Refuse { message };
     }
     let ask = |request_text: String| ForwardStartRule::Ask {
@@ -718,18 +731,55 @@ fn probe_ssh_agent(socket_address: &str) -> SshAgentProbeAnswer {
     }
 }
 
+/// [`find_forward_refusal`] with no check that reads a file of this machine:
+/// on Linux and macOS, a forward that connects to a Unix socket gets only
+/// [`find_unshown_name_refusal`].
+fn find_refusal_before_question(
+    requested_forward: &RequestedForward,
+    server_reference: &str,
+) -> Option<String> {
+    let is_socket_read = cfg!(unix)
+        && matches!(
+            (requested_forward.direction, &requested_forward.connect_end),
+            (
+                ForwardDirection::RouterListen,
+                ForwardConnectEnd::UnixSocket { .. }
+            )
+        );
+    if is_socket_read {
+        return find_unshown_name_refusal(requested_forward);
+    }
+    find_forward_refusal(requested_forward, server_reference)
+}
+
 /// Why this terminal never carries `requested_forward`, or `None` when a rule
 /// or the person decides:
 ///
-/// - it listens on an address with a character other than printable ASCII, or
-///   its socket or pipe on this machine has a name with a control character or
-///   a hidden direction mark;
+/// - [`find_unshown_name_refusal`] refuses it;
 /// - it connects to the ssh agent of this machine
 ///   ([`find_ssh_agent_refusal`]).
 fn find_forward_refusal(
     requested_forward: &RequestedForward,
     server_reference: &str,
 ) -> Option<String> {
+    if let Some(message) = find_unshown_name_refusal(requested_forward) {
+        return Some(message);
+    }
+    if requested_forward.direction == ForwardDirection::ViewerListen {
+        return None;
+    }
+    find_ssh_agent_refusal(
+        &requested_forward.connect_end,
+        koshi_ipc::endpoint::find_local_viewer_socket_address("SSH_AUTH_SOCK").as_deref(),
+        server_reference,
+    )
+}
+
+/// The refusal of `requested_forward` when it listens on an address with a
+/// character other than printable ASCII, or when its socket or pipe on this
+/// machine has a name with a control character or a hidden direction mark.
+/// `None` otherwise.
+fn find_unshown_name_refusal(requested_forward: &RequestedForward) -> Option<String> {
     let is_name_shown = |name: &str| !name.is_empty() && !name.contains(is_refused_character);
     let is_end_shown = match requested_forward.direction {
         ForwardDirection::ViewerListen => match &requested_forward.listen_end {
@@ -755,17 +805,7 @@ fn find_forward_refusal(
             ForwardConnectEnd::NamedPipe { pipe_name } => is_name_shown(pipe_name),
         },
     };
-    if !is_end_shown {
-        return Some(UNSHOWN_NAME_TEXT.to_string());
-    }
-    if requested_forward.direction == ForwardDirection::ViewerListen {
-        return None;
-    }
-    find_ssh_agent_refusal(
-        &requested_forward.connect_end,
-        koshi_ipc::endpoint::find_local_viewer_socket_address("SSH_AUTH_SOCK").as_deref(),
-        server_reference,
-    )
+    (!is_end_shown).then(|| UNSHOWN_NAME_TEXT.to_string())
 }
 
 /// Why a forward does not connect to `connect_end` on this machine, whose ssh

@@ -170,6 +170,7 @@ impl Uplink {
                         clicked_text.is_url_shown(&uri, has_windows_paths)
                     }),
                     session_path: None,
+                    session_os_family: self.session_os_family,
                 };
                 Some(ClickAnswer::Open(ClickedTarget {
                     pane_id,
@@ -193,8 +194,8 @@ impl Uplink {
                 let facts = ClickedTargetFacts {
                     server_reference: server_reference.to_string(),
                     is_named_on_screen,
-                    session_path: parse_session_path(&file_uri)
-                        .map(|(session_path, _)| session_path),
+                    session_path: parse_session_path(&file_uri, self.session_os_family),
+                    session_os_family: self.session_os_family,
                 };
                 let open_target = match path_kind {
                     SessionPathKind::Folder => ViewerOpenTarget::Folder { path_names },
@@ -279,12 +280,11 @@ pub(super) fn format_clicked_failure_text(
             let session_path = clicked_target.facts.session_path.as_deref().map_or_else(
                 || target_name.to_string(),
                 |session_path| {
-                    let session_os_family = if session_path.starts_with('/') {
-                        OsFamily::Posix
-                    } else {
-                        OsFamily::Windows
-                    };
-                    format_quoted_path(session_path, WordQuoting::Bare, session_os_family)
+                    format_quoted_path(
+                        session_path,
+                        WordQuoting::Bare,
+                        clicked_target.facts.session_os_family,
+                    )
                 },
             );
             format!(
@@ -308,19 +308,21 @@ pub(super) fn format_clicked_failure_text(
     sanitize_reported_text(&failure_text)
 }
 
-/// The path that `file_uri` names on the session's machine, and the system
-/// whose form it has: Windows for a path with a drive. `None` for a text that
-/// is no `file://` URI.
+/// The path that `file_uri` names on a session machine of
+/// `session_os_family`. On Windows, a path with a drive reads with `\`.
+/// `None` for a text that is no `file://` URI.
 ///
 /// Example: `file://desk/home/user/my%20notes.md` gives
 /// `/home/user/my notes.md`, and `file://desk/C:/src/x.txt` gives
-/// `C:\src\x.txt`.
-fn parse_session_path(file_uri: &str) -> Option<(String, OsFamily)> {
+/// `C:\src\x.txt` on Windows and `/C:/src/x.txt` on POSIX.
+fn parse_session_path(file_uri: &str, session_os_family: OsFamily) -> Option<String> {
     let (_, url_path) = parse_file_url(file_uri)?;
-    Some(match find_drive_path_in_url_path(&url_path) {
-        Some(drive_path) => (drive_path.replace('/', "\\"), OsFamily::Windows),
-        None => (url_path, OsFamily::Posix),
-    })
+    if session_os_family == OsFamily::Windows {
+        if let Some(drive_path) = find_drive_path_in_url_path(&url_path) {
+            return Some(drive_path.replace('/', "\\"));
+        }
+    }
+    Some(url_path)
 }
 
 #[cfg(test)]

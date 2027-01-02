@@ -952,7 +952,9 @@ stays in the center until it is answered, its sender stops, or `koshi.kdl` answe
 center removes its oldest notification that asks no question. At most 255 of
 them ask a question. While 255 questions wait, a new download is denied with
 `255 questions wait in this terminal`. A new request that asks is refused, and
-a notification names it.
+a notification names it. A question longer than 4096 bytes is refused the same
+way, and is never cut. A notification that asks nothing and is longer than 4096
+bytes keeps its first part, and ends in `…`.
 Opening the center removes every toast. A notification that arrives while the
 center is open shows no toast.
 

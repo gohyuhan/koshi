@@ -11,7 +11,9 @@
 //! an `Unreadable` entry: adoption writes `<n>.meta`, renames the spool
 //! data file to `<n>.data`, then removes the spool meta file. An entry
 //! whose stored state is `Unreadable` lists with its stored path names
-//! and opens no log. A send claim holds an entry while its bytes stream
+//! and opens no log. Of two entries that name the same path, the entry
+//! with the higher number holds the path, and the other lists as
+//! `Unreadable`. A send claim holds an entry while its bytes stream
 //! to desk; discard refuses during that claim. The change listener takes
 //! each change of an entry once the folder opened.
 //!
@@ -27,8 +29,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use koshi_ipc::file_service::{
-    EntryTime, EntryTimes, FileEntryKind, FileServiceAttributes, FileServiceRefusal,
-    NotWritableReason,
+    CreateRequestId, EntryTime, EntryTimes, FileEntryKind, FileServiceAttributes,
+    FileServiceRefusal, NotWritableReason,
 };
 use koshi_storage::disk_sync::SyncStrength;
 use serde::{Deserialize, Serialize};
@@ -164,29 +166,17 @@ pub enum OutboxEntryKind {
 /// deletion, after a change that went to desk and got no answer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum DeskMayHold {
-    /// The empty file that a create makes.
-    CreatedFile,
+    /// The empty file that the create `create_request_id` makes. Desk finds
+    /// it by that id ([`FileServiceCall::FindCreatedFile`](koshi_ipc::file_service::FileServiceCall::FindCreatedFile)).
+    CreatedFile {
+        /// The id that the create carried.
+        create_request_id: CreateRequestId,
+    },
     /// The file that a rename moves to the path.
     MovedFile {
         /// The file's identity on desk.
         entry_identity_key: String,
     },
-}
-
-impl DeskMayHold {
-    /// Whether `attributes` are of this file.
-    pub(crate) fn is_held_file(&self, attributes: &FileServiceAttributes) -> bool {
-        if attributes.entry_kind != FileEntryKind::RegularFile {
-            return false;
-        }
-        match self {
-            DeskMayHold::CreatedFile => attributes.file_length_bytes == 0,
-            DeskMayHold::MovedFile { entry_identity_key } => {
-                !entry_identity_key.is_empty()
-                    && *entry_identity_key == attributes.entry_identity_key
-            }
-        }
-    }
 }
 
 /// The file on desk that a rename moved to the path of an entry on the viewer.
@@ -196,6 +186,21 @@ pub(crate) struct MovedFile {
     pub path_names: Vec<String>,
     /// Its last known attributes there.
     pub attributes: FileServiceAttributes,
+    /// How desk moves the file to the entry's path.
+    pub desk_move: DeskMove,
+}
+
+/// How desk moves the file of a [`MovedFile`] to the path of its entry.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) enum DeskMove {
+    /// Desk renames the file.
+    Rename,
+    /// Desk refused the rename, such as across two disks. The entry sends its
+    /// whole file to its path, and the `Deletion` of the old path waits until
+    /// the entry leaves the outbox: desk saved the whole file, the person
+    /// ended the edit, or an app deleted the file. Example: `/home/user/a.txt` moved to
+    /// `/dev/shm/a.txt` stays on desk until desk has all of `/dev/shm/a.txt`.
+    Copy,
 }
 
 /// The name of one file as the waiting entries leave it.
@@ -608,23 +613,25 @@ impl OutboxIndex {
         Ok(())
     }
 
-    /// # Errors
-    /// `InvalidData` when two entries name the same path.
-    fn build_number_by_path(&mut self) -> io::Result<()> {
+    /// Give each path the entry with the highest number that names it. Each
+    /// other entry that names the same path leaves the index, and the return
+    /// value holds it, lowest number first. Its files stay untouched.
+    ///
+    /// Example: entries `1` and `2` both name `notes.txt`. The path gives
+    /// entry `2`, and entry `1` is returned.
+    fn build_number_by_path(&mut self) -> Vec<Arc<OutboxEntry>> {
+        let mut older_entry_numbers = Vec::new();
         for (entry_number, outbox_entry) in &self.entries_by_number {
             let path_names = lock(&outbox_entry.meta).path_names.clone();
-            if self
-                .number_by_path
-                .insert(path_names, *entry_number)
-                .is_some()
+            if let Some(older_entry_number) = self.number_by_path.insert(path_names, *entry_number)
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "two outbox entries name the same path",
-                ));
+                older_entry_numbers.push(older_entry_number);
             }
         }
-        Ok(())
+        older_entry_numbers
+            .into_iter()
+            .filter_map(|older_entry_number| self.entries_by_number.remove(&older_entry_number))
+            .collect()
     }
 }
 
@@ -654,7 +661,10 @@ impl Outbox {
     /// file with no `.data` file when its stored state is `Unreadable`.
     /// Every other `.meta` file with no `.data` file lists as `Unreadable`.
     /// An entry whose files cannot be read stays untouched and is listed
-    /// as `Unreadable`.
+    /// as `Unreadable`, with its stored path names when its `.meta` file
+    /// reads. When two readable entries name the same path, the entry with
+    /// the higher number takes the path, and the other entry stays untouched
+    /// and lists as `Unreadable` with its path names.
     pub(crate) fn open(folder_path: &Path) -> io::Result<Outbox> {
         koshi_paths::ensure_private_directory(folder_path)?;
         let mut index = OutboxIndex::default();
@@ -708,7 +718,7 @@ impl Outbox {
                 Err(read_error) => {
                     unreadable_entries.push(unreadable_summary(
                         entry_number,
-                        Vec::new(),
+                        meta.path_names,
                         format!("the outbox entry data could not be read: {read_error}"),
                     ));
                     continue;
@@ -731,7 +741,18 @@ impl Outbox {
         }
         index.remove_replaced_entries()?;
         index.remove_deletions_of_standing_files()?;
-        index.build_number_by_path()?;
+        for older_entry in index.build_number_by_path() {
+            let path_names = lock(&older_entry.meta).path_names.clone();
+            tracing::warn!(
+                "the outbox lists entry number {} as unreadable: a newer entry names its path",
+                older_entry.entry_number
+            );
+            unreadable_entries.push(unreadable_summary(
+                older_entry.entry_number,
+                path_names,
+                "a newer edit of this file waits in the outbox".to_string(),
+            ));
+        }
         Ok(Outbox {
             folder_path: folder_path.to_path_buf(),
             index: Mutex::new(index),
@@ -1067,9 +1088,9 @@ impl Outbox {
     /// Give the viewer an empty new file with `unix_mode` at `path_names`, at
     /// `name_time_unix_ns`. A file there that the viewer deleted becomes an edit
     /// of desk's file that replaces each byte. A new file over the deletion of a
-    /// file that desk can hold stays a new file. `is_create_unanswered` is
-    /// whether a create of the path went to desk and got no answer. The caller
-    /// reserved the file.
+    /// file that desk can hold stays a new file. `unanswered_create_request_id`
+    /// is the id of a create of the path that went to desk and got no answer,
+    /// or `None`. The caller reserved the file.
     ///
     /// # Errors
     /// [`OutboxError::WrongState`] when the viewer has a waiting file at the
@@ -1079,7 +1100,7 @@ impl Outbox {
         path_names: &[String],
         unix_mode: u32,
         name_time_unix_ns: i64,
-        is_create_unanswered: bool,
+        unanswered_create_request_id: Option<CreateRequestId>,
     ) -> Result<(), OutboxError> {
         let _mutation_guard = lock(&self.mutation_lock);
         let Some(outbox_entry) = self.find_entry_by_path(path_names) else {
@@ -1094,7 +1115,8 @@ impl Outbox {
                 outbox_state: OutboxEntryState::WaitingToSend,
                 moved_from: None,
                 replaced_entry_number: None,
-                desk_may_hold: is_create_unanswered.then_some(DeskMayHold::CreatedFile),
+                desk_may_hold: unanswered_create_request_id
+                    .map(|create_request_id| DeskMayHold::CreatedFile { create_request_id }),
                 desk_may_lack: false,
             };
             self.add_entry_unlocked(outbox_meta, |outbox_entry| {
@@ -1213,6 +1235,9 @@ impl Outbox {
     /// known attributes of desk's file at the old path. The caller reserved both
     /// files.
     ///
+    /// A file that desk copies from an earlier path ([`DeskMove::Copy`]) keeps
+    /// that moved file.
+    ///
     /// Where desk has no file at the new path, the entry becomes a `NewFile`.
     /// Where it has `replaced_file`, the entry becomes an edit of that file that
     /// replaces each byte. A file that desk has at the old path gets a
@@ -1244,10 +1269,12 @@ impl Outbox {
         let replaced_entry_number =
             replaced_entry.map(|replaced_entry| replaced_entry.entry_number);
         self.forget_moved_from(to_path_names)?;
-        let moved_from = if is_source_on_desk {
+        let copied_file = find_copied_file(&source_meta);
+        let moved_from = if is_source_on_desk && copied_file.is_none() {
             Some(MovedFile {
                 path_names: from_path_names.to_vec(),
                 attributes: source_attributes.clone(),
+                desk_move: DeskMove::Rename,
             })
         } else {
             source_meta.moved_from.clone()
@@ -1340,6 +1367,27 @@ impl Outbox {
         Ok(())
     }
 
+    /// Let the claimed entry `entry_number` send the whole file of the rename
+    /// that desk refused: its moved file becomes [`DeskMove::Copy`], and the
+    /// `Deletion` of the old path keeps waiting for the entry.
+    ///
+    /// # Errors
+    /// [`OutboxError::NotFound`] for an unknown entry, and a meta file that
+    /// cannot be written.
+    pub(crate) fn mark_moved_file_copied(&self, entry_number: u64) -> Result<(), OutboxError> {
+        let _mutation_guard = lock(&self.mutation_lock);
+        let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
+        self.change_entry_unlocked(
+            &outbox_entry,
+            |_| Ok(()),
+            |outbox_meta| {
+                if let Some(moved_file) = &mut outbox_meta.moved_from {
+                    moved_file.desk_move = DeskMove::Copy;
+                }
+            },
+        )
+    }
+
     /// Let the claimed entry `entry_number` keep the bytes and the modification
     /// time of the file that a rename moved to it as its own alone. Desk's file
     /// at the old path goes by its `Deletion`.
@@ -1376,16 +1424,20 @@ impl Outbox {
         )
     }
 
-    /// Record that a create of the file of the claimed new file `entry_number`
-    /// went to desk and got no answer: desk can hold the empty file of that
-    /// create. The meta file takes the record durably, and the revision of the
-    /// entry stays as it is. An entry that names a file that desk can hold
-    /// stays as it is.
+    /// Record that the create `create_request_id` of the file of the claimed
+    /// new file `entry_number` went to desk and got no answer: desk can hold
+    /// the empty file of that create. The meta file takes the record durably,
+    /// and the revision of the entry stays as it is. An entry that names a file
+    /// that desk can hold stays as it is.
     ///
     /// # Errors
     /// [`OutboxError::NotFound`] for an unknown entry, and a meta file that
     /// cannot be written.
-    pub(crate) fn mark_create_unanswered(&self, entry_number: u64) -> Result<(), OutboxError> {
+    pub(crate) fn mark_create_unanswered(
+        &self,
+        entry_number: u64,
+        create_request_id: CreateRequestId,
+    ) -> Result<(), OutboxError> {
         let _mutation_guard = lock(&self.mutation_lock);
         let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
         let mut log = lock(&outbox_entry.log);
@@ -1393,7 +1445,7 @@ impl Outbox {
         if updated_meta.desk_may_hold.is_some() {
             return Ok(());
         }
-        updated_meta.desk_may_hold = Some(DeskMayHold::CreatedFile);
+        updated_meta.desk_may_hold = Some(DeskMayHold::CreatedFile { create_request_id });
         log.commit_append(
             |_| Ok(()),
             || write_meta_file(&outbox_entry.meta_file_path, &updated_meta),
@@ -1408,7 +1460,8 @@ impl Outbox {
     /// entry's path. The entry becomes an edit that starts from `base_version`
     /// with `base_file_length_bytes` and `base_unix_mode`, and names no file
     /// that desk can hold. The `Deletion` of the path that a rename moved the
-    /// file from goes first.
+    /// file from goes first. A [`DeskMove::Copy`] file keeps its moved file, and
+    /// its `Deletion` waits until the entry leaves the outbox.
     pub(crate) fn mark_file_on_desk(
         &self,
         entry_number: u64,
@@ -1418,13 +1471,16 @@ impl Outbox {
     ) -> Result<(), OutboxError> {
         let _mutation_guard = lock(&self.mutation_lock);
         let outbox_entry = self.find_entry(entry_number).ok_or(OutboxError::NotFound)?;
-        self.remove_moved_deletion(&outbox_entry)?;
+        let copied_file = find_copied_file(&lock(&outbox_entry.meta));
+        if copied_file.is_none() {
+            self.remove_moved_deletion(&outbox_entry)?;
+        }
         self.change_entry_unlocked(
             &outbox_entry,
             |_| Ok(()),
             |outbox_meta| {
                 outbox_meta.entry_kind = OutboxEntryKind::Edit;
-                outbox_meta.moved_from = None;
+                outbox_meta.moved_from = copied_file;
                 outbox_meta.desk_may_hold = None;
                 outbox_meta.base_version = base_version.to_string();
                 outbox_meta.base_file_length_bytes = base_file_length_bytes;
@@ -1774,8 +1830,8 @@ impl Outbox {
     /// `new_base_attributes` on desk: add the ranges of `uncovered_write` to
     /// its log and mark it waiting to send. `uncovered_write` holds every range
     /// of the edit's file that the log does not cover, so the entry covers its
-    /// whole file afterwards. The times of the edit stay. The caller holds the
-    /// path guards.
+    /// whole file afterwards. The times of the edit stay, and so does a
+    /// [`DeskMove::Copy`] moved file. The caller holds the path guards.
     ///
     /// # Errors
     /// [`OutboxError::NotFound`] for an unknown entry number, and a log or a
@@ -1793,6 +1849,7 @@ impl Outbox {
         let updated_meta = OutboxMeta {
             new_unix_mode: previous_meta.new_unix_mode,
             file_length_bytes: previous_meta.file_length_bytes,
+            moved_from: find_copied_file(&previous_meta),
             ..OutboxMeta::from_base(new_path_names, OutboxEntryKind::Edit, new_base_attributes)
         };
         let entry_times = lock(&outbox_entry.log).get_entry_times();
@@ -2389,6 +2446,16 @@ fn is_moved_from(outbox_meta: &OutboxMeta, path_names: &[String]) -> bool {
         .moved_from
         .as_ref()
         .is_some_and(|moved_file| moved_file.path_names == path_names)
+}
+
+/// The moved file of `outbox_meta` when desk copies it to the entry's path
+/// ([`DeskMove::Copy`]). `None` for a file that desk renames, and for an entry
+/// that no rename moved.
+fn find_copied_file(outbox_meta: &OutboxMeta) -> Option<MovedFile> {
+    outbox_meta
+        .moved_from
+        .clone()
+        .filter(|moved_file| moved_file.desk_move == DeskMove::Copy)
 }
 
 /// A random number for the first revision of each entry of one open outbox.

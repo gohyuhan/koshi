@@ -130,6 +130,7 @@ use crate::{
     FloatingPaneMoveSelection, PaneMoveMode, PlacementMode, PlacementModeLifetime,
     PlacementTargetOutcome,
 };
+use koshi_core::clipboard::ClipboardTargets;
 use koshi_core::ids::FloatingPaneId;
 use koshi_runtime::runtime::painted_update::{PaintedUpdateSender, ReceivedPaintedFrame};
 use koshi_runtime::runtime::pty_inbox::InboxSink;
@@ -708,9 +709,9 @@ fn every_other_frame_keeps_the_stream_reading() {
         },
         SessionEvent::ClipboardCopyRequested {
             pane_id: PaneId::new(),
-            clipboard_targets: "c".to_string(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"b".to_vec(),
-            is_program_copy: true,
+            copy_request_id: None,
         },
         SessionEvent::CommandRejected {
             command_id: CommandId::new(),
@@ -11674,10 +11675,32 @@ fn run_attachment_for_clipboard_copies(
     incoming_events: Vec<Incoming>,
     host_clipboard_writer: Option<clipboard_copy::HostClipboardWriter>,
 ) -> Vec<u8> {
-    let mut client = build_test_client();
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let viewer_consent = build_test_uplink(request_sender).sent_viewer_consent;
+    run_attachment_for_host_writes(
+        incoming_events,
+        host_clipboard_writer,
+        &build_local_home(),
+        viewer_consent,
+        build_test_client(),
+    )
+}
+
+/// Run an attachment to the session of `home` with `client`, whose uplink
+/// last sent `viewer_consent`, while the loop reads `incoming_events` and
+/// then a detach, on a machine whose clipboard `host_clipboard_writer` writes.
+/// Returns the bytes written to the terminal.
+fn run_attachment_for_host_writes(
+    incoming_events: Vec<Incoming>,
+    host_clipboard_writer: Option<clipboard_copy::HostClipboardWriter>,
+    home: &Home,
+    viewer_consent: ViewerConsent,
+    mut client: Client,
+) -> Vec<u8> {
     let client_id = client.get_client_id();
     let (request_sender, _request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
+    uplink.sent_viewer_consent = viewer_consent;
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     for incoming_event in incoming_events {
         incoming_sender
@@ -11690,7 +11713,7 @@ fn run_attachment_for_clipboard_copies(
     let mut terminal_bytes = Vec::new();
 
     let attachment_ending = run_attachment_with_host_tools(
-        &build_local_home(),
+        home,
         SessionId::new(),
         client_id,
         ConnectionToken::generate(),
@@ -11713,13 +11736,128 @@ fn run_attachment_for_clipboard_copies(
     terminal_bytes
 }
 
+/// The consent of a terminal that shows system notifications, lets the
+/// server act on its machine when `can_server_act_on_viewer`, and takes the
+/// copies of programs when `can_server_write_clipboard`.
+fn build_host_write_consent(
+    can_server_act_on_viewer: bool,
+    can_server_write_clipboard: bool,
+) -> ViewerConsent {
+    ViewerConsent {
+        can_server_act_on_viewer,
+        should_auto_forward_ports: false,
+        can_server_write_clipboard,
+        should_show_system_notifications: true,
+    }
+}
+
+/// The event of the host write `host_write_bytes`.
+fn build_host_write_incoming(host_write_bytes: &[u8]) -> Incoming {
+    build_session_event_incoming(SessionEvent::HostWrite {
+        host_write_bytes: host_write_bytes.to_vec(),
+    })
+}
+
+/// The event of the person's copy of `copied_bytes` for the `Copy` command
+/// `copy_request_id`, to the clipboard `c`.
+fn build_own_copy_incoming(copied_bytes: &[u8], copy_request_id: u64) -> Incoming {
+    build_session_event_incoming(SessionEvent::ClipboardCopyRequested {
+        pane_id: PaneId::new(),
+        clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
+        copied_bytes: copied_bytes.to_vec(),
+        copy_request_id: Some(copy_request_id),
+    })
+}
+
+#[test]
+fn a_host_write_that_is_no_relayed_notification_reaches_no_terminal() {
+    let terminal_bytes = run_attachment_for_host_writes(
+        vec![
+            build_host_write_incoming(b"\x1b]52;c;aGk=\x1b\\"),
+            build_host_write_incoming(b"\x1b]9;done\x07"),
+            build_host_write_incoming(b"\x1b[2J"),
+        ],
+        None,
+        &build_remote_home(),
+        build_host_write_consent(true, true),
+        build_test_client(),
+    );
+
+    assert_eq!(terminal_bytes, b"");
+}
+
+#[test]
+fn a_relayed_notification_from_another_machine_needs_allow_remote_actions_and_a_withdrawal_does_not(
+) {
+    let notification_bytes = b"\x1b]9;done\x1b\\";
+    let withdrawal_bytes = b"\x1b]99;i=koshi-1:p=close;\x1b\\";
+    let host_write_events = || {
+        vec![
+            build_host_write_incoming(notification_bytes),
+            build_host_write_incoming(withdrawal_bytes),
+        ]
+    };
+
+    let denied_bytes = run_attachment_for_host_writes(
+        host_write_events(),
+        None,
+        &build_remote_home(),
+        build_host_write_consent(false, true),
+        build_test_client(),
+    );
+    let allowed_bytes = run_attachment_for_host_writes(
+        host_write_events(),
+        None,
+        &build_remote_home(),
+        build_host_write_consent(true, true),
+        build_test_client(),
+    );
+    let mut notifications_off_consent = build_host_write_consent(true, true);
+    notifications_off_consent.should_show_system_notifications = false;
+    let notifications_off_bytes = run_attachment_for_host_writes(
+        host_write_events(),
+        None,
+        &build_local_home(),
+        notifications_off_consent,
+        build_test_client(),
+    );
+
+    assert_eq!(denied_bytes, withdrawal_bytes);
+    assert_eq!(
+        allowed_bytes,
+        [&notification_bytes[..], withdrawal_bytes].concat()
+    );
+    assert_eq!(notifications_off_bytes, withdrawal_bytes);
+}
+
+#[test]
+fn a_copy_that_names_no_copy_command_of_this_terminal_follows_allow_clipboard_writes() {
+    let mut client = build_test_client();
+    let copy_request_id = client.create_copy_request_id();
+
+    let terminal_bytes = run_attachment_for_host_writes(
+        vec![
+            build_own_copy_incoming(b"mine", copy_request_id),
+            build_own_copy_incoming(b"again", copy_request_id),
+            build_own_copy_incoming(b"never", copy_request_id + 5),
+            build_clipboard_copy_incoming("c", b"program"),
+        ],
+        None,
+        &build_remote_home(),
+        build_host_write_consent(true, false),
+        client,
+    );
+
+    assert_eq!(terminal_bytes, b"\x1b]52;c;bWluZQ==\x07");
+}
+
 /// The event of a copy of `copied_bytes` for `clipboard_targets`.
 fn build_clipboard_copy_incoming(clipboard_targets: &str, copied_bytes: &[u8]) -> Incoming {
     build_session_event_incoming(SessionEvent::ClipboardCopyRequested {
         pane_id: PaneId::new(),
-        clipboard_targets: clipboard_targets.to_string(),
+        clipboard_targets: ClipboardTargets::from_target_bytes(clipboard_targets.as_bytes()),
         copied_bytes: copied_bytes.to_vec(),
-        is_program_copy: true,
+        copy_request_id: None,
     })
 }
 
@@ -11750,18 +11888,19 @@ fn copy_parts_and_the_copy_that_ends_them_go_out_as_one_osc_52() {
 
 #[test]
 fn a_host_write_reaches_the_terminal_unchanged_and_leaves_the_held_copy_parts() {
-    let terminal_bytes = run_attachment_for_clipboard_copies(
+    let terminal_bytes = run_attachment_for_host_writes(
         vec![
             build_clipboard_copy_part_incoming(b"hel"),
-            build_session_event_incoming(SessionEvent::HostWrite {
-                host_write_bytes: b"\x1b]9;done\x07".to_vec(),
-            }),
+            build_host_write_incoming(b"\x1b]9;done\x1b\\"),
             build_clipboard_copy_incoming("c", b"lo"),
         ],
         None,
+        &build_local_home(),
+        build_host_write_consent(false, true),
+        build_test_client(),
     );
 
-    assert_eq!(terminal_bytes, b"\x1b]9;done\x07\x1b]52;c;aGVsbG8=\x07");
+    assert_eq!(terminal_bytes, b"\x1b]9;done\x1b\\\x1b]52;c;aGVsbG8=\x07");
 }
 
 #[test]
@@ -11914,9 +12053,9 @@ fn a_new_connection_drops_the_copy_parts_of_the_connection_before_it() {
     for session_event in [
         SessionEvent::ClipboardCopyRequested {
             pane_id: PaneId::new(),
-            clipboard_targets: "c".to_string(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"hello".to_vec(),
-            is_program_copy: true,
+            copy_request_id: None,
         },
         SessionEvent::Detached,
     ] {
@@ -11948,7 +12087,11 @@ fn a_clipboard_write_that_ends_while_the_link_is_down_is_settled() {
     let mut clipboard_copies =
         clipboard_copy::ClipboardCopies::new(copy_sender, Some(|_, _| false));
     let mut terminal_bytes = Vec::new();
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "c", b"hello".to_vec());
+    clipboard_copies.take_clipboard_copy(
+        &mut terminal_bytes,
+        &ClipboardTargets::from_target_bytes(b"c"),
+        b"hello".to_vec(),
+    );
     let write_ended_event = copy_receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("the worker wakes the loop");
@@ -20565,7 +20708,7 @@ fn paint_viewer_chrome(client: &mut Client, mouse_frame: &MouseFrame) -> MouseFr
         &mouse_frame.committed_regions,
     );
     painted_mouse_frame.drawn_notifications =
-        client.build_drawn_notifications(painted_mouse_frame.build_frame_layout());
+        client.build_drawn_notifications(painted_mouse_frame.build_frame_layout(), Instant::now());
     painted_mouse_frame
 }
 
@@ -21086,6 +21229,7 @@ fn the_toast_clock_stops_while_no_frame_shows() {
 fn a_requested_notification_center_toggle_opens_the_center_and_answers_ok() {
     let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
     let mut client = build_client_viewing(&mouse_frame);
+    client.set_viewer_screen_requestable(true);
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
 
@@ -21107,10 +21251,44 @@ fn a_requested_notification_center_toggle_opens_the_center_and_answers_ok() {
 }
 
 #[test]
+fn a_requested_notification_center_toggle_in_a_session_on_another_machine_is_unauthorized_and_leaves_the_keys_to_the_pane(
+) {
+    let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
+    let mut client = build_client_viewing(&mouse_frame);
+    client.set_viewer_screen_requestable(false);
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+
+    assert_eq!(
+        uplink.run_requested_client_action(
+            &mut client,
+            &ActionReference::from_core_action_name("toggle-notification-center")
+                .expect("valid name"),
+            Some(&mouse_frame),
+        ),
+        Some(ClientActionRefusal {
+            reject_reason: RejectReason::Unauthorized,
+            help: "core:toggle-notification-center shows the questions and notices of this terminal. It runs only from this terminal's own keys in this session."
+                .to_string(),
+        })
+    );
+
+    assert_eq!(client.get_active_input_mode(), LockMode::Normal);
+    assert!(!client
+        .get_notification_history()
+        .is_notification_center_open());
+    assert_eq!(
+        request_receiver.try_recv().err(),
+        Some(mpsc::TryRecvError::Empty)
+    );
+}
+
+#[test]
 fn a_requested_notification_center_toggle_over_the_keybinding_hint_popup_closes_it_and_opens_the_center(
 ) {
     let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
     let mut client = build_client_viewing(&mouse_frame);
+    client.set_viewer_screen_requestable(true);
     client.open_keybinding_hint_popup(false);
     assert!(client.get_keybinding_hint_popup_content().is_some());
     let (request_sender, request_receiver) = mpsc::channel();
@@ -21236,6 +21414,7 @@ fn a_requested_placement_action_in_normal_mode_is_refused_and_changes_nothing() 
 fn a_requested_close_of_a_center_that_is_closed_answers_ok_and_changes_nothing() {
     let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
     let mut client = build_client_viewing(&mouse_frame);
+    client.set_viewer_screen_requestable(true);
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
 
@@ -21469,7 +21648,7 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
         &final_snapshot,
         committed_regions.clone(),
         ViewerChrome::default(),
-        client.build_drawn_notifications(final_frame_layout),
+        client.build_drawn_notifications(final_frame_layout, Instant::now()),
         final_groups.clone(),
     );
     handle_mouse_and_update_pointer_hover(
@@ -21610,6 +21789,7 @@ fn an_animation_frame_draws_pane_chips_from_the_displayed_frame_and_no_tooltip()
         client.build_drawn_notifications(
             final_snapshot
                 .build_painted_frame_layout(viewer_paint.chrome.clone(), &committed_regions),
+            Instant::now(),
         ),
         pointer_hover_chip_groups.mouse_frame_client_chip_groups,
     );
@@ -21667,7 +21847,7 @@ fn one_frame_with_no_animation_solves_the_chip_groups_once_and_keeps_the_tooltip
         &render_snapshot,
         committed_regions.clone(),
         ViewerChrome::default(),
-        client.build_drawn_notifications(render_frame_layout),
+        client.build_drawn_notifications(render_frame_layout, Instant::now()),
         expected_groups.clone(),
     );
     handle_mouse_and_update_pointer_hover(
@@ -22918,4 +23098,31 @@ fn a_resized_terminal_holds_back_no_key_for_a_center_it_no_longer_shows() {
         .refresh(&mut viewer.client, Some(active_tab_id));
 
     assert!(!viewer.client.is_key_for_closed_center(Instant::now()));
+}
+
+#[test]
+fn a_painted_notification_center_counts_as_drawn_from_the_end_of_its_paint() {
+    let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
+    let mut client = build_client_viewing(&mouse_frame);
+    client.open_notification_center(Some(&mouse_frame));
+    let mut screen = build_test_screen();
+    screen.pending_snapshot = Some(crate::mouse::tests::build_render_snapshot_from_mouse_frame(
+        &mouse_frame,
+    ));
+    let frame_prepared_at = Instant::now() - Duration::from_secs(60);
+    let paint_started_at = Instant::now();
+
+    screen
+        .commit_pending_snapshot(&mut client, frame_prepared_at)
+        .expect("the frame paints");
+
+    let steady_center_placement = client
+        .steady_center_placement
+        .as_ref()
+        .expect("the painted frame draws the center");
+    assert!(
+        steady_center_placement.drawn_since >= paint_started_at,
+        "the center counts as drawn from {:?} after the paint started",
+        paint_started_at.checked_duration_since(steady_center_placement.drawn_since)
+    );
 }

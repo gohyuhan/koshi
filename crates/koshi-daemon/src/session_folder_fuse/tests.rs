@@ -201,10 +201,7 @@ fn a_truncate_gives_the_attributes_with_the_new_length() {
 fn a_length_change_by_path_needs_the_write_bit_and_one_by_handle_does_not() {
     let test_directory = tempfile::tempdir().expect("the test folder makes");
     let folder = Arc::new(open_folder_of_unreachable_server(test_directory.path()));
-    let file_entry_id = folder
-        .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o444)
-        .expect("the file is made")
-        .entry_id;
+    let file_entry_id = folder.create_test_local_file(".DS_Store", 0o444).entry_id;
     let file_system = build_test_file_system(&folder, test_directory.path());
     let read_mode_and_length = || {
         let attributes = folder
@@ -247,10 +244,7 @@ fn a_length_change_by_path_needs_the_write_bit_and_one_by_handle_does_not() {
 fn a_time_change_gives_the_attributes_with_the_new_time() {
     let test_directory = tempfile::tempdir().expect("the test folder makes");
     let folder = Arc::new(open_folder_of_unreachable_server(test_directory.path()));
-    let file_entry_id = folder
-        .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o644)
-        .expect("the file is made")
-        .entry_id;
+    let file_entry_id = folder.create_test_local_file(".DS_Store", 0o644).entry_id;
     let file_system = build_test_file_system(&folder, test_directory.path());
     let old_time = UNIX_EPOCH - Duration::new(1, 500_000_000);
     let entry_times = EntryTimes {
@@ -347,7 +341,6 @@ fn a_folder_with_no_write_or_no_search_access_takes_no_name_change() {
             file_system.rename_named_entry(from_folder_id, from_name, to_folder_id, to_name, None)
         };
         let change_results = [
-            ("a file of the viewer's own system", make_file(".DS_Store")),
             ("a file", make_file("new.txt")),
             (
                 "a delete",
@@ -373,11 +366,7 @@ fn a_folder_with_no_write_or_no_search_access_takes_no_name_change() {
                 "{root_unix_mode:o} {change_name}"
             );
         }
-        for (entry_name, is_present) in [
-            ("notes.txt", true),
-            (".DS_Store", false),
-            ("new.txt", false),
-        ] {
+        for (entry_name, is_present) in [("notes.txt", true), ("new.txt", false)] {
             assert_eq!(
                 folder.lookup_entry(ROOT_ENTRY_ID, entry_name).is_ok(),
                 is_present,
@@ -396,7 +385,7 @@ fn a_folder_with_write_and_search_access_takes_name_changes() {
     let file_system = build_test_file_system(&folder, test_directory.path());
     file_system
         .make_named_entry(false, ROOT_ENTRY_ID, ".DS_Store", |folder| {
-            folder.create_file(ROOT_ENTRY_ID, ".DS_Store", 0o644)
+            Ok(folder.create_test_local_file(".DS_Store", 0o644))
         })
         .expect("the file is made");
     file_system
@@ -422,30 +411,6 @@ fn a_replayed_create_finds_the_entry_of_desk_in_a_folder_with_no_write_access() 
         .expect("the entry is found");
     assert_eq!(found.attributes.file_length_bytes, 4);
     folder.close();
-}
-
-#[test]
-fn a_name_that_the_viewer_answers_itself_needs_search_access_to_its_folder() {
-    let test_directory = tempfile::tempdir().expect("the test folder makes");
-    for (root_unix_mode, lookup_error) in [(0o600, Some(libc::EACCES)), (0o500, None)] {
-        let state_directory = test_directory.path().join(format!("{root_unix_mode:o}"));
-        fs::create_dir(&state_directory).expect("the state folder makes");
-        let (_fake_desk, folder) =
-            SessionFolder::open_with_test_root_mode(&state_directory, root_unix_mode);
-        folder
-            .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o644)
-            .expect("the file is made");
-        let file_system = build_test_file_system(&folder, &state_directory);
-        assert_eq!(
-            file_system
-                .look_up_entry(ROOT_ENTRY_ID, ".DS_Store")
-                .err()
-                .map(i32::from),
-            lookup_error,
-            "{root_unix_mode:o}"
-        );
-        folder.close();
-    }
 }
 
 /// The attributes of a file with `unix_mode`.

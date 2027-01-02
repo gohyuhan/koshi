@@ -663,22 +663,25 @@ fn deleted_folders_end_their_watches_with_one_update_for_the_events_that_wait() 
 
 #[test]
 fn a_flood_of_changes_on_a_real_watch_stream_answers_watches_lost_and_then_only_relisted_numbers() {
-    const FLOOD_FILE_COUNT: usize = 2 * MAX_QUEUED_CHANGE_COUNT;
-    koshi_host::open_file_limit::raise_open_file_limit(None);
+    const FLOOD_CHANGE_COUNT: usize = 2 * MAX_QUEUED_CHANGE_COUNT;
     let directory = TempDir::new().expect("the directory makes");
     let folder_names = path_names_of(directory.path(), &[]);
     let server = create_watch_test_server(128);
     let (mut watch_client, watch_thread) = start_watch_stream(&server);
     let flood_watch_number =
         list_folder_watch_number(&server, &folder_names).expect("the watch number");
-    // Nobody reads the watch stream while the folder floods.
-    for file_index in 0..FLOOD_FILE_COUNT {
-        std::fs::write(
-            directory.path().join(format!("flood{file_index}.txt")),
-            b"x",
-        )
-        .expect("the flood file writes");
-    }
+    // Nobody reads the watch stream while the system watcher reports the
+    // creation of 8192 files in the folder.
+    let watch_path = build_watch_path(&folder_names);
+    let flood_events = (0..FLOOD_CHANGE_COUNT)
+        .map(|file_index| {
+            Ok(
+                Event::new(EventKind::Create(notify::event::CreateKind::File))
+                    .add_path(watch_path.join(format!("flood{file_index}.txt"))),
+            )
+        })
+        .collect();
+    server.watch_registry.handle_raw_events(flood_events);
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let record: FileServiceWatchRecord =

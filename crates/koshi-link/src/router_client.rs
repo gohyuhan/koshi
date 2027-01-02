@@ -31,8 +31,7 @@
 
 use koshi_core::notification::end_sentence;
 use std::ffi::OsString;
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -44,7 +43,7 @@ use koshi_ipc::error::IpcError;
 use koshi_ipc::protocol::{ConnectionToken, IpcErrorCode, IpcErrorPayload, ProcessImageId};
 use koshi_ipc::router::{
     resolve_router_endpoint_path, resolve_router_program_file_path, IncomingRouterResponse,
-    RemotePortClosedReason, RouterRequest, RouterRequestKind, RouterResult, SessionVariables,
+    RemoteAccessStatus, RouterRequest, RouterRequestKind, RouterResult, SessionVariables,
     MIN_ROUTER_PROTOCOL_VERSION, ROUTER_RESTARTING_MESSAGE,
 };
 use koshi_ipc::session_folder::SessionFolderChange;
@@ -598,35 +597,6 @@ pub fn restart_running_router(
     }
 }
 
-/// What the running router answered about this machine's remote access, as a
-/// [`RouterResult::RemoteStatus`] answer carries it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteAccessStatus {
-    /// The IP address and port the router listens on. With no port open, the
-    /// one the port opens on, or `None` when the router has none.
-    pub remote_listen_address: Option<SocketAddr>,
-    /// The `koshi.kdl` the router read when it started, or `None`
-    /// when the router names none: a router with no config directory, and a
-    /// koshi 0.5.0 router.
-    pub config_file_path: Option<PathBuf>,
-    /// Whether the operator has switched remote access on.
-    pub is_remote_access_enabled: bool,
-    /// Whether the router holds the port right now.
-    pub is_listening: bool,
-    /// Why the port is closed while remote access is on, or `None` when the
-    /// router names no reason.
-    pub closed_reason: Option<RemotePortClosedReason>,
-    /// Why the port does not follow its address, or `None` when the router
-    /// names no error.
-    pub address_watch_error: Option<String>,
-    /// The fingerprint of the certificate the open listener presents, as 64
-    /// lowercase hex characters, or `None` when the router names none.
-    pub certificate_fingerprint: Option<String>,
-    /// How many connections from another machine the router holds admitted,
-    /// whether they have attached to a session or not.
-    pub remote_connection_count: usize,
-}
-
 /// What asking the running router for its remote access status produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunningRouterRemoteStatus {
@@ -681,26 +651,8 @@ pub fn query_running_router_remote_status(
         Some(answer_deadline),
     ) {
         Ok(None) => return RunningRouterRemoteStatus::NotRunning,
-        Ok(Some(RouterResult::RemoteStatus {
-            remote_listen_address,
-            config_file_path,
-            is_remote_access_enabled,
-            is_listening,
-            closed_reason,
-            address_watch_error,
-            certificate_fingerprint,
-            remote_connection_count,
-        })) => {
-            return RunningRouterRemoteStatus::Answered(RemoteAccessStatus {
-                remote_listen_address,
-                config_file_path,
-                is_remote_access_enabled,
-                is_listening,
-                closed_reason: closed_reason.map(|closed_reason| *closed_reason),
-                address_watch_error: address_watch_error.map(String::from),
-                certificate_fingerprint: certificate_fingerprint.map(String::from),
-                remote_connection_count: remote_connection_count as usize,
-            })
+        Ok(Some(RouterResult::RemoteStatus(remote_access_status))) => {
+            return RunningRouterRemoteStatus::Answered(*remote_access_status)
         }
         Ok(Some(RouterResult::Error(refusal))) => refusal.message,
         Ok(Some(unexpected_router_result)) => talk::ROUTER_PEER_WORDS

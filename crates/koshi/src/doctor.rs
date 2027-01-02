@@ -29,13 +29,14 @@ use koshi_core::process::SpawnSpec;
 use koshi_core::text::{format_counted_noun, sanitize_reported_text};
 use koshi_ipc::remote_state::is_remote_access_enabled;
 use koshi_ipc::remote_tokens::TokenStore;
+use koshi_ipc::session_folder::has_saved_server_stored_edits;
 use koshi_ipc::tls::format_certificate_fingerprint;
 
 use crate::autostart;
 use crate::cli::OutputFormat;
 use crate::output::{self, ConfigMismatch};
 use crate::remote_access::is_router_on_named_address;
-use koshi_ipc::router::{RemoteListenSetting, RemotePortClosedReason};
+use koshi_ipc::router::{RemoteAccessStatus, RemoteListenSetting, RemotePortClosedReason};
 use koshi_link::config::{load_remote_listen_setting, AppConfigOutcome, LoadedAppConfig};
 use koshi_link::discovery;
 use koshi_link::error::CliError;
@@ -43,8 +44,7 @@ use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client::SERVER_ANSWER_TIMEOUT_DURATION;
 use koshi_link::progress_line::ProgressLine;
 use koshi_link::router_client::{
-    format_router_end_step, query_running_router_remote_status, RemoteAccessStatus,
-    RunningRouterRemoteStatus,
+    format_router_end_step, query_running_router_remote_status, RunningRouterRemoteStatus,
 };
 use koshi_observability::logging::{resolve_log_file_path, LogFileOwner};
 use koshi_paths::RuntimeDirectoryRule;
@@ -195,6 +195,11 @@ const DOCTOR_CHECKS: &[DoctorCheck] = &[
         check_name: "session folder",
         run_check: DoctorCheckRun::One(check_session_folder),
     },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    DoctorCheck {
+        check_name: "session folder edits",
+        run_check: DoctorCheckRun::OnePerItem(check_session_folder_edits),
+    },
     DoctorCheck {
         check_name: "terminal focus",
         run_check: DoctorCheckRun::OnePerItem(check_terminal_focus),
@@ -282,6 +287,12 @@ pub struct DoctorContext {
     pub standing_grant_count: Result<usize, String>,
     /// What asking the running router for its remote access status produced.
     pub router_remote_status: RunningRouterRemoteStatus,
+    /// While no router runs, the names of the saved servers whose session
+    /// folder state holds an edit that the server does not have, in store
+    /// order, or the message naming why the saved servers could not be read.
+    /// Empty while a router runs or answers nothing, and when this machine
+    /// reports no home directory.
+    pub stored_edit_server_names: Result<Vec<String>, String>,
     /// Why the listen address of the running router is not the one its
     /// `koshi.kdl` names, or the `koshi.kdl` read at start when the router names
     /// none. `None` when they agree, and when no router answered.
@@ -376,6 +387,13 @@ impl DoctorContext {
             ),
             None => RunningRouterRemoteStatus::NotRunning,
         };
+        let stored_edit_server_names =
+            match (&router_remote_status, koshi_paths::resolve_data_directory()) {
+                (RunningRouterRemoteStatus::NotRunning, Some(data_directory)) => {
+                    list_stored_edit_server_names(&data_directory)
+                }
+                _ => Ok(Vec::new()),
+            };
         let config_file_path = config_directory
             .as_deref()
             .map(|config_directory| config_directory.join("koshi.kdl"));
@@ -480,6 +498,7 @@ impl DoctorContext {
             is_logging_enabled: server_config.logging.is_enabled,
             standing_grant_count,
             router_remote_status,
+            stored_edit_server_names,
             remote_config_mismatch,
             other_router_file_fact,
             upload_folders: koshi_paths::resolve_uploads_directory().map(|uploads_directory| {
@@ -1195,7 +1214,7 @@ fn check_remote_connections(doctor_context: &DoctorContext) -> DoctorOutcome {
             DoctorOutcome::build_success_outcome(format!(
                 "this machine holds {} from another machine",
                 format_counted_noun(
-                    remote_access_status.remote_connection_count,
+                    remote_access_status.remote_connection_count as usize,
                     "open connection",
                     "open connections"
                 )
@@ -1548,6 +1567,104 @@ fn check_session_folder(doctor_context: &DoctorContext) -> DoctorOutcome {
                     .to_string(),
                 "install fuse3",
             )
+        }
+    }
+}
+
+/// The names of the saved servers in the store under `data_directory` whose
+/// session folder state holds an edit that the server does not have
+/// ([`has_saved_server_stored_edits`]), in store order.
+///
+/// # Errors
+/// The text of a store that cannot be read.
+fn list_stored_edit_server_names(data_directory: &Path) -> Result<Vec<String>, String> {
+    let server_store =
+        koshi_link::remote_client::load_saved_server_store_from_directory(data_directory)
+            .map_err(|load_error| load_error.to_string())?;
+    Ok(server_store
+        .saved_servers
+        .iter()
+        .filter(|saved_server| has_saved_server_stored_edits(data_directory, saved_server))
+        .map(|saved_server| saved_server.get_server_reference().to_string())
+        .collect())
+}
+
+/// The session folder edits check, as rows:
+///
+/// - A running router that counts waiting edits gives one warning per mounted
+///   folder that holds them, such as the reason `31 edits wait for desk` with
+///   the help `attach a terminal to desk. It shows a card for them`.
+/// - With no router running, one warning per saved server whose session folder
+///   state holds an edit, such as the reason `edits wait for desk, and no router
+///   runs to send them` with the help `run \`koshi folder desk\``. A store that
+///   cannot be read gives one warning that names the read error.
+/// - With no waiting edit, one row: `no edit waits in a session folder`.
+/// - A router that gave no status gives the warning of
+///   [`build_unknown_remote_status_outcome`]. A router from an older koshi,
+///   which counts no waiting edit, gives the reason `the running router is from
+///   an older koshi, so this is not known`.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn check_session_folder_edits(doctor_context: &DoctorContext) -> Vec<DoctorOutcome> {
+    let no_waiting_edit_outcome =
+        || DoctorOutcome::build_success_outcome("no edit waits in a session folder".to_string());
+    match &doctor_context.router_remote_status {
+        RunningRouterRemoteStatus::Answered(RemoteAccessStatus {
+            waiting_edit_counts: None,
+            ..
+        }) => vec![DoctorOutcome::build_warning_outcome(
+            "the running router is from an older koshi, so this is not known".to_string(),
+            ROUTER_ROW_STEP,
+        )],
+        RunningRouterRemoteStatus::Answered(RemoteAccessStatus {
+            waiting_edit_counts: Some(waiting_edit_counts),
+            ..
+        }) => {
+            if waiting_edit_counts.is_empty() {
+                return vec![no_waiting_edit_outcome()];
+            }
+            waiting_edit_counts
+                .iter()
+                .map(|folder_waiting_edit_count| {
+                    let folder_name = sanitize_reported_text(&folder_waiting_edit_count.folder_name);
+                    let (waiting_edit_reason, waiting_edit_reference) =
+                        match folder_waiting_edit_count.waiting_edit_count {
+                            1 => (format!("1 edit waits for {folder_name}"), "it"),
+                            waiting_edit_count => (
+                                format!("{waiting_edit_count} edits wait for {folder_name}"),
+                                "them",
+                            ),
+                        };
+                    DoctorOutcome::build_warning_outcome(
+                        waiting_edit_reason,
+                        &format!(
+                            "attach a terminal to {folder_name}. It shows a card for {waiting_edit_reference}"
+                        ),
+                    )
+                })
+                .collect()
+        }
+        RunningRouterRemoteStatus::NotRunning => match &doctor_context.stored_edit_server_names {
+            Ok(server_names) if server_names.is_empty() => vec![no_waiting_edit_outcome()],
+            Ok(server_names) => server_names
+                .iter()
+                .map(|server_name| {
+                    let server_name = sanitize_reported_text(server_name);
+                    DoctorOutcome::build_warning_outcome(
+                        format!("edits wait for {server_name}, and no router runs to send them"),
+                        &format!("run `koshi folder {server_name}`"),
+                    )
+                })
+                .collect(),
+            Err(load_error) => vec![DoctorOutcome::build_warning_outcome(
+                format!(
+                    "the saved servers could not be read, so the waiting edits are not known: {}",
+                    sanitize_reported_text(load_error)
+                ),
+                "fix that, then run `koshi doctor`",
+            )],
+        },
+        RunningRouterRemoteStatus::PreviousRelease | RunningRouterRemoteStatus::NoAnswer { .. } => {
+            vec![build_unknown_remote_status_outcome()]
         }
     }
 }

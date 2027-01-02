@@ -27,11 +27,12 @@ use std::time::{Duration, Instant};
 use koshi_host::address_watch::AddressWatch;
 use koshi_ipc::error::IpcError;
 use koshi_ipc::file_service::{
-    read_file_service_record, validate_path_names, write_file_service_record, CreatedLinkTarget,
-    EntryTimes, FileServiceAnswer, FileServiceAttributes, FileServiceCall, FileServiceEntry,
-    FileServiceRefusal, FolderWatchState, NumberedAnswer, SmallFilesOfFolder, WrittenRange,
-    MAX_CALL_RECORD_BYTE_COUNT, MAX_ENTRY_NAME_BYTE_COUNT, MAX_LISTED_NAME_COUNT_PER_RECORD,
-    MAX_RUNNING_CALL_COUNT, MAX_SMALL_FILE_BYTE_COUNT, MAX_SUBFOLDER_ENTRY_COUNT,
+    read_file_service_record, validate_path_names, write_file_service_record, CreateRequestId,
+    CreatedLinkTarget, EntryTimes, FileServiceAnswer, FileServiceAttributes, FileServiceCall,
+    FileServiceEntry, FileServiceRefusal, FolderWatchState, NumberedAnswer, SmallFilesOfFolder,
+    WrittenRange, MAX_CALL_RECORD_BYTE_COUNT, MAX_ENTRY_NAME_BYTE_COUNT,
+    MAX_LISTED_NAME_COUNT_PER_RECORD, MAX_RUNNING_CALL_COUNT, MAX_SMALL_FILE_BYTE_COUNT,
+    MAX_SUBFOLDER_ENTRY_COUNT,
 };
 use koshi_ipc::forward_stream::{
     split_stream_socket, CallDelivery, CallDeliveryState, ForwardStreamEngine, ForwardStreamRole,
@@ -784,6 +785,14 @@ impl FileServiceConnection {
         &self.reached_address
     }
 
+    /// The round trip of the link, from
+    /// [`ForwardStreamEngine::find_round_trip_duration`]. `None` before the
+    /// first measure.
+    #[must_use]
+    pub fn find_round_trip_duration(&self) -> Option<Duration> {
+        self.engine.find_round_trip_duration()
+    }
+
     /// List the roots of the serving machine: one name list per root.
     ///
     /// # Errors
@@ -1194,7 +1203,8 @@ impl FileServiceConnection {
         }
     }
 
-    /// Create one empty regular file at `path_names`. Returns the
+    /// Create one empty regular file at `path_names`, as the create
+    /// `create_request_id` ([`FileServiceCall::CreateFile`]). Returns the
     /// new entry's attributes.
     ///
     /// # Errors
@@ -1204,14 +1214,39 @@ impl FileServiceConnection {
         &self,
         path_names: &[String],
         unix_mode: u32,
+        create_request_id: CreateRequestId,
     ) -> Result<FileServiceAttributes, FileServiceCallError> {
         self.run_attributes_call(&FileServiceCall::CreateFile {
             path_names: path_names.to_vec(),
             unix_mode,
+            create_request_id,
         })
     }
 
-    /// Create one folder at `path_names`. Returns the new folder, by the
+    /// The attributes of the entry that the create `create_request_id` made
+    /// at `path_names`, by the rules of [`FileServiceCall::FindCreatedFile`].
+    /// `None` when the serving machine answers `NotFound`.
+    ///
+    /// # Errors
+    /// [`FileServiceCallError`] for every way the call ends without
+    /// its answer, and every other refusal.
+    pub fn find_created_file(
+        &self,
+        path_names: &[String],
+        create_request_id: CreateRequestId,
+    ) -> Result<Option<FileServiceAttributes>, FileServiceCallError> {
+        match self.run_attributes_call(&FileServiceCall::FindCreatedFile {
+            path_names: path_names.to_vec(),
+            create_request_id,
+        }) {
+            Ok(attributes) => Ok(Some(attributes)),
+            Err(FileServiceCallError::Refused(FileServiceRefusal::NotFound)) => Ok(None),
+            Err(call_error) => Err(call_error),
+        }
+    }
+
+    /// Create one folder at `path_names`, as the create `create_request_id`
+    /// ([`FileServiceCall::CreateFolder`]). Returns the new folder, by the
     /// rules of [`FileServiceAnswer::FolderCreated`].
     ///
     /// # Errors
@@ -1221,11 +1256,13 @@ impl FileServiceConnection {
         &self,
         path_names: &[String],
         unix_mode: u32,
+        create_request_id: CreateRequestId,
     ) -> Result<FolderWatchState, FileServiceCallError> {
         match self.run_simple_call(
             &FileServiceCall::CreateFolder {
                 path_names: path_names.to_vec(),
                 unix_mode,
+                create_request_id,
             },
             Instant::now() + CALL_TIMEOUT_DURATION,
         )? {
@@ -1269,8 +1306,9 @@ impl FileServiceConnection {
         }
     }
 
-    /// Create one symbolic link at `path_names`. Returns the new
-    /// entry's attributes.
+    /// Create one symbolic link at `path_names`, as the create
+    /// `create_request_id` ([`FileServiceCall::CreateLink`]). Returns the
+    /// new entry's attributes.
     ///
     /// # Errors
     /// [`FileServiceCallError`] for every way the call ends without
@@ -1279,10 +1317,12 @@ impl FileServiceConnection {
         &self,
         path_names: &[String],
         link_target: &CreatedLinkTarget,
+        create_request_id: CreateRequestId,
     ) -> Result<FileServiceAttributes, FileServiceCallError> {
         self.run_attributes_call(&FileServiceCall::CreateLink {
             path_names: path_names.to_vec(),
             link_target: link_target.clone(),
+            create_request_id,
         })
     }
 

@@ -18,6 +18,7 @@
 use super::clipboard_copy::has_clipboard_target;
 use super::{Home, Incoming, Uplink};
 use crate::{Client, ClipboardReadAnswer};
+use koshi_core::clipboard::ClipboardTargets;
 use koshi_core::ids::PaneId;
 use koshi_ipc::event::ViewerRequest;
 use koshi_ipc::protocol::{ClipboardReadOutcome, ClipboardReadRefusal, IpcRequestKind};
@@ -213,7 +214,7 @@ impl ClipboardReadRequests {
     /// changes nothing. Bytes that are not UTF-8 match no clipboard text.
     pub(super) fn record_session_clipboard_copy(
         &mut self,
-        clipboard_targets: &str,
+        clipboard_targets: &ClipboardTargets,
         copied_bytes: &[u8],
     ) {
         if !has_clipboard_target(clipboard_targets) {

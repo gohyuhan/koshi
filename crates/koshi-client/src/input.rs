@@ -218,6 +218,32 @@ fn is_session_list_action(client_action_kind: ClientActionKind) -> bool {
     )
 }
 
+/// What the screen that `client_action_kind` opens, moves through or works
+/// shows, for an action of the session list or an action of the notification
+/// center that answers no question, or `None` for every other action.
+/// Example: `ToggleNotificationCenter` gives `shows the questions and notices
+/// of this terminal`.
+fn find_viewer_screen_description(client_action_kind: ClientActionKind) -> Option<&'static str> {
+    if is_session_list_action(client_action_kind) {
+        return Some("shows the servers of this terminal");
+    }
+    let is_notification_center_screen_action = matches!(
+        client_action_kind,
+        ClientActionKind::ToggleNotificationCenter
+            | ClientActionKind::CloseNotificationCenter
+            | ClientActionKind::ClearNotifications
+            | ClientActionKind::UndoNotificationClear
+            | ClientActionKind::SelectNewerNotification
+            | ClientActionKind::SelectOlderNotification
+            | ClientActionKind::DismissSelectedNotification
+            | ClientActionKind::OpenSelectedNotification
+    );
+    if is_notification_center_screen_action {
+        return Some("shows the questions and notices of this terminal");
+    }
+    None
+}
+
 /// The read times of this terminal's input events, and the move count of the
 /// frame on its screen, shared by its input thread and the attach loop under
 /// one lock.
@@ -472,6 +498,12 @@ impl Client {
     /// action `action_reference` names, when `koshi actions run` asks it to
     /// run the action ([`resolve_requested_client_action_modes`]):
     ///
+    /// - an action of the session list or the notification center
+    ///   ([`find_viewer_screen_description`]) is refused in every mode unless
+    ///   the session runs on this machine and this viewer reaches what its
+    ///   account reaches: `core:toggle-notification-center shows the
+    ///   questions and notices of this terminal. It runs only from this
+    ///   terminal's own keys in this session.`;
     /// - an action that reads or writes files on this machine
     ///   ([`OwnInputReason::MovesFiles`]) is refused in every mode:
     ///   `core:upload-clipboard-image reads or writes files on this machine. It
@@ -500,12 +532,14 @@ impl Client {
         client_action_kind: ClientActionKind,
         action_reference: &ActionReference,
     ) -> RequestedClientActionFit {
-        if is_session_list_action(client_action_kind) && !self.is_session_list_requestable {
-            return RequestedClientActionFit::RunsOnlyFromOwnInput {
-                refusal_help: format!(
-                    "{action_reference} shows the servers of this terminal. It runs only from this terminal's own keys in this session."
-                ),
-            };
+        if let Some(screen_description) = find_viewer_screen_description(client_action_kind) {
+            if !self.is_viewer_screen_requestable {
+                return RequestedClientActionFit::RunsOnlyFromOwnInput {
+                    refusal_help: format!(
+                        "{action_reference} {screen_description}. It runs only from this terminal's own keys in this session."
+                    ),
+                };
+            }
         }
         if let Some(own_input_reason) = client_action_kind.find_own_input_reason() {
             let reason_text = match own_input_reason {

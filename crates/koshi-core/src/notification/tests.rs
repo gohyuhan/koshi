@@ -355,8 +355,44 @@ fn a_post_removes_refused_characters_and_cuts_the_text_to_its_bound() {
     assert_eq!(escaped_entry.text, "file[2J.kdl");
     assert_eq!(
         long_entry.text,
+        format!(
+            "{}{NOTIFICATION_CUT_MARK}",
+            "a".repeat(MAX_NOTIFICATION_TEXT_BYTE_COUNT - NOTIFICATION_CUT_MARK.len())
+        )
+    );
+}
+
+#[test]
+fn a_text_that_fits_after_its_refused_characters_go_is_whole_and_keeps_no_mark() {
+    let fitting_text = format!("\u{1b}{}", "a".repeat(MAX_NOTIFICATION_TEXT_BYTE_COUNT));
+    let longer_text = "a".repeat(MAX_NOTIFICATION_TEXT_BYTE_COUNT + 1);
+
+    assert!(is_whole_notification_text(&fitting_text));
+    assert_eq!(
+        fit_notification_text(&fitting_text),
         "a".repeat(MAX_NOTIFICATION_TEXT_BYTE_COUNT)
     );
+    assert!(!is_whole_notification_text(&longer_text));
+    assert_eq!(
+        fit_notification_text(&longer_text),
+        format!(
+            "{}{NOTIFICATION_CUT_MARK}",
+            "a".repeat(MAX_NOTIFICATION_TEXT_BYTE_COUNT - NOTIFICATION_CUT_MARK.len())
+        )
+    );
+}
+
+#[test]
+fn a_cut_text_keeps_whole_characters_in_front_of_the_mark() {
+    let long_text = "日".repeat(2000);
+
+    let fitted_text = fit_notification_text(&long_text);
+
+    assert_eq!(
+        fitted_text,
+        format!("{}{NOTIFICATION_CUT_MARK}", "日".repeat(1364))
+    );
+    assert_eq!(fitted_text.len(), 4095);
 }
 
 #[test]

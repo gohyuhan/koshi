@@ -1415,6 +1415,51 @@ fn read_link_to_a_parent_folder_answers_the_contained_names() {
 }
 
 #[test]
+fn read_link_through_a_link_to_the_root_then_past_it_answers_no_contained_names() {
+    let test_directory = TempDir::new().expect("the test directory makes");
+    let folder_path = test_directory.path().join("d");
+    std::fs::create_dir(&folder_path).expect("the folder makes");
+    make_symlink(Path::new("/"), &folder_path.join("up"));
+    let link_path = test_directory.path().join("evil");
+    make_symlink(Path::new("d/up/../../canary.txt"), &link_path);
+    let server = create_test_call_server();
+    let answer = exchange_call(
+        &server,
+        &FileServiceCall::ReadLink {
+            path_names: path_names_of(&link_path, &[]),
+        },
+    );
+    assert_eq!(
+        answer,
+        FileServiceAnswer::LinkTarget {
+            contained_link_target_names: None
+        }
+    );
+}
+
+#[test]
+fn read_link_with_a_dotdot_after_a_folder_name_answers_the_folder_s_sibling() {
+    let test_directory = TempDir::new().expect("the test directory makes");
+    std::fs::create_dir(test_directory.path().join("a")).expect("the folder makes");
+    write_file(&test_directory.path().join("b"), b"b");
+    let link_path = test_directory.path().join("sibling");
+    make_symlink(Path::new("a/../b"), &link_path);
+    let server = create_test_call_server();
+    let answer = exchange_call(
+        &server,
+        &FileServiceCall::ReadLink {
+            path_names: path_names_of(&link_path, &[]),
+        },
+    );
+    assert_eq!(
+        answer,
+        FileServiceAnswer::LinkTarget {
+            contained_link_target_names: Some(vec!["b".to_string()])
+        }
+    );
+}
+
+#[test]
 fn read_link_with_an_absolute_target_answers_relative_contained_names() {
     let test_directory = TempDir::new().expect("the test directory makes");
     let subfolder_path = test_directory.path().join("sub");
@@ -1812,13 +1857,35 @@ fn name_list(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| name.to_string()).collect()
 }
 
+/// A standing entry reader for a target that no `..` climbs: it reads no
+/// entry.
+fn read_no_standing_entry(path_names: &[String]) -> StandingEntry {
+    panic!("the entry at {path_names:?} is read");
+}
+
+/// A standing entry reader that answers from `standing_entries`, and
+/// `StandingEntry::Other` for every other path.
+fn build_standing_entry_reader(
+    standing_entries: Vec<(Vec<String>, StandingEntry)>,
+) -> impl FnMut(&[String]) -> StandingEntry {
+    move |path_names: &[String]| {
+        standing_entries
+            .iter()
+            .find(|(entry_path_names, _)| entry_path_names == path_names)
+            .map_or(StandingEntry::Other, |(_, standing_entry)| {
+                standing_entry.clone()
+            })
+    }
+}
+
 #[test]
 fn contained_link_target_keeps_a_relative_target_that_stays_inside() {
     assert_eq!(
         contain_link_target_names(
             &name_list(&["home", "user"]),
             &relative_target(&["notes.md"]),
-            false
+            false,
+            &mut read_no_standing_entry,
         ),
         Some(name_list(&["notes.md"]))
     );
@@ -1831,6 +1898,7 @@ fn contained_link_target_climbs_to_a_parent_folder() {
             &name_list(&["home", "user"]),
             &relative_target(&["..", "shared", "a.md"]),
             false,
+            &mut read_no_standing_entry,
         ),
         Some(name_list(&["..", "shared", "a.md"]))
     );
@@ -1843,36 +1911,154 @@ fn contained_link_target_is_none_when_it_climbs_past_the_root() {
             &name_list(&["linkparent"]),
             &relative_target(&["..", "..", "x"]),
             false,
+            &mut read_no_standing_entry,
         ),
         None
     );
-    assert_eq!(
-        contain_link_target_names(&name_list(&[]), &relative_target(&[".."]), false),
-        None
-    );
-}
-
-#[test]
-fn contained_link_target_keeps_a_dotdot_after_a_target_name() {
     assert_eq!(
         contain_link_target_names(
             &name_list(&[]),
-            &relative_target(&["missing", "..", "notes.txt"]),
+            &relative_target(&[".."]),
             false,
+            &mut read_no_standing_entry,
         ),
-        Some(name_list(&["missing", "..", "notes.txt"]))
+        None
     );
 }
 
 #[test]
-fn contained_link_target_keeps_an_inner_dotdot_in_an_absolute_target() {
+fn contained_link_target_cancels_a_dotdot_after_a_folder_name() {
+    let mut read_standing_entry = build_standing_entry_reader(vec![(
+        name_list(&["home", "user", "a"]),
+        StandingEntry::Folder,
+    )]);
+    assert_eq!(
+        contain_link_target_names(
+            &name_list(&["home", "user"]),
+            &relative_target(&["a", "..", "b"]),
+            false,
+            &mut read_standing_entry,
+        ),
+        Some(name_list(&["b"]))
+    );
+}
+
+#[test]
+fn contained_link_target_is_none_when_a_climbed_name_is_missing_or_a_file() {
+    let mut read_standing_entry =
+        build_standing_entry_reader(vec![(name_list(&["notes.txt"]), StandingEntry::Other)]);
+    for raw_names in [
+        ["missing", "..", "notes.txt"],
+        ["notes.txt", "..", "other.txt"],
+    ] {
+        assert_eq!(
+            contain_link_target_names(
+                &name_list(&[]),
+                &relative_target(&raw_names),
+                false,
+                &mut read_standing_entry,
+            ),
+            None,
+            "{raw_names:?}"
+        );
+    }
+}
+
+#[test]
+fn contained_link_target_follows_a_link_before_the_dotdot_after_it() {
+    let mut read_standing_entry = build_standing_entry_reader(vec![
+        (name_list(&["home"]), StandingEntry::Folder),
+        (name_list(&["home", "user"]), StandingEntry::Folder),
+        (
+            name_list(&["home", "user", "esc", "d"]),
+            StandingEntry::Folder,
+        ),
+        (
+            name_list(&["home", "user", "esc", "d", "up"]),
+            StandingEntry::Link(RawLinkTarget {
+                names: name_list(&["home", "user"]),
+                kind: RawLinkTargetKind::AbsoluteFromRoot,
+            }),
+        ),
+    ]);
+    assert_eq!(
+        contain_link_target_names(
+            &name_list(&["home", "user", "esc"]),
+            &relative_target(&["d", "up", "..", "notes.txt"]),
+            false,
+            &mut read_standing_entry,
+        ),
+        Some(name_list(&["..", "..", "notes.txt"]))
+    );
+}
+
+#[test]
+fn contained_link_target_is_none_when_a_link_to_the_root_is_climbed_past_it() {
+    let mut read_standing_entry = build_standing_entry_reader(vec![
+        (
+            name_list(&["home", "user", "esc", "d"]),
+            StandingEntry::Folder,
+        ),
+        (
+            name_list(&["home", "user", "esc", "d", "up"]),
+            StandingEntry::Link(RawLinkTarget {
+                names: Vec::new(),
+                kind: RawLinkTargetKind::AbsoluteFromRoot,
+            }),
+        ),
+    ]);
+    assert_eq!(
+        contain_link_target_names(
+            &name_list(&["home", "user", "esc"]),
+            &relative_target(&["d", "up", "..", "..", "canary.txt"]),
+            false,
+            &mut read_standing_entry,
+        ),
+        None
+    );
+}
+
+#[test]
+fn contained_link_target_is_none_when_links_loop() {
+    let mut read_standing_entry = build_standing_entry_reader(vec![
+        (
+            name_list(&["a"]),
+            StandingEntry::Link(relative_target(&["b"])),
+        ),
+        (
+            name_list(&["b"]),
+            StandingEntry::Link(relative_target(&["a"])),
+        ),
+    ]);
+    assert_eq!(
+        contain_link_target_names(
+            &name_list(&[]),
+            &relative_target(&["a", "..", "x"]),
+            false,
+            &mut read_standing_entry,
+        ),
+        None
+    );
+}
+
+#[test]
+fn contained_link_target_resolves_an_inner_dotdot_in_an_absolute_target() {
+    let mut read_standing_entry = build_standing_entry_reader(vec![
+        (name_list(&["x"]), StandingEntry::Folder),
+        (name_list(&["x", "a"]), StandingEntry::Folder),
+    ]);
     let raw_target = RawLinkTarget {
         names: name_list(&["x", "a", "..", "b"]),
         kind: RawLinkTargetKind::AbsoluteFromRoot,
     };
     assert_eq!(
-        contain_link_target_names(&name_list(&["home", "user"]), &raw_target, false),
-        Some(name_list(&["..", "..", "x", "a", "..", "b"]))
+        contain_link_target_names(
+            &name_list(&["home", "user"]),
+            &raw_target,
+            false,
+            &mut read_standing_entry,
+        ),
+        Some(name_list(&["..", "..", "x", "b"]))
     );
 }
 
@@ -1883,7 +2069,12 @@ fn contained_link_target_turns_an_absolute_unix_target_relative() {
         kind: RawLinkTargetKind::AbsoluteFromRoot,
     };
     assert_eq!(
-        contain_link_target_names(&name_list(&["home", "user"]), &raw_target, false),
+        contain_link_target_names(
+            &name_list(&["home", "user"]),
+            &raw_target,
+            false,
+            &mut read_no_standing_entry,
+        ),
         Some(name_list(&["..", "..", "etc", "hosts"]))
     );
 }
@@ -1895,7 +2086,12 @@ fn contained_link_target_turns_a_cross_drive_target_relative() {
         kind: RawLinkTargetKind::AbsoluteFromDrive { drive_letter: 'D' },
     };
     assert_eq!(
-        contain_link_target_names(&name_list(&["C", "a"]), &raw_target, true),
+        contain_link_target_names(
+            &name_list(&["C", "a"]),
+            &raw_target,
+            true,
+            &mut read_no_standing_entry,
+        ),
         Some(name_list(&["..", "..", "D", "x", "y"]))
     );
 }
@@ -1907,8 +2103,26 @@ fn contained_link_target_keeps_a_root_relative_target_on_its_drive() {
         kind: RawLinkTargetKind::RootRelativeToLinkDrive,
     };
     assert_eq!(
-        contain_link_target_names(&name_list(&["C", "a"]), &raw_target, true),
+        contain_link_target_names(
+            &name_list(&["C", "a"]),
+            &raw_target,
+            true,
+            &mut read_no_standing_entry,
+        ),
         Some(name_list(&["..", "Windows", "win.ini"]))
+    );
+}
+
+#[test]
+fn contained_link_target_stays_at_a_drive_root_for_a_dotdot_there() {
+    assert_eq!(
+        contain_link_target_names(
+            &name_list(&["C", "a"]),
+            &relative_target(&["..", "..", "x"]),
+            true,
+            &mut read_no_standing_entry,
+        ),
+        Some(name_list(&["..", "x"]))
     );
 }
 
@@ -1919,7 +2133,12 @@ fn contained_link_target_is_none_for_a_unc_target() {
         kind: RawLinkTargetKind::Unc,
     };
     assert_eq!(
-        contain_link_target_names(&name_list(&["C", "a"]), &raw_target, true),
+        contain_link_target_names(
+            &name_list(&["C", "a"]),
+            &raw_target,
+            true,
+            &mut read_no_standing_entry,
+        ),
         None
     );
 }
@@ -2711,4 +2930,49 @@ fn a_name_that_a_path_cannot_hold_leaves_the_rest_of_the_listing() {
     let mut hidden_names = listed_folders[0].unrepresentable_entry_names.clone();
     hidden_names.sort();
     assert_eq!(hidden_names, ["dev\\x2dfolder", "dev\\x2dport"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_entry_maps_to_not_found_and_an_input_output_error_keeps_its_text() {
+    assert_eq!(
+        map_io_error_to_refusal(io::Error::from_raw_os_error(libc::ENOENT)),
+        FileServiceRefusal::NotFound
+    );
+    assert_eq!(
+        map_io_error_to_refusal(io::Error::from_raw_os_error(libc::EIO)),
+        FileServiceRefusal::IoError {
+            error_detail: io::Error::from_raw_os_error(libc::EIO).to_string(),
+        }
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_reclaimed_entry_on_macos_maps_to_not_found_in_every_mapping() {
+    let reclaimed_error = || io::Error::from_raw_os_error(libc::EBADF);
+    assert_eq!(
+        map_io_error_to_refusal(reclaimed_error()),
+        FileServiceRefusal::NotFound
+    );
+    assert_eq!(
+        refuse_for_open_error(reclaimed_error()),
+        FileServiceRefusal::NotFound
+    );
+    assert_eq!(
+        write::map_unix_change_error(&reclaimed_error()),
+        FileServiceRefusal::NotFound
+    );
+    assert!(build_folder_entry_outcome(b"gone.md".to_vec(), Err(reclaimed_error())).is_none());
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn a_bad_descriptor_error_off_macos_stays_an_input_output_error() {
+    assert_eq!(
+        map_io_error_to_refusal(io::Error::from_raw_os_error(libc::EBADF)),
+        FileServiceRefusal::IoError {
+            error_detail: io::Error::from_raw_os_error(libc::EBADF).to_string(),
+        }
+    );
 }

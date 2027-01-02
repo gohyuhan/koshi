@@ -1,5 +1,9 @@
 //! The local store: the viewer's own files inside a session folder.
 //! These files never go to desk. The store holds at most 100 MiB.
+//!
+//! Only a macOS viewer keeps files here: `._*`, `.DS_Store` and
+//! `.metadata_never_index` ([`is_viewer_own_name`]), and only while desk has
+//! no entry of that name.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -63,13 +67,15 @@ pub(crate) struct LocalStore {
     next_file_number: Mutex<u64>,
 }
 
-/// Whether `entry_name` is a name the viewer keeps in the local store.
+/// Whether `entry_name` is a name that the viewer's own system makes, which
+/// the viewer keeps in the local store while desk has no entry of that name.
+/// On macOS: `._*`, `.DS_Store` and `.metadata_never_index`, the last two
+/// in any case. On every other system: no name.
 pub(crate) fn is_viewer_own_name(entry_name: &str) -> bool {
-    entry_name.starts_with("._")
-        || entry_name.eq_ignore_ascii_case(".ds_store")
-        || entry_name.eq_ignore_ascii_case(".metadata_never_index")
-        || entry_name.eq_ignore_ascii_case("desktop.ini")
-        || entry_name.eq_ignore_ascii_case("thumbs.db")
+    cfg!(target_os = "macos")
+        && (entry_name.starts_with("._")
+            || entry_name.eq_ignore_ascii_case(".ds_store")
+            || entry_name.eq_ignore_ascii_case(".metadata_never_index"))
 }
 
 impl LocalStore {
@@ -490,6 +496,16 @@ impl LocalStore {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         *total_byte_count = total_byte_count.saturating_sub(growth);
+    }
+
+    /// The path of every local file, in path order.
+    pub(crate) fn list_file_paths(&self) -> Vec<Vec<String>> {
+        self.files_by_path
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// List the direct children of `parent_path_names`.

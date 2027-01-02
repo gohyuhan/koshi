@@ -5,8 +5,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use koshi_core::notification::{NotificationSeverity, NotificationSubject};
+use koshi_core::notification::{fit_notification_text, NotificationSeverity, NotificationSubject};
 use koshi_ipc::protocol::IpcRequest;
+use koshi_ipc::transfer::OsFamily;
 
 use super::*;
 use crate::attach::pane_link_click::ClickedTarget;
@@ -897,6 +898,47 @@ fn a_question_while_255_questions_wait_is_refused_at_once() {
 }
 
 #[test]
+fn a_request_whose_question_is_longer_than_one_notice_is_refused_and_named_in_a_warning() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    let targets: Vec<ViewerOpenTarget> = (0..300)
+        .map(|page_number| build_url_target(&format!("https://a.test/page-{page_number}")))
+        .collect();
+    let first_target = targets[0].clone();
+
+    test_viewer_open.take_open_request(&build_local_home(), 7, targets);
+
+    assert_eq!(
+        test_viewer_open.take_sent_request_kinds(),
+        vec![build_refusal_kind(
+            7,
+            first_target,
+            ViewerOpenRefusal::QuestionTooLong
+        )]
+    );
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .waiting_open_by_request_id
+        .is_empty());
+    let target_texts: Vec<String> = (0..300)
+        .map(|page_number| format!("https://a.test/page-{page_number}"))
+        .collect();
+    let question_text = format!(
+        "pane …a1b2 asks to open {}. That makes more than 5 in 10 seconds",
+        target_texts.join(", ")
+    );
+    assert_eq!(
+        test_viewer_open.list_entries(),
+        vec![(
+            NotificationSeverity::Warning,
+            fit_notification_text(&format!(
+                "koshi could not ask you a question longer than one notice holds: {question_text}"
+            )),
+            None
+        )]
+    );
+}
+
+#[test]
 fn active_open_requests_are_limited_to_twenty_including_questions() {
     let mut test_viewer_open = TestViewerOpen::new(None);
     let target = build_url_target("zoommtg://join?id=1");
@@ -1103,6 +1145,7 @@ fn build_clicked_file(file_name: &str, is_named_on_screen: bool) -> ClickedTarge
             server_reference: "laptop.local:7654".to_string(),
             is_named_on_screen,
             session_path: Some(format!("/home/user/{file_name}")),
+            session_os_family: OsFamily::Posix,
         },
     }
 }
@@ -1654,4 +1697,65 @@ fn a_program_found_after_permission_ended_is_denied() {
         test_viewer_open.take_sent_request_kinds(),
         vec![build_refusal_kind(7, target, ViewerOpenRefusal::Denied)]
     );
+}
+
+#[test]
+fn a_question_that_asks_only_to_forward_a_port_goes_and_opens_once_the_port_is_forwarded() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.take_open_request(
+        &build_remote_home(),
+        7,
+        vec![build_url_target("http://localhost:5173/")],
+    );
+    assert_eq!(test_viewer_open.list_entries().len(), 1);
+
+    test_viewer_open
+        .viewer_open_requests
+        .open_requests_of_forwarded_ports(
+            &mut test_viewer_open.uplink,
+            &mut test_viewer_open.client,
+            |port| port == 5173,
+        );
+
+    assert_eq!(test_viewer_open.list_entries(), Vec::new());
+    assert_eq!(
+        test_viewer_open.receive_finished_open(),
+        (7, ViewerOpenOutcome::Opened, None)
+    );
+    assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
+}
+
+#[test]
+fn a_question_with_another_reason_or_a_port_still_unforwarded_stays() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    test_viewer_open.take_open_request(
+        &build_remote_home(),
+        7,
+        vec![
+            build_url_target("http://localhost:5173/"),
+            build_url_target("zoommtg://join?id=1"),
+        ],
+    );
+    test_viewer_open.take_open_request(
+        &build_remote_home(),
+        8,
+        vec![
+            build_url_target("http://localhost:5173/"),
+            build_url_target("http://localhost:8080/"),
+        ],
+    );
+    let asked_entries = test_viewer_open.list_entries();
+    assert_eq!(asked_entries.len(), 2);
+
+    test_viewer_open
+        .viewer_open_requests
+        .open_requests_of_forwarded_ports(
+            &mut test_viewer_open.uplink,
+            &mut test_viewer_open.client,
+            |port| port == 5173,
+        );
+
+    assert_eq!(test_viewer_open.list_entries(), asked_entries);
+    assert!(test_viewer_open.has_no_finished_open());
+    assert_eq!(test_viewer_open.take_sent_request_kinds(), Vec::new());
 }

@@ -45,10 +45,10 @@ use std::time::{Duration, Instant, SystemTime};
 use koshi_core::attention::{AttentionReasonKind, HeldPane};
 use koshi_core::ids::{ClientId, PaneId, SessionId};
 use koshi_core::notification::{
-    NotificationEntry, NotificationEpoch, NotificationId, NotificationQueue,
-    NotificationQueueError, NotificationQueueOwner, NotificationSeverity, NotificationSource,
-    NotificationSubject, WaitingEditQuestion, MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT,
-    MAX_NOTIFICATION_TEXT_BYTE_COUNT, MAX_QUEUED_NOTIFICATION_COUNT,
+    fit_notification_text, is_whole_notification_text, NotificationEntry, NotificationEpoch,
+    NotificationId, NotificationQueue, NotificationQueueError, NotificationQueueOwner,
+    NotificationSeverity, NotificationSource, NotificationSubject, WaitingEditQuestion,
+    MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT, MAX_QUEUED_NOTIFICATION_COUNT,
 };
 use koshi_core::text::sanitize_text_to_byte_count;
 use koshi_ipc::transfer::TransferId;
@@ -925,8 +925,7 @@ impl NotificationHistory {
         should_show_toasts: bool,
     ) {
         if self.is_session_local {
-            let sanitized_text =
-                sanitize_text_to_byte_count(text, MAX_NOTIFICATION_TEXT_BYTE_COUNT);
+            let sanitized_text = fit_notification_text(text);
             let is_held_by_session = self.list_merged_entries().any(|merged_entry| {
                 matches!(
                     merged_entry.notification_id.owner,
@@ -1020,9 +1019,8 @@ impl NotificationHistory {
     /// key` ×1. A `Resync` that carries it ×2 moves it to the newest place as
     /// an unread entry.
     ///
-    /// Each taken entry's text loses every character
-    /// [`sanitize_text_to_byte_count`] removes and is cut to
-    /// [`MAX_NOTIFICATION_TEXT_BYTE_COUNT`] bytes. In a history of a local
+    /// Each taken entry's text becomes [`fit_notification_text`] of it. In a
+    /// history of a local
     /// session, each entry from koshi added removes the viewer's own entries
     /// with its severity and text.
     ///
@@ -1327,7 +1325,8 @@ impl NotificationHistory {
     /// arrival queues a toast preview while the center is closed.
     ///
     /// Returns `false`, and posts nothing, while
-    /// [`MAX_QUESTION_ENTRY_COUNT`] entries ask a question.
+    /// [`MAX_QUESTION_ENTRY_COUNT`] entries ask a question, and for a `text`
+    /// that one entry does not hold whole ([`is_whole_notification_text`]).
     #[must_use]
     fn post_question_entry(
         &mut self,
@@ -1336,6 +1335,9 @@ impl NotificationHistory {
         created_at: SystemTime,
         should_show_toasts: bool,
     ) -> bool {
+        if !is_whole_notification_text(text) {
+            return false;
+        }
         let question_entry_count = self
             .list_merged_entries()
             .filter(|merged_entry| is_question_entry(merged_entry))
@@ -2205,16 +2207,14 @@ fn is_question_entry(notification_entry: &NotificationEntry) -> bool {
         .is_some_and(|notification_subject| find_question_kind(notification_subject).is_some())
 }
 
-/// `received_entry` with its text stripped of every character
+/// `received_entry` with its text as [`fit_notification_text`] gives it, and
+/// the pane label of a program's entry stripped of every character
 /// [`sanitize_text_to_byte_count`] removes and cut to
-/// [`MAX_NOTIFICATION_TEXT_BYTE_COUNT`] bytes, and the pane label of a
-/// program's entry stripped the same way and cut to
 /// [`MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT`] bytes. A subject that asks a
 /// question ([`find_question_kind`]) becomes `None`: only the viewer's own
 /// queue asks.
 fn sanitize_received_entry(mut received_entry: NotificationEntry) -> NotificationEntry {
-    received_entry.text =
-        sanitize_text_to_byte_count(&received_entry.text, MAX_NOTIFICATION_TEXT_BYTE_COUNT);
+    received_entry.text = fit_notification_text(&received_entry.text);
     if let NotificationSource::Program { pane_label } = &mut received_entry.source {
         *pane_label =
             sanitize_text_to_byte_count(pane_label, MAX_NOTIFICATION_PANE_LABEL_BYTE_COUNT);

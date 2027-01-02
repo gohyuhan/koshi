@@ -24,6 +24,8 @@
 mod common;
 
 #[cfg(unix)]
+use koshi_core::clipboard::ClipboardTargets;
+#[cfg(unix)]
 use std::ffi::OsString;
 #[cfg(unix)]
 use std::io::Write;
@@ -349,9 +351,9 @@ fn assert_next_clipboard_copy(
         clipboard_copy,
         SessionEvent::ClipboardCopyRequested {
             pane_id: session.list_pane_ids()[0],
-            clipboard_targets: "c".to_string(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: copied_bytes.to_vec(),
-            is_program_copy: true,
+            copy_request_id: None,
         }
     );
 }
@@ -737,7 +739,7 @@ fn a_copy_of_standard_input_whose_commit_gets_no_answer_exits_with_1_and_runs_no
             request_id: 2,
             request_kind: IpcRequestKind::Prepare(Box::new(IpcRequestKind::ClipboardCopy {
                 pane_id,
-                clipboard_targets: "c".to_string(),
+                clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
                 copied_bytes: b"hi".to_vec(),
                 has_local_clipboard_tool: true,
             })),
@@ -784,7 +786,7 @@ fn a_copy_of_argument_text_whose_commit_gets_no_answer_exits_with_1_and_runs_no_
             request_id: 2,
             request_kind: IpcRequestKind::Prepare(Box::new(IpcRequestKind::ClipboardCopy {
                 pane_id,
-                clipboard_targets: "c".to_string(),
+                clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
                 copied_bytes: b"hi".to_vec(),
                 has_local_clipboard_tool: true,
             })),

@@ -722,12 +722,12 @@ fn a_record_describes_the_change_to_what_the_folder_shows() {
         ),
         ("new.txt", EntryChangeKind::Removed, None, None),
         ("new.txt", EntryChangeKind::Renamed, None, None),
-        // A name of the viewer's own system.
+        // A name of the viewer's own system that desk has.
         (
             ".DS_Store",
             EntryChangeKind::Created,
             Some(make_attributes("v2")),
-            None,
+            Some((created(FileEntryKind::RegularFile), Some("v2".to_string()))),
         ),
     ];
     for (entry_name, change_kind, attributes, expected_change) in cases {

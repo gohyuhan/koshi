@@ -24,6 +24,7 @@ use crate::protocol::tests::{
 use crate::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT;
 
 use super::*;
+use koshi_core::clipboard::ClipboardTargets;
 
 /// One valid image transfer header.
 fn build_test_image_transfer() -> FrameImageTransfer {
@@ -642,16 +643,16 @@ fn the_payload_frames_wire_shape_belongs_to_this_protocol_version() {
     assert_eq!(
         serde_json::to_value(SessionEvent::ClipboardCopyRequested {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
-            clipboard_targets: "cp".to_string(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"cp"),
             copied_bytes: b"hi".to_vec(),
-            is_program_copy: true,
+            copy_request_id: None,
         })
         .expect("event encodes"),
         json!({ "ClipboardCopyRequested": {
             "pane_id": build_fixed_test_uuid().to_string(),
             "clipboard_targets": "cp",
             "copied_bytes": "aGk=",
-            "is_program_copy": true
+            "copy_request_id": null
         } })
     );
 }
@@ -783,9 +784,9 @@ fn numeric_fields_round_trip_at_their_extremes() {
         },
         SessionEvent::ClipboardCopyRequested {
             pane_id: PaneId::new(),
-            clipboard_targets: String::new(),
+            clipboard_targets: ClipboardTargets::default(),
             copied_bytes: vec![0, 255],
-            is_program_copy: true,
+            copy_request_id: None,
         },
     ];
 
@@ -932,9 +933,9 @@ fn clipboard_copy_events_of_the_largest_size_fit_one_frame() {
     };
     let clipboard_copy = SessionEvent::ClipboardCopyRequested {
         pane_id: PaneId::new(),
-        clipboard_targets: "01234567cpqs".to_string(),
+        clipboard_targets: ClipboardTargets::from_target_bytes(b"01234567cpqs"),
         copied_bytes: vec![0xff; MAX_CLIPBOARD_COPY_PART_BYTE_COUNT],
-        is_program_copy: true,
+        copy_request_id: None,
     };
 
     assert_eq!(
@@ -948,5 +949,26 @@ fn clipboard_copy_events_of_the_largest_size_fit_one_frame() {
             .expect("the largest copy with every target fits one frame")
             .len(),
         4 + 16_777_149
+    );
+}
+
+#[test]
+fn a_received_clipboard_copy_keeps_only_the_target_bytes_of_its_targets() {
+    let received_event: SessionEvent = serde_json::from_value(json!({ "ClipboardCopyRequested": {
+        "pane_id": build_fixed_test_uuid().to_string(),
+        "clipboard_targets": "c;\u{7}\u{1b}[2J",
+        "copied_bytes": "aGk=",
+        "copy_request_id": null
+    } }))
+    .expect("event decodes");
+
+    assert_eq!(
+        received_event,
+        SessionEvent::ClipboardCopyRequested {
+            pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c2"),
+            copied_bytes: b"hi".to_vec(),
+            copy_request_id: None,
+        }
     );
 }

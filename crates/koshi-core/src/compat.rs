@@ -73,6 +73,9 @@ pub struct Surface {
 /// - The `Attached` answer carries `session_os_family`: whether the session
 ///   runs on Windows or on a POSIX system. An `Attached` without the field
 ///   fails to decode. 6 has no such field.
+/// - The `DownloadListed` answer carries `session_os_family`, and the caller
+///   checks each top-level name it lists by the path rule of that system. A
+///   `DownloadListed` without the field fails to decode. 6 has no such field.
 /// - The `SetViewerConsent` request says what the attached client lets the
 ///   session do on its machine, changed after the attach. 6 has no such
 ///   request.
@@ -171,7 +174,8 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// `FollowSessionFolder` gets one `SessionFolderChanged` at once and one per
 /// change. A change with more waiting edits than one answer takes has
 /// `WaitingEditsPart` answers before it. `SendWaitingEdits` is answered with
-/// `WaitingEditAnswered`.
+/// `WaitingEditAnswered`. `SessionFolderOpened` carries the count of the edits
+/// that wait in the folder.
 ///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A
@@ -184,7 +188,9 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// the answering router read when it started. A `v0.5.0` router leaves it out,
 /// which reads as `None`, and a `v0.5.0` caller ignores it. `closed_reason`
 /// says why the port is closed, and `address_watch_error` why the port does not
-/// follow its address. A router that leaves them out reads as `None`.
+/// follow its address. `waiting_edit_counts` counts the edits that wait in each
+/// session folder of a router speaking 4. A router that leaves them out reads as
+/// `None`.
 ///
 /// A request the router reads and refuses, other than one naming a session it
 /// does not have, is answered with the `RequestFailed` code. A `v0.5.0-pr.1`
@@ -269,7 +275,11 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 ///   the range bytes of a write call. The router sends the bytes of a
 ///   background call stream only while no foreground stream has bytes to send.
 ///   `RaiseStreamUrgency` makes a background call stream that the viewer
-///   opened foreground.
+///   opened foreground. `CreateFile`, `CreateFolder` and `CreateLink` carry
+///   a create request id, and `FindCreatedFile` gives the entry that a create
+///   with that id made.
+/// - A `Refused` frame can carry the sentence of a grant that holds as many
+///   live connections as it may.
 /// - `RedeemInvite` opens a connection that uses an invite: it names the
 ///   remote protocol versions, the one-time secret of the invite code, the
 ///   name of the device, the hash of the secret the device keeps, and the
@@ -291,7 +301,8 @@ pub const TOKEN_STORE_FORMAT: Surface = Surface {
 ///   and the viewer's `Goodbye`.
 /// - The forward record frames a forward connection carries after its
 ///   `ForwardAdmitted`: register, list and close asks and their answers,
-///   and the record-ended notice. A stream open carries the id of the
+///   and the record-ended notice. A register ask of a grant past its end
+///   time is refused with `AccessEnded`. A stream open carries the id of the
 ///   forward record it belongs to, and each side opens streams: the
 ///   viewer odd identifiers, the router even ones.
 ///
@@ -633,8 +644,9 @@ pub const FILE_SERVICE_WRITE_JOURNAL_FORMAT: Surface = Surface {
 
 /// The session folder state: `session-folders/<server key>` under the
 /// per-user state folder, mode 0700. The folder holds a `format` file
-/// whose text is the format number and a newline, an `ids` file with
-/// one entry id per reached session machine path, a `cache` folder
+/// whose text is the format number and a newline, a framed binary `ids`
+/// journal with one entry id per reached session machine path and the served
+/// version of each file entry that a read or an own change left, a `cache` folder
 /// with the read byte ranges, a `spool` folder and an `outbox` folder,
 /// each holding numbered `<n>.meta` (JSON) and `<n>.data` (write log)
 /// pairs, a `local-store` folder for viewer-own files, and an

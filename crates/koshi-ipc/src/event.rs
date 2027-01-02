@@ -66,6 +66,7 @@
 //! [`IpcRequestKind::FindPaneLink`](crate::protocol::IpcRequestKind::FindPaneLink)
 //! request of the client.
 
+use koshi_core::clipboard::ClipboardTargets;
 use std::time::SystemTime;
 
 use koshi_core::action::ActionReference;
@@ -242,21 +243,24 @@ pub enum SessionEvent {
         /// The `OSC 52` targets of the copy: each of `c`, `p`, `q`, `s` and
         /// `0` to `7` at most once, in byte order. Empty for the default
         /// target of the client's terminal.
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         /// The last bytes of the copy, at most
         /// [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`](crate::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT).
         /// Written as one base64 string.
         #[serde(with = "crate::bytes")]
         copied_bytes: Vec<u8>,
-        /// Whether a program in the pane made the copy, and not the person at
-        /// this client.
-        is_program_copy: bool,
+        /// The `copy_request_id` of the `Copy` command of this client whose
+        /// highlight the copy is. `None` for a copy that a program in the pane
+        /// made.
+        copy_request_id: Option<u64>,
     },
     /// The first bytes of a copy longer than
     /// [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`](crate::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT).
     /// The client holds them until the
     /// [`ClipboardCopyRequested`](Self::ClipboardCopyRequested) that follows.
     /// A client whose link to the session drops discards the bytes it holds.
+    /// A client holds at most 67108864 bytes (64 MiB) of one copy: a part past
+    /// that drops every byte held, and the copy reaches no clipboard.
     ///
     /// Example: a copy of 30000000 bytes arrives as two `ClipboardCopyPart`
     /// frames of 12582747 bytes, then one `ClipboardCopyRequested` frame of

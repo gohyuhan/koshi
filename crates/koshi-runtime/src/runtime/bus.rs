@@ -78,6 +78,7 @@
 //! frame that client is sent, and [`WriterHandoff::take_host_write_events`]
 //! turns the waiting host writes into the frames that client is sent.
 
+use koshi_core::clipboard::ClipboardTargets;
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -220,12 +221,13 @@ pub(crate) enum HostWrite {
         /// The pane the copy was made in.
         pane_id: PaneId,
         /// The `OSC 52` targets of the copy, in byte order.
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         /// The whole copy.
         copied_bytes: Vec<u8>,
-        /// Whether a program in the pane made the copy, and not the person at
-        /// the client.
-        is_program_copy: bool,
+        /// The `copy_request_id` of the client's `Copy` command whose
+        /// highlight the copy is. `None` for a copy that a program in the pane
+        /// made.
+        copy_request_id: Option<u64>,
     },
     /// A program notification relayed to the client's terminal.
     ProgramNotification {
@@ -236,24 +238,25 @@ pub(crate) enum HostWrite {
 
 impl HostWrite {
     /// The copy `copied_bytes` made in `pane_id` for `clipboard_targets`, with
-    /// the targets in byte order. `is_program_copy` says that a program in the
-    /// pane made it, and not the person at the client.
+    /// the targets in byte order. `copy_request_id` names the client's `Copy`
+    /// command whose highlight it is, and is `None` for a copy that a program
+    /// in the pane made.
     ///
     /// Example: the targets `pc` are kept as `cp`.
     #[must_use]
     pub(crate) fn from_clipboard_copy(
         pane_id: PaneId,
-        clipboard_targets: &str,
+        clipboard_targets: &ClipboardTargets,
         copied_bytes: Vec<u8>,
-        is_program_copy: bool,
+        copy_request_id: Option<u64>,
     ) -> HostWrite {
-        let mut sorted_targets: Vec<char> = clipboard_targets.chars().collect();
-        sorted_targets.sort_unstable();
+        let mut sorted_target_bytes = clipboard_targets.as_str().as_bytes().to_vec();
+        sorted_target_bytes.sort_unstable();
         HostWrite::ClipboardCopy {
             pane_id,
-            clipboard_targets: sorted_targets.into_iter().collect(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(&sorted_target_bytes),
             copied_bytes,
-            is_program_copy,
+            copy_request_id,
         }
     }
 
@@ -310,7 +313,7 @@ impl WriterHandoff {
                     pane_id,
                     clipboard_targets,
                     mut copied_bytes,
-                    is_program_copy,
+                    copy_request_id,
                 } => {
                     let part_count =
                         copied_bytes.len().saturating_sub(1) / MAX_CLIPBOARD_COPY_PART_BYTE_COUNT;
@@ -327,7 +330,7 @@ impl WriterHandoff {
                         pane_id,
                         clipboard_targets,
                         copied_bytes,
-                        is_program_copy,
+                        copy_request_id,
                     });
                 }
                 HostWrite::ProgramNotification { host_write_bytes } => {

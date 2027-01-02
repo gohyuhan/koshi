@@ -476,10 +476,9 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
 /// How many remote connections the test router holds admitted now.
 fn remote_connection_count(router_connection: &mut Connection) -> u32 {
     match send_router_request(router_connection, RouterRequestKind::RemoteStatus) {
-        RouterResult::RemoteStatus {
-            remote_connection_count,
-            ..
-        } => remote_connection_count,
+        RouterResult::RemoteStatus(remote_access_status) => {
+            remote_access_status.remote_connection_count
+        }
         other_result => panic!("want a remote status answer, got {other_result:?}"),
     }
 }
@@ -1337,17 +1336,30 @@ fn ending_koshi_forward_removes_its_records_from_the_list() {
     check_ending_koshi_forward("BREAK");
 }
 
-/// Start `koshi forward`, send a connection through it, end it with
-/// `signal_name`, and check that the server lists no forward.
-fn check_ending_koshi_forward(signal_name: &str) {
+/// A running `koshi forward -L 0:127.0.0.1:<echo port> --remote desk` under a
+/// viewer test home that saves the test session as `desk`.
+struct KoshiForwardChild {
+    child: std::process::Child,
+    /// Gives the child's whole stderr once the child ends.
+    stderr_receiver: mpsc::Receiver<String>,
+    /// The port of this machine that the started line names.
+    bound_port: u16,
+    /// The viewer test home, kept while the child runs.
+    _viewer_home_directory: tempfile::TempDir,
+}
+
+/// Start `koshi forward` to `echo_port` of the session machine under
+/// `granted_token`, and read the port its started line names.
+fn start_koshi_forward_child(
+    test_session: &ForwardTestSession,
+    granted_token: &ConnectionToken,
+    echo_port: u16,
+) -> KoshiForwardChild {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
 
-    let mut test_session = start_forward_test_session();
-    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
-    let echo_port = start_echo_server();
     let viewer_home_directory = build_short_test_directory();
-    let saved_server = build_test_session_saved_server(&test_session, &granted_token);
+    let saved_server = build_test_session_saved_server(test_session, granted_token);
     write_saved_server_store(viewer_home_directory.path(), vec![saved_server]);
     let spec_text = format!("0:127.0.0.1:{echo_port}");
     let mut child_command = build_koshi_command_under_home(viewer_home_directory.path());
@@ -1395,6 +1407,143 @@ fn check_ending_koshi_forward(signal_name: &str) {
                 })
             )
         });
+    KoshiForwardChild {
+        child,
+        stderr_receiver,
+        bound_port,
+        _viewer_home_directory: viewer_home_directory,
+    }
+}
+
+/// Wait up to 15 seconds for `koshi_forward_child` to end, and hand back its
+/// exit code and its whole stderr. A child still running then is killed, and
+/// the test fails.
+fn wait_for_koshi_forward_end(mut koshi_forward_child: KoshiForwardChild) -> (Option<i32>, String) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let exit_status = loop {
+        if let Some(exit_status) = koshi_forward_child
+            .child
+            .try_wait()
+            .expect("the child status reads")
+        {
+            break exit_status;
+        }
+        if Instant::now() >= deadline {
+            let _ = koshi_forward_child.child.kill();
+            let _ = koshi_forward_child.child.wait();
+            panic!(
+                "koshi forward still runs, stderr: {:?}",
+                koshi_forward_child
+                    .stderr_receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let stderr_text = koshi_forward_child
+        .stderr_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the child stderr arrives");
+    (exit_status.code(), stderr_text)
+}
+
+#[test]
+fn koshi_forward_ends_once_another_command_closed_its_forward() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let koshi_forward_child = start_koshi_forward_child(&test_session, &granted_token, echo_port);
+    let closing_connection = dial_forward_connection(
+        &[test_session.listener_address.to_string()],
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    )
+    .expect("the closing connection dials");
+    let forward_ids: Vec<u64> = closing_connection
+        .list_forwards()
+        .expect("list the forwards")
+        .iter()
+        .map(|row| row.forward_id)
+        .collect();
+    assert_eq!(forward_ids.len(), 1, "rows: {forward_ids:?}");
+    assert_eq!(
+        closing_connection
+            .close_forward(Some(forward_ids[0]))
+            .expect("close the forward"),
+        forward_ids
+    );
+
+    let (exit_code, stderr_text) = wait_for_koshi_forward_end(koshi_forward_child);
+    assert_eq!(exit_code, Some(0), "stderr: {stderr_text:?}");
+    assert_eq!(
+        stderr_text.lines().last(),
+        Some("koshi forward: every forward of this command ended")
+    );
+}
+
+#[test]
+fn koshi_forward_ends_with_the_refusal_once_its_grant_is_revoked_and_dials_no_more() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let koshi_forward_child = start_koshi_forward_child(&test_session, &granted_token, echo_port);
+    let bound_port = koshi_forward_child.bound_port;
+    assert_eq!(
+        send_router_request(
+            &mut test_session.router_connection,
+            RouterRequestKind::RevokeToken {
+                identity: "viewer".to_string(),
+                scope: None,
+            },
+        ),
+        RouterResult::Revoked(vec![TokenScope::HostWide])
+    );
+
+    let (exit_code, stderr_text) = wait_for_koshi_forward_end(koshi_forward_child);
+    let Err(ForwardDialError::NotAdmitted(revoked_refusal)) = dial_forward_connection(
+        &[test_session.listener_address.to_string()],
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    ) else {
+        panic!("a dial with the revoked secret is refused");
+    };
+    assert_eq!(
+        exit_code,
+        Some(koshi_core::command::CliExitCode::RuntimeAction.get_exit_code()),
+        "stderr: {stderr_text:?}"
+    );
+    let expected_last_line = format!(
+        "koshi: {}",
+        koshi_core::notification::end_sentence(&revoked_refusal.to_string())
+    );
+    assert_eq!(
+        stderr_text.lines().last(),
+        Some(expected_last_line.as_str())
+    );
+    assert!(TcpStream::connect(("127.0.0.1", bound_port)).is_err());
+
+    let replacement_token = grant_whole_machine_token(&mut test_session.router_connection);
+    dial_forward_connection(
+        &[test_session.listener_address.to_string()],
+        &test_session.certificate_fingerprint,
+        grant_credential(&replacement_token),
+    )
+    .expect("a new grant dials from the same address");
+}
+
+/// Start `koshi forward`, send a connection through it, end it with
+/// `signal_name`, and check that the server lists no forward.
+fn check_ending_koshi_forward(signal_name: &str) {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let KoshiForwardChild {
+        mut child,
+        stderr_receiver,
+        bound_port,
+        _viewer_home_directory,
+    } = start_koshi_forward_child(&test_session, &granted_token, echo_port);
     let mut client_stream =
         TcpStream::connect(("127.0.0.1", bound_port)).expect("connect to the child listener");
     client_stream
@@ -1469,24 +1618,33 @@ fn format_terminal_output_tail(output_bytes: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&locked_output_bytes[tail_start..]).into_owned()
 }
 
-/// The text of `output_bytes` with no escape sequence, no space and no line
-/// break. A painted line has a cursor move between two words.
-fn read_printed_text(output_bytes: &Arc<Mutex<Vec<u8>>>) -> String {
-    let output_text =
-        String::from_utf8_lossy(&output_bytes.lock().expect("the terminal output lock"))
-            .into_owned();
-    let mut printed_text = String::new();
-    let mut characters = output_text.chars();
-    while let Some(character) = characters.next() {
-        if character == '\u{1b}' {
-            if characters.next() == Some('[') {
-                characters.find(|character| ('@'..='~').contains(character));
+/// The characters on the screen of an 80-column, 24-row terminal that read
+/// every byte of `output_bytes`, row after row from the top, with no space, no
+/// control character and no box-drawing character (U+2500 to U+257F). A line
+/// that wraps inside a pane border reads as one run.
+fn read_screen_text(output_bytes: &Arc<Mutex<Vec<u8>>>) -> String {
+    let mut terminal_engine =
+        koshi_terminal::engine::TerminalEngine::from_pty_size(koshi_core::process::PtySize {
+            column_count: 80,
+            row_count: 24,
+        });
+    let _device_query_replies =
+        terminal_engine.process_pty_output(&output_bytes.lock().expect("the terminal output lock"));
+    let screen_grid = terminal_engine.get_terminal_state().get_active_grid();
+    let mut screen_text = String::new();
+    for row_index in 0..24 {
+        for column_index in 0..80 {
+            let Some(cell) = screen_grid.get_cell(row_index, column_index) else {
+                continue;
+            };
+            let character = cell.get_character();
+            let is_box_drawing = ('\u{2500}'..='\u{257f}').contains(&character);
+            if !character.is_whitespace() && !character.is_control() && !is_box_drawing {
+                screen_text.push(character);
             }
-        } else if !character.is_whitespace() {
-            printed_text.push(character);
         }
     }
-    printed_text
+    screen_text
 }
 
 /// One attach client started on a pseudo terminal: its writer, the
@@ -1755,7 +1913,7 @@ fn a_forward_run_in_a_pane_names_the_terminal_whose_port_is_taken() {
     let refusal_text =
         format!("viewerdidnotstarttheforward:localhost:{taken_port}isinuseonthatmachine");
     let refusal_deadline = Instant::now() + Duration::from_secs(20);
-    while !read_printed_text(&attach_client.output_bytes).contains(&refusal_text) {
+    while !read_screen_text(&attach_client.output_bytes).contains(&refusal_text) {
         assert!(
             Instant::now() < refusal_deadline,
             "the pane never showed the refusal; terminal tail: {}",
@@ -2255,19 +2413,28 @@ fn run_pane_listener_scenario(should_auto_forward_ports: bool) -> PaneListenerSc
             Duration::from_millis(100),
         ) {
             has_viewer_port_refused_throughout = false;
-            if first_connect_elapsed_after_ready.is_none() {
+            let is_first_connect = first_connect_elapsed_after_ready.is_none();
+            if is_first_connect {
                 first_connect_elapsed_after_ready =
                     Some(Instant::now().duration_since(listener_ready_at));
-                forwarded_connect_ends =
-                    list_viewer_record_connect_ends(&test_session, &granted_token, listen_port);
             }
             client_stream
                 .set_read_timeout(Some(Duration::from_millis(500)))
                 .expect("set the read timeout");
             let mut read_bytes = vec![0u8; ready_bytes.len()];
-            if client_stream.read_exact(&mut read_bytes).is_ok() && read_bytes == ready_bytes {
+            let has_read_ready_bytes =
+                client_stream.read_exact(&mut read_bytes).is_ok() && read_bytes == ready_bytes;
+            if has_read_ready_bytes {
                 first_read_elapsed_after_ready =
                     Some(Instant::now().duration_since(listener_ready_at));
+            }
+            // The forward list is read after the read attempt, while the
+            // connection stays open.
+            if is_first_connect {
+                forwarded_connect_ends =
+                    list_viewer_record_connect_ends(&test_session, &granted_token, listen_port);
+            }
+            if has_read_ready_bytes {
                 break;
             }
         }
@@ -2346,7 +2513,8 @@ fn a_pane_program_listening_port_is_forwarded_to_the_viewer_by_itself() {
         };
         assert!(
             first_read_elapsed < Duration::from_secs(2),
-            "the listener's bytes arrived {first_read_elapsed:?} after the program listened; terminal tail: {}",
+            "the listener's bytes arrived {first_read_elapsed:?} after the program listened, the first connection {:?}; terminal tail: {}",
+            outcome.first_connect_elapsed_after_ready,
             outcome.terminal_output_tail
         );
     }

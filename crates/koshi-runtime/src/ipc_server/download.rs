@@ -21,7 +21,7 @@ use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::handshake::Handshake;
 use koshi_ipc::protocol::{IpcErrorCode, IpcErrorPayload, IpcResponse, IpcResult};
 use koshi_ipc::transfer::{
-    DownloadOfferUpdate, DownloadRefusal, TransferEntryKind, TransferFailure, TransferId,
+    DownloadOfferUpdate, DownloadRefusal, OsFamily, TransferEntryKind, TransferFailure, TransferId,
     TransferReceiverFrame, TransferSenderFrame, TransferStop,
 };
 use koshi_ipc::transport::{Connection, FrameReader, FrameWriter, WorkProgress};
@@ -496,7 +496,8 @@ fn validate_held_byte_counts(
 ///    `<path> is relative, and this account has no home folder`.
 /// 3. The paths are walked ([`walk_offered_paths`]). A walk that fails
 ///    answers [`DownloadRefusal::PathsRefused`].
-/// 4. The `DownloadListed` answer is written here
+/// 4. The `DownloadListed` answer, which names this system's
+///    [`OsFamily`], is written here
 ///    ([`open_listed_download`] reads the caller's next frame).
 ///
 /// `work_progress` gets the steps of the walk.
@@ -553,6 +554,7 @@ pub(super) fn list_requested_download(
         request_id,
         answer_result: IpcResult::DownloadListed {
             transfer_entries: transfer_inventory.list_transfer_entries().to_vec(),
+            session_os_family: OsFamily::get_own(),
         },
     };
     if frame_writer.send(&listed_answer).is_err() {

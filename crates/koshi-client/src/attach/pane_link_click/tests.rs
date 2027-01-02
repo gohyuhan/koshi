@@ -227,6 +227,7 @@ fn build_source_clicked_target(pane_id: PaneId, is_named_on_screen: bool) -> Cli
             server_reference: "desk".to_string(),
             is_named_on_screen,
             session_path: Some("/home/user/main.rs".to_string()),
+            session_os_family: OsFamily::Posix,
         },
     }
 }
@@ -739,7 +740,7 @@ fn each_refusal_of_a_clicked_target_has_its_own_text() {
 
 #[test]
 fn a_failure_text_holds_no_control_character_and_quotes_a_path_for_its_machine() {
-    let build_target = |file_name: &str, session_path: &str| ClickedTarget {
+    let build_target = |file_name: &str, session_path: &str, session_os_family| ClickedTarget {
         pane_id: PaneId::new(),
         open_target: ViewerOpenTarget::File {
             path_names: vec![file_name.to_string()],
@@ -748,22 +749,28 @@ fn a_failure_text_holds_no_control_character_and_quotes_a_path_for_its_machine()
             server_reference: "desk".to_string(),
             is_named_on_screen: false,
             session_path: Some(session_path.to_string()),
+            session_os_family,
         },
     };
     assert_eq!(
         format_clicked_failure_text(
-            &build_target("\u{1b}[31mred.txt", "/\u{1b}[31mred.txt"),
+            &build_target("\u{1b}[31mred.txt", "/\u{1b}[31mred.txt", OsFamily::Posix),
             &ViewerOpenRefusal::OpenFailed
         ),
         "Could not open [31mred.txt: no app on this machine opened it."
     );
-    for (session_path, expected_word) in [
-        ("/home/user/my notes.md", "/home/user/my\\ notes.md"),
-        ("C:\\a b\\x.txt", "\"C:\\a b\\x.txt\""),
+    for (session_path, session_os_family, expected_word) in [
+        (
+            "/home/user/my notes.md",
+            OsFamily::Posix,
+            "/home/user/my\\ notes.md",
+        ),
+        ("C:\\a b\\x.txt", OsFamily::Windows, "\"C:\\a b\\x.txt\""),
+        ("/C:/a b.txt", OsFamily::Posix, "/C:/a\\ b.txt"),
     ] {
         assert_eq!(
             format_clicked_failure_text(
-                &build_target("x.txt", session_path),
+                &build_target("x.txt", session_path, session_os_family),
                 &ViewerOpenRefusal::WrongTargetKind
             ),
             format!(
@@ -774,23 +781,35 @@ fn a_failure_text_holds_no_control_character_and_quotes_a_path_for_its_machine()
 }
 
 #[test]
-fn a_file_uri_gives_the_path_of_its_machine() {
-    for (file_uri, expected_path) in [
+fn a_file_uri_gives_the_path_by_the_rule_of_the_session_system() {
+    for (file_uri, session_os_family, expected_path) in [
         (
             "file://desk/home/user/my%20notes.md",
-            ("/home/user/my notes.md", OsFamily::Posix),
+            OsFamily::Posix,
+            "/home/user/my notes.md",
+        ),
+        (
+            "file://desk/home/user/my%20notes.md",
+            OsFamily::Windows,
+            "/home/user/my notes.md",
         ),
         (
             "file://desk/C:/src/x.txt",
-            ("C:\\src\\x.txt", OsFamily::Windows),
+            OsFamily::Windows,
+            "C:\\src\\x.txt",
         ),
+        ("file://desk/C:/src/x.txt", OsFamily::Posix, "/C:/src/x.txt"),
     ] {
         assert_eq!(
-            parse_session_path(file_uri),
-            Some((expected_path.0.to_string(), expected_path.1))
+            parse_session_path(file_uri, session_os_family),
+            Some(expected_path.to_string()),
+            "{file_uri} on {session_os_family:?}"
         );
     }
-    assert_eq!(parse_session_path("https://example.com"), None);
+    assert_eq!(
+        parse_session_path("https://example.com", OsFamily::Posix),
+        None
+    );
 }
 
 /// Run an attachment to `desk` that shows one focused pane whose program reads

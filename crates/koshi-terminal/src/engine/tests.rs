@@ -28,6 +28,7 @@ use crate::style::{Color, Style};
 use super::*;
 use crate::graphics::tests::build_red_png_bytes;
 use crate::state::tests::process_terminal_bytes;
+use koshi_core::clipboard::ClipboardTargets;
 
 impl SynchronizedOutputTransport {
     /// The wall-clock deadline for releasing the open update.
@@ -3616,7 +3617,7 @@ fn an_image_scrolled_into_history_shares_its_pixels_with_a_subsequent_transfer()
 /// A copy of `copied_bytes` for `clipboard_targets`.
 pub(crate) fn build_clipboard_copy(clipboard_targets: &str, copied_bytes: &[u8]) -> ClipboardCopy {
     ClipboardCopy {
-        clipboard_targets: clipboard_targets.to_string(),
+        clipboard_targets: ClipboardTargets::from_target_bytes(clipboard_targets.as_bytes()),
         copied_bytes: copied_bytes.to_vec(),
     }
 }

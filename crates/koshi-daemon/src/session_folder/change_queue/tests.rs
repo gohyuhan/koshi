@@ -282,6 +282,7 @@ fn a_full_queue_rescans_the_folder_of_each_dropped_change_once() {
             ("srv/docs", AttributesChanged),
             ("srv/docs/notes.md", ContentChanged),
             ("srv/docs/drafts", ContentChanged),
+            ("srv/docs/.DS_Store", ContentChanged),
             ("", AttributesChanged),
             ("full", ContentChanged),
             ("srv", ContentChanged),

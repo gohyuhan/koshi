@@ -28,7 +28,7 @@ use koshi_ipc::remote_wire::{
     MAX_UNADMITTED_ATTEMPT_COUNT, MIN_REMOTE_PROTOCOL_VERSION, REMOTE_PROTOCOL_VERSION,
     REMOTE_REFUSED,
 };
-use koshi_ipc::router::{RouterRequestKind, RouterResult};
+use koshi_ipc::router::{RemoteAccessStatus, RouterRequestKind, RouterResult};
 use koshi_test_support::tcp_port::find_unassigned_port;
 use tempfile::TempDir;
 
@@ -166,10 +166,15 @@ impl InviteScene {
             RouterRequestKind::RemoteStatus,
         );
         match router_result {
-            RouterResult::RemoteStatus {
-                certificate_fingerprint: Some(certificate_fingerprint),
-                ..
-            } => certificate_fingerprint.into(),
+            RouterResult::RemoteStatus(remote_access_status) => match *remote_access_status {
+                RemoteAccessStatus {
+                    certificate_fingerprint: Some(certificate_fingerprint),
+                    ..
+                } => certificate_fingerprint,
+                unexpected_remote_access_status => {
+                    panic!("no port is open: {unexpected_remote_access_status:?}")
+                }
+            },
             unexpected_router_result => panic!("no port is open: {unexpected_router_result:?}"),
         }
     }

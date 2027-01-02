@@ -24,6 +24,7 @@ use koshi_test_support::fixtures::{
 };
 
 use super::*;
+use koshi_core::clipboard::ClipboardTargets;
 use koshi_ipc::protocol::{IpcErrorPayload, PROTOCOL_VERSION};
 
 /// The in-session identity a test CLI presents.
@@ -5259,7 +5260,7 @@ fn a_copy_in_one_part_is_prepared_then_committed_and_returns_the_routing() {
                 request_id: 2,
                 request_kind: IpcRequestKind::Prepare(Box::new(IpcRequestKind::ClipboardCopy {
                     pane_id: in_session_context.pane_id,
-                    clipboard_targets: "c".to_string(),
+                    clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
                     copied_bytes: b"echo hi".to_vec(),
                     has_local_clipboard_tool: true,
                 })),
@@ -5314,7 +5315,7 @@ fn an_empty_copy_goes_as_one_prepared_clipboard_copy_with_no_bytes() {
                 request_id: 2,
                 request_kind: IpcRequestKind::Prepare(Box::new(IpcRequestKind::ClipboardCopy {
                     pane_id: in_session_context.pane_id,
-                    clipboard_targets: "p".to_string(),
+                    clipboard_targets: ClipboardTargets::from_target_bytes(b"p"),
                     copied_bytes: Vec::new(),
                     has_local_clipboard_tool: true,
                 })),
@@ -5380,7 +5381,7 @@ fn a_part_the_session_takes_is_followed_by_the_last_part_under_the_next_request_
                 request_id: 3,
                 request_kind: IpcRequestKind::Prepare(Box::new(IpcRequestKind::ClipboardCopy {
                     pane_id: in_session_context.pane_id,
-                    clipboard_targets: "cp".to_string(),
+                    clipboard_targets: ClipboardTargets::from_target_bytes(b"cp"),
                     copied_bytes: b"hi".to_vec(),
                     has_local_clipboard_tool: true,
                 })),
@@ -5706,7 +5707,7 @@ fn a_copy_refused_for_its_token_goes_again_once_the_session_advertises_another()
         request_id: 2,
         request_kind: IpcRequestKind::Prepare(Box::new(IpcRequestKind::ClipboardCopy {
             pane_id: in_session_context.pane_id,
-            clipboard_targets: "c".to_string(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"echo hi".to_vec(),
             has_local_clipboard_tool: true,
         })),

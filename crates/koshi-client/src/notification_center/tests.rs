@@ -114,14 +114,31 @@ fn build_sliding_center_client() -> (Client, MouseFrame) {
 /// `mouse_frame` as `client` paints it now: with the viewer chrome `client`
 /// holds, and the notification cards and the toast that chrome draws.
 fn paint_mouse_frame(client: &mut Client, mouse_frame: &MouseFrame) -> MouseFrame {
+    paint_mouse_frame_at(client, mouse_frame, Instant::now())
+}
+
+/// `mouse_frame` as `client` paints it at `painted_at`: with the viewer
+/// chrome `client` holds, and the notification cards and the toast that
+/// chrome draws.
+fn paint_mouse_frame_at(
+    client: &mut Client,
+    mouse_frame: &MouseFrame,
+    painted_at: Instant,
+) -> MouseFrame {
     let mut painted_mouse_frame = mouse_frame.clone();
     painted_mouse_frame.viewer_chrome = client.build_viewer_chrome(
         mouse_frame.client_snapshot.active_tab_id,
         &mouse_frame.committed_regions,
     );
     painted_mouse_frame.drawn_notifications =
-        client.build_drawn_notifications(painted_mouse_frame.build_frame_layout());
+        client.build_drawn_notifications(painted_mouse_frame.build_frame_layout(), painted_at);
     painted_mouse_frame
+}
+
+/// A press time [`DOUBLE_CLICK_THRESHOLD_DURATION`] after now: later than
+/// that long after every frame painted before the call.
+fn compute_steady_press_time() -> Instant {
+    Instant::now() + DOUBLE_CLICK_THRESHOLD_DURATION
 }
 
 /// An `80x24` frame that draws what `client` shows now, its open center
@@ -504,11 +521,13 @@ fn a_wheel_tick_over_the_center_scrolls_it_by_the_scroll_line_count_and_stops_at
     let up_answer = client.handle_notification_center_mouse(
         build_wheel_tick(ScrollDirection::Up, CENTER_BODY_CELL),
         &mouse_frame,
+        Instant::now(),
     );
     let above_the_top = find_scroll_row_offset(&client);
     let down_answer = client.handle_notification_center_mouse(
         build_wheel_tick(ScrollDirection::Down, CENTER_TITLE_CELL),
         &mouse_frame,
+        Instant::now(),
     );
     let after_the_down_tick = find_scroll_row_offset(&client);
     client.scroll_notification_center(false, 200, Some(&mouse_frame));
@@ -516,11 +535,13 @@ fn a_wheel_tick_over_the_center_scrolls_it_by_the_scroll_line_count_and_stops_at
     client.handle_notification_center_mouse(
         build_wheel_tick(ScrollDirection::Down, CENTER_BODY_CELL),
         &mouse_frame,
+        Instant::now(),
     );
     let below_the_bottom = find_scroll_row_offset(&client);
     let sideways_answer = client.handle_notification_center_mouse(
         build_wheel_tick(ScrollDirection::Right, CENTER_BODY_CELL),
         &mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(up_answer, Some(Vec::new()));
@@ -562,6 +583,7 @@ fn a_wheel_tick_off_the_open_center_takes_the_next_path_and_keeps_the_center_ope
     let off_center_answer = client.handle_notification_center_mouse(
         build_wheel_tick(ScrollDirection::Down, PANE_CONTENT_CELL),
         &mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(off_center_answer, None);
@@ -576,12 +598,18 @@ fn a_press_off_the_open_center_closes_it_and_takes_the_next_path() {
     let (mut client, mouse_frame) = build_center_client();
     open_center(&mut client, &mouse_frame);
 
-    let left_press_answer = client
-        .handle_notification_center_mouse(build_left_mouse_press(PANE_CONTENT_CELL), &mouse_frame);
+    let left_press_answer = client.handle_notification_center_mouse(
+        build_left_mouse_press(PANE_CONTENT_CELL),
+        &mouse_frame,
+        Instant::now(),
+    );
     let after_the_left_press = get_center(&client);
     open_center(&mut client, &mouse_frame);
-    let right_press_answer = client
-        .handle_notification_center_mouse(build_right_mouse_press(PANE_CONTENT_CELL), &mouse_frame);
+    let right_press_answer = client.handle_notification_center_mouse(
+        build_right_mouse_press(PANE_CONTENT_CELL),
+        &mouse_frame,
+        Instant::now(),
+    );
 
     assert_eq!(left_press_answer, None);
     assert_eq!(after_the_left_press, None);
@@ -605,8 +633,11 @@ fn a_press_off_the_open_center_drops_the_sequence_the_center_opened() {
         painted_input_pane_moved_by_others_count: 0,
     });
 
-    client
-        .handle_notification_center_mouse(build_left_mouse_press(PANE_CONTENT_CELL), &mouse_frame);
+    client.handle_notification_center_mouse(
+        build_left_mouse_press(PANE_CONTENT_CELL),
+        &mouse_frame,
+        Instant::now(),
+    );
 
     assert_eq!(client.get_pending_key_sequence(), None);
 }
@@ -626,7 +657,11 @@ fn a_press_on_the_center_keeps_an_open_sequence_of_its_mode() {
         painted_input_pane_moved_by_others_count: 0,
     });
 
-    client.handle_notification_center_mouse(build_left_mouse_press(CENTER_BODY_CELL), &mouse_frame);
+    client.handle_notification_center_mouse(
+        build_left_mouse_press(CENTER_BODY_CELL),
+        &mouse_frame,
+        Instant::now(),
+    );
 
     assert_eq!(client.get_pending_key_sequence(), Some(&open_key_sequence));
 }
@@ -640,6 +675,7 @@ fn a_left_press_on_the_close_button_closes_the_center_and_a_right_press_does_not
     let right_press_answer = client.handle_notification_center_mouse(
         build_right_mouse_press(CENTER_CLOSE_BUTTON_CELL),
         &mouse_frame,
+        Instant::now(),
     );
     let is_open_after_the_right_press = client
         .get_notification_history()
@@ -647,6 +683,7 @@ fn a_left_press_on_the_close_button_closes_the_center_and_a_right_press_does_not
     let left_press_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(CENTER_CLOSE_BUTTON_CELL),
         &mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(right_press_answer, Some(Vec::new()));
@@ -662,8 +699,11 @@ fn a_left_press_on_clear_all_clears_and_keeps_the_center_open() {
     post_own_entries(&mut client, 2);
     open_center(&mut client, &mouse_frame);
 
-    let clear_answer = client
-        .handle_notification_center_mouse(build_left_mouse_press(CLEAR_ALL_CELL), &mouse_frame);
+    let clear_answer = client.handle_notification_center_mouse(
+        build_left_mouse_press(CLEAR_ALL_CELL),
+        &mouse_frame,
+        Instant::now(),
+    );
 
     assert_eq!(clear_answer, Some(Vec::new()));
     assert!(client.notification_history.is_notification_center_open());
@@ -675,10 +715,17 @@ fn a_left_press_on_undo_clear_puts_the_cleared_entries_back() {
     let (mut client, mouse_frame) = build_center_client();
     post_own_entries(&mut client, 2);
     open_center(&mut client, &mouse_frame);
-    client.handle_notification_center_mouse(build_left_mouse_press(CLEAR_ALL_CELL), &mouse_frame);
+    client.handle_notification_center_mouse(
+        build_left_mouse_press(CLEAR_ALL_CELL),
+        &mouse_frame,
+        Instant::now(),
+    );
 
-    let undo_answer = client
-        .handle_notification_center_mouse(build_left_mouse_press(CLEAR_ALL_CELL), &mouse_frame);
+    let undo_answer = client.handle_notification_center_mouse(
+        build_left_mouse_press(CLEAR_ALL_CELL),
+        &mouse_frame,
+        Instant::now(),
+    );
 
     assert_eq!(undo_answer, Some(Vec::new()));
     assert!(client.notification_history.is_notification_center_open());
@@ -695,11 +742,13 @@ fn a_left_press_on_a_card_selects_it_and_on_its_dismiss_button_removes_it() {
     let card_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(SECOND_CARD_HEADER_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
     let selected_after_the_card_press = find_selected_text(&client);
     let newest_dismiss_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(NEWEST_CARD_DISMISS_BUTTON_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
     let texts_after_the_newest_dismiss = list_merged_entry_texts(&client);
     let selected_after_the_newest_dismiss = find_selected_text(&client);
@@ -707,6 +756,7 @@ fn a_left_press_on_a_card_selects_it_and_on_its_dismiss_button_removes_it() {
     client.handle_notification_center_mouse(
         build_left_mouse_press(SECOND_CARD_DISMISS_BUTTON_CELL),
         &repainted_mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(card_answer, Some(Vec::new()));
@@ -736,6 +786,7 @@ fn a_press_on_a_card_under_a_painted_keybinding_hint_popup_that_closed_selects_t
     let card_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(SECOND_CARD_HEADER_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(card_answer, Some(Vec::new()));
@@ -759,11 +810,13 @@ fn a_press_on_a_drawn_card_acts_on_that_card_after_a_newer_entry_arrives() {
     client.handle_notification_center_mouse(
         build_left_mouse_press(SECOND_CARD_HEADER_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
     let selected_after_the_card_press = find_selected_text(&client);
     client.handle_notification_center_mouse(
         build_left_mouse_press(NEWEST_CARD_DISMISS_BUTTON_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(selected_after_the_card_press, Some("entry 0".to_string()));
@@ -779,6 +832,7 @@ fn a_press_on_the_body_of_a_frame_that_drew_no_center_does_nothing() {
     let dismiss_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(NEWEST_CARD_DISMISS_BUTTON_CELL),
         &mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(dismiss_answer, Some(Vec::new()));
@@ -794,9 +848,13 @@ fn a_right_press_on_a_dismiss_button_and_a_left_press_under_the_cards_do_nothing
     let right_press_answer = client.handle_notification_center_mouse(
         build_right_mouse_press(NEWEST_CARD_DISMISS_BUTTON_CELL),
         &mouse_frame,
+        Instant::now(),
     );
-    let under_the_cards_answer = client
-        .handle_notification_center_mouse(build_left_mouse_press(CENTER_BODY_CELL), &mouse_frame);
+    let under_the_cards_answer = client.handle_notification_center_mouse(
+        build_left_mouse_press(CENTER_BODY_CELL),
+        &mouse_frame,
+        Instant::now(),
+    );
 
     assert_eq!(right_press_answer, Some(Vec::new()));
     assert_eq!(under_the_cards_answer, Some(Vec::new()));
@@ -815,7 +873,8 @@ fn a_pointer_motion_over_the_center_hovers_no_pane_and_a_drag_takes_the_next_pat
         BindingModifierFlags::NONE,
     );
 
-    let motion_answer = client.handle_notification_center_mouse(center_motion, &mouse_frame);
+    let motion_answer =
+        client.handle_notification_center_mouse(center_motion, &mouse_frame, Instant::now());
     client.update_pointer_hover(center_motion, &mouse_frame);
     let drag_answer = client.handle_notification_center_mouse(
         build_mouse_event(
@@ -824,6 +883,7 @@ fn a_pointer_motion_over_the_center_hovers_no_pane_and_a_drag_takes_the_next_pat
             BindingModifierFlags::NONE,
         ),
         &mouse_frame,
+        Instant::now(),
     );
     let pane_motion_answer = client.handle_notification_center_mouse(
         build_mouse_event(
@@ -832,6 +892,7 @@ fn a_pointer_motion_over_the_center_hovers_no_pane_and_a_drag_takes_the_next_pat
             BindingModifierFlags::NONE,
         ),
         &mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(motion_answer, Some(Vec::new()));
@@ -850,7 +911,7 @@ fn a_closed_center_leaves_every_mouse_event_to_the_next_path() {
         build_wheel_tick(ScrollDirection::Down, CENTER_BODY_CELL),
     ] {
         assert_eq!(
-            client.handle_notification_center_mouse(mouse_input, &mouse_frame),
+            client.handle_notification_center_mouse(mouse_input, &mouse_frame, Instant::now()),
             None,
             "{mouse_input:?}"
         );
@@ -888,7 +949,9 @@ fn a_center_that_slides_out_takes_the_events_on_its_cells_and_acts_on_none() {
         build_left_mouse_press(PANE_CONTENT_CELL),
     ]
     .into_iter()
-    .map(|mouse_input| client.handle_notification_center_mouse(mouse_input, &mouse_frame))
+    .map(|mouse_input| {
+        client.handle_notification_center_mouse(mouse_input, &mouse_frame, Instant::now())
+    })
     .collect();
 
     assert_eq!(
@@ -929,6 +992,7 @@ fn a_press_on_the_notification_button_opens_the_center_and_a_second_press_closes
     let center_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(open_center_button_cell),
         &repainted_mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(opening_actions, Vec::new());
@@ -1334,6 +1398,7 @@ fn a_left_press_on_the_toast_close_control_withdraws_the_toast_and_keeps_its_ent
     let press_answer = client.handle_notification_toast_mouse(
         build_left_mouse_press(TOAST_CLOSE_CONTROL_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
     client.advance_notification_clocks(
         compute_instant_after_milliseconds(start, 1000),
@@ -1377,6 +1442,7 @@ fn a_press_on_a_toast_close_control_under_a_painted_keybinding_hint_popup_that_c
     let press_answer = client.handle_notification_toast_mouse(
         build_left_mouse_press(TOP_LEFT_TOAST_CLOSE_CONTROL_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
     client.advance_notification_clocks(
         compute_instant_after_milliseconds(start, 1000),
@@ -1452,6 +1518,7 @@ fn a_press_on_a_drawn_toast_close_control_leaves_the_toast_that_replaced_it() {
     let press_answer = client.handle_notification_toast_mouse(
         build_left_mouse_press(TOAST_CLOSE_CONTROL_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
     client.advance_notification_clocks(
         compute_instant_after_milliseconds(start, 3000),
@@ -1498,6 +1565,7 @@ fn a_right_press_on_the_toast_close_control_is_taken_and_keeps_the_toast() {
     let press_answer = client.handle_notification_toast_mouse(
         build_right_mouse_press(TOAST_CLOSE_CONTROL_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
     client.advance_notification_clocks(
         compute_instant_after_milliseconds(start, 2000),
@@ -1550,10 +1618,12 @@ fn a_press_on_the_toast_body_opens_the_center_on_its_entry_and_a_motion_on_its_c
             BindingModifierFlags::NONE,
         ),
         &painted_mouse_frame,
+        Instant::now(),
     );
     let body_answer = client.handle_notification_toast_mouse(
         build_left_mouse_press(Point { column: 60, row: 2 }),
         &painted_mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(motion_answer, None);
@@ -1663,6 +1733,7 @@ fn a_left_press_on_the_toast_focus_control_returns_a_focus_pane_for_its_pane() {
     let press_answer = client.handle_notification_toast_mouse(
         build_left_mouse_press(TOAST_FOCUS_PANE_CONTROL_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(
@@ -1720,6 +1791,7 @@ fn a_press_on_the_toast_focus_control_sends_nothing_without_a_link_or_while_a_la
         let press_answer = client.handle_notification_toast_mouse(
             build_left_mouse_press(TOAST_FOCUS_PANE_CONTROL_CELL),
             &painted_mouse_frame,
+            Instant::now(),
         );
 
         assert_eq!(press_answer, Some(Vec::new()), "set-up {set_up_index}");
@@ -1734,6 +1806,7 @@ fn a_press_on_the_toast_focus_control_of_a_pane_closed_since_the_paint_sends_not
     let press_answer = client.handle_notification_toast_mouse(
         build_left_mouse_press(TOAST_FOCUS_PANE_CONTROL_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(press_answer, Some(Vec::new()));
@@ -1746,6 +1819,7 @@ fn a_right_press_on_the_toast_focus_control_is_taken_and_sends_nothing() {
     let press_answer = client.handle_notification_toast_mouse(
         build_right_mouse_press(TOAST_FOCUS_PANE_CONTROL_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(press_answer, Some(Vec::new()));
@@ -1766,6 +1840,7 @@ fn a_press_on_the_toast_focus_control_closes_the_open_tray() {
     let press_answer = client.handle_notification_toast_mouse(
         build_left_mouse_press(TOAST_FOCUS_PANE_CONTROL_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(press_answer, Some(vec![build_focus_pane_action(pane_id)]));
@@ -1783,6 +1858,7 @@ fn a_left_press_on_a_cards_focus_button_closes_the_center_and_returns_a_focus_pa
     let press_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(NEWEST_CARD_FOCUS_PANE_BUTTON_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(press_answer, Some(vec![build_focus_pane_action(pane_id)]));
@@ -1804,6 +1880,7 @@ fn a_press_on_the_focus_button_of_a_card_whose_pane_closed_since_the_paint_keeps
     let press_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(NEWEST_CARD_FOCUS_PANE_BUTTON_CELL),
         &painted_mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(press_answer, Some(Vec::new()));
@@ -2197,8 +2274,11 @@ fn a_left_press_on_the_toast_save_control_queues_save_and_removes_the_offer() {
         },
     );
 
-    let press_answer = client
-        .handle_notification_toast_mouse(build_left_mouse_press(save_cell), &painted_mouse_frame);
+    let press_answer = client.handle_notification_toast_mouse(
+        build_left_mouse_press(save_cell),
+        &painted_mouse_frame,
+        compute_steady_press_time(),
+    );
 
     assert_eq!(press_answer, Some(Vec::new()));
     assert_eq!(
@@ -2221,6 +2301,7 @@ fn a_left_press_on_the_toast_decline_control_queues_decline_and_removes_the_offe
     let press_answer = client.handle_notification_toast_mouse(
         build_left_mouse_press(decline_cell),
         &painted_mouse_frame,
+        Instant::now(),
     );
 
     assert_eq!(press_answer, Some(Vec::new()));
@@ -2241,8 +2322,11 @@ fn a_right_press_on_the_toast_save_control_answers_nothing() {
         },
     );
 
-    let press_answer = client
-        .handle_notification_toast_mouse(build_right_mouse_press(save_cell), &painted_mouse_frame);
+    let press_answer = client.handle_notification_toast_mouse(
+        build_right_mouse_press(save_cell),
+        &painted_mouse_frame,
+        Instant::now(),
+    );
 
     assert_eq!(press_answer, Some(Vec::new()));
     assert_eq!(client.take_download_answers(), Vec::new());
@@ -2250,6 +2334,187 @@ fn a_right_press_on_the_toast_save_control_answers_nothing() {
         list_test_download_offer_ids(&client),
         vec![TransferId::from_bytes([1; 32])]
     );
+}
+
+#[test]
+fn a_press_on_an_answer_that_allows_acts_only_once_the_toast_was_drawn_in_place_400_ms() {
+    let (mut client, mouse_frame) = build_sliding_center_client();
+    post_test_download_offer(&mut client);
+    let start = Instant::now();
+    client.advance_notification_clocks(start, false, &|_| false);
+    let painted_at = compute_instant_after_milliseconds(start, 1000);
+    client.advance_notification_clocks(painted_at, false, &|_| false);
+    let painted_mouse_frame = paint_mouse_frame_at(&mut client, &mouse_frame, painted_at);
+    let repainted_mouse_frame = paint_mouse_frame_at(
+        &mut client,
+        &mouse_frame,
+        compute_instant_after_milliseconds(painted_at, 300),
+    );
+    assert_eq!(repainted_mouse_frame, painted_mouse_frame);
+    let save_cell = find_region_cell(
+        &painted_mouse_frame,
+        HitRegion::NotificationToastQuestionAnswer {
+            question_answer: QuestionAnswer::SaveDownload,
+        },
+    );
+
+    let early_press_answer = client.handle_notification_toast_mouse(
+        build_left_mouse_press(save_cell),
+        &painted_mouse_frame,
+        compute_instant_after_milliseconds(painted_at, 399),
+    );
+
+    assert_eq!(early_press_answer, Some(Vec::new()));
+    assert_eq!(client.take_download_answers(), Vec::new());
+    assert_eq!(
+        list_test_download_offer_ids(&client),
+        vec![TransferId::from_bytes([1; 32])]
+    );
+
+    let steady_press_answer = client.handle_notification_toast_mouse(
+        build_left_mouse_press(save_cell),
+        &painted_mouse_frame,
+        compute_instant_after_milliseconds(painted_at, 400),
+    );
+
+    assert_eq!(steady_press_answer, Some(Vec::new()));
+    assert_eq!(
+        client.take_download_answers(),
+        vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Save)]
+    );
+}
+
+#[test]
+fn a_press_on_a_refusal_acts_on_the_frame_that_first_draws_the_toast_in_place() {
+    let (mut client, mouse_frame) = build_sliding_center_client();
+    post_test_download_offer(&mut client);
+    let start = Instant::now();
+    client.advance_notification_clocks(start, false, &|_| false);
+    let painted_at = compute_instant_after_milliseconds(start, 1000);
+    client.advance_notification_clocks(painted_at, false, &|_| false);
+    let painted_mouse_frame = paint_mouse_frame_at(&mut client, &mouse_frame, painted_at);
+    let deny_cell = find_region_cell(
+        &painted_mouse_frame,
+        HitRegion::NotificationToastQuestionAnswer {
+            question_answer: QuestionAnswer::DenyDownload,
+        },
+    );
+
+    let press_answer = client.handle_notification_toast_mouse(
+        build_left_mouse_press(deny_cell),
+        &painted_mouse_frame,
+        painted_at,
+    );
+
+    assert_eq!(press_answer, Some(Vec::new()));
+    assert_eq!(
+        client.take_download_answers(),
+        vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Deny)]
+    );
+}
+
+#[test]
+fn a_press_on_a_card_answer_that_allows_acts_only_once_the_center_was_drawn_in_place_400_ms() {
+    let (mut client, mouse_frame) = build_center_client();
+    post_test_download_offer(&mut client);
+    open_center(&mut client, &mouse_frame);
+    let painted_at = Instant::now();
+    let painted_mouse_frame = paint_mouse_frame_at(&mut client, &mouse_frame, painted_at);
+    let center_layout =
+        find_drawn_notification_center_layout(painted_mouse_frame.build_frame_layout())
+            .expect("the frame draws the center");
+    let viewport_size = painted_mouse_frame.client_snapshot.viewport_size;
+    let save_cell = (0..viewport_size.row_count)
+        .flat_map(|row| (0..viewport_size.column_count).map(move |column| Point { column, row }))
+        .find(|screen_point| {
+            center_layout
+                .find_resting_point(*screen_point)
+                .and_then(|resting_point| {
+                    find_notification_card_at(
+                        &painted_mouse_frame.drawn_notifications.center_card_rows,
+                        &center_layout,
+                        resting_point,
+                    )
+                })
+                .is_some_and(|card_hit| {
+                    card_hit.pressed_button
+                        == Some(CardButton::QuestionAnswer(QuestionAnswer::SaveDownload))
+                })
+        })
+        .expect("the card draws Save");
+
+    let early_press_answer = client.handle_notification_center_mouse(
+        build_left_mouse_press(save_cell),
+        &painted_mouse_frame,
+        compute_instant_after_milliseconds(painted_at, 399),
+    );
+
+    assert_eq!(early_press_answer, Some(Vec::new()));
+    assert_eq!(client.take_download_answers(), Vec::new());
+    assert_eq!(
+        list_test_download_offer_ids(&client),
+        vec![TransferId::from_bytes([1; 32])]
+    );
+
+    let steady_press_answer = client.handle_notification_center_mouse(
+        build_left_mouse_press(save_cell),
+        &painted_mouse_frame,
+        compute_instant_after_milliseconds(painted_at, 400),
+    );
+
+    assert_eq!(steady_press_answer, Some(Vec::new()));
+    assert_eq!(
+        client.take_download_answers(),
+        vec![(TransferId::from_bytes([1; 32]), DownloadAnswer::Save)]
+    );
+}
+
+#[test]
+fn a_steady_placement_keeps_its_start_while_the_frames_draw_it_and_restarts_on_a_change() {
+    let start = Instant::now();
+    let mut steady_placement = None;
+
+    update_steady_placement(&mut steady_placement, Some(1), start);
+    update_steady_placement(
+        &mut steady_placement,
+        Some(1),
+        compute_instant_after_milliseconds(start, 300),
+    );
+    assert_eq!(
+        steady_placement,
+        Some(SteadyPlacement {
+            drawn_placement: 1,
+            drawn_since: start,
+        })
+    );
+
+    update_steady_placement(
+        &mut steady_placement,
+        Some(2),
+        compute_instant_after_milliseconds(start, 500),
+    );
+    assert_eq!(
+        steady_placement,
+        Some(SteadyPlacement {
+            drawn_placement: 2,
+            drawn_since: compute_instant_after_milliseconds(start, 500),
+        })
+    );
+
+    update_steady_placement(
+        &mut steady_placement,
+        None,
+        compute_instant_after_milliseconds(start, 600),
+    );
+    assert_eq!(steady_placement, None);
+    assert!(!is_drawn_steadily(
+        start,
+        compute_instant_after_milliseconds(start, 399)
+    ));
+    assert!(is_drawn_steadily(
+        start,
+        compute_instant_after_milliseconds(start, 400)
+    ));
 }
 
 #[test]
@@ -2357,6 +2622,7 @@ fn a_left_press_on_each_open_request_toast_answer_queues_it_and_removes_the_ques
         let press_answer = client.handle_notification_toast_mouse(
             build_left_mouse_press(answer_cell),
             &painted_mouse_frame,
+            compute_steady_press_time(),
         );
 
         assert_eq!(press_answer, Some(Vec::new()));
@@ -2400,6 +2666,7 @@ fn a_left_press_on_always_on_an_open_request_card_queues_always_and_removes_the_
     let press_answer = client.handle_notification_center_mouse(
         build_left_mouse_press(Point { column: 66, row: 2 }),
         &painted_mouse_frame,
+        compute_steady_press_time(),
     );
 
     assert_eq!(press_answer, Some(Vec::new()));
@@ -2789,6 +3056,7 @@ fn a_press_on_the_last_answer_of_a_card_closes_the_center_that_opened_for_it() {
     client.handle_notification_center_mouse(
         build_left_mouse_press(Point { column: 66, row: 2 }),
         &painted_mouse_frame,
+        compute_steady_press_time(),
     );
 
     assert_eq!(
@@ -3050,6 +3318,7 @@ fn a_left_press_on_each_remote_action_toast_answer_records_it_and_removes_the_qu
         let press_answer = client.handle_notification_toast_mouse(
             build_left_mouse_press(answer_cell),
             &painted_mouse_frame,
+            compute_steady_press_time(),
         );
 
         assert_eq!(press_answer, Some(Vec::new()));

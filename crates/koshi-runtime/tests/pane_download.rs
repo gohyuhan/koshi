@@ -24,7 +24,7 @@ use koshi_ipc::protocol::{
     ConnectionToken, IpcRequest, IpcRequestKind, IpcResponse, IpcResult, RemoteCaller,
 };
 use koshi_ipc::transfer::{
-    DownloadOfferUpdate, DownloadRefusal, HeldPrefix, Sha256Digest, TransferEntry,
+    DownloadOfferUpdate, DownloadRefusal, HeldPrefix, OsFamily, Sha256Digest, TransferEntry,
     TransferEntryKind, TransferFailure, TransferId, TransferReceiverFrame, TransferSenderFrame,
 };
 use koshi_ipc::transport::{Connection, ReceivedFrame, WorkProgress};
@@ -187,11 +187,17 @@ fn take_opened_report(answer_result: IpcResult) -> (TransferEntry, Vec<u64>) {
     )
 }
 
-/// The single file entry of an answer that listed `report.pdf`.
+/// The single file entry of an answer that listed `report.pdf` and named
+/// this system's [`OsFamily`].
 fn take_listed_report(answer_result: IpcResult) -> TransferEntry {
-    let IpcResult::DownloadListed { transfer_entries } = answer_result else {
+    let IpcResult::DownloadListed {
+        transfer_entries,
+        session_os_family,
+    } = answer_result
+    else {
         panic!("expected DownloadListed, got {answer_result:?}");
     };
+    assert_eq!(session_os_family, OsFamily::get_own());
     take_report_entry(&transfer_entries)
 }
 

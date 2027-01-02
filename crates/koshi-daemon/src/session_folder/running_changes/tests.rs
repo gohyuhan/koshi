@@ -54,7 +54,6 @@ fn build_pending_rename(from_path_text: &str, to_path_text: &str) -> Box<Pending
         new_entry_name: to_path_names.last().cloned().unwrap_or_default(),
         from_path_names: split_path(from_path_text),
         to_path_names,
-        replaced_entry_id: None,
         source_attributes: FileServiceAttributes {
             entry_kind: FileEntryKind::RegularFile,
             file_length_bytes: 4,

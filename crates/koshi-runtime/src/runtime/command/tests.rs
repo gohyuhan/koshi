@@ -3850,6 +3850,7 @@ fn copying_a_pane_with_no_highlight_writes_nothing_and_is_not_an_error() {
         Command::Visual(VisualCommand::Copy(CopyArgs {
             pane_id: split_pane_id,
             should_trim_trailing_whitespace: true,
+            copy_request_id: 0,
         })),
     );
     let command_id = command_envelope.command_id;
@@ -6280,6 +6281,7 @@ fn copy_cannot_be_issued_from_the_cli() {
         Command::Visual(VisualCommand::Copy(CopyArgs {
             pane_id: PaneId::new(),
             should_trim_trailing_whitespace: true,
+            copy_request_id: 0,
         })),
     );
     let command_id = command_envelope.command_id;

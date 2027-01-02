@@ -30,7 +30,7 @@ use koshi_ipc::file_service::{
     MAX_SUBFOLDER_ENTRY_COUNT,
 };
 
-#[cfg(target_os = "macos")]
+pub(crate) mod created_entries;
 #[cfg(target_os = "macos")]
 mod macos_entry_attributes;
 pub(crate) mod watch;
@@ -282,17 +282,40 @@ fn dispatch_call(
         FileServiceCall::CreateFile {
             path_names,
             unix_mode,
+            create_request_id,
         } => serve_name_change_outcome(
             server,
-            write::serve_create_file_call(&server.write_context, path_names, *unix_mode),
+            write::serve_create_file_call(
+                &server.write_context,
+                path_names,
+                *unix_mode,
+                *create_request_id,
+            ),
+            stream_socket,
+        ),
+        FileServiceCall::FindCreatedFile {
+            path_names,
+            create_request_id,
+        } => serve_name_change_outcome(
+            server,
+            write::serve_find_created_file_call(
+                &server.write_context,
+                path_names,
+                *create_request_id,
+            ),
             stream_socket,
         ),
         FileServiceCall::CreateFolder {
             path_names,
             unix_mode,
+            create_request_id,
         } => {
-            let outcome =
-                write::serve_create_folder_call(&server.write_context, path_names, *unix_mode);
+            let outcome = write::serve_create_folder_call(
+                &server.write_context,
+                path_names,
+                *unix_mode,
+                *create_request_id,
+            );
             let outcome = match outcome {
                 write::CallServeOutcome::Answered(FileServiceAnswer::Attributes {
                     attributes,
@@ -323,9 +346,15 @@ fn dispatch_call(
         FileServiceCall::CreateLink {
             path_names,
             link_target,
+            create_request_id,
         } => serve_name_change_outcome(
             server,
-            write::serve_create_link_call(&server.write_context, path_names, link_target),
+            write::serve_create_link_call(
+                &server.write_context,
+                path_names,
+                link_target,
+                *create_request_id,
+            ),
             stream_socket,
         ),
         FileServiceCall::Delete {
@@ -623,7 +652,7 @@ fn c_string_for_entry_name(entry_name: &str) -> Option<std::ffi::CString> {
 /// Map one open failure at a folder name to its refusal, as
 /// [`map_io_error_to_refusal`] maps it: `ELOOP` and `ENOTDIR` give
 /// `NotFolder`. The error detail names the OS error number, such as
-/// `Bad file descriptor (os error 9)`. Unix only.
+/// `Input/output error (os error 5)`. Unix only.
 #[cfg(unix)]
 fn refuse_for_open_error(open_error: io::Error) -> FileServiceRefusal {
     match open_error.raw_os_error() {
@@ -681,11 +710,14 @@ fn check_stored_name_unix(
         c_string_for_entry_name(requested_name).ok_or(FileServiceRefusal::InvalidName)?;
     let stored_name =
         koshi_link::stored_name::read_stored_name(parent_folder.as_raw_fd(), &entry_name_c_string)
-            .map_err(|read_error| match read_error.kind() {
-                io::ErrorKind::NotFound => FileServiceRefusal::NotFound,
-                _ => FileServiceRefusal::IoError {
-                    error_detail: read_error.to_string(),
-                },
+            .map_err(|read_error| {
+                if is_vanished_entry_error(&read_error) {
+                    FileServiceRefusal::NotFound
+                } else {
+                    FileServiceRefusal::IoError {
+                        error_detail: read_error.to_string(),
+                    }
+                }
             })?;
     if stored_name == *requested_name {
         Ok(())
@@ -2342,7 +2374,7 @@ fn build_folder_entry_outcome(
     let lossy_entry_name = |name_bytes: &[u8]| String::from_utf8_lossy(name_bytes).into_owned();
     let unix_entry_stat = match unix_entry_stat {
         Ok(unix_entry_stat) => unix_entry_stat,
-        Err(stat_error) if stat_error.kind() == io::ErrorKind::NotFound => return None,
+        Err(stat_error) if is_vanished_entry_error(&stat_error) => return None,
         Err(_) => {
             return Some(FolderEntryOutcome::Unrepresentable(lossy_entry_name(
                 &entry_name_bytes,
@@ -3333,6 +3365,7 @@ fn read_link_target_names(
         &link_parent_path_names,
         &raw_link_target,
         has_drive_roots(),
+        &mut read_standing_entry,
     ))
 }
 
@@ -3768,11 +3801,26 @@ fn windows_open_verified_regular_file_at_with_share_mode(
     Ok((opened_file, opened_metadata))
 }
 
-/// Map one file system failure to its refusal. The error detail is the
-/// OS error text. It never holds a path.
+/// Whether `io_error` says that the entry the call named is gone: `ENOENT`,
+/// and on macOS `EBADF`. macOS answers `EBADF` to a call that reaches an
+/// entry whose file system node the kernel reclaimed, such as a file that
+/// another program deletes during the call.
+fn is_vanished_entry_error(io_error: &io::Error) -> bool {
+    #[cfg(target_os = "macos")]
+    if io_error.raw_os_error() == Some(libc::EBADF) {
+        return true;
+    }
+    io_error.kind() == io::ErrorKind::NotFound
+}
+
+/// Map one file system failure to its refusal. A gone entry, as
+/// [`is_vanished_entry_error`] reads it, gives `NotFound`. The error detail
+/// is the OS error text. It never holds a path.
 fn map_io_error_to_refusal(io_error: io::Error) -> FileServiceRefusal {
+    if is_vanished_entry_error(&io_error) {
+        return FileServiceRefusal::NotFound;
+    }
     match io_error.kind() {
-        io::ErrorKind::NotFound => FileServiceRefusal::NotFound,
         io::ErrorKind::PermissionDenied => FileServiceRefusal::PermissionDenied,
         _ => FileServiceRefusal::IoError {
             error_detail: io_error.to_string(),
@@ -3929,159 +3977,158 @@ fn windows_raw_link_target_of(target_path: &Path) -> Option<RawLinkTarget> {
     Some(RawLinkTarget { names, kind })
 }
 
-/// The contained form of one raw link target: names relative to the
-/// link's parent folder, inside the session folder space. `None` when
-/// the target names no place inside that space.
+/// The most links that the resolution of one link target follows: 40. A
+/// target that needs more answers `None`.
+const MAX_FOLLOWED_LINK_COUNT: usize = 40;
+
+/// What stands at one path of the session folder space, read without
+/// following a link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StandingEntry {
+    /// A folder.
+    Folder,
+    /// A link, with its raw target.
+    Link(RawLinkTarget),
+    /// A file, another kind of entry, no entry, or an entry that cannot be
+    /// read.
+    Other,
+}
+
+/// What stands at `path_names` on this machine
+/// ([`resolve_entry_path`], [`stat_entry`], [`read_link_target_of_entry`]).
+fn read_standing_entry(path_names: &[String]) -> StandingEntry {
+    let Ok(resolved) = resolve_entry_path(path_names) else {
+        return StandingEntry::Other;
+    };
+    let Ok(entry_stat) = stat_entry(&resolved) else {
+        return StandingEntry::Other;
+    };
+    match entry_stat.entry_kind {
+        FileEntryKind::Directory => StandingEntry::Folder,
+        FileEntryKind::SymbolicLink => match read_link_target_of_entry(&resolved) {
+            Ok(Some(raw_link_target)) => StandingEntry::Link(raw_link_target),
+            Ok(None) | Err(_) => StandingEntry::Other,
+        },
+        _ => StandingEntry::Other,
+    }
+}
+
+/// The contained form of one raw link target: names relative to the link's
+/// parent folder, in which every `..` stands before the first name. `None`
+/// when the target names no place inside the session folder space.
 ///
 /// # Behaviour
-/// - `link_parent_path_names` names real folders. A `..` in a relative
-///   target cancels a parent name. A `..` after a name the target
-///   itself carries stays in the answer as `..`.
-/// - An absolute target relocates against the parent names. Its names
-///   stand as written, inner `..` entries included. A target on
-///   another drive climbs to the session folder root first.
-/// - An answer that climbs above the session folder root answers
-///   `None`. A UNC target answers `None`.
+/// - `link_parent_path_names` names real folders. The target resolves from
+///   there, one name at a time.
+/// - A name that a `..` follows later in the target is read with
+///   `read_standing_entry`. A folder stays. A link is replaced by its own
+///   target, which resolves from the link's parent folder, or from its root.
+///   A file, a missing entry, or an entry that cannot be read answers
+///   `None`. A name that no `..` follows is not read.
+/// - A `..` at the session folder root answers `None` on a machine with one
+///   root. On a machine with drive roots, a `..` at a drive root stays there.
+/// - An absolute target starts at the root, or at its drive root. A UNC
+///   target answers `None`.
+/// - A resolution that follows more than [`MAX_FOLLOWED_LINK_COUNT`] links
+///   answers `None`.
 ///
 /// Example — parent names `["home", "user"]` with raw names
-/// `["..", "shared", "a.md"]` relative answer
-/// `["..", "shared", "a.md"]`. Parent names `[]` with raw names
-/// `["missing", "..", "notes.txt"]` relative answer
-/// `["missing", "..", "notes.txt"]`.
+/// `["..", "shared", "a.md"]` answer `["..", "shared", "a.md"]`. Parent names
+/// `["home", "user", "esc"]` with raw names `["d", "up", "..", "notes.txt"]`,
+/// where `d` is a folder and `d/up` is a link to `/home/user`, answer
+/// `["..", "..", "notes.txt"]`, which names `/home/notes.txt`.
 fn contain_link_target_names(
     link_parent_path_names: &[String],
     raw_link_target: &RawLinkTarget,
     has_drive_roots: bool,
+    read_standing_entry: &mut dyn FnMut(&[String]) -> StandingEntry,
 ) -> Option<Vec<String>> {
-    let answer_names: Vec<String> = match raw_link_target.kind {
-        RawLinkTargetKind::Unc => return None,
-        RawLinkTargetKind::Relative => relative_contained_names(
-            link_parent_path_names,
-            &raw_link_target.names,
-            has_drive_roots,
-        ),
-        RawLinkTargetKind::AbsoluteFromRoot => absolute_contained_names(
-            link_parent_path_names,
-            &raw_link_target.names,
-            has_drive_roots,
-        ),
-        RawLinkTargetKind::AbsoluteFromDrive { drive_letter } => {
-            if !has_drive_roots {
-                return None;
+    let lowest_place_name_count = usize::from(has_drive_roots);
+    let mut place_names =
+        find_target_start_names(link_parent_path_names, raw_link_target, has_drive_roots)?;
+    let mut pending_names: VecDeque<String> = raw_link_target.names.iter().cloned().collect();
+    let mut followed_link_count = 0usize;
+    while let Some(pending_name) = pending_names.pop_front() {
+        match pending_name.as_str() {
+            "." => {}
+            ".." => {
+                if place_names.len() > lowest_place_name_count {
+                    place_names.pop();
+                } else if !has_drive_roots {
+                    return None;
+                }
             }
-            let mut target_from_root = vec![drive_letter.to_ascii_uppercase().to_string()];
-            target_from_root.extend(raw_link_target.names.iter().cloned());
-            absolute_contained_names(link_parent_path_names, &target_from_root, has_drive_roots)
-        }
-        RawLinkTargetKind::RootRelativeToLinkDrive => {
-            if !has_drive_roots {
-                return None;
+            _ => {
+                place_names.push(pending_name);
+                let is_climbed_later = pending_names.iter().any(|later_name| later_name == "..");
+                if !is_climbed_later {
+                    continue;
+                }
+                match read_standing_entry(&place_names) {
+                    StandingEntry::Folder => {}
+                    StandingEntry::Link(inner_link_target) => {
+                        followed_link_count += 1;
+                        if followed_link_count > MAX_FOLLOWED_LINK_COUNT {
+                            return None;
+                        }
+                        place_names.pop();
+                        place_names = find_target_start_names(
+                            &place_names,
+                            &inner_link_target,
+                            has_drive_roots,
+                        )?;
+                        for inner_name in inner_link_target.names.into_iter().rev() {
+                            pending_names.push_front(inner_name);
+                        }
+                    }
+                    StandingEntry::Other => return None,
+                }
             }
-            let first_parent_name = link_parent_path_names.first()?;
-            let parent_drive_letter = first_parent_name
-                .chars()
-                .next()
-                .filter(|letter| letter.is_ascii_alphabetic())?;
-            if first_parent_name.chars().count() != 1 {
-                return None;
-            }
-            let mut target_from_root = vec![parent_drive_letter.to_ascii_uppercase().to_string()];
-            target_from_root.extend(raw_link_target.names.iter().cloned());
-            absolute_contained_names(link_parent_path_names, &target_from_root, has_drive_roots)
-        }
-    };
-    // The answer resolves against the parent folder on the viewer. Its
-    // depth starts at the parent name count. A name raises the depth
-    // by one. A `..` lowers it by one. Below zero stands outside the
-    // session folder space.
-    let mut depth = link_parent_path_names.len() as i64;
-    for answer_name in &answer_names {
-        if answer_name == ".." {
-            depth -= 1;
-            if depth < 0 {
-                return None;
-            }
-        } else {
-            depth += 1;
         }
     }
+    let common_prefix_length = link_parent_path_names
+        .iter()
+        .zip(&place_names)
+        .take_while(|(parent_name, place_name)| parent_name == place_name)
+        .count();
+    let mut answer_names =
+        vec!["..".to_string(); link_parent_path_names.len() - common_prefix_length];
+    answer_names.extend(place_names[common_prefix_length..].iter().cloned());
     Some(answer_names)
 }
 
-/// The contained answer for a relative target. A `..` cancels a parent
-/// name while only cancelled parent names stand behind it. Any other
-/// `..` stays in the answer as written.
-fn relative_contained_names(
+/// The place that `raw_link_target`, a link in the folder
+/// `link_parent_path_names`, resolves its names from: the parent folder for a
+/// relative target, the root for `/…`, and the drive root for `D:\…` and
+/// `\…`. `None` for a UNC target, for a drive target on a machine with
+/// one root, and for `/…` on a machine with drive roots.
+fn find_target_start_names(
     link_parent_path_names: &[String],
-    raw_link_target_names: &[String],
+    raw_link_target: &RawLinkTarget,
     has_drive_roots: bool,
-) -> Vec<String> {
-    let cancellable_parent_count = if has_drive_roots {
-        link_parent_path_names.len().saturating_sub(1)
-    } else {
-        link_parent_path_names.len()
-    };
-    let mut cancelled_parent_count = 0usize;
-    let mut remaining_names: Vec<String> = Vec::new();
-    for raw_name in raw_link_target_names {
-        match raw_name.as_str() {
-            "." => {}
-            ".." => {
-                if remaining_names.is_empty() && cancelled_parent_count < cancellable_parent_count {
-                    cancelled_parent_count += 1;
-                } else {
-                    remaining_names.push("..".to_string());
-                }
+) -> Option<Vec<String>> {
+    match raw_link_target.kind {
+        RawLinkTargetKind::Unc => None,
+        RawLinkTargetKind::Relative => Some(link_parent_path_names.to_vec()),
+        RawLinkTargetKind::AbsoluteFromRoot if has_drive_roots => None,
+        RawLinkTargetKind::AbsoluteFromRoot => Some(Vec::new()),
+        RawLinkTargetKind::AbsoluteFromDrive { drive_letter } if has_drive_roots => {
+            Some(vec![drive_letter.to_ascii_uppercase().to_string()])
+        }
+        RawLinkTargetKind::AbsoluteFromDrive { .. } => None,
+        RawLinkTargetKind::RootRelativeToLinkDrive if has_drive_roots => {
+            let first_parent_name = link_parent_path_names.first()?;
+            let mut first_parent_name_chars = first_parent_name.chars();
+            let parent_drive_letter = first_parent_name_chars
+                .next()
+                .filter(|letter| letter.is_ascii_alphabetic())?;
+            if first_parent_name_chars.next().is_some() {
+                return None;
             }
-            name => remaining_names.push(name.to_string()),
+            Some(vec![parent_drive_letter.to_ascii_uppercase().to_string()])
         }
+        RawLinkTargetKind::RootRelativeToLinkDrive => None,
     }
-    let mut answer_names = vec!["..".to_string(); cancelled_parent_count];
-    answer_names.extend(remaining_names);
-    answer_names
-}
-
-/// The contained answer for an absolute target. The target names stand
-/// as written after the shared prefix with the parent names.
-fn absolute_contained_names(
-    link_parent_path_names: &[String],
-    target_names_from_root: &[String],
-    has_drive_roots: bool,
-) -> Vec<String> {
-    if has_drive_roots {
-        let parent_drive = link_parent_path_names.first().map(String::as_str);
-        let target_drive = target_names_from_root.first().map(String::as_str);
-        let is_same_drive = match (parent_drive, target_drive) {
-            (Some(parent_drive), Some(target_drive)) => {
-                parent_drive.eq_ignore_ascii_case(target_drive)
-            }
-            _ => false,
-        };
-        if !is_same_drive {
-            let mut answer_names = vec!["..".to_string(); link_parent_path_names.len()];
-            answer_names.extend(target_names_from_root.iter().cloned());
-            return answer_names;
-        }
-    }
-    let mut common_prefix_length = 0;
-    for (parent_name, target_name) in link_parent_path_names
-        .iter()
-        .zip(target_names_from_root.iter())
-    {
-        if parent_name == target_name {
-            common_prefix_length += 1;
-        } else {
-            break;
-        }
-    }
-    let mut answer_names =
-        vec!["..".to_string(); link_parent_path_names.len() - common_prefix_length];
-    answer_names.extend(
-        target_names_from_root[common_prefix_length..]
-            .iter()
-            .cloned(),
-    );
-    answer_names
 }
 
 #[cfg(test)]

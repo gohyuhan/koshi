@@ -257,8 +257,8 @@ fn a_dial_to_the_longest_host_name_keeps_every_step_of_its_message() {
         format!(
             "the connection to {longest_host_name}:7654 closed during the TLS handshake. a \
              koshi server closes a connection this way when it restarts or stops, when 64 \
-             others wait to present a secret, and when the address it comes from opened, in \
-             60 seconds, 10 that were not admitted or more than 60 from another koshi release. dial again in 60 seconds. if it keeps \
+             others wait to present a secret and the address it comes from holds the most of them, and when the address it comes from opened, in \
+             60 seconds, 10 that were not admitted or more than 60 from another koshi release with no valid secret. dial again in 60 seconds. if it keeps \
              happening, run `koshi doctor` on that machine to check that koshi serves that port"
         )
     );

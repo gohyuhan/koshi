@@ -9,7 +9,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use koshi_core::attention::AttentionReasonKind;
 use koshi_core::ids::PaneId;
-use koshi_core::notification::{NotificationSource, MAX_QUEUED_NOTIFICATION_COUNT};
+use koshi_core::notification::{
+    NotificationSource, MAX_NOTIFICATION_TEXT_BYTE_COUNT, MAX_QUEUED_NOTIFICATION_COUNT,
+    NOTIFICATION_CUT_MARK,
+};
 
 use super::*;
 
@@ -860,7 +863,10 @@ fn a_received_text_loses_refused_characters_and_is_cut_to_its_bound() {
         .text;
     assert_eq!(
         held_text,
-        &format!("]52;c;{}", "a".repeat(MAX_NOTIFICATION_TEXT_BYTE_COUNT - 6))
+        &format!(
+            "]52;c;{}{NOTIFICATION_CUT_MARK}",
+            "a".repeat(MAX_NOTIFICATION_TEXT_BYTE_COUNT - 6 - NOTIFICATION_CUT_MARK.len())
+        )
     );
 }
 

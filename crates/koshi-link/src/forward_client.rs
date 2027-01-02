@@ -591,5 +591,8 @@ pub fn format_forward_register_refusal(
         ForwardRegisterRefusal::RecordEndedDuringRegistration => {
             "the forward was closed while it started".to_string()
         }
+        ForwardRegisterRefusal::AccessEnded => {
+            "your access to the server ended. Run `koshi invite` on the server, then `koshi join --invite` here".to_string()
+        }
     }
 }

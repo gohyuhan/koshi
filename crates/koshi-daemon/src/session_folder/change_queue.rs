@@ -25,7 +25,6 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use super::change_events::{SessionMachineChange, SessionMachineChangeKind};
 use super::id_table::IdTable;
-use super::local_store::is_viewer_own_name;
 use super::lock;
 
 #[cfg(test)]
@@ -177,13 +176,9 @@ impl ChangeQueue {
     }
 
     /// The change that a rescan gives for the entry `entry_id`. The entry can be
-    /// of any kind. `None` for an entry that has no id any more, and for one that
-    /// only the viewer's own system uses.
+    /// of any kind. `None` for an entry that has no id any more.
     fn describe_rescanned_entry(&self, entry_id: u64) -> Option<SessionMachineChange> {
         let path_names = lock(&self.id_table).get_path_names(entry_id)?;
-        if is_viewer_own_name(path_names.last()?) {
-            return None;
-        }
         Some(SessionMachineChange {
             path_names,
             change_kind: SessionMachineChangeKind::ContentChanged,

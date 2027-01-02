@@ -52,6 +52,7 @@ pub use terminal::{probe_terminal_pictures, TerminalPictures};
 
 pub mod theme;
 
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -84,7 +85,9 @@ use koshi_ipc::transfer::TransferId;
 use koshi_layout::placement::PlacedTabLayout;
 use koshi_observability::cleanup::TerminalCleanupGuard;
 use koshi_renderer::border_glyphs::BorderGlyphSet;
-use koshi_renderer::notification::WaitingEditChoice;
+use koshi_renderer::notification::{
+    NotificationCardRow, NotificationCenterLayout, NotificationToastLayout, WaitingEditChoice,
+};
 use koshi_renderer::placement::{PlacedPreview, PlacementPreviewError};
 use koshi_renderer::prompt_card::PromptCardButton;
 use koshi_renderer::region::solve_core_regions;
@@ -118,6 +121,10 @@ pub(crate) fn compute_core_pane_area(viewport_size: Size) -> PaneArea {
 
 /// How long the pointer must remain over a placement tab before it is previewed.
 pub(crate) const PLACEMENT_TAB_HOVER_DELAY_DURATION: Duration = Duration::from_millis(200);
+
+/// The most `Copy` command numbers a viewer keeps while their copies have not
+/// arrived: 16. A seventeenth takes the place of the oldest.
+pub(crate) const MAX_SENT_COPY_REQUEST_COUNT: usize = 16;
 
 /// How long the tabline draws `RECONNECTED` after a redial joins the
 /// session again: 2 seconds.
@@ -319,6 +326,21 @@ struct ReadCardRows {
     row_count: usize,
     /// Whether the card's bottom border is one of them.
     is_whole: bool,
+}
+
+/// Where a painted frame drew the notification center: its layout, and the
+/// card each body row drew ([`DrawnNotifications::center_card_rows`](koshi_renderer::snapshot::DrawnNotifications::center_card_rows)).
+type CenterPlacement = (NotificationCenterLayout, Arc<[Option<NotificationCardRow>]>);
+
+/// What the painted frames drew, and when they began to draw it: the newest
+/// painted frame and each frame painted since `drawn_since` drew
+/// `drawn_placement`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SteadyPlacement<Placement> {
+    /// What the frames drew.
+    drawn_placement: Placement,
+    /// When the first of those frames was painted.
+    drawn_since: Instant,
 }
 
 /// What the terminal shows of the notification center, as the last frame
@@ -547,6 +569,12 @@ pub struct Client {
     painted_notification_center: PaintedNotificationCenter,
     /// How far the selected card of the center was on the screen.
     read_card_rows: Option<ReadCardRows>,
+    /// The number and the layout of the toast the painted frames drew, or
+    /// `None` while the newest painted frame drew no toast.
+    steady_toast_placement: Option<SteadyPlacement<(u64, NotificationToastLayout)>>,
+    /// The layout and the card rows of the notification center the painted
+    /// frames drew, or `None` while the newest painted frame drew no center.
+    steady_center_placement: Option<SteadyPlacement<CenterPlacement>>,
     /// The read times of this terminal's input events, shared with its input
     /// thread: no input timer is judged at the clock while an event the thread
     /// read is still on its way.
@@ -581,6 +609,12 @@ pub struct Client {
     /// begins it sets it. Its release, the next left press, and every event
     /// that ends held gestures clear it.
     left_button_gesture: Option<LeftButtonGesture>,
+    /// The numbers of the `Copy` commands this viewer sent whose copy has not
+    /// arrived, oldest first, at most [`MAX_SENT_COPY_REQUEST_COUNT`]. A copy
+    /// that names one of them is the person's own copy.
+    sent_copy_request_ids: VecDeque<u64>,
+    /// The number the next `Copy` command of this viewer takes.
+    next_copy_request_id: u64,
     /// The floating pane move a grab-handle release sent, drawn ahead of the
     /// session until an applied frame names it, the session rejects it, or
     /// the session drops events.
@@ -656,9 +690,11 @@ pub struct Client {
     session_list_choice: Option<SessionListChoice>,
     /// What the list showed of that row.
     picked_session_list_row: Option<PickedSessionListRow>,
-    /// Whether `koshi actions run` may work the session list: the session runs
-    /// on this machine, and this viewer reaches what its account reaches.
-    is_session_list_requestable: bool,
+    /// Whether `koshi actions run` may open and work the screens that show this
+    /// terminal's own rows and cards, the session list and the notification
+    /// center: the session runs on this machine, and this viewer reaches what
+    /// its account reaches.
+    is_viewer_screen_requestable: bool,
     /// The prompt card this viewer shows at the bottom of its pane area,
     /// or `None` while it shows none. The attachment sets it while a paste
     /// upload asks or runs. It stays while the link to the session drops.
@@ -742,11 +778,15 @@ impl Client {
             pending_key_sequence: None,
             painted_notification_center: PaintedNotificationCenter::Absent,
             read_card_rows: None,
+            steady_toast_placement: None,
+            steady_center_placement: None,
             input_read_clock: Arc::default(),
             last_mouse_press: None,
             mouse_capture: None,
             unreleased_mouse_capture: None,
             left_button_gesture: None,
+            sent_copy_request_ids: VecDeque::new(),
+            next_copy_request_id: 0,
             sent_floating_pane_move: None,
             tabline_peek: None,
             server_label: None,
@@ -769,7 +809,7 @@ impl Client {
             session_list: None,
             session_list_choice: None,
             picked_session_list_row: None,
-            is_session_list_requestable: false,
+            is_viewer_screen_requestable: false,
             prompt_card: None,
             notification_history: NotificationHistory::from_client_id(client_id),
             queued_download_answers: Vec::new(),
@@ -1914,9 +1954,10 @@ impl Client {
         &self.notification_history
     }
 
-    /// Record whether `koshi actions run` may work the session list.
-    pub(crate) fn set_session_list_requestable(&mut self, is_requestable: bool) {
-        self.is_session_list_requestable = is_requestable;
+    /// Record whether `koshi actions run` may work the session list and the
+    /// notification center.
+    pub(crate) fn set_viewer_screen_requestable(&mut self, is_requestable: bool) {
+        self.is_viewer_screen_requestable = is_requestable;
     }
 
     /// Record whether the session runs on this viewer's machine

@@ -1730,6 +1730,18 @@ fn a_grant_past_its_end_has_no_time_left() {
 }
 
 #[test]
+fn a_grant_ends_at_its_end_time_and_a_grant_with_no_end_never_ends() {
+    let grant_period = build_grant_period(Some(build_system_time_at_seconds(130)));
+
+    assert_eq!(
+        [129, 130, 131]
+            .map(|seconds| grant_period.has_ended_at(build_system_time_at_seconds(seconds))),
+        [false, true, true]
+    );
+    assert!(!build_grant_period(None).has_ended_at(build_system_time_at_seconds(1_000_000)));
+}
+
+#[test]
 fn a_grant_with_no_end_has_no_access_term() {
     assert_eq!(
         build_grant_period(None).compute_access_term(build_system_time_at_seconds(120)),

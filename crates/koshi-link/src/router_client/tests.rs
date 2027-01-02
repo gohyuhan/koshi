@@ -8,6 +8,7 @@
 use super::*;
 use koshi_ipc::router::ROUTER_PROTOCOL_VERSION;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -844,21 +845,14 @@ fn a_refused_restart_reports_the_reason_the_router_gave() {
 /// `0.0.0.0:7654` read from `/home/user/.config/koshi/koshi.kdl`, remote
 /// access on and listening, and a fixed fingerprint.
 fn build_remote_status_result(remote_connection_count: u32) -> RouterResult {
-    RouterResult::RemoteStatus {
-        remote_listen_address: Some(std::net::SocketAddr::from(([0, 0, 0, 0], 7654))),
-        config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
-        is_remote_access_enabled: true,
-        is_listening: true,
-        closed_reason: None,
-        address_watch_error: None,
-        certificate_fingerprint: Some("aa".repeat(32).into()),
+    RouterResult::RemoteStatus(Box::new(build_expected_remote_access_status(
         remote_connection_count,
-    }
+    )))
 }
 
 /// The status [`build_remote_status_result`] carries for
 /// `remote_connection_count`.
-fn build_expected_remote_access_status(remote_connection_count: usize) -> RemoteAccessStatus {
+fn build_expected_remote_access_status(remote_connection_count: u32) -> RemoteAccessStatus {
     RemoteAccessStatus {
         remote_listen_address: Some(std::net::SocketAddr::from(([0, 0, 0, 0], 7654))),
         config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
@@ -868,6 +862,7 @@ fn build_expected_remote_access_status(remote_connection_count: usize) -> Remote
         address_watch_error: None,
         certificate_fingerprint: Some("aa".repeat(32)),
         remote_connection_count,
+        waiting_edit_counts: Some(Vec::new()),
     }
 }
 
@@ -1513,7 +1508,8 @@ fn a_claimed_create_the_router_refused_is_not_sent_again_after_a_stop() {
 /// advertising it, and serve one caller on a thread of its own: answer its
 /// Hello with `hello_result`, answer a `CreateSession` with `Created` naming
 /// `created_session_id`, answer nothing else, and read every request until the
-/// caller closes the connection. Hands back the kind of each request read.
+/// caller closes the connection or an answer cannot be written to it. Hands
+/// back the kind of each request read.
 fn spawn_router_answering_create(
     runtime_directory: &Path,
     hello_result: RouterResult,
@@ -1538,15 +1534,17 @@ fn spawn_router_answering_create(
                 }
                 _ => None,
             };
-            if let Some(answer_result) = answer_result {
-                router_connection
-                    .send(&RouterResponse {
-                        request_id: Some(router_request.request_id),
-                        answer_result,
-                    })
-                    .expect("send the reply");
-            }
             request_kinds.push(router_request.request_kind);
+            let Some(answer_result) = answer_result else {
+                continue;
+            };
+            let send_result = router_connection.send(&RouterResponse {
+                request_id: Some(router_request.request_id),
+                answer_result,
+            });
+            if send_result.is_err() {
+                break;
+            }
         }
         request_kinds
     })

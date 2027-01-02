@@ -177,7 +177,12 @@ impl Server {
             })
             .unwrap_or_default();
         if !copied_text.is_empty() {
-            self.copy_to_clipboard(client_id, command_args.pane_id, copied_text);
+            self.copy_to_clipboard(
+                client_id,
+                command_args.pane_id,
+                copied_text,
+                command_args.copy_request_id,
+            );
         }
         Ok(self.commit_events(command_id, Vec::new()))
     }

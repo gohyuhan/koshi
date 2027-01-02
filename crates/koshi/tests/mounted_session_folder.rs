@@ -77,10 +77,17 @@ impl Laptop {
     }
 
     fn assert_folder_opens(&self) {
+        self.assert_folder_opens_with_waiting_edits(0);
+    }
+
+    /// Ask the router to open the folder of desk, and check that it answers
+    /// with the mount path and `waiting_edit_count`.
+    fn assert_folder_opens_with_waiting_edits(&self, waiting_edit_count: u32) {
         assert_eq!(
             self.open_folder(),
             RouterResult::SessionFolderOpened {
-                mount_path: self.get_mount_path()
+                mount_path: self.get_mount_path(),
+                waiting_edit_count,
             }
         );
     }
@@ -1407,12 +1414,51 @@ fn a_large_file_reads_and_saves_with_the_same_bytes() {
 
 #[test]
 #[ignore = "mounts a folder: needs fusermount3 on Linux"]
-fn a_file_of_the_viewer_s_own_system_stays_on_the_viewer() {
-    let system_file_names: &[&str] = if cfg!(target_os = "macos") {
-        &["._notes.txt", ".DS_Store"]
-    } else {
+fn a_file_with_the_name_of_another_system_s_own_file_reaches_desk() {
+    let file_names: &[&str] = if cfg!(target_os = "macos") {
         &["Thumbs.db", "desktop.ini"]
+    } else {
+        &["._notes.txt", ".DS_Store", "Thumbs.db", "desktop.ini"]
     };
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+
+    for file_name in file_names {
+        std::fs::write(mounted_folder.join(file_name), b"for desk").expect("the file is taken");
+    }
+
+    for file_name in file_names {
+        wait_for_value(&Some(b"for desk".to_vec()), || {
+            std::fs::read(subject_folder.join(file_name)).ok()
+        });
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "mounts a folder"]
+fn a_file_that_desk_has_under_a_macos_system_name_shows_desk_s_file() {
+    let test_session = start_session_folder_test_session();
+    let (subject_folder, _) = make_subject_folder(&test_session);
+    write_file(&subject_folder.join(".DS_Store"), b"tracked by git");
+    let laptop = Laptop::start(&test_session);
+    laptop.assert_folder_opens();
+    let mounted_folder = laptop.resolve_mounted_path(&subject_folder);
+
+    assert_eq!(
+        std::fs::read(mounted_folder.join(".DS_Store")).expect("the file of desk reads"),
+        b"tracked by git"
+    );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "mounts a folder"]
+fn a_file_of_the_viewer_s_own_system_stays_on_the_viewer() {
+    let system_file_names: &[&str] = &["._notes.txt", ".DS_Store"];
     let test_session = start_session_folder_test_session();
     let (subject_folder, _) = make_subject_folder(&test_session);
     let laptop = Laptop::start(&test_session);
@@ -1435,12 +1481,10 @@ fn a_file_of_the_viewer_s_own_system_stays_on_the_viewer() {
         );
     }
     assert_eq!(list_entry_names(&subject_folder), ["report.txt"]);
-    if cfg!(target_os = "macos") {
-        assert!(laptop
-            .get_mount_path()
-            .join(".metadata_never_index")
-            .exists());
-    }
+    assert!(laptop
+        .get_mount_path()
+        .join(".metadata_never_index")
+        .exists());
 }
 
 #[test]
@@ -1867,6 +1911,35 @@ fn a_new_router_opens_the_folder_of_a_saved_file_that_waits_with_desk_away() {
     wait_for_value(&Some(b"saved with desk away".to_vec()), || {
         std::fs::read(&mounted_file).ok()
     });
+    laptop.assert_folder_opens_with_waiting_edits(1);
+    let RouterResult::RemoteStatus(remote_access_status) = send_router_request(
+        &mut connect_to_router(&laptop.runtime_directory),
+        RouterRequestKind::RemoteStatus,
+    ) else {
+        panic!("the router answers its remote status");
+    };
+    assert_eq!(
+        remote_access_status.waiting_edit_counts,
+        Some(vec![koshi_ipc::session_folder::FolderWaitingEditCount {
+            folder_name: "desk".to_string(),
+            waiting_edit_count: 1,
+        }])
+    );
+    let folder_output = build_koshi_command_at(
+        Path::new(env!("CARGO_BIN_EXE_koshi")),
+        &laptop.home_directory,
+    )
+    .args(["folder", "desk"])
+    .output()
+    .expect("koshi runs");
+    assert_eq!(
+        String::from_utf8_lossy(&folder_output.stdout),
+        format!("{}\n", laptop.get_mount_path().display())
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&folder_output.stderr),
+        "1 edit waits for desk. Each terminal attached to desk shows a card for it.\n"
+    );
 }
 
 /// The names of `folder_path` are refused when the folder opens.

@@ -185,8 +185,8 @@ fn tls_handshake_closed_display_names_the_address_every_cause_and_the_next_step(
         ipc_error.to_string(),
         "the connection to laptop.local:7654 closed during the TLS handshake. a koshi server \
          closes a connection this way when it restarts or stops, when 64 others wait to \
-         present a secret, and when the address it comes from opened, in 60 seconds, 10 that \
-         were not admitted or more than 60 from another koshi release. dial again in 60 seconds. if it keeps happening, run `koshi \
+         present a secret and the address it comes from holds the most of them, and when the address it comes from opened, in 60 seconds, 10 that \
+         were not admitted or more than 60 from another koshi release with no valid secret. dial again in 60 seconds. if it keeps happening, run `koshi \
          doctor` on that machine to check that koshi serves that port"
     );
 }

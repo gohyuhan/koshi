@@ -81,6 +81,7 @@ use std::ops::Deref;
 use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 #[cfg(windows)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -119,7 +120,8 @@ use windows_sys::Win32::Foundation::{
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    ConvertSidToStringSidW, GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
+    SE_KERNEL_OBJECT,
 };
 #[cfg(windows)]
 use windows_sys::Win32::Security::{
@@ -3713,8 +3715,8 @@ fn format_process_user_sid(process_handle: HANDLE) -> Result<String, IpcError> {
 
 /// Report whether the pipe that `pipe_handle` is an end of is owned by this
 /// process's user, or by the owner this process's token gives the objects it
-/// creates: the Administrators group for an elevated administrator. The
-/// handle needs `READ_CONTROL`, which [`PIPE_CALLER_ACCESS`] holds.
+/// creates ([`is_own_owner_sid`]). The handle needs `READ_CONTROL`, which
+/// [`PIPE_CALLER_ACCESS`] holds.
 ///
 /// # Errors
 /// The failure `GetSecurityInfo` reports for the pipe's owner, or the failure
@@ -3743,13 +3745,28 @@ fn is_pipe_owned_by_own_user(pipe_handle: &OwnedHandle) -> Result<bool, IpcError
         )));
     }
     let _pipe_security_descriptor_allocation = LocalAllocation(pipe_security_descriptor);
+    // SAFETY: `owner_sid` points into the descriptor that
+    // `_pipe_security_descriptor_allocation` keeps alive.
+    unsafe { is_own_owner_sid(owner_sid) }
+}
+
+/// Report whether `owner_sid` is this process's user, or the owner this
+/// process's token gives the objects it creates: the Administrators group for
+/// an elevated administrator.
+///
+/// # Safety
+/// `owner_sid` points to a valid SID for the length of the call.
+///
+/// # Errors
+/// The failure of reading this process's token.
+#[cfg(windows)]
+unsafe fn is_own_owner_sid(owner_sid: PSID) -> Result<bool, IpcError> {
     // SAFETY: `GetCurrentProcess` takes no arguments and gives a pseudo handle
     // that needs no closing.
     let own_process_handle = unsafe { GetCurrentProcess() };
     let user_token_buffer = read_token_information_buffer(own_process_handle, TokenUser)?;
-    // SAFETY: `owner_sid` points into the descriptor that
-    // `_pipe_security_descriptor_allocation` keeps alive, and
-    // `user_token_buffer` was filled for `TokenUser`.
+    // SAFETY: the caller keeps `owner_sid` valid, and `user_token_buffer` was
+    // filled for `TokenUser`.
     if unsafe {
         EqualSid(
             owner_sid,
@@ -3760,9 +3777,8 @@ fn is_pipe_owned_by_own_user(pipe_handle: &OwnedHandle) -> Result<bool, IpcError
         return Ok(true);
     }
     let owner_token_buffer = read_token_information_buffer(own_process_handle, TokenOwner)?;
-    // SAFETY: `owner_sid` points into the descriptor that
-    // `_pipe_security_descriptor_allocation` keeps alive, and
-    // `owner_token_buffer` was filled for `TokenOwner`.
+    // SAFETY: the caller keeps `owner_sid` valid, and `owner_token_buffer` was
+    // filled for `TokenOwner`.
     let is_default_owner = unsafe {
         EqualSid(
             owner_sid,
@@ -3770,6 +3786,57 @@ fn is_pipe_owned_by_own_user(pipe_handle: &OwnedHandle) -> Result<bool, IpcError
         )
     };
     Ok(is_default_owner != 0)
+}
+
+/// Report whether this process's user owns the file or folder at
+/// `entry_path`. A symbolic link at `entry_path` is read itself on Unix, and
+/// the caller passes no link on Windows.
+///
+/// - Unix: the entry's owner uid equals the effective uid.
+/// - Windows: the entry's owner SID is this process's user, or the owner this
+///   process's token gives the objects it creates, as `is_own_owner_sid` checks.
+///
+/// # Errors
+/// The entry cannot be read, or this process's token cannot be read.
+pub fn is_entry_owned_by_own_user(entry_path: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let entry_metadata = std::fs::symlink_metadata(entry_path)?;
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
+        let effective_user_id = unsafe { libc::geteuid() };
+        Ok(entry_metadata.uid() == effective_user_id)
+    }
+    #[cfg(windows)]
+    {
+        let wide_entry_path = U16CString::from_os_str(entry_path.as_os_str())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the path holds a NUL"))?;
+        let mut owner_sid: PSID = std::ptr::null_mut();
+        let mut entry_security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `wide_entry_path` ends in NUL and lives across the call, and
+        // each out pointer is a writable local or NULL.
+        let lookup_status = unsafe {
+            GetNamedSecurityInfoW(
+                wide_entry_path.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut entry_security_descriptor,
+            )
+        };
+        if lookup_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(lookup_status as i32));
+        }
+        let _entry_security_descriptor_allocation = LocalAllocation(entry_security_descriptor);
+        // SAFETY: `owner_sid` points into the descriptor that
+        // `_entry_security_descriptor_allocation` keeps alive.
+        unsafe { is_own_owner_sid(owner_sid) }
+            .map_err(|token_error| io::Error::other(token_error.to_string()))
+    }
 }
 
 /// Memory a Windows function allocated for its caller. Dropping it frees the

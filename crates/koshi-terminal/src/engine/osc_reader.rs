@@ -58,7 +58,7 @@
 
 use std::mem;
 
-use koshi_core::clipboard::push_clipboard_target;
+use koshi_core::clipboard::ClipboardTargets;
 
 use super::clipboard_copy::{ClipboardCopy, ClipboardCopyLimit, ClipboardRead};
 use super::{CANCEL_BYTE, ESCAPE_BYTE, OSC_BUFFER_BYTE_CAPACITY, SUBSTITUTE_BYTE};
@@ -109,16 +109,16 @@ enum OscReaderState {
         has_skipped_byte: bool,
     },
     /// In the targets field of a copy.
-    ClipboardTargets { clipboard_targets: String },
+    ClipboardTargets { clipboard_targets: ClipboardTargets },
     /// In the payload of a copy.
     ClipboardPayload {
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         payload_bytes: Vec<u8>,
     },
     /// After an `ESC` in the payload of a copy. `has_skipped_byte` is set
     /// once a byte the reader skips came after the `ESC`.
     ClipboardPayloadEscape {
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         payload_bytes: Vec<u8>,
         has_skipped_byte: bool,
     },
@@ -504,7 +504,7 @@ impl OscReader {
     /// the number of an [`OscTextCommand`], and makes every other command
     /// skipped. A fifth command number byte makes the command skipped. In the
     /// targets field, `;` opens the payload, and every other byte goes through
-    /// [`push_clipboard_target`].
+    /// [`ClipboardTargets::push_target_byte`].
     fn advance_command_content(
         &self,
         command_state: OscReaderState,
@@ -521,7 +521,7 @@ impl OscReader {
                         &command_number_bytes[..command_number_byte_count];
                     if read_command_number_bytes == CLIPBOARD_COMMAND_NUMBER_BYTES {
                         return OscReaderState::ClipboardTargets {
-                            clipboard_targets: String::new(),
+                            clipboard_targets: ClipboardTargets::default(),
                         };
                     }
                     if read_command_number_bytes == PROGRAM_STATUS_COMMAND_NUMBER_BYTES
@@ -559,7 +559,7 @@ impl OscReader {
                         payload_bytes: Vec::new(),
                     };
                 }
-                push_clipboard_target(&mut clipboard_targets, terminal_byte);
+                clipboard_targets.push_target_byte(terminal_byte);
                 OscReaderState::ClipboardTargets { clipboard_targets }
             }
             other_state => other_state,
@@ -603,7 +603,7 @@ impl OscReader {
     /// Keep the read that a payload of `?` asks for, and the copy that any
     /// other payload gives when the reader keeps copies and the payload gives
     /// one.
-    fn finish_clipboard_copy(&mut self, clipboard_targets: String, payload_bytes: &[u8]) {
+    fn finish_clipboard_copy(&mut self, clipboard_targets: ClipboardTargets, payload_bytes: &[u8]) {
         if payload_bytes == b"?" {
             self.clipboard_reads
                 .push(ClipboardRead { clipboard_targets });
