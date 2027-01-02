@@ -193,7 +193,6 @@ struct PendingRename {
     new_entry_name: String,
     from_path_names: Vec<String>,
     to_path_names: Vec<String>,
-    replaced_entry_id: Option<u64>,
     /// The attributes of the entry that the rename call names as the source.
     source_attributes: FileServiceAttributes,
     replaced_spool_file_numbers: Vec<u64>,
@@ -4657,12 +4656,9 @@ impl SessionFolder {
             if !has_both_paths {
                 continue;
             }
-            let replaced_entry_id =
-                lock(&self.shared.id_table).find_entry_id(new_parent_entry_id, new_entry_name);
             let rename_ids = RenameIds {
                 entry_id,
                 new_parent_entry_id,
-                replaced_entry_id,
             };
             let mut sent_rename = None;
             let rename_result = self.run_rename(
@@ -4802,7 +4798,6 @@ impl SessionFolder {
                 new_entry_name: to_path_names.last().cloned().unwrap_or_default(),
                 from_path_names: from_path_names.to_vec(),
                 to_path_names: to_path_names.to_vec(),
-                replaced_entry_id: rename_ids.replaced_entry_id,
                 source_attributes,
                 replaced_spool_file_numbers: shared
                     .spool
@@ -6064,7 +6059,6 @@ impl SharedSessionFolder {
                 pending_rename.entry_id,
                 pending_rename.new_parent_entry_id,
                 &pending_rename.new_entry_name,
-                pending_rename.replaced_entry_id,
             ) {
                 Ok(()) | Err(SessionFolderError::StaleEntryId) => {}
                 Err(move_error) => return Err(move_error),
@@ -6390,7 +6384,6 @@ impl SharedSessionFolder {
             pending_rename.entry_id,
             pending_rename.new_parent_entry_id,
             &pending_rename.new_entry_name,
-            pending_rename.replaced_entry_id,
         )?;
         self.settle_renamed_served_file(
             &pending_rename.to_path_names,
@@ -6455,21 +6448,18 @@ impl SharedSessionFolder {
         }
     }
 
-    /// Move `entry_id` in the id table, remove a replaced id with its
-    /// descendants, delete their exclusive-create verifiers, and persist
-    /// the operations.
+    /// Move `entry_id` in the id table, delete the exclusive-create verifiers
+    /// of every removed id, and persist the operations.
     fn move_entry_id(
         &self,
         entry_id: u64,
         new_parent_entry_id: u64,
         new_entry_name: &str,
-        replaced_entry_id: Option<u64>,
     ) -> Result<(), SessionFolderError> {
         self.id_table_store.move_entry_id(
             entry_id,
             new_parent_entry_id,
             new_entry_name,
-            replaced_entry_id,
             |removed_entry_ids| {
                 for removed_entry_id in removed_entry_ids {
                     self.remove_exclusive_create_verifier(*removed_entry_id);
@@ -7463,7 +7453,7 @@ impl SessionFolder {
     }
 
     /// Keep `served_attributes` as the served version of the file at
-    /// `path_names` ([`IdTable::record_served_file`]): the version whose
+    /// `path_names` ([`IdTableStore::record_served_file`]): the version whose
     /// bytes a read that used no local edit gave. `None` keeps nothing.
     fn record_served_read(
         &self,
@@ -7584,13 +7574,11 @@ impl SessionFolder {
     }
 }
 
-/// The ids of one rename: the entry that moves, the folder that takes it, and
-/// the entry that it replaces.
+/// The ids of one rename: the entry that moves and the folder that takes it.
 #[derive(Clone, Copy)]
 struct RenameIds {
     entry_id: u64,
     new_parent_entry_id: u64,
-    replaced_entry_id: Option<u64>,
 }
 
 /// How long a change waits for the changes before it.

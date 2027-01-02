@@ -38,9 +38,12 @@ fn assign_path_names(store: &IdTableStore, names: &[&str]) -> u64 {
 }
 
 fn encode_raw_frame(payload: &[u8]) -> Vec<u8> {
+    let payload_length_bytes = (payload.len() as u32).to_le_bytes();
+    let header_checksum = compute_journal_header_checksum(&payload_length_bytes);
     let mut frame_bytes = Vec::new();
     frame_bytes.extend_from_slice(&JOURNAL_FRAME_MAGIC);
-    frame_bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame_bytes.extend_from_slice(&payload_length_bytes);
+    frame_bytes.extend_from_slice(&header_checksum.to_le_bytes());
     frame_bytes.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
     frame_bytes.extend_from_slice(payload);
     frame_bytes
@@ -160,6 +163,24 @@ fn reopen_truncates_a_torn_tail_and_keeps_whole_frames() {
             unix_mode: 0o644,
         })
     );
+}
+
+#[test]
+fn reopen_rejects_a_corrupted_frame_length_without_rewriting_the_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ids_file_path, store) = open_test_store(&directory);
+    assign_path_names(&store, &["notes.txt"]);
+    drop(store);
+    let mut file_bytes = fs::read(&ids_file_path).unwrap();
+    file_bytes[JOURNAL_FRAME_PAYLOAD_LENGTH_OFFSET] ^= 0xff;
+    fs::write(&ids_file_path, &file_bytes).unwrap();
+
+    let open_error = match IdTableStore::open(&ids_file_path) {
+        Ok(_) => panic!("a corrupt header must not open"),
+        Err(open_error) => open_error,
+    };
+    assert_eq!(open_error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(&ids_file_path).unwrap(), file_bytes);
 }
 
 #[test]
@@ -378,13 +399,7 @@ fn moving_an_entry_keeps_its_id_and_served_version_under_the_new_path() {
     let new_path_names = make_path_names(&["target", "notes.txt"]);
     store.record_served_file(&old_path_names, &make_file_attributes("version-1"));
     store
-        .move_entry_id(
-            notes_entry_id,
-            target_folder_entry_id,
-            "notes.txt",
-            None,
-            |_| {},
-        )
+        .move_entry_id(notes_entry_id, target_folder_entry_id, "notes.txt", |_| {})
         .unwrap();
     assert_eq!(
         store.resolve_entry_path_names(notes_entry_id).unwrap(),
@@ -434,7 +449,6 @@ fn moving_an_entry_over_another_removes_the_replaced_subtree() {
             source_entry_id,
             ROOT_ENTRY_ID,
             "target.txt",
-            Some(target_entry_id),
             |removed_entry_ids| callback_removed_ids.extend_from_slice(removed_entry_ids),
         )
         .unwrap();
@@ -462,7 +476,7 @@ fn moving_an_entry_to_its_own_path_changes_nothing() {
     let (ids_file_path, store) = open_test_store(&directory);
     let notes_entry_id = assign_path_names(&store, &["notes.txt"]);
     store
-        .move_entry_id(notes_entry_id, ROOT_ENTRY_ID, "notes.txt", None, |_| {})
+        .move_entry_id(notes_entry_id, ROOT_ENTRY_ID, "notes.txt", |_| {})
         .unwrap();
     drop(store);
     let reopened = IdTableStore::open(&ids_file_path).unwrap();
@@ -562,6 +576,22 @@ fn forgetting_a_served_version_persists_across_reopen() {
     drop(store);
     let reopened = IdTableStore::open(&ids_file_path).unwrap();
     assert_eq!(reopened.find_served_file(&notes_path_names), None);
+}
+
+#[test]
+fn removing_a_subtree_runs_its_callback_only_after_the_removal_persists() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ids_file_path, store) = open_test_store(&directory);
+    let notes_entry_id = assign_path_names(&store, &["notes.txt"]);
+    fs::remove_file(&ids_file_path).unwrap();
+    fs::create_dir(&ids_file_path).unwrap();
+    lock_mutex(&store.journal).append_file = None;
+    let mut callback_was_called = false;
+    assert!(matches!(
+        store.remove_entry_subtree(notes_entry_id, |_| callback_was_called = true),
+        Err(SessionFolderError::StateFolder(_))
+    ));
+    assert!(!callback_was_called);
 }
 
 #[test]
@@ -776,6 +806,136 @@ fn failed_append_open_and_snapshot_leave_the_store_in_a_fatal_error_state() {
 }
 
 #[test]
+fn a_failed_snapshot_replace_sync_keeps_later_id_writes_on_the_replaced_journal() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ids_file_path, store) = open_test_store(&directory);
+    let notes_entry_id = assign_path_names(&store, &["notes.txt"]);
+    let notes_path_names = make_path_names(&["notes.txt"]);
+    store.record_served_file(&notes_path_names, &make_file_attributes("version-1"));
+    {
+        let mut journal = lock_mutex(&store.journal);
+        journal.fail_next_append_write = true;
+        journal.fail_next_snapshot_write_after_replace = true;
+    }
+    assert!(matches!(
+        store.assign_entry_ids(ROOT_ENTRY_ID, &make_path_names(&["other.txt"])),
+        Err(SessionFolderError::StateFolder(_))
+    ));
+    assert_eq!(store.state_error(), None);
+    let other_entry_id = store
+        .shared_table()
+        .lock()
+        .unwrap()
+        .find_entry_id(ROOT_ENTRY_ID, "other.txt")
+        .expect("the replacement snapshot holds the other entry");
+    assert_eq!(other_entry_id, 3);
+    let later_entry_id = store
+        .assign_entry_ids(ROOT_ENTRY_ID, &make_path_names(&["later.txt"]))
+        .expect("the later entry assigns")[0];
+    assert_eq!(later_entry_id, 4);
+    drop(store);
+    let reopened = IdTableStore::open(&ids_file_path).unwrap();
+    let reopened_table = reopened.shared_table();
+    let reopened_table = reopened_table.lock().unwrap();
+    assert_eq!(
+        reopened_table.find_entry_id(ROOT_ENTRY_ID, "notes.txt"),
+        Some(notes_entry_id)
+    );
+    assert_eq!(
+        reopened_table.find_entry_id(ROOT_ENTRY_ID, "other.txt"),
+        Some(other_entry_id)
+    );
+    assert_eq!(
+        reopened_table.find_entry_id(ROOT_ENTRY_ID, "later.txt"),
+        Some(later_entry_id)
+    );
+    drop(reopened_table);
+    assert_eq!(
+        reopened
+            .find_served_file(&notes_path_names)
+            .unwrap()
+            .file_version,
+        "version-1"
+    );
+}
+
+#[test]
+fn a_failed_snapshot_replace_sync_during_compaction_keeps_later_id_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ids_file_path, store) = open_test_store(&directory);
+    let notes_entry_id = assign_path_names(&store, &["notes.txt"]);
+    {
+        let mut journal = lock_mutex(&store.journal);
+        journal.stored_operation_count = 100_000;
+        journal.fail_next_snapshot_write_after_replace = true;
+    }
+    let other_entry_id = store
+        .assign_entry_ids(ROOT_ENTRY_ID, &make_path_names(&["other.txt"]))
+        .expect("the other entry assigns")[0];
+    assert_eq!(other_entry_id, 3);
+    assert_eq!(store.state_error(), None);
+    let later_entry_id = store
+        .assign_entry_ids(ROOT_ENTRY_ID, &make_path_names(&["later.txt"]))
+        .expect("the later entry assigns")[0];
+    assert_eq!(later_entry_id, 4);
+    drop(store);
+    let reopened = IdTableStore::open(&ids_file_path).unwrap();
+    let reopened_table = reopened.shared_table();
+    let reopened_table = reopened_table.lock().unwrap();
+    assert_eq!(
+        reopened_table.find_entry_id(ROOT_ENTRY_ID, "notes.txt"),
+        Some(notes_entry_id)
+    );
+    assert_eq!(
+        reopened_table.find_entry_id(ROOT_ENTRY_ID, "other.txt"),
+        Some(other_entry_id)
+    );
+    assert_eq!(
+        reopened_table.find_entry_id(ROOT_ENTRY_ID, "later.txt"),
+        Some(later_entry_id)
+    );
+}
+
+#[test]
+fn a_failed_snapshot_replace_sync_during_a_served_version_rewrite_keeps_later_id_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (ids_file_path, store) = open_test_store(&directory);
+    let notes_entry_id = assign_path_names(&store, &["notes.txt"]);
+    let notes_path_names = make_path_names(&["notes.txt"]);
+    {
+        let mut journal = lock_mutex(&store.journal);
+        journal.fail_next_append_write = true;
+        journal.fail_next_snapshot_write_after_replace = true;
+    }
+    store.record_served_file(&notes_path_names, &make_file_attributes("version-1"));
+    assert_eq!(store.state_error(), None);
+    let other_entry_id = store
+        .assign_entry_ids(ROOT_ENTRY_ID, &make_path_names(&["other.txt"]))
+        .expect("the other entry assigns")[0];
+    assert_eq!(other_entry_id, 3);
+    drop(store);
+    let reopened = IdTableStore::open(&ids_file_path).unwrap();
+    let reopened_table = reopened.shared_table();
+    let reopened_table = reopened_table.lock().unwrap();
+    assert_eq!(
+        reopened_table.find_entry_id(ROOT_ENTRY_ID, "notes.txt"),
+        Some(notes_entry_id)
+    );
+    assert_eq!(
+        reopened_table.find_entry_id(ROOT_ENTRY_ID, "other.txt"),
+        Some(other_entry_id)
+    );
+    drop(reopened_table);
+    assert_eq!(
+        reopened
+            .find_served_file(&notes_path_names)
+            .unwrap()
+            .file_version,
+        "version-1"
+    );
+}
+
+#[test]
 fn resolving_a_path_touches_the_entry_and_its_ancestors() {
     let mut table = IdTable::new_empty();
     let (folder_entry_id, _) = table
@@ -806,9 +966,112 @@ fn least_recently_used_leaf_skips_entries_with_live_children() {
     table.insert_record(2, ROOT_ENTRY_ID, "docs");
     table.insert_record(3, 2, "notes.txt");
     table.insert_record(4, ROOT_ENTRY_ID, "other.txt");
-    assert_eq!(table.least_recently_used_leaf_id(), Some(3));
+    assert_eq!(
+        table.least_recently_used_leaf_id_outside_entry_ancestors(ROOT_ENTRY_ID),
+        Some(3)
+    );
     table.touch_entry(3);
-    assert_eq!(table.least_recently_used_leaf_id(), Some(4));
+    assert_eq!(
+        table.least_recently_used_leaf_id_outside_entry_ancestors(ROOT_ENTRY_ID),
+        Some(4)
+    );
+}
+
+#[test]
+fn least_recently_used_leaf_skips_the_parent_and_its_ancestors() {
+    let mut table = IdTable::new_empty();
+    table.insert_record(2, ROOT_ENTRY_ID, "docs");
+    table.insert_record(3, 2, "notes.txt");
+    table.touch_entry(3);
+    assert_eq!(
+        table.least_recently_used_leaf_id_outside_entry_ancestors(3),
+        None
+    );
+    table.insert_record(4, ROOT_ENTRY_ID, "other.txt");
+    assert_eq!(
+        table.least_recently_used_leaf_id_outside_entry_ancestors(3),
+        Some(4)
+    );
+}
+
+#[test]
+fn moving_an_entry_rejects_a_missing_parent_itself_and_a_descendant() {
+    let mut table = IdTable::new_empty();
+    table.assign_entry_id(ROOT_ENTRY_ID, "docs");
+    let child_id = table.assign_entry_id(2, "notes.txt");
+    assert!(table
+        .move_entry_id_with_operations(2, 999, "notes.txt")
+        .is_none());
+    assert!(table
+        .move_entry_id_with_operations(2, 2, "notes.txt")
+        .is_none());
+    assert!(table
+        .move_entry_id_with_operations(2, child_id, "notes.txt")
+        .is_none());
+    assert_eq!(
+        table.get_path_names(child_id),
+        Some(make_path_names(&["docs", "notes.txt"]))
+    );
+}
+
+#[test]
+fn reopen_rejects_an_insert_of_entry_id_u64_max() {
+    let directory = tempfile::tempdir().unwrap();
+    let ids_file_path = directory.path().join("ids");
+    let snapshot = SnapshotFrame {
+        records: vec![SnapshotRecord {
+            entry_id: ROOT_ENTRY_ID,
+            parent_entry_id: ROOT_ENTRY_ID,
+            entry_name: String::new(),
+        }],
+        served_files: Vec::new(),
+        next_entry_id: 2,
+    };
+    let mut frame_bytes = encode_journal_frame(JournalFrameBody::Snapshot(snapshot)).unwrap();
+    let commit_frame = encode_journal_frame(JournalFrameBody::Commit {
+        operations: vec![JournalOperation::InsertRecord {
+            entry_id: u64::MAX,
+            parent_entry_id: ROOT_ENTRY_ID,
+            entry_name: "notes.txt".to_string(),
+        }],
+    })
+    .unwrap();
+    frame_bytes.extend_from_slice(&commit_frame);
+    fs::write(&ids_file_path, frame_bytes).unwrap();
+    let open_error = match IdTableStore::open(&ids_file_path) {
+        Ok(_) => panic!("an insert of u64::MAX must not open"),
+        Err(open_error) => open_error,
+    };
+    assert_eq!(open_error.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn reopen_rejects_a_snapshot_with_entry_id_u64_max() {
+    let directory = tempfile::tempdir().unwrap();
+    let ids_file_path = directory.path().join("ids");
+    let snapshot = SnapshotFrame {
+        records: vec![
+            SnapshotRecord {
+                entry_id: ROOT_ENTRY_ID,
+                parent_entry_id: ROOT_ENTRY_ID,
+                entry_name: String::new(),
+            },
+            SnapshotRecord {
+                entry_id: u64::MAX,
+                parent_entry_id: ROOT_ENTRY_ID,
+                entry_name: "notes.txt".to_string(),
+            },
+        ],
+        served_files: Vec::new(),
+        next_entry_id: u64::MAX,
+    };
+    let snapshot_frame = encode_journal_frame(JournalFrameBody::Snapshot(snapshot)).unwrap();
+    fs::write(&ids_file_path, snapshot_frame).unwrap();
+    let open_error = match IdTableStore::open(&ids_file_path) {
+        Ok(_) => panic!("a snapshot entry of u64::MAX must not open"),
+        Err(open_error) => open_error,
+    };
+    assert_eq!(open_error.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]

@@ -544,7 +544,7 @@ pub(crate) fn map_unix_change_error(change_error: &io::Error) -> FileServiceRefu
         Some(libc::EXDEV) => FileServiceRefusal::CrossDevice,
         Some(libc::EACCES | libc::EPERM) => FileServiceRefusal::PermissionDenied,
         Some(libc::ENOTDIR) => FileServiceRefusal::NotFolder,
-        Some(libc::ENOENT) => FileServiceRefusal::NotFound,
+        _ if super::is_vanished_entry_error(change_error) => FileServiceRefusal::NotFound,
         _ => FileServiceRefusal::IoError {
             error_detail: change_error.to_string(),
         },
@@ -2424,9 +2424,12 @@ fn set_mode_by_file_number(
         ),
         std::fs::Permissions::from_mode(unix_mode),
     )
-    .map_err(|mode_error| match mode_error.kind() {
-        io::ErrorKind::NotFound => FileServiceRefusal::Changed,
-        _ => map_unix_change_error(&mode_error),
+    .map_err(|mode_error| {
+        if super::is_vanished_entry_error(&mode_error) {
+            FileServiceRefusal::Changed
+        } else {
+            map_unix_change_error(&mode_error)
+        }
     })
 }
 

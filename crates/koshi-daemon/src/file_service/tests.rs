@@ -2931,3 +2931,48 @@ fn a_name_that_a_path_cannot_hold_leaves_the_rest_of_the_listing() {
     hidden_names.sort();
     assert_eq!(hidden_names, ["dev\\x2dfolder", "dev\\x2dport"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_missing_entry_maps_to_not_found_and_an_input_output_error_keeps_its_text() {
+    assert_eq!(
+        map_io_error_to_refusal(io::Error::from_raw_os_error(libc::ENOENT)),
+        FileServiceRefusal::NotFound
+    );
+    assert_eq!(
+        map_io_error_to_refusal(io::Error::from_raw_os_error(libc::EIO)),
+        FileServiceRefusal::IoError {
+            error_detail: io::Error::from_raw_os_error(libc::EIO).to_string(),
+        }
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_reclaimed_entry_on_macos_maps_to_not_found_in_every_mapping() {
+    let reclaimed_error = || io::Error::from_raw_os_error(libc::EBADF);
+    assert_eq!(
+        map_io_error_to_refusal(reclaimed_error()),
+        FileServiceRefusal::NotFound
+    );
+    assert_eq!(
+        refuse_for_open_error(reclaimed_error()),
+        FileServiceRefusal::NotFound
+    );
+    assert_eq!(
+        write::map_unix_change_error(&reclaimed_error()),
+        FileServiceRefusal::NotFound
+    );
+    assert!(build_folder_entry_outcome(b"gone.md".to_vec(), Err(reclaimed_error())).is_none());
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn a_bad_descriptor_error_off_macos_stays_an_input_output_error() {
+    assert_eq!(
+        map_io_error_to_refusal(io::Error::from_raw_os_error(libc::EBADF)),
+        FileServiceRefusal::IoError {
+            error_detail: io::Error::from_raw_os_error(libc::EBADF).to_string(),
+        }
+    );
+}

@@ -652,7 +652,7 @@ fn c_string_for_entry_name(entry_name: &str) -> Option<std::ffi::CString> {
 /// Map one open failure at a folder name to its refusal, as
 /// [`map_io_error_to_refusal`] maps it: `ELOOP` and `ENOTDIR` give
 /// `NotFolder`. The error detail names the OS error number, such as
-/// `Bad file descriptor (os error 9)`. Unix only.
+/// `Input/output error (os error 5)`. Unix only.
 #[cfg(unix)]
 fn refuse_for_open_error(open_error: io::Error) -> FileServiceRefusal {
     match open_error.raw_os_error() {
@@ -710,11 +710,14 @@ fn check_stored_name_unix(
         c_string_for_entry_name(requested_name).ok_or(FileServiceRefusal::InvalidName)?;
     let stored_name =
         koshi_link::stored_name::read_stored_name(parent_folder.as_raw_fd(), &entry_name_c_string)
-            .map_err(|read_error| match read_error.kind() {
-                io::ErrorKind::NotFound => FileServiceRefusal::NotFound,
-                _ => FileServiceRefusal::IoError {
-                    error_detail: read_error.to_string(),
-                },
+            .map_err(|read_error| {
+                if is_vanished_entry_error(&read_error) {
+                    FileServiceRefusal::NotFound
+                } else {
+                    FileServiceRefusal::IoError {
+                        error_detail: read_error.to_string(),
+                    }
+                }
             })?;
     if stored_name == *requested_name {
         Ok(())
@@ -2371,7 +2374,7 @@ fn build_folder_entry_outcome(
     let lossy_entry_name = |name_bytes: &[u8]| String::from_utf8_lossy(name_bytes).into_owned();
     let unix_entry_stat = match unix_entry_stat {
         Ok(unix_entry_stat) => unix_entry_stat,
-        Err(stat_error) if stat_error.kind() == io::ErrorKind::NotFound => return None,
+        Err(stat_error) if is_vanished_entry_error(&stat_error) => return None,
         Err(_) => {
             return Some(FolderEntryOutcome::Unrepresentable(lossy_entry_name(
                 &entry_name_bytes,
@@ -3798,11 +3801,26 @@ fn windows_open_verified_regular_file_at_with_share_mode(
     Ok((opened_file, opened_metadata))
 }
 
-/// Map one file system failure to its refusal. The error detail is the
-/// OS error text. It never holds a path.
+/// Whether `io_error` says that the entry the call named is gone: `ENOENT`,
+/// and on macOS `EBADF`. macOS answers `EBADF` to a call that reaches an
+/// entry whose file system node the kernel reclaimed, such as a file that
+/// another program deletes during the call.
+fn is_vanished_entry_error(io_error: &io::Error) -> bool {
+    #[cfg(target_os = "macos")]
+    if io_error.raw_os_error() == Some(libc::EBADF) {
+        return true;
+    }
+    io_error.kind() == io::ErrorKind::NotFound
+}
+
+/// Map one file system failure to its refusal. A gone entry, as
+/// [`is_vanished_entry_error`] reads it, gives `NotFound`. The error detail
+/// is the OS error text. It never holds a path.
 fn map_io_error_to_refusal(io_error: io::Error) -> FileServiceRefusal {
+    if is_vanished_entry_error(&io_error) {
+        return FileServiceRefusal::NotFound;
+    }
     match io_error.kind() {
-        io::ErrorKind::NotFound => FileServiceRefusal::NotFound,
         io::ErrorKind::PermissionDenied => FileServiceRefusal::PermissionDenied,
         _ => FileServiceRefusal::IoError {
             error_detail: io_error.to_string(),

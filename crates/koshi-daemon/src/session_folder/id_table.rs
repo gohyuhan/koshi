@@ -37,8 +37,18 @@ const JOURNAL_FRAME_MAGIC: [u8; 4] = *b"KID1";
 /// The journal frame format number.
 const IDS_JOURNAL_FORMAT_VERSION: u32 = 1;
 
-/// The bytes before a journal frame payload: magic, length, and checksum.
-const JOURNAL_FRAME_HEADER_BYTE_COUNT: usize = 12;
+/// The bytes before a journal frame payload: magic, payload length, header
+/// checksum, and payload checksum.
+const JOURNAL_FRAME_HEADER_BYTE_COUNT: usize = 16;
+
+/// The first byte of the journal frame payload length.
+const JOURNAL_FRAME_PAYLOAD_LENGTH_OFFSET: usize = 4;
+
+/// The first byte of the journal frame header checksum.
+const JOURNAL_FRAME_HEADER_CHECKSUM_OFFSET: usize = 8;
+
+/// The first byte of the journal frame payload checksum.
+const JOURNAL_FRAME_PAYLOAD_CHECKSUM_OFFSET: usize = 12;
 
 /// The version of a regular file whose bytes a read on this machine gave, or
 /// that the viewer's own last change left, with the length and the mode of that
@@ -56,7 +66,7 @@ pub(crate) struct ServedFile {
 #[serde(deny_unknown_fields)]
 struct JournalFrame {
     journal_format: u32,
-    body: JournalFrameBody,
+    frame_body: JournalFrameBody,
 }
 
 /// The body of one journal frame.
@@ -174,6 +184,10 @@ struct IdJournal {
     /// Test-only switch that makes the next snapshot rewrite fail.
     #[cfg(test)]
     fail_next_snapshot_write: bool,
+    /// Test-only switch that makes the next snapshot rewrite report a parent
+    /// directory sync failure after it replaces the directory entry.
+    #[cfg(test)]
+    fail_next_snapshot_write_after_replace: bool,
     /// Test-only switch that makes the next commit append fail.
     #[cfg(test)]
     fail_next_append_write: bool,
@@ -191,7 +205,7 @@ pub(crate) struct IdTableStore {
 
 impl IdTable {
     fn new_empty() -> IdTable {
-        let mut table = IdTable {
+        let mut id_table = IdTable {
             record_by_entry_id: HashMap::new(),
             entry_id_by_parent_and_name: HashMap::new(),
             child_entry_ids_by_parent_entry_id: HashMap::new(),
@@ -201,31 +215,36 @@ impl IdTable {
             entry_id_by_use_stamp: BTreeMap::new(),
             served_file_by_entry_id: HashMap::new(),
         };
-        table.insert_record(ROOT_ENTRY_ID, ROOT_ENTRY_ID, "");
-        table
+        id_table.insert_record(ROOT_ENTRY_ID, ROOT_ENTRY_ID, "");
+        id_table
     }
 
     /// Whether every record's parent chain reaches the root with no
     /// cycle and no unknown parent.
     fn has_rooted_parent_chains(&self) -> bool {
-        for entry_id in self.record_by_entry_id.keys() {
-            let mut current_entry_id = *entry_id;
-            let mut step_count = 0usize;
-            loop {
-                if current_entry_id == ROOT_ENTRY_ID {
-                    break;
-                }
-                let Some(record) = self.record_by_entry_id.get(&current_entry_id) else {
-                    return false;
-                };
-                current_entry_id = record.parent_entry_id;
-                step_count += 1;
-                if step_count > self.record_by_entry_id.len() {
-                    return false;
+        if !self.record_by_entry_id.contains_key(&ROOT_ENTRY_ID) {
+            return false;
+        }
+        let mut rooted_entry_ids: HashSet<u64> =
+            HashSet::with_capacity(self.record_by_entry_id.len());
+        let mut pending_parent_entry_ids = vec![ROOT_ENTRY_ID];
+        while let Some(parent_entry_id) = pending_parent_entry_ids.pop() {
+            if !rooted_entry_ids.insert(parent_entry_id) {
+                continue;
+            }
+            let Some(child_entry_ids) = self
+                .child_entry_ids_by_parent_entry_id
+                .get(&parent_entry_id)
+            else {
+                continue;
+            };
+            for child_entry_id in child_entry_ids {
+                if self.record_by_entry_id.contains_key(child_entry_id) {
+                    pending_parent_entry_ids.push(*child_entry_id);
                 }
             }
         }
-        true
+        rooted_entry_ids.len() == self.record_by_entry_id.len()
     }
 
     /// Drop every record and index entry.
@@ -315,6 +334,7 @@ impl IdTable {
     /// Stamp `entry_id` and every ancestor, in that order.
     pub(crate) fn touch_entry(&mut self, entry_id: u64) {
         let mut current_entry_id = entry_id;
+        let mut visited_entry_count = 0usize;
         loop {
             if let Some(previous_stamp) = self.use_stamp_by_entry_id.remove(&current_entry_id) {
                 self.entry_id_by_use_stamp.remove(&previous_stamp);
@@ -331,6 +351,10 @@ impl IdTable {
             let Some(record) = self.record_by_entry_id.get(&current_entry_id) else {
                 return;
             };
+            visited_entry_count += 1;
+            if visited_entry_count > self.record_by_entry_id.len() {
+                return;
+            }
             current_entry_id = record.parent_entry_id;
         }
     }
@@ -422,11 +446,10 @@ impl IdTable {
             return None;
         }
         let mut operations = Vec::new();
-        while self.record_by_entry_id.len() >= MAX_ENTRY_ID_COUNT {
+        if self.record_by_entry_id.len() >= MAX_ENTRY_ID_COUNT {
             self.touch_entry(parent_entry_id);
-            let Some(least_recently_used_leaf_id) = self.least_recently_used_leaf_id() else {
-                break;
-            };
+            let least_recently_used_leaf_id =
+                self.least_recently_used_leaf_id_outside_entry_ancestors(parent_entry_id)?;
             self.remove_record(least_recently_used_leaf_id);
             operations.push(JournalOperation::LeaveRecord {
                 left_entry_id: least_recently_used_leaf_id,
@@ -471,15 +494,38 @@ impl IdTable {
     /// with `new_entry_name`. The moved id keeps its served version. A
     /// different id at that name is removed with its descendants. Returns the
     /// removed ids and the journal operations, or `None` when `entry_id` is
-    /// the root or the table holds no such id.
+    /// the root, the table holds no such id, `new_parent_entry_id` is not a
+    /// record in the table, or `new_parent_entry_id` is `entry_id` or a
+    /// descendant of `entry_id`.
     fn move_entry_id_with_operations(
         &mut self,
         entry_id: u64,
         new_parent_entry_id: u64,
         new_entry_name: &str,
     ) -> Option<(Vec<u64>, Vec<JournalOperation>)> {
-        if entry_id == ROOT_ENTRY_ID || !self.record_by_entry_id.contains_key(&entry_id) {
+        if entry_id == ROOT_ENTRY_ID
+            || !self.record_by_entry_id.contains_key(&entry_id)
+            || !self.record_by_entry_id.contains_key(&new_parent_entry_id)
+        {
             return None;
+        }
+        let mut ancestor_entry_id = Some(new_parent_entry_id);
+        let mut visited_entry_count = 0usize;
+        while let Some(current_entry_id) = ancestor_entry_id {
+            if current_entry_id == entry_id {
+                return None;
+            }
+            if current_entry_id == ROOT_ENTRY_ID {
+                break;
+            }
+            visited_entry_count += 1;
+            if visited_entry_count > self.record_by_entry_id.len() {
+                return None;
+            }
+            ancestor_entry_id = self
+                .record_by_entry_id
+                .get(&current_entry_id)
+                .map(|record| record.parent_entry_id);
         }
         let standing_entry_id = self.find_entry_id(new_parent_entry_id, new_entry_name);
         let served_file = self.served_file_by_entry_id.remove(&entry_id);
@@ -516,13 +562,28 @@ impl IdTable {
         Some((replaced_entry_ids, operations))
     }
 
-    /// The leaf (never the root) with the smallest use stamp:
-    /// the first non-root entry of the stamp index. Touching an
-    /// id stamps every ancestor after it, so that entry's id has
-    /// no live children.
-    fn least_recently_used_leaf_id(&self) -> Option<u64> {
+    /// The leaf (never the root, `entry_id`, or an ancestor of `entry_id`)
+    /// with the smallest use stamp, or `None` when no such leaf exists.
+    fn least_recently_used_leaf_id_outside_entry_ancestors(&self, entry_id: u64) -> Option<u64> {
+        let mut protected_entry_ids: HashSet<u64> = HashSet::new();
+        let mut current_entry_id = Some(entry_id);
+        let mut visited_entry_count = 0usize;
+        while let Some(protected_entry_id) = current_entry_id {
+            protected_entry_ids.insert(protected_entry_id);
+            if protected_entry_id == ROOT_ENTRY_ID {
+                break;
+            }
+            visited_entry_count += 1;
+            if visited_entry_count > self.record_by_entry_id.len() {
+                break;
+            }
+            current_entry_id = self
+                .record_by_entry_id
+                .get(&protected_entry_id)
+                .map(|record| record.parent_entry_id);
+        }
         for entry_id in self.entry_id_by_use_stamp.values() {
-            if *entry_id == ROOT_ENTRY_ID {
+            if protected_entry_ids.contains(entry_id) {
                 continue;
             }
             let is_leaf = self
@@ -607,14 +668,14 @@ impl IdTable {
         if self.served_file_by_entry_id.get(&entry_id) == Some(&served_file) {
             return None;
         }
-        let operation = JournalOperation::SetServedFile {
+        let journal_operation = JournalOperation::SetServedFile {
             served_entry_id: entry_id,
             file_version: served_file.file_version.clone(),
             file_length_bytes: served_file.file_length_bytes,
             unix_mode: served_file.unix_mode,
         };
         self.served_file_by_entry_id.insert(entry_id, served_file);
-        Some(operation)
+        Some(journal_operation)
     }
 
     /// Keep `attributes` as the served version of the file at `path_names`
@@ -660,11 +721,11 @@ impl IdTable {
             .entry_id_by_use_stamp
             .values()
             .filter_map(|entry_id| {
-                let record = self.record_by_entry_id.get(entry_id)?;
+                let entry_record = self.record_by_entry_id.get(entry_id)?;
                 Some(SnapshotRecord {
                     entry_id: *entry_id,
-                    parent_entry_id: record.parent_entry_id,
-                    entry_name: record.entry_name.clone(),
+                    parent_entry_id: entry_record.parent_entry_id,
+                    entry_name: entry_record.entry_name.clone(),
                 })
             })
             .collect();
@@ -706,7 +767,7 @@ impl IdTable {
                 .map_err(|storage_error| io::Error::other(storage_error.to_string()))?;
         }
         let (replayed_journal, _append_file) = load_replayed_journal(ids_file_path)?;
-        Ok(replayed_journal.table)
+        Ok(replayed_journal.id_table)
     }
 
     #[cfg(test)]
@@ -737,7 +798,7 @@ impl IdTable {
 enum JournalFrameDecode<'a> {
     /// A complete, checksummed frame payload and its byte length.
     Complete {
-        payload: &'a [u8],
+        frame_payload_bytes: &'a [u8],
         consumed_byte_count: usize,
     },
     /// Bytes at the end that do not form a whole frame.
@@ -746,83 +807,109 @@ enum JournalFrameDecode<'a> {
     Corrupt(String),
 }
 
-/// Decode the first frame of `bytes`.
-fn decode_journal_frame(bytes: &[u8]) -> JournalFrameDecode<'_> {
-    if bytes.is_empty() {
+/// Decode the first frame of `journal_bytes`.
+fn decode_journal_frame(journal_bytes: &[u8]) -> JournalFrameDecode<'_> {
+    if journal_bytes.is_empty() {
         return JournalFrameDecode::TornTail;
     }
-    if bytes.len() < JOURNAL_FRAME_MAGIC.len() {
-        return if JOURNAL_FRAME_MAGIC.starts_with(bytes) {
+    if journal_bytes.len() < JOURNAL_FRAME_MAGIC.len() {
+        return if JOURNAL_FRAME_MAGIC.starts_with(journal_bytes) {
             JournalFrameDecode::TornTail
         } else {
             JournalFrameDecode::Corrupt("the journal frame magic bytes do not match".to_string())
         };
     }
-    if bytes[..JOURNAL_FRAME_MAGIC.len()] != JOURNAL_FRAME_MAGIC {
+    if journal_bytes[..JOURNAL_FRAME_MAGIC.len()] != JOURNAL_FRAME_MAGIC {
         return JournalFrameDecode::Corrupt(
             "the journal frame magic bytes do not match".to_string(),
         );
     }
-    if bytes.len() < JOURNAL_FRAME_HEADER_BYTE_COUNT {
+    if journal_bytes.len() < JOURNAL_FRAME_HEADER_BYTE_COUNT {
         return JournalFrameDecode::TornTail;
     }
-    let payload_length_bytes: [u8; 4] = bytes[4..8]
+    let payload_length_bytes: [u8; 4] = journal_bytes
+        [JOURNAL_FRAME_PAYLOAD_LENGTH_OFFSET..JOURNAL_FRAME_HEADER_CHECKSUM_OFFSET]
         .try_into()
         .expect("the payload length slice has four bytes");
     let payload_length = u32::from_le_bytes(payload_length_bytes) as usize;
-    let checksum_bytes: [u8; 4] = bytes[8..12]
+    let header_checksum_bytes: [u8; 4] = journal_bytes
+        [JOURNAL_FRAME_HEADER_CHECKSUM_OFFSET..JOURNAL_FRAME_PAYLOAD_CHECKSUM_OFFSET]
         .try_into()
-        .expect("the checksum slice has four bytes");
-    let expected_checksum = u32::from_le_bytes(checksum_bytes);
+        .expect("the header checksum slice has four bytes");
+    let expected_header_checksum = u32::from_le_bytes(header_checksum_bytes);
+    if compute_journal_header_checksum(&payload_length_bytes) != expected_header_checksum {
+        return JournalFrameDecode::Corrupt(
+            "the journal frame header checksum does not match".to_string(),
+        );
+    }
+    let payload_checksum_bytes: [u8; 4] = journal_bytes
+        [JOURNAL_FRAME_PAYLOAD_CHECKSUM_OFFSET..JOURNAL_FRAME_HEADER_BYTE_COUNT]
+        .try_into()
+        .expect("the payload checksum slice has four bytes");
+    let expected_payload_checksum = u32::from_le_bytes(payload_checksum_bytes);
     let Some(frame_byte_count) = JOURNAL_FRAME_HEADER_BYTE_COUNT.checked_add(payload_length) else {
-        return JournalFrameDecode::TornTail;
+        return JournalFrameDecode::Corrupt("the journal frame length overflows".to_string());
     };
-    if bytes.len() < frame_byte_count {
+    if journal_bytes.len() < frame_byte_count {
         return JournalFrameDecode::TornTail;
     }
-    let payload = &bytes[JOURNAL_FRAME_HEADER_BYTE_COUNT..frame_byte_count];
-    if crc32fast::hash(payload) != expected_checksum {
+    let frame_payload_bytes = &journal_bytes[JOURNAL_FRAME_HEADER_BYTE_COUNT..frame_byte_count];
+    if crc32fast::hash(frame_payload_bytes) != expected_payload_checksum {
         return JournalFrameDecode::Corrupt(
-            "the journal frame checksum does not match".to_string(),
+            "the journal frame payload checksum does not match".to_string(),
         );
     }
     JournalFrameDecode::Complete {
-        payload,
+        frame_payload_bytes,
         consumed_byte_count: frame_byte_count,
     }
 }
 
-/// Encode one journal frame: magic, payload length, checksum, and payload.
-fn encode_journal_frame(body: JournalFrameBody) -> io::Result<Vec<u8>> {
-    let frame = JournalFrame {
+/// Compute the checksum of a journal frame's magic bytes and payload length.
+fn compute_journal_header_checksum(payload_length_bytes: &[u8; 4]) -> u32 {
+    let mut header_bytes = [0u8; 8];
+    header_bytes[..JOURNAL_FRAME_MAGIC.len()].copy_from_slice(&JOURNAL_FRAME_MAGIC);
+    header_bytes[JOURNAL_FRAME_MAGIC.len()..].copy_from_slice(payload_length_bytes);
+    crc32fast::hash(&header_bytes)
+}
+
+/// Encode one journal frame: magic, payload length, header checksum, payload
+/// checksum, and payload.
+fn encode_journal_frame(frame_body: JournalFrameBody) -> io::Result<Vec<u8>> {
+    let journal_frame = JournalFrame {
         journal_format: IDS_JOURNAL_FORMAT_VERSION,
-        body,
+        frame_body,
     };
-    let payload = serde_json::to_vec(&frame)
+    let frame_payload_bytes = serde_json::to_vec(&journal_frame)
         .map_err(|serialize_error| io::Error::other(serialize_error.to_string()))?;
-    let payload_length = u32::try_from(payload.len())
+    let payload_length = u32::try_from(frame_payload_bytes.len())
         .map_err(|length_error| io::Error::other(length_error.to_string()))?;
-    let checksum = crc32fast::hash(&payload);
-    let mut frame_bytes = Vec::with_capacity(JOURNAL_FRAME_HEADER_BYTE_COUNT + payload.len());
+    let payload_length_bytes = payload_length.to_le_bytes();
+    let header_checksum = compute_journal_header_checksum(&payload_length_bytes);
+    let payload_checksum = crc32fast::hash(&frame_payload_bytes);
+    let mut frame_bytes =
+        Vec::with_capacity(JOURNAL_FRAME_HEADER_BYTE_COUNT + frame_payload_bytes.len());
     frame_bytes.extend_from_slice(&JOURNAL_FRAME_MAGIC);
-    frame_bytes.extend_from_slice(&payload_length.to_le_bytes());
-    frame_bytes.extend_from_slice(&checksum.to_le_bytes());
-    frame_bytes.extend_from_slice(&payload);
+    frame_bytes.extend_from_slice(&payload_length_bytes);
+    frame_bytes.extend_from_slice(&header_checksum.to_le_bytes());
+    frame_bytes.extend_from_slice(&payload_checksum.to_le_bytes());
+    frame_bytes.extend_from_slice(&frame_payload_bytes);
     Ok(frame_bytes)
 }
 
-fn invalid_journal_error(detail: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, detail.into())
+fn invalid_journal_error(error_detail: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error_detail.into())
 }
 
 fn storage_error_to_io(storage_error: koshi_storage::error::StorageError) -> io::Error {
     io::Error::other(storage_error.to_string())
 }
 
-/// Open the `ids` journal file for reading and appending, mode 0600 on Unix.
+/// Open the `ids` journal file for reading, writing, and appending,
+/// mode 0600 on Unix.
 fn open_journal_file(ids_file_path: &Path) -> io::Result<File> {
     let mut open_options = OpenOptions::new();
-    open_options.create(true).read(true).append(true);
+    open_options.create(true).read(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -831,20 +918,21 @@ fn open_journal_file(ids_file_path: &Path) -> io::Result<File> {
     open_options.open(ids_file_path)
 }
 
-fn encode_snapshot_frame(table: &IdTable) -> io::Result<(Vec<u8>, usize)> {
-    let snapshot = table.snapshot_frame();
-    let entry_count = table.snapshot_entry_count();
-    let frame_bytes = encode_journal_frame(JournalFrameBody::Snapshot(snapshot))?;
+fn encode_snapshot_frame(id_table: &IdTable) -> io::Result<(Vec<u8>, usize)> {
+    let snapshot_frame = id_table.snapshot_frame();
+    let entry_count = id_table.snapshot_entry_count();
+    let frame_bytes = encode_journal_frame(JournalFrameBody::Snapshot(snapshot_frame))?;
     Ok((frame_bytes, entry_count))
 }
 
 /// Validate one snapshot record's shape.
-fn validate_snapshot_record_shape(record: &SnapshotRecord) -> io::Result<()> {
-    let is_root_record = record.entry_id == ROOT_ENTRY_ID
-        && record.parent_entry_id == ROOT_ENTRY_ID
-        && record.entry_name.is_empty();
-    let is_valid_non_root = record.entry_id > ROOT_ENTRY_ID
-        && validate_path_names(std::slice::from_ref(&record.entry_name), false).is_ok();
+fn validate_snapshot_record_shape(snapshot_record: &SnapshotRecord) -> io::Result<()> {
+    let is_root_record = snapshot_record.entry_id == ROOT_ENTRY_ID
+        && snapshot_record.parent_entry_id == ROOT_ENTRY_ID
+        && snapshot_record.entry_name.is_empty();
+    let is_valid_non_root = snapshot_record.entry_id > ROOT_ENTRY_ID
+        && snapshot_record.entry_id < u64::MAX
+        && validate_path_names(std::slice::from_ref(&snapshot_record.entry_name), false).is_ok();
     if !is_root_record && !is_valid_non_root {
         return Err(invalid_journal_error(
             "the journal snapshot holds a record with an invalid id or name",
@@ -853,57 +941,66 @@ fn validate_snapshot_record_shape(record: &SnapshotRecord) -> io::Result<()> {
     Ok(())
 }
 
-/// Apply a snapshot frame to `table`.
-fn apply_snapshot_frame(table: &mut IdTable, snapshot: SnapshotFrame) -> io::Result<()> {
-    if snapshot.records.len() > MAX_ENTRY_ID_COUNT {
+/// Apply a snapshot frame to `id_table`.
+fn apply_snapshot_frame(id_table: &mut IdTable, snapshot_frame: SnapshotFrame) -> io::Result<()> {
+    if snapshot_frame.records.len() > MAX_ENTRY_ID_COUNT {
         return Err(invalid_journal_error(
             "the journal snapshot holds more records than the id table limit",
         ));
     }
-    if snapshot.next_entry_id <= ROOT_ENTRY_ID {
+    if snapshot_frame.next_entry_id <= ROOT_ENTRY_ID {
         return Err(invalid_journal_error(
             "the journal snapshot holds an invalid next entry id",
         ));
     }
-    table.clear_records();
+    id_table.clear_records();
     let mut highest_entry_id = ROOT_ENTRY_ID;
     let mut has_root_record = false;
-    for record in snapshot.records {
-        validate_snapshot_record_shape(&record)?;
-        if table.record_by_entry_id.contains_key(&record.entry_id)
-            || table
-                .entry_id_by_parent_and_name
-                .contains_key(&(record.parent_entry_id, record.entry_name.clone()))
+    for snapshot_record in snapshot_frame.records {
+        validate_snapshot_record_shape(&snapshot_record)?;
+        if id_table
+            .record_by_entry_id
+            .contains_key(&snapshot_record.entry_id)
+            || id_table.entry_id_by_parent_and_name.contains_key(&(
+                snapshot_record.parent_entry_id,
+                snapshot_record.entry_name.clone(),
+            ))
         {
             return Err(invalid_journal_error(
                 "the journal snapshot holds a duplicate record or name",
             ));
         }
-        if record.entry_id == ROOT_ENTRY_ID {
+        if snapshot_record.entry_id == ROOT_ENTRY_ID {
             has_root_record = true;
         }
-        table.insert_record(record.entry_id, record.parent_entry_id, &record.entry_name);
-        highest_entry_id = highest_entry_id.max(record.entry_id);
+        id_table.insert_record(
+            snapshot_record.entry_id,
+            snapshot_record.parent_entry_id,
+            &snapshot_record.entry_name,
+        );
+        highest_entry_id = highest_entry_id.max(snapshot_record.entry_id);
     }
     if !has_root_record {
         return Err(invalid_journal_error(
             "the journal snapshot does not hold the root record",
         ));
     }
-    if snapshot.next_entry_id <= highest_entry_id || snapshot.next_entry_id <= ROOT_ENTRY_ID {
+    if snapshot_frame.next_entry_id <= highest_entry_id
+        || snapshot_frame.next_entry_id <= ROOT_ENTRY_ID
+    {
         return Err(invalid_journal_error(
             "the journal snapshot counter is not above every record id",
         ));
     }
-    table.next_entry_id = snapshot.next_entry_id;
-    if !table.has_rooted_parent_chains() {
+    id_table.next_entry_id = snapshot_frame.next_entry_id;
+    if !id_table.has_rooted_parent_chains() {
         return Err(invalid_journal_error(
             "the journal snapshot holds a record chain that does not reach the root",
         ));
     }
     let mut seen_served_entry_ids: HashSet<u64> = HashSet::new();
-    for served_file in snapshot.served_files {
-        if !table
+    for served_file in snapshot_frame.served_files {
+        if !id_table
             .record_by_entry_id
             .contains_key(&served_file.served_entry_id)
             || !seen_served_entry_ids.insert(served_file.served_entry_id)
@@ -912,7 +1009,7 @@ fn apply_snapshot_frame(table: &mut IdTable, snapshot: SnapshotFrame) -> io::Res
                 "the journal snapshot holds a served version for an unknown or duplicate entry id",
             ));
         }
-        table.served_file_by_entry_id.insert(
+        id_table.served_file_by_entry_id.insert(
             served_file.served_entry_id,
             ServedFile {
                 file_version: served_file.file_version,
@@ -924,28 +1021,32 @@ fn apply_snapshot_frame(table: &mut IdTable, snapshot: SnapshotFrame) -> io::Res
     Ok(())
 }
 
-/// Validate that `operation` can apply to `table`.
-fn validate_journal_operation(table: &IdTable, operation: &JournalOperation) -> io::Result<()> {
-    match operation {
+/// Validate that `journal_operation` can apply to `id_table`.
+fn validate_journal_operation(
+    id_table: &IdTable,
+    journal_operation: &JournalOperation,
+) -> io::Result<()> {
+    match journal_operation {
         JournalOperation::InsertRecord {
             entry_id,
             parent_entry_id,
             entry_name,
         } => {
             if *entry_id <= ROOT_ENTRY_ID
+                || *entry_id == u64::MAX
                 || validate_path_names(std::slice::from_ref(entry_name), false).is_err()
             {
                 return Err(invalid_journal_error(
                     "the journal holds an insert with an invalid id or name",
                 ));
             }
-            if !table.record_by_entry_id.contains_key(parent_entry_id) {
+            if !id_table.record_by_entry_id.contains_key(parent_entry_id) {
                 return Err(invalid_journal_error(
                     "the journal holds an insert whose parent has no id",
                 ));
             }
-            if table.record_by_entry_id.contains_key(entry_id)
-                || table
+            if id_table.record_by_entry_id.contains_key(entry_id)
+                || id_table
                     .entry_id_by_parent_and_name
                     .contains_key(&(*parent_entry_id, entry_name.clone()))
             {
@@ -956,7 +1057,7 @@ fn validate_journal_operation(table: &IdTable, operation: &JournalOperation) -> 
         }
         JournalOperation::LeaveRecord { left_entry_id } => {
             if *left_entry_id == ROOT_ENTRY_ID
-                || !table.record_by_entry_id.contains_key(left_entry_id)
+                || !id_table.record_by_entry_id.contains_key(left_entry_id)
             {
                 return Err(invalid_journal_error(
                     "the journal holds a leave for an unknown entry id",
@@ -966,7 +1067,7 @@ fn validate_journal_operation(table: &IdTable, operation: &JournalOperation) -> 
         JournalOperation::SetServedFile {
             served_entry_id, ..
         } => {
-            if !table.record_by_entry_id.contains_key(served_entry_id) {
+            if !id_table.record_by_entry_id.contains_key(served_entry_id) {
                 return Err(invalid_journal_error(
                     "the journal holds a served version for an unknown entry id",
                 ));
@@ -977,34 +1078,34 @@ fn validate_journal_operation(table: &IdTable, operation: &JournalOperation) -> 
     Ok(())
 }
 
-/// Apply one commit frame's operations to `table`.
+/// Apply one commit frame's journal operations to `id_table`.
 fn apply_commit_operations(
-    table: &mut IdTable,
-    operations: Vec<JournalOperation>,
+    id_table: &mut IdTable,
+    journal_operations: Vec<JournalOperation>,
 ) -> io::Result<()> {
-    if operations.is_empty() {
+    if journal_operations.is_empty() {
         return Err(invalid_journal_error(
             "the journal holds an empty commit frame",
         ));
     }
-    for operation in operations {
-        validate_journal_operation(table, &operation)?;
-        match operation {
+    for journal_operation in journal_operations {
+        validate_journal_operation(id_table, &journal_operation)?;
+        match journal_operation {
             JournalOperation::InsertRecord {
                 entry_id,
                 parent_entry_id,
                 entry_name,
             } => {
-                table.next_entry_id = table
+                id_table.next_entry_id = id_table
                     .next_entry_id
                     .max(entry_id.saturating_add(1))
                     .max(parent_entry_id.saturating_add(1))
                     .max(ROOT_ENTRY_ID + 1);
-                table.insert_record(entry_id, parent_entry_id, &entry_name);
-                table.touch_entry(entry_id);
+                id_table.insert_record(entry_id, parent_entry_id, &entry_name);
+                id_table.touch_entry(entry_id);
             }
             JournalOperation::LeaveRecord { left_entry_id } => {
-                table.remove_record(left_entry_id);
+                id_table.remove_record(left_entry_id);
             }
             JournalOperation::SetServedFile {
                 served_entry_id,
@@ -1012,7 +1113,7 @@ fn apply_commit_operations(
                 file_length_bytes,
                 unix_mode,
             } => {
-                table.served_file_by_entry_id.insert(
+                id_table.served_file_by_entry_id.insert(
                     served_entry_id,
                     ServedFile {
                         file_version,
@@ -1022,65 +1123,60 @@ fn apply_commit_operations(
                 );
             }
             JournalOperation::ForgetServedFile { forgotten_entry_id } => {
-                table.served_file_by_entry_id.remove(&forgotten_entry_id);
+                id_table.served_file_by_entry_id.remove(&forgotten_entry_id);
             }
         }
-    }
-    if !table.has_rooted_parent_chains() {
-        return Err(invalid_journal_error(
-            "the journal commit leaves a record chain that does not reach the root",
-        ));
     }
     Ok(())
 }
 
 /// The result of replaying a journal file's bytes.
 struct ReplayedJournal {
-    table: IdTable,
+    id_table: IdTable,
     stored_operation_count: usize,
     valid_byte_count: usize,
 }
 
 /// Replay the bytes of the `ids` journal file.
-fn replay_journal_bytes(file_bytes: &[u8]) -> io::Result<ReplayedJournal> {
-    let mut table = IdTable::new_empty();
-    let mut offset = 0usize;
+fn replay_journal_bytes(journal_file_bytes: &[u8]) -> io::Result<ReplayedJournal> {
+    let mut id_table = IdTable::new_empty();
+    let mut journal_byte_offset = 0usize;
     let mut frame_index = 0usize;
     let mut stored_operation_count = 0usize;
-    while offset < file_bytes.len() {
-        let remaining = &file_bytes[offset..];
-        let payload = match decode_journal_frame(remaining) {
+    while journal_byte_offset < journal_file_bytes.len() {
+        let remaining_journal_bytes = &journal_file_bytes[journal_byte_offset..];
+        let frame_payload_bytes = match decode_journal_frame(remaining_journal_bytes) {
             JournalFrameDecode::TornTail => {
                 break;
             }
-            JournalFrameDecode::Corrupt(detail) => {
-                return Err(invalid_journal_error(detail));
+            JournalFrameDecode::Corrupt(error_detail) => {
+                return Err(invalid_journal_error(error_detail));
             }
             JournalFrameDecode::Complete {
-                payload,
+                frame_payload_bytes,
                 consumed_byte_count,
             } => {
-                offset += consumed_byte_count;
-                payload
+                journal_byte_offset += consumed_byte_count;
+                frame_payload_bytes
             }
         };
-        let frame: JournalFrame = serde_json::from_slice(payload)
+        let journal_frame: JournalFrame = serde_json::from_slice(frame_payload_bytes)
             .map_err(|parse_error| invalid_journal_error(parse_error.to_string()))?;
-        if frame.journal_format != IDS_JOURNAL_FORMAT_VERSION {
+        if journal_frame.journal_format != IDS_JOURNAL_FORMAT_VERSION {
             return Err(invalid_journal_error(format!(
                 "the journal frame format is {}, not {}",
-                frame.journal_format, IDS_JOURNAL_FORMAT_VERSION
+                journal_frame.journal_format, IDS_JOURNAL_FORMAT_VERSION
             )));
         }
-        match frame.body {
-            JournalFrameBody::Snapshot(snapshot) => {
+        match journal_frame.frame_body {
+            JournalFrameBody::Snapshot(snapshot_frame) => {
                 if frame_index != 0 {
                     return Err(invalid_journal_error(
                         "the journal holds a snapshot after its first frame",
                     ));
                 }
-                apply_snapshot_frame(&mut table, snapshot)?;
-                stored_operation_count = table.snapshot_entry_count();
+                apply_snapshot_frame(&mut id_table, snapshot_frame)?;
+                stored_operation_count = id_table.snapshot_entry_count();
             }
             JournalFrameBody::Commit { operations } => {
                 if frame_index == 0 {
@@ -1089,13 +1185,13 @@ fn replay_journal_bytes(file_bytes: &[u8]) -> io::Result<ReplayedJournal> {
                     ));
                 }
                 let operation_count = operations.len();
-                apply_commit_operations(&mut table, operations)?;
+                apply_commit_operations(&mut id_table, operations)?;
                 stored_operation_count += operation_count;
             }
         }
         frame_index += 1;
     }
-    if frame_index == 0 && !file_bytes.is_empty() {
+    if frame_index == 0 && !journal_file_bytes.is_empty() {
         return Err(invalid_journal_error(
             "the journal does not hold a complete frame",
         ));
@@ -1105,10 +1201,15 @@ fn replay_journal_bytes(file_bytes: &[u8]) -> io::Result<ReplayedJournal> {
             "the journal does not hold a snapshot frame",
         ));
     }
+    if !id_table.has_rooted_parent_chains() {
+        return Err(invalid_journal_error(
+            "the journal leaves a record chain that does not reach the root",
+        ));
+    }
     Ok(ReplayedJournal {
-        table,
+        id_table,
         stored_operation_count,
-        valid_byte_count: offset,
+        valid_byte_count: journal_byte_offset,
     })
 }
 
@@ -1118,10 +1219,10 @@ fn load_replayed_journal(ids_file_path: &Path) -> io::Result<(ReplayedJournal, F
     let mut journal_file = open_journal_file(ids_file_path)?;
     let file_length = journal_file.metadata()?.len();
     journal_file.seek(SeekFrom::Start(0))?;
-    let mut file_bytes = Vec::with_capacity(file_length as usize);
-    journal_file.read_to_end(&mut file_bytes)?;
-    let replayed = replay_journal_bytes(&file_bytes)?;
-    if replayed.valid_byte_count < file_bytes.len() {
+    let mut journal_file_bytes = Vec::with_capacity(file_length as usize);
+    journal_file.read_to_end(&mut journal_file_bytes)?;
+    let replayed = replay_journal_bytes(&journal_file_bytes)?;
+    if replayed.valid_byte_count < journal_file_bytes.len() {
         journal_file.set_len(replayed.valid_byte_count as u64)?;
         sync_file(&journal_file, SyncStrength::Ordered)?;
     }
@@ -1142,8 +1243,8 @@ impl IdTableStore {
             Err(metadata_error) => return Err(metadata_error),
         };
         if file_length == 0 {
-            let table = IdTable::new_empty();
-            let (snapshot_bytes, entry_count) = encode_snapshot_frame(&table)?;
+            let id_table = IdTable::new_empty();
+            let (snapshot_bytes, entry_count) = encode_snapshot_frame(&id_table)?;
             write_atomic(ids_file_path, &snapshot_bytes).map_err(storage_error_to_io)?;
             let append_file = open_journal_file(ids_file_path)?;
             let journal = IdJournal {
@@ -1156,10 +1257,12 @@ impl IdTableStore {
                 #[cfg(test)]
                 fail_next_snapshot_write: false,
                 #[cfg(test)]
+                fail_next_snapshot_write_after_replace: false,
+                #[cfg(test)]
                 fail_next_append_write: false,
             };
             return Ok(Arc::new(IdTableStore {
-                id_table: Arc::new(Mutex::new(table)),
+                id_table: Arc::new(Mutex::new(id_table)),
                 journal: Mutex::new(journal),
                 state_error: OnceLock::new(),
             }));
@@ -1175,10 +1278,12 @@ impl IdTableStore {
             #[cfg(test)]
             fail_next_snapshot_write: false,
             #[cfg(test)]
+            fail_next_snapshot_write_after_replace: false,
+            #[cfg(test)]
             fail_next_append_write: false,
         };
         Ok(Arc::new(IdTableStore {
-            id_table: Arc::new(Mutex::new(replayed.table)),
+            id_table: Arc::new(Mutex::new(replayed.id_table)),
             journal: Mutex::new(journal),
             state_error: OnceLock::new(),
         }))
@@ -1204,8 +1309,8 @@ impl IdTableStore {
         }
     }
 
-    fn set_state_error(&self, detail: String) {
-        let _ = self.state_error.set(detail);
+    fn set_state_error(&self, error_detail: String) {
+        let _ = self.state_error.set(error_detail);
     }
 
     fn ensure_append_file(&self, journal: &mut IdJournal) -> io::Result<()> {
@@ -1220,8 +1325,8 @@ impl IdTableStore {
     }
 
     fn render_snapshot_bytes(&self) -> io::Result<(Vec<u8>, usize)> {
-        let table = lock_mutex(&self.id_table);
-        encode_snapshot_frame(&table)
+        let id_table = lock_mutex(&self.id_table);
+        encode_snapshot_frame(&id_table)
     }
 
     fn append_commit_bytes(&self, journal: &mut IdJournal, commit_bytes: &[u8]) -> io::Result<()> {
@@ -1235,26 +1340,86 @@ impl IdTableStore {
             .append_file
             .as_mut()
             .expect("the journal append file was just opened");
+        append_file.seek(SeekFrom::End(0))?;
         append_file.write_all(commit_bytes)?;
         sync_file(append_file, SyncStrength::Ordered)
     }
 
     /// Replace the journal file with a snapshot of the current table and reset
-    /// the journal counters. Drops the append handle so the next write opens
-    /// the new file.
+    /// the journal counters. Drops the append handle before replacement. After
+    /// a failed replacement, reopens and replays the journal path, then loads
+    /// the append handle, byte count, operation count, and unpersisted served
+    /// state from that file.
     fn write_snapshot(&self, journal: &mut IdJournal) -> io::Result<()> {
         #[cfg(test)]
         if journal.fail_next_snapshot_write {
             journal.fail_next_snapshot_write = false;
-            return Err(io::Error::other("test snapshot write failure"));
+            return self.recover_after_failed_snapshot_write(
+                journal,
+                io::Error::other("test snapshot write failure"),
+            );
         }
-        let (snapshot_bytes, entry_count) = self.render_snapshot_bytes()?;
-        write_atomic(&journal.ids_file_path, &snapshot_bytes).map_err(storage_error_to_io)?;
+        let (snapshot_bytes, entry_count) = match self.render_snapshot_bytes() {
+            Ok(rendered_snapshot) => rendered_snapshot,
+            Err(render_error) => {
+                journal.served_state_unpersisted = true;
+                return Err(render_error);
+            }
+        };
         journal.append_file = None;
-        journal.file_byte_count = snapshot_bytes.len() as u64;
-        journal.stored_operation_count = entry_count;
-        journal.served_state_unpersisted = false;
-        Ok(())
+        let write_result =
+            write_atomic(&journal.ids_file_path, &snapshot_bytes).map_err(storage_error_to_io);
+        #[cfg(test)]
+        let write_result = if journal.fail_next_snapshot_write_after_replace {
+            journal.fail_next_snapshot_write_after_replace = false;
+            write_result.and_then(|()| {
+                Err(io::Error::other(
+                    "test snapshot parent directory sync failure",
+                ))
+            })
+        } else {
+            write_result
+        };
+        match write_result {
+            Ok(()) => {
+                journal.file_byte_count = snapshot_bytes.len() as u64;
+                journal.stored_operation_count = entry_count;
+                journal.served_state_unpersisted = false;
+                Ok(())
+            }
+            Err(write_error) => self.recover_after_failed_snapshot_write(journal, write_error),
+        }
+    }
+
+    /// Reopen the journal path after a failed snapshot write and set the append
+    /// handle, byte count, operation count, and unpersisted served state from
+    /// the file that stands at the path.
+    fn recover_after_failed_snapshot_write(
+        &self,
+        journal: &mut IdJournal,
+        write_error: io::Error,
+    ) -> io::Result<()> {
+        journal.append_file = None;
+        match load_replayed_journal(&journal.ids_file_path) {
+            Ok((replayed, journal_file)) => {
+                journal.append_file = Some(journal_file);
+                journal.file_byte_count = replayed.valid_byte_count as u64;
+                journal.stored_operation_count = replayed.stored_operation_count;
+                let id_table = lock_mutex(&self.id_table);
+                journal.served_state_unpersisted =
+                    id_table.served_file_by_entry_id != replayed.id_table.served_file_by_entry_id;
+                Err(write_error)
+            }
+            Err(reopen_error) => {
+                journal.served_state_unpersisted = true;
+                let error_detail = format!(
+                    "the session folder id journal could not be reopened after a failed snapshot write: {reopen_error}"
+                );
+                tracing::error!("{error_detail}");
+                self.set_state_error(error_detail.clone());
+                Err(io::Error::other(format!("{write_error}; {error_detail}")))
+            }
+        }
     }
 
     fn record_served_write_failure(&self, journal: &mut IdJournal, write_error: io::Error) {
@@ -1267,11 +1432,11 @@ impl IdTableStore {
     }
 
     fn compact_if_needed(&self, journal: &mut IdJournal) -> bool {
-        let table = lock_mutex(&self.id_table);
-        let snapshot_entry_count = table.snapshot_entry_count();
+        let id_table = lock_mutex(&self.id_table);
+        let snapshot_entry_count = id_table.snapshot_entry_count();
         let needs_compaction = journal.stored_operation_count
             > snapshot_entry_count.saturating_add(COMPACTION_EXTRA_OPERATION_COUNT);
-        drop(table);
+        drop(id_table);
         if !needs_compaction {
             return false;
         }
@@ -1311,40 +1476,43 @@ impl IdTableStore {
             if let Err(truncate_error) =
                 Self::truncate_to_previous_byte_count(journal, previous_byte_count)
             {
-                let detail = format!(
+                let error_detail = format!(
                     "the session folder id file could not be truncated after a failed write: {truncate_error}"
                 );
-                tracing::error!("{detail}");
-                self.set_state_error(detail.clone());
-                return SessionFolderError::StateFolder(io::Error::other(detail));
+                tracing::error!("{error_detail}");
+                self.set_state_error(error_detail.clone());
+                return SessionFolderError::StateFolder(io::Error::other(error_detail));
             }
         }
-        let durable_table = match std::fs::read(&journal.ids_file_path).and_then(|file_bytes| {
-            let replayed = replay_journal_bytes(&file_bytes)?;
-            if replayed.valid_byte_count < file_bytes.len() {
-                return Err(invalid_journal_error(
-                    "the journal still holds a torn tail after a failed write",
-                ));
-            }
-            Ok(replayed)
-        }) {
+        let durable_table = match std::fs::read(&journal.ids_file_path).and_then(
+            |journal_file_bytes| {
+                let replayed = replay_journal_bytes(&journal_file_bytes)?;
+                if replayed.valid_byte_count < journal_file_bytes.len() {
+                    return Err(invalid_journal_error(
+                        "the journal still holds a torn tail after a failed write",
+                    ));
+                }
+                Ok(replayed)
+            },
+        ) {
             Ok(replayed) => replayed,
             Err(restore_error) => {
-                let detail = format!(
+                let error_detail = format!(
                     "the id table could not be restored after append and rewrite failures: {restore_error}"
                 );
-                tracing::error!("{detail}");
-                self.set_state_error(detail.clone());
-                return SessionFolderError::StateFolder(io::Error::other(detail));
+                tracing::error!("{error_detail}");
+                self.set_state_error(error_detail.clone());
+                return SessionFolderError::StateFolder(io::Error::other(error_detail));
             }
         };
         let served_differs = {
-            let mut table = lock_mutex(&self.id_table);
-            table.replace_with_durable_table_keeping_served_files(durable_table.table)
+            let mut id_table = lock_mutex(&self.id_table);
+            id_table.replace_with_durable_table_keeping_served_files(durable_table.id_table)
         };
+        journal.file_byte_count = durable_table.valid_byte_count as u64;
         journal.stored_operation_count = durable_table.stored_operation_count;
+        journal.served_state_unpersisted = served_differs;
         if served_differs {
-            journal.served_state_unpersisted = true;
             self.record_served_write_failure(journal, write_error);
         }
         SessionFolderError::StateFolder(io::Error::other("the id table could not be written"))
@@ -1371,6 +1539,10 @@ impl IdTableStore {
             let append_was_started = journal.file_byte_count == previous_byte_count
                 && journal.append_file.is_some()
                 && journal.file_byte_count != 0;
+            if append_was_started {
+                let _truncate_result =
+                    Self::truncate_to_previous_byte_count(journal, previous_byte_count);
+            }
             if self.write_snapshot(journal).is_ok() {
                 return Ok(());
             }
@@ -1413,20 +1585,25 @@ impl IdTableStore {
         };
         let append_result = self.append_commit_bytes(journal, &commit_bytes);
         if let Err(append_error) = append_result {
+            let append_was_started =
+                journal.append_file.is_some() && journal.file_byte_count == previous_byte_count;
+            if append_was_started {
+                let _truncate_result =
+                    Self::truncate_to_previous_byte_count(journal, previous_byte_count);
+            }
             if self.write_snapshot(journal).is_ok() {
                 return;
             }
-            let append_was_started =
+            let append_still_needs_truncation =
                 journal.append_file.is_some() && journal.file_byte_count == previous_byte_count;
-            if append_was_started
+            if append_still_needs_truncation
                 && Self::truncate_to_previous_byte_count(journal, previous_byte_count).is_err()
             {
-                let detail = "the session folder id file could not be truncated after a failed served version write".to_string();
-                tracing::error!("{detail}");
-                self.set_state_error(detail);
+                let error_detail = "the session folder id file could not be truncated after a failed served version write".to_string();
+                tracing::error!("{error_detail}");
+                self.set_state_error(error_detail);
                 return;
             }
-            journal.served_state_unpersisted = true;
             self.record_served_write_failure(journal, append_error);
             return;
         }
@@ -1443,6 +1620,7 @@ impl IdTableStore {
     ) -> Result<Vec<String>, SessionFolderError> {
         self.check_state()?;
         let mut id_table = lock_mutex(&self.id_table);
+        self.check_state()?;
         let path_names = id_table.get_path_names(entry_id);
         if path_names.is_some() {
             id_table.touch_entry(entry_id);
@@ -1450,8 +1628,8 @@ impl IdTableStore {
         path_names.ok_or(SessionFolderError::StaleEntryId)
     }
 
-    /// Remove `entry_id` and every descendant from the id table, run
-    /// `on_removed` with the removed ids, and persist the leave operations.
+    /// Remove `entry_id` and every descendant from the id table, persist the
+    /// leave operations, and then run `on_removed` with the removed ids.
     pub(crate) fn remove_entry_subtree(
         &self,
         entry_id: u64,
@@ -1459,56 +1637,47 @@ impl IdTableStore {
     ) -> Result<(), SessionFolderError> {
         self.check_state()?;
         let mut journal = lock_mutex(&self.journal);
+        self.check_state()?;
         let (removed_entry_ids, operations) = {
-            let mut table = lock_mutex(&self.id_table);
-            table.remove_entry_subtree_with_operations(entry_id)
+            let mut id_table = lock_mutex(&self.id_table);
+            id_table.remove_entry_subtree_with_operations(entry_id)
         };
         if removed_entry_ids.is_empty() {
             return Err(SessionFolderError::StaleEntryId);
         }
+        self.persist_id_operations(&mut journal, &operations)?;
         on_removed(&removed_entry_ids);
-        self.persist_id_operations(&mut journal, &operations)
+        Ok(())
     }
 
-    /// Move `entry_id` in the id table, remove a replaced id with its
-    /// descendants, run `on_removed` with the removed ids, and persist the
-    /// operations.
+    /// Move `entry_id` in the id table, remove a standing destination entry
+    /// with its descendants, persist the operations, and then run `on_removed`
+    /// with the removed ids.
     pub(crate) fn move_entry_id(
         &self,
         entry_id: u64,
         new_parent_entry_id: u64,
         new_entry_name: &str,
-        replaced_entry_id: Option<u64>,
         on_removed: impl FnOnce(&[u64]),
     ) -> Result<(), SessionFolderError> {
         self.check_state()?;
         let mut journal = lock_mutex(&self.journal);
+        self.check_state()?;
         let (removed_entry_ids, operations) = {
-            let mut table = lock_mutex(&self.id_table);
-            if table.find_entry_id(new_parent_entry_id, new_entry_name) == Some(entry_id) {
+            let mut id_table = lock_mutex(&self.id_table);
+            if id_table.find_entry_id(new_parent_entry_id, new_entry_name) == Some(entry_id) {
                 return Ok(());
             }
-            let mut removed_entry_ids = Vec::new();
-            let mut all_operations = Vec::new();
-            if let Some(replaced_entry_id) = replaced_entry_id {
-                if replaced_entry_id != entry_id {
-                    let (removed_ids, removed_operations) =
-                        table.remove_entry_subtree_with_operations(replaced_entry_id);
-                    removed_entry_ids.extend(removed_ids);
-                    all_operations.extend(removed_operations);
-                }
-            }
-            let Some((standing_replaced_entry_ids, moved_operations)) =
-                table.move_entry_id_with_operations(entry_id, new_parent_entry_id, new_entry_name)
+            let Some((removed_entry_ids, moved_operations)) = id_table
+                .move_entry_id_with_operations(entry_id, new_parent_entry_id, new_entry_name)
             else {
                 return Err(SessionFolderError::StaleEntryId);
             };
-            removed_entry_ids.extend(standing_replaced_entry_ids);
-            all_operations.extend(moved_operations);
-            (removed_entry_ids, all_operations)
+            (removed_entry_ids, moved_operations)
         };
+        self.persist_id_operations(&mut journal, &operations)?;
         on_removed(&removed_entry_ids);
-        self.persist_id_operations(&mut journal, &operations)
+        Ok(())
     }
 
     /// The served version of the file at `path_names`.
@@ -1523,11 +1692,14 @@ impl IdTableStore {
             return;
         }
         let mut journal = lock_mutex(&self.journal);
-        let operation = {
-            let mut table = lock_mutex(&self.id_table);
-            mutate(&mut table)
+        if self.state_error.get().is_some() {
+            return;
+        }
+        let journal_operation = {
+            let mut id_table = lock_mutex(&self.id_table);
+            mutate(&mut id_table)
         };
-        let operations: Vec<JournalOperation> = operation.into_iter().collect();
+        let operations: Vec<JournalOperation> = journal_operation.into_iter().collect();
         self.persist_served_operations(&mut journal, &operations);
     }
 
@@ -1537,8 +1709,8 @@ impl IdTableStore {
         path_names: &[String],
         attributes: &FileServiceAttributes,
     ) {
-        self.apply_served_mutation(|table| {
-            table.record_served_file_with_operation(path_names, attributes)
+        self.apply_served_mutation(|id_table| {
+            id_table.record_served_file_with_operation(path_names, attributes)
         });
     }
 
@@ -1550,8 +1722,8 @@ impl IdTableStore {
         attributes: &FileServiceAttributes,
         served_version: &str,
     ) {
-        self.apply_served_mutation(|table| {
-            table.record_served_file_if_served_at_with_operation(
+        self.apply_served_mutation(|id_table| {
+            id_table.record_served_file_if_served_at_with_operation(
                 path_names,
                 attributes,
                 served_version,
@@ -1561,7 +1733,9 @@ impl IdTableStore {
 
     /// Forget the served version of the file at `path_names`.
     pub(crate) fn forget_served_file(&self, path_names: &[String]) {
-        self.apply_served_mutation(|table| table.forget_served_file_with_operation(path_names));
+        self.apply_served_mutation(|id_table| {
+            id_table.forget_served_file_with_operation(path_names)
+        });
     }
 
     /// Give an id to each folder above the entry `path_names` that has none. A
@@ -1572,8 +1746,8 @@ impl IdTableStore {
             return;
         }
         {
-            let table = lock_mutex(&self.id_table);
-            if table.find_entry_id_by_path(folder_path_names).is_some() {
+            let id_table = lock_mutex(&self.id_table);
+            if id_table.find_entry_id_by_path(folder_path_names).is_some() {
                 return;
             }
         }
@@ -1597,18 +1771,22 @@ impl IdTableStore {
     ) -> Result<Vec<u64>, SessionFolderError> {
         self.check_state()?;
         let mut journal = lock_mutex(&self.journal);
+        self.check_state()?;
         let (entry_ids, operations) = {
-            let mut table = lock_mutex(&self.id_table);
+            let mut id_table = lock_mutex(&self.id_table);
             let mut missing_names: HashSet<&str> = HashSet::new();
             for entry_name in entry_names {
-                if table.find_entry_id(parent_entry_id, entry_name).is_none() {
+                if id_table
+                    .find_entry_id(parent_entry_id, entry_name)
+                    .is_none()
+                {
                     missing_names.insert(entry_name.as_str());
                 }
             }
             let has_new_entry = !missing_names.is_empty();
             if has_new_entry
-                && (!table.can_assign(parent_entry_id)
-                    || table
+                && (!id_table.can_assign(parent_entry_id)
+                    || id_table
                         .next_entry_id
                         .checked_add(missing_names.len() as u64)
                         .is_none())
@@ -1619,7 +1797,7 @@ impl IdTableStore {
             let mut operations = Vec::new();
             for entry_name in entry_names {
                 let Some((entry_id, assignment_operations)) =
-                    table.assign_entry_id_with_operation(parent_entry_id, entry_name)
+                    id_table.assign_entry_id_with_operation(parent_entry_id, entry_name)
                 else {
                     return Err(SessionFolderError::StaleEntryId);
                 };
@@ -1638,6 +1816,9 @@ impl IdTableStore {
             return Err(io::Error::other(error_detail.clone()));
         }
         let mut journal = lock_mutex(&self.journal);
+        if let Some(error_detail) = self.state_error.get() {
+            return Err(io::Error::other(error_detail.clone()));
+        }
         self.write_snapshot(&mut journal)
     }
 }

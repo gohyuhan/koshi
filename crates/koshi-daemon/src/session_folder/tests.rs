@@ -1189,7 +1189,6 @@ fn send_one_outbox_entry_waits_while_a_pending_rename_exists() {
         new_entry_name: "destination.txt".to_string(),
         from_path_names: source_path.clone(),
         to_path_names: destination_path,
-        replaced_entry_id: None,
         source_attributes: make_file_attributes("version-1", 4, "source-identity"),
         replaced_spool_file_numbers: Vec::new(),
         replaced_outbox_entry_numbers: Vec::new(),
@@ -2835,7 +2834,6 @@ fn pending_rename_recovery_does_not_overwrite_an_unrelated_destination() {
         new_entry_name: "destination.txt".to_string(),
         from_path_names: source_path.clone(),
         to_path_names: destination_path.clone(),
-        replaced_entry_id: None,
         source_attributes: make_file_attributes("version-1", 4, "source-identity"),
         replaced_spool_file_numbers: Vec::new(),
         replaced_outbox_entry_numbers: Vec::new(),
@@ -2943,7 +2941,6 @@ fn pending_rename_recovery_after_remote_move_keeps_source_edits_and_drops_replac
         new_entry_name: "destination.txt".to_string(),
         from_path_names: source_path.clone(),
         to_path_names: destination_path.clone(),
-        replaced_entry_id: Some(destination_id),
         source_attributes: make_file_attributes("version-1", 4, "source-identity"),
         replaced_spool_file_numbers,
         replaced_outbox_entry_numbers: Vec::new(),
@@ -3048,7 +3045,6 @@ fn normal_reopen_recovers_a_completed_rename_before_draining_spools() {
         new_entry_name: "destination.txt".to_string(),
         from_path_names: source_path.clone(),
         to_path_names: destination_path.clone(),
-        replaced_entry_id: Some(destination_id),
         source_attributes: make_file_attributes("version-1", 4, "source-identity"),
         replaced_spool_file_numbers,
         replaced_outbox_entry_numbers: Vec::new(),
@@ -3113,7 +3109,6 @@ fn unmount_while_a_rename_settles_keeps_the_pending_rename() {
         new_entry_name: "destination.txt".to_string(),
         from_path_names: vec!["source.txt".to_string()],
         to_path_names: vec!["destination.txt".to_string()],
-        replaced_entry_id: None,
         source_attributes: make_file_attributes("version-1", 4, "source-identity"),
         replaced_spool_file_numbers: Vec::new(),
         replaced_outbox_entry_numbers: Vec::new(),
@@ -3168,7 +3163,7 @@ fn unmount_with_a_pending_rename_keeps_spools_for_the_next_open() {
     let fake_desk = spawn_fake_desk_with_path_attributes("version-2", path_attributes);
     let saved_server = make_fake_desk_saved_server(&fake_desk);
     let source_id;
-    let destination_id;
+    let _destination_id;
     let replaced_spool_file_numbers;
     let pending_rename_path;
     {
@@ -3180,7 +3175,7 @@ fn unmount_with_a_pending_rename_keeps_spools_for_the_next_open() {
             .shared
             .assign_entry_id(ROOT_ENTRY_ID, "source.txt")
             .expect("the source id assigns");
-        destination_id = folder
+        _destination_id = folder
             .shared
             .assign_entry_id(ROOT_ENTRY_ID, "destination.txt")
             .expect("the destination id assigns");
@@ -3207,7 +3202,6 @@ fn unmount_with_a_pending_rename_keeps_spools_for_the_next_open() {
         new_entry_name: "destination.txt".to_string(),
         from_path_names: source_path.clone(),
         to_path_names: destination_path.clone(),
-        replaced_entry_id: Some(destination_id),
         source_attributes: make_file_attributes("version-1", 4, "source-identity"),
         replaced_spool_file_numbers,
         replaced_outbox_entry_numbers: Vec::new(),
@@ -3293,7 +3287,6 @@ fn a_write_held_behind_a_rename_is_sent_once_the_rename_settles_after_a_router_r
             new_entry_name: "destination.txt".to_string(),
             from_path_names: source_path.clone(),
             to_path_names: destination_path.clone(),
-            replaced_entry_id: None,
             source_attributes: make_file_attributes("version-1", 4, "source-identity"),
             replaced_spool_file_numbers: Vec::new(),
             replaced_outbox_entry_numbers: Vec::new(),
@@ -3525,12 +3518,7 @@ fn replacing_rename_removes_replaced_exclusive_create_verifier() {
         .expect("the child verifier stores");
     folder
         .shared
-        .move_entry_id(
-            source_id,
-            ROOT_ENTRY_ID,
-            "destination.txt",
-            Some(replaced_id),
-        )
+        .move_entry_id(source_id, ROOT_ENTRY_ID, "destination.txt")
         .expect("the entry moves");
     assert_eq!(folder.parent_entry_id(replaced_child_id), None);
     for removed_entry_id in [replaced_id, replaced_child_id] {
@@ -5553,7 +5541,6 @@ fn a_folder_rename_takes_the_cached_bytes_of_each_edit_under_it_along() {
             new_entry_name: "papers".to_string(),
             from_path_names: vec!["docs".to_string()],
             to_path_names: vec!["papers".to_string()],
-            replaced_entry_id: None,
             source_attributes: make_file_attributes("folder-version-1", 0, ""),
             replaced_spool_file_numbers: Vec::new(),
             replaced_outbox_entry_numbers: Vec::new(),
@@ -6848,7 +6835,6 @@ fn the_sender_settles_every_pending_rename_after_an_open() {
                 new_entry_name: new_entry_name.to_string(),
                 from_path_names: vec![entry_name.to_string()],
                 to_path_names: vec![new_entry_name.to_string()],
-                replaced_entry_id: None,
                 source_attributes: make_file_attributes("version-1", 4, identity_key),
                 replaced_spool_file_numbers: Vec::new(),
                 replaced_outbox_entry_numbers: Vec::new(),

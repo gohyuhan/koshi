@@ -466,7 +466,6 @@ impl SessionFolder {
                 rename_ids.entry_id,
                 rename_ids.new_parent_entry_id,
                 to_path_names.last().map_or("", String::as_str),
-                rename_ids.replaced_entry_id,
             )?;
             return shared.read_queued_attributes(to_path_names).map(Some);
         }
