@@ -3590,3 +3590,51 @@ fn range_bytes_that_come_seconds_after_the_call_are_saved() {
         b"WXYZefghij"
     );
 }
+
+#[test]
+fn a_file_renamed_over_a_created_file_is_not_taken_for_the_created_file() {
+    let test_server = create_write_test_server();
+    let directory = TempDir::new().expect("the directory makes");
+    let file_path = directory.path().join("report.md");
+    let replacement_path = make_file(directory.path(), "replacement.md", b"another program");
+    let path_names = path_names_of(&file_path, &[]);
+    let create_request_id = CreateRequestId([9; 16]);
+    let write_context = &test_server.server.write_context;
+
+    let create_outcome = serve_create_entry_call(
+        write_context,
+        &path_names,
+        create_request_id,
+        |change_target| {
+            let created_attributes = create_file_in_change_folder(
+                &change_target.change_folder,
+                &change_target.entry_name,
+                0o666,
+            );
+            std::fs::rename(&replacement_path, &file_path)
+                .expect("another program renames its file over the new one");
+            created_attributes.map(Some)
+        },
+    );
+    let find_outcome = serve_find_created_file_call(write_context, &path_names, create_request_id);
+
+    let CallServeOutcome::Answered(FileServiceAnswer::Attributes { attributes, .. }) =
+        create_outcome
+    else {
+        panic!("the create answers the attributes of the file it made");
+    };
+    assert_ne!(
+        attributes,
+        read_entry_attributes(&path_names)
+            .expect("the path reads")
+            .1
+    );
+    let CallServeOutcome::Refused(find_refusal) = find_outcome else {
+        panic!("the replacement is not the created file");
+    };
+    assert_eq!(find_refusal, FileServiceRefusal::NotFound);
+    assert_eq!(
+        std::fs::read(&file_path).expect("the replacement reads"),
+        b"another program"
+    );
+}

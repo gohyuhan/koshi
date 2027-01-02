@@ -160,17 +160,11 @@ impl PortScene {
             .try_recv()
             .expect("the status is answered")
         {
-            RouterResult::RemoteStatus {
-                remote_listen_address,
-                is_listening,
-                closed_reason,
-                address_watch_error,
-                ..
-            } => (
-                remote_listen_address,
-                is_listening,
-                closed_reason.map(|closed_reason| *closed_reason),
-                address_watch_error.map(String::from),
+            RouterResult::RemoteStatus(remote_access_status) => (
+                remote_access_status.remote_listen_address,
+                remote_access_status.is_listening,
+                remote_access_status.closed_reason,
+                remote_access_status.address_watch_error,
             ),
             unexpected_result => panic!("unexpected answer: {unexpected_result:?}"),
         }

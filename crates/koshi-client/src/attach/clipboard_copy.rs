@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use koshi_core::clipboard::ClipboardTargets;
 
 use super::Incoming;
 
@@ -117,7 +118,7 @@ pub(super) struct ClipboardCopies {
 struct WaitingCopy {
     /// The targets the copy names when it goes out as `OSC 52`: `c`, or empty
     /// when the copy names no target.
-    fallback_targets: &'static str,
+    fallback_targets: ClipboardTargets,
     /// The bytes of the copy.
     copied_bytes: Vec<u8>,
 }
@@ -125,7 +126,7 @@ struct WaitingCopy {
 /// One write of this machine's clipboard that a worker thread runs.
 struct RunningHostWrite {
     /// The [`WaitingCopy::fallback_targets`] of the copy.
-    fallback_targets: &'static str,
+    fallback_targets: ClipboardTargets,
     /// The text the worker writes.
     copied_text: Arc<String>,
     /// Takes what the [`HostClipboardWriter`] gave, once, before the worker
@@ -161,21 +162,23 @@ impl ClipboardCopies {
     pub(super) fn take_clipboard_copy(
         &mut self,
         terminal_writer: &mut impl Write,
-        clipboard_targets: &str,
+        clipboard_targets: &ClipboardTargets,
         copied_bytes: Vec<u8>,
     ) {
         if self.host_clipboard_writer.is_none() || !has_clipboard_target(clipboard_targets) {
             write_osc52_copy(terminal_writer, clipboard_targets, &copied_bytes);
             return;
         }
-        let other_targets = clipboard_targets.replace('c', "");
-        if !other_targets.is_empty() {
+        let other_targets = ClipboardTargets::from_target_bytes(
+            clipboard_targets.as_str().replace('c', "").as_bytes(),
+        );
+        if !other_targets.as_str().is_empty() {
             write_osc52_copy(terminal_writer, &other_targets, &copied_bytes);
         }
-        let fallback_targets = if clipboard_targets.is_empty() {
-            ""
+        let fallback_targets = if clipboard_targets.as_str().is_empty() {
+            ClipboardTargets::default()
         } else {
-            "c"
+            ClipboardTargets::from_target_bytes(b"c")
         };
         self.waiting_copy = Some(WaitingCopy {
             fallback_targets,
@@ -206,7 +209,7 @@ impl ClipboardCopies {
         } else if !has_written_clipboard {
             write_osc52_copy(
                 terminal_writer,
-                running_write.fallback_targets,
+                &running_write.fallback_targets,
                 running_write.copied_text.as_bytes(),
             );
         }
@@ -228,7 +231,7 @@ impl ClipboardCopies {
         let copied_text = match String::from_utf8(waiting_copy.copied_bytes) {
             Ok(copied_text) => Arc::new(copied_text),
             Err(utf8_error) => {
-                write_osc52_copy(terminal_writer, fallback_targets, utf8_error.as_bytes());
+                write_osc52_copy(terminal_writer, &fallback_targets, utf8_error.as_bytes());
                 return;
             }
         };
@@ -244,7 +247,7 @@ impl ClipboardCopies {
                 let _ = incoming_sender.send(Incoming::HostClipboardWriteEnded);
             });
         if spawn_result.is_err() {
-            write_osc52_copy(terminal_writer, fallback_targets, copied_text.as_bytes());
+            write_osc52_copy(terminal_writer, &fallback_targets, copied_text.as_bytes());
             return;
         }
         self.running_write = Some(RunningHostWrite {
@@ -257,8 +260,8 @@ impl ClipboardCopies {
 
 /// Whether a copy for `clipboard_targets` sets the clipboard: the targets hold
 /// `c`, or none is named.
-pub(super) fn has_clipboard_target(clipboard_targets: &str) -> bool {
-    clipboard_targets.is_empty() || clipboard_targets.contains('c')
+pub(super) fn has_clipboard_target(clipboard_targets: &ClipboardTargets) -> bool {
+    clipboard_targets.as_str().is_empty() || clipboard_targets.as_str().contains('c')
 }
 
 /// The writer of this machine's clipboard: on macOS, when this process runs in
@@ -298,7 +301,7 @@ fn write_mac_clipboard(copied_text: &str, deadline: Instant) -> bool {
 /// `OSC 52`, and flush it.
 fn write_osc52_copy(
     terminal_writer: &mut impl Write,
-    clipboard_targets: &str,
+    clipboard_targets: &ClipboardTargets,
     copied_bytes: &[u8],
 ) {
     let _ = terminal_writer.write_all(&encode_osc52_copy(clipboard_targets, copied_bytes));
@@ -311,7 +314,8 @@ fn write_osc52_copy(
 ///
 /// `"c"` and `hello` → `\x1b]52;c;aGVsbG8=\x07`. `""` and no bytes →
 /// `\x1b]52;;\x07`.
-fn encode_osc52_copy(clipboard_targets: &str, copied_bytes: &[u8]) -> Vec<u8> {
+fn encode_osc52_copy(clipboard_targets: &ClipboardTargets, copied_bytes: &[u8]) -> Vec<u8> {
+    let clipboard_targets = clipboard_targets.as_str();
     let base64_byte_count = copied_bytes.len().div_ceil(3) * 4;
     let mut osc52_sequence = String::with_capacity(
         "\x1b]52;".len() + clipboard_targets.len() + ";".len() + base64_byte_count + "\x07".len(),

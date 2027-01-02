@@ -14,7 +14,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use koshi_ipc::router::{RemoteListenSetting, RouterRequestKind, RouterResult};
+use koshi_ipc::router::{RemoteAccessStatus, RemoteListenSetting, RouterRequestKind, RouterResult};
 use koshi_link::config::load_remote_listen_setting;
 use tempfile::TempDir;
 
@@ -94,15 +94,20 @@ impl QuestionScene {
 fn read_served_address(runtime_directory: &Path) -> Option<SocketAddr> {
     let mut router_connection = connect_to_router(runtime_directory);
     match send_router_request(&mut router_connection, RouterRequestKind::RemoteStatus) {
-        RouterResult::RemoteStatus {
-            is_listening: true,
-            remote_listen_address: Some(remote_listen_address),
-            ..
-        } => Some(remote_listen_address),
-        RouterResult::RemoteStatus {
-            is_listening: false,
-            ..
-        } => None,
+        RouterResult::RemoteStatus(remote_access_status) => match *remote_access_status {
+            RemoteAccessStatus {
+                is_listening: true,
+                remote_listen_address: Some(remote_listen_address),
+                ..
+            } => Some(remote_listen_address),
+            RemoteAccessStatus {
+                is_listening: false,
+                ..
+            } => None,
+            unexpected_remote_access_status => {
+                panic!("a listen address, got {unexpected_remote_access_status:?}")
+            }
+        },
         unexpected_router_result => panic!("a status answer, got {unexpected_router_result:?}"),
     }
 }

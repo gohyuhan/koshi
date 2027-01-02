@@ -2035,7 +2035,9 @@ fn attributes_answer_for_path(path_names: &[String]) -> CallServeOutcome {
 
 /// Serve one call that creates an entry: resolve the target, take a
 /// commit permit, create the entry, and answer its attributes. The made
-/// entry is recorded under `create_request_id`.
+/// entry is recorded under `create_request_id`. `create_entry` gives the
+/// attributes that it read from the handle of the entry it made, or `None`:
+/// the attributes are then read at `path_names`.
 ///
 /// An entry that stands at the path answers `Exists`, unless an earlier call
 /// with `create_request_id` made it ([`CreatedEntry::is_entry_of`]): then
@@ -2045,7 +2047,9 @@ fn serve_create_entry_call(
     write_context: &FileServiceWriteContext,
     path_names: &[String],
     create_request_id: CreateRequestId,
-    create_entry: impl FnOnce(&ChangeTarget) -> Result<(), FileServiceRefusal>,
+    create_entry: impl FnOnce(
+        &ChangeTarget,
+    ) -> Result<Option<FileServiceAttributes>, FileServiceRefusal>,
 ) -> CallServeOutcome {
     let change_target = match resolve_change_target(path_names) {
         Ok(change_target) => change_target,
@@ -2057,7 +2061,10 @@ fn serve_create_entry_call(
     let created_entries = &write_context.created_entries;
     let earlier_entry = created_entries.start_create(create_request_id);
     let (outcome, recorded_entry) = match create_entry(&change_target) {
-        Ok(()) => match read_entry_attributes(path_names) {
+        Ok(created_attributes) => match created_attributes
+            .map(|created_attributes| (change_target.entry_name.clone(), created_attributes))
+            .map_or_else(|| read_entry_attributes(path_names), Ok)
+        {
             Ok((entry_name, attributes)) => (
                 CallServeOutcome::Answered(FileServiceAnswer::Attributes {
                     entry_name,
@@ -2132,6 +2139,7 @@ pub(crate) fn serve_create_file_call(
                 &change_target.entry_name,
                 unix_mode,
             )
+            .map(Some)
         },
     )
 }
@@ -2153,6 +2161,7 @@ pub(crate) fn serve_create_folder_call(
                 &change_target.entry_name,
                 unix_mode,
             )
+            .map(|()| None)
         },
     )
 }
@@ -2488,6 +2497,7 @@ pub(crate) fn serve_create_link_call(
                 &target_text,
                 resolved_absolute_names.as_deref(),
             )
+            .map(|()| None)
         },
     )
 }
@@ -2497,7 +2507,7 @@ fn create_file_in_change_folder(
     change_folder: &ChangeFolder,
     entry_name: &str,
     unix_mode: u32,
-) -> Result<(), FileServiceRefusal> {
+) -> Result<FileServiceAttributes, FileServiceRefusal> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let entry_c_string =
         c_string_for_entry_name(entry_name).ok_or(FileServiceRefusal::InvalidName)?;
@@ -2515,8 +2525,7 @@ fn create_file_in_change_folder(
     }
     // SAFETY: the descriptor is a new owned descriptor.
     let created_file = unsafe { File::from_raw_fd(created_descriptor) };
-    drop(created_file);
-    Ok(())
+    Ok(stat_held_file(&created_file)?.attributes())
 }
 
 #[cfg(windows)]
@@ -2524,7 +2533,7 @@ fn create_file_in_change_folder(
     change_folder: &ChangeFolder,
     entry_name: &str,
     _unix_mode: u32,
-) -> Result<(), FileServiceRefusal> {
+) -> Result<FileServiceAttributes, FileServiceRefusal> {
     use windows_sys::Wdk::Storage::FileSystem::FILE_CREATE;
     use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES};
     let created_file = open_relative_with_disposition(
@@ -2535,8 +2544,7 @@ fn create_file_in_change_folder(
         FILE_CREATE,
     )
     .map_err(map_open_status_to_refusal)?;
-    drop(created_file);
-    Ok(())
+    Ok(stat_held_file(&created_file)?.attributes())
 }
 
 #[cfg(unix)]
@@ -2587,7 +2595,7 @@ fn create_file_in_change_folder(
     _change_folder: &ChangeFolder,
     _entry_name: &str,
     _unix_mode: u32,
-) -> Result<(), FileServiceRefusal> {
+) -> Result<FileServiceAttributes, FileServiceRefusal> {
     Err(FileServiceRefusal::IoError {
         error_detail: "no file create on this platform".to_string(),
     })

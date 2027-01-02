@@ -7,6 +7,7 @@
 //! the request from the terminal.
 
 use super::*;
+use koshi_core::clipboard::ClipboardTargets;
 
 use crate::runtime::event::{RuntimeEvent, SessionEnding, ViewerRequestCaller};
 use std::collections::{btree_map, BTreeSet};
@@ -77,7 +78,7 @@ struct WaitingOpenOnViewer {
 struct WaitingClipboardRead {
     client_id: ClientId,
     reply: ClipboardReadReply,
-    clipboard_targets: String,
+    clipboard_targets: ClipboardTargets,
     kept_clipboard_text: Option<String>,
     deadline: Instant,
 }
@@ -214,7 +215,7 @@ impl Server {
         caller_origin: ClientOrigin,
         pane_id: PaneId,
         receiving_client_id: Option<ClientId>,
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         is_read_stand_in: bool,
         caller: ViewerRequestCaller,
     ) {
@@ -239,7 +240,7 @@ impl Server {
     pub(crate) fn read_clipboard_from_pane_output(
         &mut self,
         pane_id: PaneId,
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
     ) -> Option<Vec<u8>> {
         self.request_clipboard_read(
             ClientOrigin::Local { is_same_user: true },
@@ -257,7 +258,7 @@ impl Server {
         pane_id: PaneId,
         receiving_client_id: Option<ClientId>,
         reply: ClipboardReadReply,
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         kept_clipboard_text: Option<String>,
     ) -> Option<Vec<u8>> {
         let refuse = |refusal: ClipboardReadRefusal| -> Option<Vec<u8>> {
@@ -287,7 +288,7 @@ impl Server {
         if !caller_origin.has_session_account_access() {
             return refuse(ClipboardReadRefusal::MissingAccess);
         }
-        if !clipboard_targets.is_empty() && clipboard_targets != "c" {
+        if !clipboard_targets.as_str().is_empty() && clipboard_targets.as_str() != "c" {
             return refuse(ClipboardReadRefusal::UnsupportedSelection);
         }
         let receiving_client_id = match self.select_receiving_client(pane_id, receiving_client_id) {
@@ -1167,7 +1168,7 @@ impl ClipboardReadReply {
     /// becomes `kept_clipboard_text`, when there is one.
     fn send_outcome(
         &self,
-        clipboard_targets: &str,
+        clipboard_targets: &ClipboardTargets,
         kept_clipboard_text: Option<&str>,
         outcome: ClipboardReadOutcome,
     ) -> Option<Vec<u8>> {
@@ -1279,7 +1280,11 @@ fn compute_clipboard_read_reply_byte_count(clipboard_text: &str) -> usize {
 }
 
 /// The OSC 52 reply bytes for `outcome`.
-fn encode_osc52_read_reply(clipboard_targets: &str, outcome: &ClipboardReadOutcome) -> Vec<u8> {
+fn encode_osc52_read_reply(
+    clipboard_targets: &ClipboardTargets,
+    outcome: &ClipboardReadOutcome,
+) -> Vec<u8> {
+    let clipboard_targets = clipboard_targets.as_str();
     let (reply_targets, clipboard_text) = match outcome {
         ClipboardReadOutcome::Text { clipboard_text } => ("c", clipboard_text.as_str()),
         ClipboardReadOutcome::Refused { .. } => (

@@ -10,8 +10,9 @@ use crate::frame::{
     FrameImageTransfer,
 };
 use crate::protocol::{ConnectionToken, IpcRequestKind, IpcResult};
-use crate::router::{RouterRequestKind, RouterResult};
+use crate::router::{RemoteAccessStatus, RouterRequestKind, RouterResult};
 use crate::supervisor::{SupervisorEvent, SupervisorRequestKind, SupervisorResult};
+use koshi_core::clipboard::ClipboardTargets;
 
 /// A stand-in for a build that has fewer variants than its peer: it knows
 /// `Keep` and `Bare`, and nothing else.
@@ -774,7 +775,7 @@ fn sample_events() -> Vec<SessionEvent> {
         },
         SessionEvent::ClipboardCopyRequested {
             pane_id: PaneId::new(),
-            clipboard_targets: String::new(),
+            clipboard_targets: ClipboardTargets::default(),
             copied_bytes: Vec::new(),
             copy_request_id: None,
         },
@@ -971,7 +972,7 @@ fn sample_router_results() -> Vec<RouterResult> {
         RouterResult::InvitesCancelled {
             cancelled_invite_count: 0,
         },
-        RouterResult::RemoteStatus {
+        RouterResult::RemoteStatus(Box::new(RemoteAccessStatus {
             remote_listen_address: None,
             config_file_path: None,
             is_remote_access_enabled: false,
@@ -980,8 +981,8 @@ fn sample_router_results() -> Vec<RouterResult> {
             address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 0,
-            waiting_edit_counts: Some(Box::new([])),
-        },
+            waiting_edit_counts: Some(Vec::new()),
+        })),
         RouterResult::RemotePortOpen {
             remote_port: crate::router::RemotePort {
                 remote_listen_address: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),

@@ -8,6 +8,7 @@ use crate::attach::clipboard_copy::ClipboardCopies;
 use crate::attach::{AttachmentEnding, LinkRecovery, RedialSchedule};
 use crate::tests::build_test_client;
 use crate::ClipboardReadAnswer;
+use koshi_core::clipboard::ClipboardTargets;
 use koshi_ipc::protocol::IpcRequest;
 
 /// A host clipboard reader whose clipboard gives no text.
@@ -67,22 +68,28 @@ fn insert_pending_request(
 fn only_utf8_copies_for_the_clipboard_are_recorded() {
     let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
 
-    clipboard_read_requests.record_session_clipboard_copy("c", b"hi");
+    clipboard_read_requests
+        .record_session_clipboard_copy(&ClipboardTargets::from_target_bytes(b"c"), b"hi");
     assert_eq!(
         clipboard_read_requests.last_session_copy,
         Some(SessionCopy::from_copied_text("hi"))
     );
 
-    clipboard_read_requests.record_session_clipboard_copy("p", b"other");
+    clipboard_read_requests
+        .record_session_clipboard_copy(&ClipboardTargets::from_target_bytes(b"p"), b"other");
     assert_eq!(
         clipboard_read_requests.last_session_copy,
         Some(SessionCopy::from_copied_text("hi"))
     );
 
-    clipboard_read_requests.record_session_clipboard_copy("c", b"\xff");
+    clipboard_read_requests
+        .record_session_clipboard_copy(&ClipboardTargets::from_target_bytes(b"c"), b"\xff");
     assert_eq!(clipboard_read_requests.last_session_copy, None);
 
-    clipboard_read_requests.record_session_clipboard_copy("", "héllo".as_bytes());
+    clipboard_read_requests.record_session_clipboard_copy(
+        &ClipboardTargets::from_target_bytes(b""),
+        "héllo".as_bytes(),
+    );
     assert_eq!(
         clipboard_read_requests.last_session_copy,
         Some(SessionCopy::from_copied_text("héllo"))
@@ -95,7 +102,8 @@ fn connection_change_forgets_the_last_session_clipboard_copy() {
     let mut uplink = build_test_uplink(request_sender);
     let mut client = build_test_client();
     let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
-    clipboard_read_requests.record_session_clipboard_copy("c", b"hi");
+    clipboard_read_requests
+        .record_session_clipboard_copy(&ClipboardTargets::from_target_bytes(b"c"), b"hi");
 
     clipboard_read_requests.update_viewer_access(&mut uplink, &mut client, 1, true);
     assert_eq!(
@@ -115,7 +123,8 @@ fn connection_change_forgets_the_last_session_clipboard_copy() {
 fn a_withdrawal_keeps_the_last_session_clipboard_copy_and_drop_forgets_it() {
     let mut client = build_test_client();
     let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
-    clipboard_read_requests.record_session_clipboard_copy("c", b"hi");
+    clipboard_read_requests
+        .record_session_clipboard_copy(&ClipboardTargets::from_target_bytes(b"c"), b"hi");
 
     clipboard_read_requests.withdraw_unlisted_clipboard_reads(&mut client, &[]);
     assert_eq!(
@@ -138,7 +147,10 @@ fn only_the_exact_text_of_the_last_session_copy_matches() {
         ("\u{feff}hello", "hello", false),
         ("\u{feff}\u{feff}hello", "\u{feff}hello", false),
     ] {
-        clipboard_read_requests.record_session_clipboard_copy("c", copied_text.as_bytes());
+        clipboard_read_requests.record_session_clipboard_copy(
+            &ClipboardTargets::from_target_bytes(b"c"),
+            copied_text.as_bytes(),
+        );
         assert_eq!(
             clipboard_read_requests.is_matching_session_copy(clipboard_text),
             is_match,
@@ -166,7 +178,10 @@ fn a_read_is_exact_only_after_a_session_copy_that_starts_with_feff() {
         let mut clipboard_read_requests =
             ClipboardReadRequests::new(incoming_sender, report_read_kind);
         if let Some(copied_bytes) = copied_bytes {
-            clipboard_read_requests.record_session_clipboard_copy("c", copied_bytes);
+            clipboard_read_requests.record_session_clipboard_copy(
+                &ClipboardTargets::from_target_bytes(b"c"),
+                copied_bytes,
+            );
         }
 
         assert!(clipboard_read_requests.spawn_clipboard_read(1, 7, Instant::now()));
@@ -193,7 +208,8 @@ fn matching_session_copy_answers_without_a_question() {
     let mut uplink = build_test_uplink(request_sender);
     let mut client = build_test_client();
     let (mut clipboard_read_requests, _incoming_receiver) = build_clipboard_read_requests();
-    clipboard_read_requests.record_session_clipboard_copy("c", b"hi");
+    clipboard_read_requests
+        .record_session_clipboard_copy(&ClipboardTargets::from_target_bytes(b"c"), b"hi");
     insert_pending_request(
         &mut clipboard_read_requests,
         1,

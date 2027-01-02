@@ -1540,12 +1540,10 @@ impl KeptEntries {
     }
 
     /// Keep what the viewer's own change of the entry at `path` ended in:
-    /// `attributes`, or `None` for an entry that no longer stands. The call
-    /// that made the change started at `started` on the connection
-    /// `generation`. When another change crossed the call and says something
-    /// else, desk is asked at the next use of the entry, and `attributes` are
-    /// its last known state. The served version of `path` becomes
-    /// `attributes` ([`record_served_file`](Self::record_served_file)).
+    /// `attributes`, or `None` for an entry that no longer stands, as
+    /// [`apply_own_change_to_listings`](Self::apply_own_change_to_listings)
+    /// states. The served version of `path` becomes `attributes`
+    /// ([`record_served_file`](Self::record_served_file)).
     pub(crate) fn settle_own_change(
         &mut self,
         path: &[String],
@@ -1557,6 +1555,53 @@ impl KeptEntries {
             Some(attributes) => self.record_served_file(path, attributes),
             None => self.forget_served_file(path),
         }
+        self.apply_own_change_to_listings(path, attributes, generation, started);
+    }
+
+    /// Keep what the viewer's own change of the mode or the times of the entry
+    /// at `path` ended in: `attributes`, as
+    /// [`apply_own_change_to_listings`](Self::apply_own_change_to_listings)
+    /// states. `replaced_version` is the version whose bytes the change kept,
+    /// or `None` when desk names none. The served version of `path` becomes
+    /// `attributes` only when it is `replaced_version`. Every other served
+    /// version stays, and a path with no served version keeps none.
+    ///
+    /// Example: an app read `version-1`, desk then holds `version-2`, and a
+    /// mode change answers `replaced_version` `version-2`: the served version
+    /// stays `version-1`, so the app's next save finds the file changed on desk.
+    pub(crate) fn settle_own_attributes_change(
+        &mut self,
+        path: &[String],
+        attributes: &FileServiceAttributes,
+        replaced_version: Option<&str>,
+        generation: u64,
+        started: u64,
+    ) {
+        let is_served_version_replaced = match (self.find_served_file(path), replaced_version) {
+            (Some(served_file), Some(replaced_version)) => {
+                served_file.file_version == replaced_version
+            }
+            _ => false,
+        };
+        if is_served_version_replaced {
+            self.record_served_file(path, attributes);
+        }
+        self.apply_own_change_to_listings(path, Some(attributes), generation, started);
+    }
+
+    /// Keep in the listings what the viewer's own change of the entry at
+    /// `path` ended in: `attributes`, or `None` for an entry that no longer
+    /// stands. The call that made the change started at `started` on the
+    /// connection `generation`. When another change crossed the call and says
+    /// something else, desk is asked at the next use of the entry, and
+    /// `attributes` are its last known state.
+    fn apply_own_change_to_listings(
+        &mut self,
+        path: &[String],
+        attributes: Option<&FileServiceAttributes>,
+        generation: u64,
+        started: u64,
+    ) {
         let changed_state = match attributes {
             Some(attributes) => KeptEntryState::Present(attributes.clone()),
             None => KeptEntryState::Absent,

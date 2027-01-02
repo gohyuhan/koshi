@@ -24,6 +24,7 @@ use koshi_test_support::fake_pty::FakePtyBackend;
 
 use super::*;
 use crate::runtime::delivery_queue::DeliveryReceiver;
+use koshi_core::clipboard::ClipboardTargets;
 
 /// A bare runtime over a fake backend.
 fn build_test_runtime() -> Server {
@@ -315,11 +316,11 @@ fn a_pane_copy_reaches_only_the_operator_in_order() {
     fixture.record_local_operator();
     let clipboard_copies = vec![
         ClipboardCopy {
-            clipboard_targets: String::from("p"),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"p"),
             copied_bytes: b"one".to_vec(),
         },
         ClipboardCopy {
-            clipboard_targets: String::new(),
+            clipboard_targets: ClipboardTargets::default(),
             copied_bytes: b"two".to_vec(),
         },
     ];
@@ -352,7 +353,7 @@ fn a_pane_copy_for_a_pane_no_client_focuses_reaches_no_client() {
     fixture.server.copy_pane_clipboard_to_clients(
         PaneId::new(),
         vec![ClipboardCopy {
-            clipboard_targets: String::from("c"),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"one".to_vec(),
         }],
     );
@@ -379,7 +380,7 @@ fn a_pane_copy_to_an_operator_becomes_nothing_while_writes_are_off() {
     fixture.server.copy_pane_clipboard_to_clients(
         fixture.pane_id,
         vec![ClipboardCopy {
-            clipboard_targets: String::from("c"),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"one".to_vec(),
         }],
     );
@@ -411,7 +412,7 @@ fn a_pane_copy_that_its_operators_waiting_host_writes_refuse_reaches_no_client()
     fixture.server.copy_pane_clipboard_to_clients(
         fixture.pane_id,
         vec![ClipboardCopy {
-            clipboard_targets: String::from("c"),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"one".to_vec(),
         }],
     );
@@ -467,7 +468,7 @@ fn a_pane_copy_with_no_operator_reaches_the_one_attached_client() {
     fixture.server.copy_pane_clipboard_to_clients(
         fixture.pane_id,
         vec![ClipboardCopy {
-            clipboard_targets: String::from("c"),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"one".to_vec(),
         }],
     );
@@ -487,7 +488,7 @@ fn a_pane_copy_with_no_operator_and_two_attached_clients_reaches_no_client() {
     fixture.server.copy_pane_clipboard_to_clients(
         fixture.pane_id,
         vec![ClipboardCopy {
-            clipboard_targets: String::from("c"),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"one".to_vec(),
         }],
     );
@@ -630,7 +631,12 @@ fn a_tool_copy_with_only_a_client_on_another_machine_attached_is_routed_to_it() 
 
     let is_routed = fixture
         .server
-        .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true)
+        .route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            true,
+        )
         .expect("routed to the remote terminal");
 
     assert!(is_routed);
@@ -649,7 +655,12 @@ fn a_tool_copy_with_an_operator_on_this_machine_is_not_routed_and_reaches_no_cli
 
     let is_routed = fixture
         .server
-        .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true)
+        .route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            true,
+        )
         .expect("the local terminal has a real clipboard tool");
 
     assert!(!is_routed);
@@ -674,7 +685,12 @@ fn a_tool_copy_with_an_operator_on_another_machine_is_routed_to_it_and_not_the_l
 
     let is_routed = fixture
         .server
-        .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true)
+        .route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            true,
+        )
         .expect("routed to the remote terminal");
 
     assert!(is_routed);
@@ -698,10 +714,12 @@ fn a_tool_copy_for_a_pane_whose_operator_detached_is_not_routed() {
     fixture.record_remote_operator();
     fixture.detach_remote_client();
 
-    let is_routed =
-        fixture
-            .server
-            .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true);
+    let is_routed = fixture.server.route_clipboard_tool_copy(
+        fixture.pane_id,
+        &ClipboardTargets::from_target_bytes(b"c"),
+        b"hello".to_vec(),
+        true,
+    );
 
     assert!(matches!(
         is_routed,
@@ -725,10 +743,12 @@ fn a_tool_copy_for_a_pane_whose_operator_detached_is_not_routed() {
 fn a_tool_copy_with_no_operator_and_two_attached_clients_is_not_routed() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
 
-    let is_routed =
-        fixture
-            .server
-            .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true);
+    let is_routed = fixture.server.route_clipboard_tool_copy(
+        fixture.pane_id,
+        &ClipboardTargets::from_target_bytes(b"c"),
+        b"hello".to_vec(),
+        true,
+    );
 
     assert_eq!(
         is_routed,
@@ -755,7 +775,12 @@ fn a_tool_copy_keeps_only_the_clipboard_targets_once_each() {
 
     assert!(fixture
         .server
-        .route_clipboard_tool_copy(fixture.pane_id, "pXcp", b"hello".to_vec(), true)
+        .route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"pXcp"),
+            b"hello".to_vec(),
+            true
+        )
         .expect("routed to the remote terminal"));
 
     assert_eq!(
@@ -773,7 +798,12 @@ fn a_tool_copy_of_exactly_the_copy_limit_is_taken() {
 
     assert!(fixture
         .server
-        .route_clipboard_tool_copy(fixture.pane_id, "c", b"12345678".to_vec(), true)
+        .route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"12345678".to_vec(),
+            true
+        )
         .expect("routed to the remote terminal"));
 
     assert_eq!(
@@ -790,9 +820,12 @@ fn a_tool_copy_past_the_copy_limit_is_not_routed_and_reaches_no_client() {
     fixture.detach_local_client();
 
     assert_eq!(
-        fixture
-            .server
-            .route_clipboard_tool_copy(fixture.pane_id, "c", b"123456789".to_vec(), true),
+        fixture.server.route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"123456789".to_vec(),
+            true
+        ),
         Err(ClipboardCopyRefusal::CopyTooLarge {
             maximum_copy_byte_count: 8,
         })
@@ -812,9 +845,12 @@ fn a_tool_copy_while_writes_are_off_is_not_routed_and_reaches_no_client() {
     fixture.detach_local_client();
 
     assert_eq!(
-        fixture
-            .server
-            .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true),
+        fixture.server.route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            true
+        ),
         Err(ClipboardCopyRefusal::PaneClipboardWritesDisabled)
     );
 
@@ -831,9 +867,12 @@ fn a_tool_copy_for_a_pane_no_client_focuses_is_not_routed() {
     let mut fixture = build_clipboard_routing_fixture(ALLOWED_PANE_CLIPBOARD_WRITES);
 
     assert_eq!(
-        fixture
-            .server
-            .route_clipboard_tool_copy(PaneId::new(), "c", b"hello".to_vec(), true),
+        fixture.server.route_clipboard_tool_copy(
+            PaneId::new(),
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            true
+        ),
         Err(ClipboardCopyRefusal::PaneNotFound)
     );
 
@@ -853,9 +892,12 @@ fn a_tool_copy_whose_operator_lost_its_receiver_is_not_routed() {
 
     let expected_label = fixture.server.format_client_label(fixture.remote_client_id);
     assert_eq!(
-        fixture
-            .server
-            .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true),
+        fixture.server.route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            true
+        ),
         Err(ClipboardCopyRefusal::ReceivingTerminalRefused {
             client_label: expected_label,
         })
@@ -901,9 +943,12 @@ fn a_tool_copy_whose_operator_has_no_subscriber_is_not_routed_and_does_not_reach
         .record_pane_operator(unsubscribed_operator_id, fixture.pane_id);
 
     assert!(matches!(
-        fixture
-            .server
-            .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true),
+        fixture.server.route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            true
+        ),
         Err(ClipboardCopyRefusal::ReceivingTerminalRefused { .. })
     ));
 
@@ -932,9 +977,12 @@ fn a_tool_copy_that_the_operators_waiting_host_writes_refuse_is_not_routed_and_t
     ));
 
     assert_eq!(
-        fixture
-            .server
-            .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true),
+        fixture.server.route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            true
+        ),
         Err(ClipboardCopyRefusal::ReceivingTerminalRefused {
             client_label: fixture.server.format_client_label(fixture.remote_client_id),
         })
@@ -963,7 +1011,12 @@ fn a_tool_copy_replaces_the_waiting_copy_for_its_clipboard_targets_kept_once_eac
 
     assert!(fixture
         .server
-        .route_clipboard_tool_copy(fixture.pane_id, "pXp", b"hello".to_vec(), true)
+        .route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"pXp"),
+            b"hello".to_vec(),
+            true
+        )
         .expect("routed to the remote terminal"));
 
     assert_eq!(
@@ -992,7 +1045,12 @@ fn a_tool_copy_without_a_real_tool_is_routed_to_a_local_recipient() {
 
     let is_routed = fixture
         .server
-        .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), false)
+        .route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            false,
+        )
         .expect("routed to the local terminal");
 
     assert!(is_routed);
@@ -1011,7 +1069,12 @@ fn a_tool_copy_stores_the_text_it_routes_for_the_session() {
 
     let is_routed = fixture
         .server
-        .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true)
+        .route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            true,
+        )
         .expect("routed to the remote terminal");
 
     assert!(is_routed);
@@ -1028,7 +1091,12 @@ fn a_tool_copy_without_the_clipboard_target_keeps_no_text() {
 
     assert!(fixture
         .server
-        .route_clipboard_tool_copy(fixture.pane_id, "p", b"hello".to_vec(), false)
+        .route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"p"),
+            b"hello".to_vec(),
+            false
+        )
         .expect("routed to the local terminal"));
     assert_eq!(
         fixture.server.find_kept_clipboard_text(fixture.pane_id),
@@ -1037,7 +1105,12 @@ fn a_tool_copy_without_the_clipboard_target_keeps_no_text() {
 
     assert!(fixture
         .server
-        .route_clipboard_tool_copy(fixture.pane_id, "", b"hello".to_vec(), false)
+        .route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b""),
+            b"hello".to_vec(),
+            false
+        )
         .expect("routed to the local terminal"));
     assert_eq!(
         fixture.server.find_kept_clipboard_text(fixture.pane_id),
@@ -1052,7 +1125,12 @@ fn a_tool_copy_is_routed_by_a_fresh_session_because_the_default_allows_writes() 
 
     assert!(fixture
         .server
-        .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true)
+        .route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            true
+        )
         .expect("routed to the remote terminal"));
 
     assert_eq!(
@@ -1070,9 +1148,12 @@ fn a_tool_copy_a_session_refuses_keeps_its_text_for_read_stand_ins() {
     fixture.detach_remote_client();
 
     assert_eq!(
-        fixture
-            .server
-            .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), false),
+        fixture.server.route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            false
+        ),
         Err(ClipboardCopyRefusal::NoReceivingTerminal)
     );
     assert_eq!(
@@ -1089,7 +1170,7 @@ fn a_tool_copy_larger_than_the_copy_limit_is_refused_and_keeps_no_text() {
     assert_eq!(
         fixture.server.route_clipboard_tool_copy(
             fixture.pane_id,
-            "c",
+            &ClipboardTargets::from_target_bytes(b"c"),
             b"123456789".to_vec(),
             false
         ),
@@ -1112,7 +1193,7 @@ fn a_pane_copy_reaches_no_client_while_the_operators_terminal_refuses_copies() {
     fixture.server.copy_pane_clipboard_to_clients(
         fixture.pane_id,
         vec![ClipboardCopy {
-            clipboard_targets: String::from("c"),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"one".to_vec(),
         }],
     );
@@ -1145,7 +1226,7 @@ fn a_pane_copy_reaches_the_operator_again_after_its_terminal_allows_copies() {
     fixture.server.copy_pane_clipboard_to_clients(
         fixture.pane_id,
         vec![ClipboardCopy {
-            clipboard_targets: String::from("c"),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"one".to_vec(),
         }],
     );
@@ -1174,9 +1255,12 @@ fn a_tool_copy_is_refused_by_name_while_the_operators_terminal_refuses_copies() 
         .to_owned();
 
     assert_eq!(
-        fixture
-            .server
-            .route_clipboard_tool_copy(fixture.pane_id, "c", b"hello".to_vec(), true),
+        fixture.server.route_clipboard_tool_copy(
+            fixture.pane_id,
+            &ClipboardTargets::from_target_bytes(b"c"),
+            b"hello".to_vec(),
+            true
+        ),
         Err(ClipboardCopyRefusal::ViewerClipboardWritesDisabled { client_label })
     );
     assert_eq!(

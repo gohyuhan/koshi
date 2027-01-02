@@ -577,15 +577,14 @@ impl DownloadReceiving {
     /// partial entry is read without following a link. Each regular file at
     /// the partial path of a file entry is opened without following a link
     /// and hashed once per run: the run keeps it until the partial files are
-    /// made ([`Self::create_partial_files`]). A top-level partial file or
-    /// folder is used only when this process's user owns it, and, on Unix, a
-    /// partial file only when it has no other name on the disk.
+    /// made ([`Self::create_partial_files`]). A top-level partial entry, and
+    /// each file under a top-level partial folder, is used only as
+    /// [`check_partial_entry`] states.
     ///
     /// # Errors
-    /// [`DownloadReceiveError::PartialOwnedByOtherAccount`] for a top-level
-    /// partial entry of another account, and
-    /// [`DownloadReceiveError::PartialLinkedElsewhere`] for a top-level partial
-    /// file with more than one link, each with nothing written.
+    /// [`DownloadReceiveError::PartialOwnedByOtherAccount`] and
+    /// [`DownloadReceiveError::PartialLinkedElsewhere`] as
+    /// [`check_partial_entry`] states, each with nothing written.
     /// [`DownloadReceiveError::Failed`] with [`TransferFailure::WriteFailed`]
     /// for a partial folder that cannot be listed, a partial entry whose owner
     /// cannot be read, and a partial file that cannot be opened or read.
@@ -623,32 +622,23 @@ impl DownloadReceiving {
             if !root_metadata.is_file() && !root_metadata.is_dir() {
                 continue;
             }
-            let is_own_partial_entry =
-                koshi_ipc::transport::is_entry_owned_by_own_user(&partial_root_path)
-                    .map_err(|owner_error| build_failed(build_write_failure(&owner_error)))?;
-            if !is_own_partial_entry {
-                return Err(DownloadReceiveError::PartialOwnedByOtherAccount {
-                    partial_path: sanitize_reported_text(&partial_root_path.display().to_string()),
-                });
-            }
-            #[cfg(unix)]
-            if root_metadata.is_file() && std::os::unix::fs::MetadataExt::nlink(&root_metadata) != 1
-            {
-                return Err(DownloadReceiveError::PartialLinkedElsewhere {
-                    partial_path: sanitize_reported_text(&partial_root_path.display().to_string()),
-                });
-            }
+            check_partial_entry(&partial_root_path, &root_metadata)?;
             if root_metadata.is_file() {
                 partial_file_paths.insert(partial_root_path);
             } else if root_metadata.is_dir() {
                 let partial_tree = list_partial_tree(&partial_root_path, &self.work_progress)
                     .map_err(|walk_error| build_failed(build_write_failure(&walk_error)))?;
-                partial_file_paths.extend(
-                    partial_tree
-                        .into_iter()
-                        .filter(|partial_tree_entry| partial_tree_entry.file_type.is_file())
-                        .map(|partial_tree_entry| partial_tree_entry.path),
-                );
+                for partial_tree_entry in partial_tree {
+                    if !partial_tree_entry.file_type.is_file() {
+                        continue;
+                    }
+                    let file_metadata = partial_tree_entry
+                        .path
+                        .symlink_metadata()
+                        .map_err(|read_error| build_failed(build_write_failure(&read_error)))?;
+                    check_partial_entry(&partial_tree_entry.path, &file_metadata)?;
+                    partial_file_paths.insert(partial_tree_entry.path);
+                }
             }
         }
         let mut held_prefixes = Vec::new();
@@ -1406,6 +1396,40 @@ fn build_saved_path(
     let mut saved_path = download_directory.join(saved_name);
     saved_path.extend(path_components);
     saved_path
+}
+
+/// Refuse the partial entry at `partial_path`, whose metadata read without
+/// following a link is `entry_metadata`, unless this process's user owns it
+/// and, on Unix, a partial file has no other name on the disk.
+///
+/// Example: a partial file `notes.txt` that is a hard link of `kept.txt` gives
+/// `PartialLinkedElsewhere` naming `notes.txt`.
+///
+/// # Errors
+/// [`DownloadReceiveError::PartialOwnedByOtherAccount`] for an entry of
+/// another account, [`DownloadReceiveError::PartialLinkedElsewhere`] for a file
+/// with more than one link, and [`DownloadReceiveError::Failed`] with
+/// [`TransferFailure::WriteFailed`] for an owner that cannot be read.
+fn check_partial_entry(
+    partial_path: &Path,
+    entry_metadata: &std::fs::Metadata,
+) -> Result<(), DownloadReceiveError> {
+    let is_own_partial_entry = koshi_ipc::transport::is_entry_owned_by_own_user(partial_path)
+        .map_err(|owner_error| build_failed(build_write_failure(&owner_error)))?;
+    if !is_own_partial_entry {
+        return Err(DownloadReceiveError::PartialOwnedByOtherAccount {
+            partial_path: sanitize_reported_text(&partial_path.display().to_string()),
+        });
+    }
+    #[cfg(unix)]
+    if entry_metadata.is_file() && std::os::unix::fs::MetadataExt::nlink(entry_metadata) != 1 {
+        return Err(DownloadReceiveError::PartialLinkedElsewhere {
+            partial_path: sanitize_reported_text(&partial_path.display().to_string()),
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = entry_metadata;
+    Ok(())
 }
 
 /// One entry under a top-level partial folder.

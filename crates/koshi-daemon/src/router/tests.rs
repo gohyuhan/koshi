@@ -2074,7 +2074,7 @@ fn a_due_restart_answers_each_request_already_queued_and_refuses_the_next_ones()
     assert_eq!(router_exit, RouterExit::Restart);
     assert_eq!(
         status_receiver.try_recv(),
-        Ok(RouterResult::RemoteStatus {
+        Ok(RouterResult::RemoteStatus(Box::new(RemoteAccessStatus {
             remote_listen_address: None,
             config_file_path: None,
             is_remote_access_enabled: false,
@@ -2083,8 +2083,8 @@ fn a_due_restart_answers_each_request_already_queued_and_refuses_the_next_ones()
             address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 0,
-            waiting_edit_counts: Some(Box::new([])),
-        })
+            waiting_edit_counts: Some(Vec::new()),
+        })))
     );
     assert_eq!(
         admitted_connection.ask_dispatcher(
@@ -2219,7 +2219,7 @@ fn a_lookup_waiting_on_a_silent_session_leaves_the_loop_serving_other_requests()
         status_receiver
             .recv_timeout(PROMPT_ANSWER_DURATION)
             .expect("the status is answered while the lookup waits"),
-        RouterResult::RemoteStatus {
+        RouterResult::RemoteStatus(Box::new(RemoteAccessStatus {
             remote_listen_address: None,
             config_file_path: None,
             is_remote_access_enabled: false,
@@ -2228,8 +2228,8 @@ fn a_lookup_waiting_on_a_silent_session_leaves_the_loop_serving_other_requests()
             address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 0,
-            waiting_edit_counts: Some(Box::new([])),
-        }
+            waiting_edit_counts: Some(Vec::new()),
+        }))
     );
     assert_eq!(
         lookup_receiver.try_recv(),
@@ -10000,15 +10000,17 @@ fn a_save_that_waits_for_the_config_lock_holds_up_a_restart_and_no_other_request
             RouterRequestKind::RemoteStatus,
             None,
         );
-        if let Some(RouterResult::RemoteStatus {
-            is_listening: true,
-            closed_reason: None,
-            address_watch_error: None,
-            remote_listen_address: Some(open_address),
-            ..
-        }) = status_result
-        {
-            break open_address;
+        if let Some(RouterResult::RemoteStatus(remote_access_status)) = &status_result {
+            if let RemoteAccessStatus {
+                is_listening: true,
+                closed_reason: None,
+                address_watch_error: None,
+                remote_listen_address: Some(open_address),
+                ..
+            } = **remote_access_status
+            {
+                break open_address;
+            }
         }
         assert!(Instant::now() < status_deadline, "{status_result:?}");
         std::thread::sleep(Duration::from_millis(5));
@@ -10221,11 +10223,8 @@ fn the_loop_does_not_end_idle_while_a_remote_port_is_open() {
             .expect("the loop answers");
         assert!(
             matches!(
-                status_result,
-                RouterResult::RemoteStatus {
-                    is_listening: true,
-                    ..
-                }
+                &status_result,
+                RouterResult::RemoteStatus(remote_access_status) if remote_access_status.is_listening
             ),
             "{status_result:?}"
         );
@@ -10298,17 +10297,17 @@ fn the_start_up_open_on_an_absent_address_waits_for_it() {
 
     assert_eq!(
         build_remote_status_result(&remote_state, None),
-        RouterResult::RemoteStatus {
+        RouterResult::RemoteStatus(Box::new(RemoteAccessStatus {
             remote_listen_address: Some(absent_address),
             config_file_path: None,
             is_remote_access_enabled: true,
             is_listening: false,
-            closed_reason: Some(Box::new(RemotePortClosedReason::AddressAbsent)),
+            closed_reason: Some(RemotePortClosedReason::AddressAbsent),
             address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 0,
-            waiting_edit_counts: Some(Box::new([])),
-        }
+            waiting_edit_counts: Some(Vec::new()),
+        }))
     );
     assert!(remote_state.should_remote_port_keep_router_running());
     assert!(
@@ -10502,7 +10501,7 @@ fn the_status_separates_the_answer_given_from_the_port_being_open() {
 
     assert_eq!(
         build_remote_status_result(&remote_state, None),
-        RouterResult::RemoteStatus {
+        RouterResult::RemoteStatus(Box::new(RemoteAccessStatus {
             remote_listen_address: Some(startup_listen_address),
             config_file_path: None,
             is_remote_access_enabled: true,
@@ -10511,8 +10510,8 @@ fn the_status_separates_the_answer_given_from_the_port_being_open() {
             address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 0,
-            waiting_edit_counts: Some(Box::new([])),
-        }
+            waiting_edit_counts: Some(Vec::new()),
+        }))
     );
 }
 
@@ -10557,17 +10556,17 @@ fn the_status_names_the_open_address_the_connection_count_and_the_config_file() 
 
     assert_eq!(
         build_remote_status_result(&remote_state, Some(Path::new("/home/user/.config/koshi"))),
-        RouterResult::RemoteStatus {
+        RouterResult::RemoteStatus(Box::new(RemoteAccessStatus {
             remote_listen_address: Some(listen_address),
             config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
             is_remote_access_enabled: false,
             is_listening: true,
             closed_reason: None,
             address_watch_error: None,
-            certificate_fingerprint: Some(certificate_fingerprint.into()),
+            certificate_fingerprint: Some(certificate_fingerprint),
             remote_connection_count: 3,
-            waiting_edit_counts: Some(Box::new([])),
-        }
+            waiting_edit_counts: Some(Vec::new()),
+        }))
     );
     assert!(
         !CertificateFile::resolve_certificate_file_path(&data_directory).exists(),

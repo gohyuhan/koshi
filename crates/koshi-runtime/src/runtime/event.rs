@@ -15,6 +15,7 @@
 //! The inbox stays in-process: producers send into it directly, and
 //! `RuntimeEvent` is not `Serialize`.
 
+use koshi_core::clipboard::ClipboardTargets;
 use std::num::NonZeroU64;
 use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -434,7 +435,7 @@ pub enum RuntimeEvent {
         /// The receiving terminal the caller named, when it named one.
         receiving_client_id: Option<ClientId>,
         /// The OSC 52 clipboard targets the pane requests.
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         /// Whether the caller is a clipboard read stand-in that prints the
         /// kept text when the receiving terminal refuses or cannot receive.
         is_read_stand_in: bool,
@@ -710,7 +711,7 @@ pub enum RuntimeEvent {
         /// The pane the tool runs in.
         pane_id: PaneId,
         /// The `OSC 52` targets the tool names, before the session filters them.
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         /// Every byte of the copy.
         copied_bytes: Vec<u8>,
         /// Whether the stand-in found a real clipboard tool on this machine.

@@ -1912,24 +1912,18 @@ fn a_new_router_opens_the_folder_of_a_saved_file_that_waits_with_desk_away() {
         std::fs::read(&mounted_file).ok()
     });
     laptop.assert_folder_opens_with_waiting_edits(1);
-    let RouterResult::RemoteStatus {
-        waiting_edit_counts,
-        ..
-    } = send_router_request(
+    let RouterResult::RemoteStatus(remote_access_status) = send_router_request(
         &mut connect_to_router(&laptop.runtime_directory),
         RouterRequestKind::RemoteStatus,
-    )
-    else {
+    ) else {
         panic!("the router answers its remote status");
     };
     assert_eq!(
-        waiting_edit_counts,
-        Some(Box::from([
-            koshi_ipc::session_folder::FolderWaitingEditCount {
-                folder_name: "desk".to_string(),
-                waiting_edit_count: 1,
-            }
-        ]))
+        remote_access_status.waiting_edit_counts,
+        Some(vec![koshi_ipc::session_folder::FolderWaitingEditCount {
+            folder_name: "desk".to_string(),
+            waiting_edit_count: 1,
+        }])
     );
     let folder_output = build_koshi_command_at(
         Path::new(env!("CARGO_BIN_EXE_koshi")),

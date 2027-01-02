@@ -8,6 +8,7 @@
 use super::*;
 use koshi_ipc::router::ROUTER_PROTOCOL_VERSION;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -844,22 +845,14 @@ fn a_refused_restart_reports_the_reason_the_router_gave() {
 /// `0.0.0.0:7654` read from `/home/user/.config/koshi/koshi.kdl`, remote
 /// access on and listening, and a fixed fingerprint.
 fn build_remote_status_result(remote_connection_count: u32) -> RouterResult {
-    RouterResult::RemoteStatus {
-        remote_listen_address: Some(std::net::SocketAddr::from(([0, 0, 0, 0], 7654))),
-        config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
-        is_remote_access_enabled: true,
-        is_listening: true,
-        closed_reason: None,
-        address_watch_error: None,
-        certificate_fingerprint: Some("aa".repeat(32).into()),
+    RouterResult::RemoteStatus(Box::new(build_expected_remote_access_status(
         remote_connection_count,
-        waiting_edit_counts: Some(Box::new([])),
-    }
+    )))
 }
 
 /// The status [`build_remote_status_result`] carries for
 /// `remote_connection_count`.
-fn build_expected_remote_access_status(remote_connection_count: usize) -> RemoteAccessStatus {
+fn build_expected_remote_access_status(remote_connection_count: u32) -> RemoteAccessStatus {
     RemoteAccessStatus {
         remote_listen_address: Some(std::net::SocketAddr::from(([0, 0, 0, 0], 7654))),
         config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),

@@ -161,22 +161,17 @@ fn a_router_that_comes_back_opens_the_remote_port_again() {
     wait_for_next_router(&runtime_directory, &ended_endpoint);
     wait_for_end_log_release(&runtime_directory);
 
-    let RouterResult::RemoteStatus {
-        remote_listen_address,
-        closed_reason,
-        ..
-    } = common::send_router_request(
+    let RouterResult::RemoteStatus(remote_access_status) = common::send_router_request(
         &mut connect_to_router(&runtime_directory),
         RouterRequestKind::RemoteStatus,
-    )
-    else {
+    ) else {
         panic!("the router tells its remote status");
     };
     assert_eq!(
-        remote_listen_address,
+        remote_access_status.remote_listen_address,
         Some(([127, 0, 0, 1], free_port).into())
     );
-    assert_eq!(closed_reason, None);
+    assert_eq!(remote_access_status.closed_reason, None);
     std::net::TcpStream::connect(("127.0.0.1", free_port)).expect("the remote port answers");
 }
 

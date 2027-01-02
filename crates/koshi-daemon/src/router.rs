@@ -160,10 +160,10 @@ use koshi_ipc::remote_wire::{
 };
 use koshi_ipc::router::{
     compute_router_socket_address, is_bound_to_configured_address, resolve_router_endpoint_path,
-    resolve_router_lock_path, resolve_router_program_file_path, ControlPlane, RemoteAddressSave,
-    RemoteListenSetting, RemotePort, RemotePortClosedReason, RouterConfigFile, RouterHandshake,
-    RouterRequestKind, RouterResponse, RouterResult, SessionAddress, SessionSelector,
-    SessionServerReady, SessionServerStartDetails, DEFAULT_REMOTE_LISTEN_PORT,
+    resolve_router_lock_path, resolve_router_program_file_path, ControlPlane, RemoteAccessStatus,
+    RemoteAddressSave, RemoteListenSetting, RemotePort, RemotePortClosedReason, RouterConfigFile,
+    RouterHandshake, RouterRequestKind, RouterResponse, RouterResult, SessionAddress,
+    SessionSelector, SessionServerReady, SessionServerStartDetails, DEFAULT_REMOTE_LISTEN_PORT,
     ROUTER_PROTOCOL_VERSION, ROUTER_RESTARTING_MESSAGE,
 };
 use koshi_ipc::session_folder::SessionFolderChange;
@@ -4682,17 +4682,6 @@ fn serve_remote_admission(
     }
 }
 
-/// What a presented secret reaches, the label text of the identity its grant
-/// was handed to ([`sanitize_client_label`]), and the number the connection
-/// presenting it is registered under.
-///
-/// A secret that reaches something registers the connection against that
-/// secret's hash, whether or not it goes on to attach. The registration is
-/// dropped when the listener reports the connection ended.
-///
-/// # Errors
-/// What [`RemoteState::admit_grant_secret`] gives with no restart pending: a
-/// secret is admitted while a restart waits.
 /// The grant that `connection_token` reaches at `used_at` in the token store at
 /// `token_store_path`. The store is read and not written, and no use is
 /// recorded.
@@ -4717,6 +4706,17 @@ fn find_secret_grant(
         .ok_or(AdmissionRefusal::NotAdmitted)
 }
 
+/// What a presented secret reaches, the label text of the identity its grant
+/// was handed to ([`sanitize_client_label`]), and the number the connection
+/// presenting it is registered under.
+///
+/// A secret that reaches something registers the connection against that
+/// secret's hash, whether or not it goes on to attach. The registration is
+/// dropped when the listener reports the connection ended.
+///
+/// # Errors
+/// What [`RemoteState::admit_grant_secret`] gives with no restart pending: a
+/// secret is admitted while a restart waits.
 fn admit_remote_token(
     token_store_path: Option<&Path>,
     remote_state: &mut RemoteState,
@@ -4873,7 +4873,7 @@ fn build_remote_status_result(
         .list_waiting_edit_counts();
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let waiting_edit_counts = Vec::new();
-    RouterResult::RemoteStatus {
+    RouterResult::RemoteStatus(Box::new(RemoteAccessStatus {
         remote_listen_address: remote_state.remote_port_state.get_listen_address(),
         config_file_path: config_directory
             .map(|config_directory| config_directory.join(APP_CONFIG_FILE_NAME)),
@@ -4883,24 +4883,19 @@ fn build_remote_status_result(
             .is_some_and(is_remote_access_enabled),
         is_listening: serving_remote_listener.is_some(),
         closed_reason: match &remote_state.remote_port_state {
-            RemotePortState::Closed { closed_reason, .. } => Some(Box::new(closed_reason.clone())),
+            RemotePortState::Closed { closed_reason, .. } => Some(closed_reason.clone()),
             RemotePortState::Off { .. } | RemotePortState::Open(_) => None,
         },
         address_watch_error: match &remote_state.address_watch_state {
-            AddressWatchState::Failed { watch_error } => Some(watch_error.as_str().into()),
+            AddressWatchState::Failed { watch_error } => Some(watch_error.clone()),
             AddressWatchState::Unneeded | AddressWatchState::Running { .. } => None,
         },
-        certificate_fingerprint: serving_remote_listener.map(|serving_listener| {
-            serving_listener
-                .identity
-                .certificate_fingerprint
-                .as_str()
-                .into()
-        }),
+        certificate_fingerprint: serving_remote_listener
+            .map(|serving_listener| serving_listener.identity.certificate_fingerprint.clone()),
         remote_connection_count: u32::try_from(remote_state.admitted_remote_connections.len())
             .unwrap_or(u32::MAX),
-        waiting_edit_counts: Some(waiting_edit_counts.into_boxed_slice()),
-    }
+        waiting_edit_counts: Some(waiting_edit_counts),
+    }))
 }
 
 /// The `koshi.kdl` of this router, as the threads that serve its connections

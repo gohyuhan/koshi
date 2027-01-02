@@ -2801,8 +2801,8 @@ fails with that reason while the refused edit waits for your answer.
   Do not write one database, such as a SQLite file, from two machines at a time.
 - **No hard links.** An app that makes one gets `Operation not supported`.
 - **No extended attributes.** Tags, Finder comments and the like do not reach the
-  server. macOS keeps them in a file `._<name>`, which stays on your Mac and which
-  the server never gets.
+  server. macOS keeps them in a file `._<name>`. A new `._<name>` stays on your
+  Mac, as the next item states.
 - **Finder's own files stay on your Mac.** On macOS, a new `._<name>`,
   `.DS_Store` or `.metadata_never_index` stays on your Mac, and the folder
   forgets it when it closes. If the server has a file of that name, such as a

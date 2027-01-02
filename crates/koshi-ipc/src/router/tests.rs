@@ -320,22 +320,20 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
     assert_eq!(
         serialize_test_wire_message(&RouterResponse {
             request_id: Some(9),
-            answer_result: RouterResult::RemoteStatus {
+            answer_result: RouterResult::RemoteStatus(Box::new(RemoteAccessStatus {
                 remote_listen_address: Some(SocketAddr::from(([0, 0, 0, 0], 7654))),
                 config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),
                 is_remote_access_enabled: true,
                 is_listening: false,
-                closed_reason: Some(Box::new(RemotePortClosedReason::AddressAbsent)),
+                closed_reason: Some(RemotePortClosedReason::AddressAbsent),
                 address_watch_error: None,
-                certificate_fingerprint: Some("ab".repeat(32).into()),
+                certificate_fingerprint: Some("ab".repeat(32)),
                 remote_connection_count: 2,
-                waiting_edit_counts: Some(Box::new([
-                    crate::session_folder::FolderWaitingEditCount {
-                        folder_name: "desk".to_string(),
-                        waiting_edit_count: 31,
-                    },
-                ])),
-            },
+                waiting_edit_counts: Some(vec![crate::session_folder::FolderWaitingEditCount {
+                    folder_name: "desk".to_string(),
+                    waiting_edit_count: 31,
+                },]),
+            })),
         }),
         format!(
             r#"{{"request_id":9,"answer_result":{{"RemoteStatus":{{"remote_listen_address":"0.0.0.0:7654","config_file_path":"/home/user/.config/koshi/koshi.kdl","is_remote_access_enabled":true,"is_listening":false,"closed_reason":"AddressAbsent","address_watch_error":null,"certificate_fingerprint":"{}","remote_connection_count":2,"waiting_edit_counts":[{{"folder_name":"desk","waiting_edit_count":31}}]}}}}}}"#,
@@ -345,7 +343,7 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
     assert_eq!(
         serialize_test_wire_message(&RouterResponse {
             request_id: Some(9),
-            answer_result: RouterResult::RemoteStatus {
+            answer_result: RouterResult::RemoteStatus(Box::new(RemoteAccessStatus {
                 remote_listen_address: None,
                 config_file_path: None,
                 is_remote_access_enabled: false,
@@ -354,8 +352,8 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                 address_watch_error: None,
                 certificate_fingerprint: None,
                 remote_connection_count: 0,
-                waiting_edit_counts: Some(Box::new([])),
-            },
+                waiting_edit_counts: Some(Vec::new()),
+            })),
         }),
         r#"{"request_id":9,"answer_result":{"RemoteStatus":{"remote_listen_address":null,"config_file_path":null,"is_remote_access_enabled":false,"is_listening":false,"closed_reason":null,"address_watch_error":null,"certificate_fingerprint":null,"remote_connection_count":0,"waiting_edit_counts":[]}}}"#
     );
@@ -544,7 +542,7 @@ fn a_remote_status_answer_of_koshi_0_5_0_reads_with_no_file_and_no_reason() {
 
     assert_eq!(
         remote_status_response.answer_result,
-        RouterResult::RemoteStatus {
+        RouterResult::RemoteStatus(Box::new(RemoteAccessStatus {
             remote_listen_address: Some(SocketAddr::from(([127, 0, 0, 1], 7654))),
             config_file_path: None,
             is_remote_access_enabled: true,
@@ -554,7 +552,7 @@ fn a_remote_status_answer_of_koshi_0_5_0_reads_with_no_file_and_no_reason() {
             certificate_fingerprint: None,
             remote_connection_count: 1,
             waiting_edit_counts: None,
-        }
+        }))
     );
 }
 
@@ -856,17 +854,17 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
             "InvitesCancelled",
         ),
         (
-            RouterResult::RemoteStatus {
+            RouterResult::RemoteStatus(Box::new(RemoteAccessStatus {
                 remote_listen_address: Some(SocketAddr::from(([0, 0, 0, 0], 7654))),
                 config_file_path: None,
                 is_remote_access_enabled: true,
                 is_listening: false,
                 closed_reason: None,
                 address_watch_error: None,
-                certificate_fingerprint: Some("ab".repeat(32).into()),
+                certificate_fingerprint: Some("ab".repeat(32)),
                 remote_connection_count: 2,
-                waiting_edit_counts: Some(Box::new([])),
-            },
+                waiting_edit_counts: Some(Vec::new()),
+            })),
             "RemoteStatus",
         ),
         (

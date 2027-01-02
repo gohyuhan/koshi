@@ -13,7 +13,6 @@ use koshi_core::ids::{ClientId, SessionId, TabId};
 use koshi_core::lock::LockMode;
 use koshi_ipc::remote_tokens::{TokenRecord, TokenScope};
 use koshi_link::config::{build_loaded_app_config, load_app_config_file};
-use koshi_link::router_client::RemoteAccessStatus;
 use tempfile::TempDir;
 
 use super::*;
@@ -92,7 +91,7 @@ fn build_attached_client(
 /// `/home/user/.config/koshi/koshi.kdl`, remote access on, listening with the
 /// fingerprint of 64 `a` characters, and `remote_connection_count`
 /// connections from another machine.
-fn build_remote_access_status(remote_connection_count: usize) -> RemoteAccessStatus {
+fn build_remote_access_status(remote_connection_count: u32) -> RemoteAccessStatus {
     RemoteAccessStatus {
         remote_listen_address: Some(SocketAddr::from(([127, 0, 0, 1], 7654))),
         config_file_path: Some(PathBuf::from("/home/user/.config/koshi/koshi.kdl")),

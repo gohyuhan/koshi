@@ -4050,9 +4050,10 @@ impl SessionFolder {
                 )?;
             }
             let mut kept = lock(&self.shared.kept_entries);
-            kept.settle_own_change(
+            kept.settle_own_attributes_change(
                 &path_names,
-                Some(&answer.attributes),
+                &answer.attributes,
+                answer.replaced_version.as_deref(),
                 connection_generation,
                 started,
             );

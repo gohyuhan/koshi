@@ -262,11 +262,8 @@ fn an_invite_opens_the_port_of_the_routers_file_whatever_the_commands_file_says(
     );
     assert!(
         matches!(
-            router_status,
-            RouterResult::RemoteStatus {
-                is_listening: false,
-                ..
-            }
+            &router_status,
+            RouterResult::RemoteStatus(remote_access_status) if !remote_access_status.is_listening
         ),
         "{router_status:?}"
     );

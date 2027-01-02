@@ -64,6 +64,7 @@ use crate::runtime::painted_update::{
 use crate::server::RestartRefusal;
 
 use super::*;
+use koshi_core::clipboard::ClipboardTargets;
 
 /// The terminal size every attaching client in these tests reports.
 const CLIENT_VIEWPORT_SIZE: Size = Size {
@@ -7320,7 +7321,7 @@ fn spawn_clipboard_dispatcher(
                     let _ = response_sender.send(Ok(is_copy_taken_by_terminal));
                     ClipboardRequestReport::Copy {
                         pane_id,
-                        clipboard_targets,
+                        clipboard_targets: clipboard_targets.as_str().to_owned(),
                         copied_bytes,
                     }
                 }
@@ -7403,7 +7404,7 @@ fn build_copy_part_request(copied_bytes: &[u8]) -> IpcRequestKind {
 fn build_copy_request(pane_id: PaneId, copied_bytes: &[u8]) -> IpcRequestKind {
     IpcRequestKind::ClipboardCopy {
         pane_id,
-        clipboard_targets: "c".to_string(),
+        clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
         copied_bytes: copied_bytes.to_vec(),
         has_local_clipboard_tool: false,
     }
@@ -7458,7 +7459,7 @@ fn a_copy_in_one_request_reaches_the_dispatcher_as_it_is_and_carries_its_answer_
         2,
         IpcRequestKind::Prepare(Box::new(IpcRequestKind::ClipboardCopy {
             pane_id,
-            clipboard_targets: "pX".to_string(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"pq"),
             copied_bytes: b"hi".to_vec(),
             has_local_clipboard_tool: false,
         })),
@@ -7477,7 +7478,7 @@ fn a_copy_in_one_request_reaches_the_dispatcher_as_it_is_and_carries_its_answer_
         request_reports.recv_timeout(Duration::from_secs(5)),
         Ok(ClipboardRequestReport::Copy {
             pane_id,
-            clipboard_targets: "pX".to_string(),
+            clipboard_targets: "pq".to_string(),
             copied_bytes: b"hi".to_vec(),
         })
     );
@@ -10112,7 +10113,7 @@ fn viewer_requests_route_to_the_runtime_and_send_no_command() {
             3,
             IpcRequestKind::ClipboardRead {
                 pane_id: PaneId::new(),
-                clipboard_targets: String::new(),
+                clipboard_targets: ClipboardTargets::default(),
                 is_read_stand_in: false,
             },
             IpcResult::ClipboardRead(ClipboardReadOutcome::Refused {
@@ -10162,7 +10163,7 @@ fn a_caller_that_closes_its_connection_before_the_answer_is_reported_as_left() {
             request_id: 2,
             request_kind: IpcRequestKind::ClipboardRead {
                 pane_id: PaneId::new(),
-                clipboard_targets: String::new(),
+                clipboard_targets: ClipboardTargets::default(),
                 is_read_stand_in: false,
             },
         })

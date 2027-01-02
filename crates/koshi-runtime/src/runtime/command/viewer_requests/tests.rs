@@ -1,6 +1,7 @@
 //! Tests for viewer open, clipboard read, and pane-link request routing.
 
 use super::*;
+use koshi_core::clipboard::ClipboardTargets;
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
@@ -159,7 +160,7 @@ fn clipboard_read_refuses_without_whole_machine_grant_and_answers_consenting_rem
         ClientOrigin::Local { is_same_user: true },
         pane_id,
         None,
-        "c".to_owned(),
+        ClipboardTargets::from_target_bytes(b"c"),
         false,
         build_test_caller(response_sender),
     );
@@ -177,7 +178,7 @@ fn clipboard_read_refuses_without_whole_machine_grant_and_answers_consenting_rem
         ClientOrigin::Local { is_same_user: true },
         pane_id,
         None,
-        "c".to_owned(),
+        ClipboardTargets::from_target_bytes(b"c"),
         false,
         build_test_caller(response_sender),
     );
@@ -225,7 +226,7 @@ fn answer_viewer_requests_at_session_ending_answers_open_and_clipboard() {
         ClientOrigin::Local { is_same_user: true },
         pane_id,
         None,
-        "c".to_owned(),
+        ClipboardTargets::from_target_bytes(b"c"),
         false,
         build_test_caller(clipboard_response_sender),
     );
@@ -254,7 +255,7 @@ fn a_viewer_request_waiting_when_the_session_tells_clients_it_restarts_keeps_wai
         ClientOrigin::Local { is_same_user: true },
         pane_id,
         None,
-        "c".to_owned(),
+        ClipboardTargets::from_target_bytes(b"c"),
         false,
         build_test_caller(response_sender),
     );
@@ -293,7 +294,7 @@ fn a_stand_in_clipboard_read_during_restart_reports_restarting_not_kept_text() {
         ClientOrigin::Local { is_same_user: true },
         pane_id,
         None,
-        "c".to_owned(),
+        ClipboardTargets::from_target_bytes(b"c"),
         true,
         build_test_caller(response_sender),
     );
@@ -323,7 +324,10 @@ fn osc52_read_replies_name_the_refused_target_and_use_c_for_text() {
         ("", text_outcome, b"\x1b]52;c;aGk=\x1b\\"),
     ] {
         assert_eq!(
-            encode_osc52_read_reply(clipboard_targets, &outcome),
+            encode_osc52_read_reply(
+                &ClipboardTargets::from_target_bytes(clipboard_targets.as_bytes()),
+                &outcome
+            ),
             reply_bytes,
             "{clipboard_targets:?}"
         );
@@ -387,7 +391,7 @@ fn clipboard_read_refuses_a_selection_other_than_the_clipboard() {
             ClientOrigin::Local { is_same_user: true },
             pane_id,
             None,
-            clipboard_targets.to_owned(),
+            ClipboardTargets::from_target_bytes(clipboard_targets.as_bytes()),
             false,
             build_test_caller(response_sender),
         );
@@ -410,7 +414,7 @@ fn second_clipboard_read_for_the_same_receiving_client_is_refused() {
         ClientOrigin::Local { is_same_user: true },
         pane_id,
         None,
-        "c".to_owned(),
+        ClipboardTargets::from_target_bytes(b"c"),
         false,
         build_test_caller(first_response_sender),
     );
@@ -426,7 +430,7 @@ fn second_clipboard_read_for_the_same_receiving_client_is_refused() {
         ClientOrigin::Local { is_same_user: true },
         pane_id,
         None,
-        "c".to_owned(),
+        ClipboardTargets::from_target_bytes(b"c"),
         false,
         build_test_caller(second_response_sender),
     );
@@ -456,7 +460,7 @@ fn clipboard_read_refuses_a_pane_output_read_until_the_receiving_terminal_allows
     let (mut runtime, _client_id, pane_id, delivery_receiver) =
         build_remote_viewer_runtime(true, true);
     assert!(runtime
-        .read_clipboard_from_pane_output(pane_id, "c".to_owned())
+        .read_clipboard_from_pane_output(pane_id, ClipboardTargets::from_target_bytes(b"c"))
         .is_none());
     assert!(matches!(
         expect_delivery(&delivery_receiver),
@@ -495,7 +499,7 @@ fn local_pane_output_read_waits_for_its_copy_and_the_receiving_terminal() {
     runtime.handle_attach_answer_received(client_id);
     runtime.copy_to_clipboard(client_id, pane_id, "hi".to_owned(), 0);
     assert!(runtime
-        .read_clipboard_from_pane_output(pane_id, "c".to_owned())
+        .read_clipboard_from_pane_output(pane_id, ClipboardTargets::from_target_bytes(b"c"))
         .is_none());
     assert!(matches!(
         expect_delivery(&delivery_receiver),
@@ -1389,7 +1393,7 @@ fn request_open_and_clipboard_read(
         ClientOrigin::Local { is_same_user: true },
         pane_id,
         None,
-        "c".to_owned(),
+        ClipboardTargets::from_target_bytes(b"c"),
         false,
         ViewerRequestCaller {
             connection_number: 6,
@@ -1450,7 +1454,7 @@ fn a_pane_that_closes_withdraws_the_clipboard_read_of_its_output() {
     let (mut runtime, client_id, pane_id, delivery_receiver) =
         build_remote_viewer_runtime(true, true);
     assert_eq!(
-        runtime.read_clipboard_from_pane_output(pane_id, "c".to_owned()),
+        runtime.read_clipboard_from_pane_output(pane_id, ClipboardTargets::from_target_bytes(b"c")),
         None
     );
     let _ = expect_delivery(&delivery_receiver);
@@ -1483,7 +1487,7 @@ fn clipboard_read_deadline_answers_timed_out_when_overdue() {
         ClientOrigin::Local { is_same_user: true },
         pane_id,
         None,
-        "c".to_owned(),
+        ClipboardTargets::from_target_bytes(b"c"),
         false,
         build_test_caller(response_sender),
     );
@@ -1564,7 +1568,7 @@ fn viewer_requests_from_another_local_user_are_refused() {
         other_local_user,
         pane_id,
         None,
-        "c".to_owned(),
+        ClipboardTargets::from_target_bytes(b"c"),
         false,
         build_test_caller(response_sender),
     );

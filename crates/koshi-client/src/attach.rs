@@ -1229,9 +1229,10 @@ impl<B: Backend> Screen<B> {
             .expect("the committed snapshot is pending");
         let displayed_snapshot = displayed_render_snapshot.as_ref().unwrap_or(&snapshot);
         self.committed_regions = committed_regions.clone();
+        let painted_at = Instant::now();
         client.record_painted_notification_center(
             frame_paint.chrome.notification_center.is_some(),
-            Instant::now(),
+            painted_at,
         );
         let painted_viewer_chrome = frame_paint.chrome.clone();
         self.shown_viewer_paint = Some(frame_paint);
@@ -1251,7 +1252,7 @@ impl<B: Backend> Screen<B> {
         let drawn_notifications = client.build_drawn_notifications(
             mouse_frame_snapshot
                 .build_painted_frame_layout(painted_viewer_chrome.clone(), &committed_regions),
-            current_time,
+            painted_at,
         );
         let mouse_frame = MouseFrame::from_snapshot(
             mouse_frame_snapshot,
@@ -1462,9 +1463,10 @@ impl<B: Backend> Screen<B> {
             return None;
         }
         self.shown_predicted_echo.clone_from(&self.predicted_echo);
+        let painted_at = Instant::now();
         client.record_painted_notification_center(
             viewer_paint.chrome.notification_center.is_some(),
-            Instant::now(),
+            painted_at,
         );
         let painted_viewer_chrome = viewer_paint.chrome.clone();
         self.shown_viewer_paint = Some(viewer_paint);
@@ -1479,7 +1481,7 @@ impl<B: Backend> Screen<B> {
         let drawn_notifications = client.build_drawn_notifications(
             mouse_frame_snapshot
                 .build_painted_frame_layout(painted_viewer_chrome.clone(), &self.committed_regions),
-            current_time,
+            painted_at,
         );
         Some(MouseFrame::from_snapshot(
             mouse_frame_snapshot,
@@ -7195,9 +7197,6 @@ fn resolve_config_server_reference(
         .to_string()
 }
 
-/// The saved server of `home` as the store holds it now
-/// ([`SavedServerHandle::refresh_saved_server`]). `None` for a local home and
-/// for a store that gives no such server.
 /// Whether this terminal shows a program notification that the session of
 /// `home` relays, as `viewer_consent` says: with
 /// `should_show_system_notifications`, and for a session on another machine
@@ -7212,6 +7211,9 @@ fn can_show_relayed_notification(home: &Home, viewer_consent: &ViewerConsent) ->
     }
 }
 
+/// The saved server of `home` as the store holds it now
+/// ([`SavedServerHandle::refresh_saved_server`]). `None` for a local home and
+/// for a store that gives no such server.
 fn find_home_saved_server(home: &Home) -> Option<SavedServer> {
     match home {
         Home::Remote {

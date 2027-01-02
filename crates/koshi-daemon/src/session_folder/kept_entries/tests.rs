@@ -2323,3 +2323,81 @@ fn served_file_4097_evicts_the_file_kept_longest() {
         Some("v1")
     );
 }
+
+#[test]
+fn a_mode_change_of_a_file_that_desk_changed_keeps_the_read_version() {
+    let mut kept_entries = watched_store();
+    let notes_path = path_names(&["folder", "notes.txt"]);
+    kept_entries.record_served_file(&notes_path, &make_attributes("version-1"));
+    let started = kept_entries.read_stamp();
+
+    kept_entries.settle_own_attributes_change(
+        &notes_path,
+        &make_attributes("version-2-mode"),
+        Some("version-2"),
+        1,
+        started,
+    );
+
+    assert_eq!(
+        kept_entries
+            .find_served_file(&notes_path)
+            .map(|served_file| served_file.file_version.as_str()),
+        Some("version-1")
+    );
+}
+
+#[test]
+fn a_mode_change_of_the_read_version_moves_the_read_version() {
+    let mut kept_entries = watched_store();
+    let notes_path = path_names(&["folder", "notes.txt"]);
+    kept_entries.record_served_file(&notes_path, &make_attributes("version-1"));
+    let started = kept_entries.read_stamp();
+
+    kept_entries.settle_own_attributes_change(
+        &notes_path,
+        &make_attributes("version-1-mode"),
+        Some("version-1"),
+        1,
+        started,
+    );
+
+    assert_eq!(
+        kept_entries
+            .find_served_file(&notes_path)
+            .map(|served_file| served_file.file_version.as_str()),
+        Some("version-1-mode")
+    );
+}
+
+#[test]
+fn a_mode_change_with_no_replaced_version_or_no_read_version_records_none() {
+    let mut kept_entries = watched_store();
+    let read_path = path_names(&["folder", "notes.txt"]);
+    let unread_path = path_names(&["folder", "other.txt"]);
+    kept_entries.record_served_file(&read_path, &make_attributes("version-1"));
+    let started = kept_entries.read_stamp();
+
+    kept_entries.settle_own_attributes_change(
+        &read_path,
+        &make_attributes("version-3"),
+        None,
+        1,
+        started,
+    );
+    kept_entries.settle_own_attributes_change(
+        &unread_path,
+        &make_attributes("version-1-mode"),
+        Some("version-1"),
+        1,
+        started,
+    );
+
+    assert_eq!(
+        kept_entries
+            .find_served_file(&read_path)
+            .map(|served_file| served_file.file_version.as_str()),
+        Some("version-1")
+    );
+    assert_eq!(kept_entries.find_served_file(&unread_path), None);
+}

@@ -1612,3 +1612,42 @@ fn a_partial_folder_that_refuses_the_download_mark_is_saved_without_it() {
     assert!(has_download_mark(&saved_folder.join("a.txt")));
     assert_eq!(list_directory_names(download_directory.path()), ["photos"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_requested_download_refuses_a_file_under_a_partial_folder_with_another_name_on_the_disk() {
+    let session_directory = tempfile::tempdir().expect("a session folder");
+    let docs_path = session_directory.path().join("docs");
+    std::fs::create_dir(&docs_path).expect("a folder");
+    std::fs::write(docs_path.join("notes.txt"), b"new notes").expect("a file");
+    let download_directory = tempfile::tempdir().expect("a download folder");
+    let other_file_path = download_directory.path().join("kept.txt");
+    std::fs::write(&other_file_path, b"keep me").expect("a file to keep");
+    let partial_root = download_directory.path().join(".docs.koshi-partial");
+    std::fs::create_dir(&partial_root).expect("a partial folder");
+    let partial_file_path = partial_root.join("notes.txt");
+    std::fs::hard_link(&other_file_path, &partial_file_path).expect("a second name");
+    let (_lock_directory, name_lock_file) = open_test_name_lock_file();
+    let mut download_receiving = DownloadReceiving::for_requested_download(
+        download_directory.path().to_path_buf(),
+        false,
+        name_lock_file,
+    );
+
+    let (receive_result, _) = run_requested_download(
+        &mut download_receiving,
+        &["docs".to_string()],
+        vec![docs_path],
+    );
+
+    assert_eq!(
+        receive_result,
+        Err(DownloadReceiveError::PartialLinkedElsewhere {
+            partial_path: partial_file_path.display().to_string(),
+        })
+    );
+    assert_eq!(
+        std::fs::read(&other_file_path).expect("the kept file reads"),
+        b"keep me"
+    );
+}

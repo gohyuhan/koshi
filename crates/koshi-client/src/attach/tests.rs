@@ -130,6 +130,7 @@ use crate::{
     FloatingPaneMoveSelection, PaneMoveMode, PlacementMode, PlacementModeLifetime,
     PlacementTargetOutcome,
 };
+use koshi_core::clipboard::ClipboardTargets;
 use koshi_core::ids::FloatingPaneId;
 use koshi_runtime::runtime::painted_update::{PaintedUpdateSender, ReceivedPaintedFrame};
 use koshi_runtime::runtime::pty_inbox::InboxSink;
@@ -708,7 +709,7 @@ fn every_other_frame_keeps_the_stream_reading() {
         },
         SessionEvent::ClipboardCopyRequested {
             pane_id: PaneId::new(),
-            clipboard_targets: "c".to_string(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"b".to_vec(),
             copy_request_id: None,
         },
@@ -11762,7 +11763,7 @@ fn build_host_write_incoming(host_write_bytes: &[u8]) -> Incoming {
 fn build_own_copy_incoming(copied_bytes: &[u8], copy_request_id: u64) -> Incoming {
     build_session_event_incoming(SessionEvent::ClipboardCopyRequested {
         pane_id: PaneId::new(),
-        clipboard_targets: "c".to_string(),
+        clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
         copied_bytes: copied_bytes.to_vec(),
         copy_request_id: Some(copy_request_id),
     })
@@ -11854,7 +11855,7 @@ fn a_copy_that_names_no_copy_command_of_this_terminal_follows_allow_clipboard_wr
 fn build_clipboard_copy_incoming(clipboard_targets: &str, copied_bytes: &[u8]) -> Incoming {
     build_session_event_incoming(SessionEvent::ClipboardCopyRequested {
         pane_id: PaneId::new(),
-        clipboard_targets: clipboard_targets.to_string(),
+        clipboard_targets: ClipboardTargets::from_target_bytes(clipboard_targets.as_bytes()),
         copied_bytes: copied_bytes.to_vec(),
         copy_request_id: None,
     })
@@ -12052,7 +12053,7 @@ fn a_new_connection_drops_the_copy_parts_of_the_connection_before_it() {
     for session_event in [
         SessionEvent::ClipboardCopyRequested {
             pane_id: PaneId::new(),
-            clipboard_targets: "c".to_string(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(b"c"),
             copied_bytes: b"hello".to_vec(),
             copy_request_id: None,
         },
@@ -12086,7 +12087,11 @@ fn a_clipboard_write_that_ends_while_the_link_is_down_is_settled() {
     let mut clipboard_copies =
         clipboard_copy::ClipboardCopies::new(copy_sender, Some(|_, _| false));
     let mut terminal_bytes = Vec::new();
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "c", b"hello".to_vec());
+    clipboard_copies.take_clipboard_copy(
+        &mut terminal_bytes,
+        &ClipboardTargets::from_target_bytes(b"c"),
+        b"hello".to_vec(),
+    );
     let write_ended_event = copy_receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("the worker wakes the loop");
@@ -23093,4 +23098,31 @@ fn a_resized_terminal_holds_back_no_key_for_a_center_it_no_longer_shows() {
         .refresh(&mut viewer.client, Some(active_tab_id));
 
     assert!(!viewer.client.is_key_for_closed_center(Instant::now()));
+}
+
+#[test]
+fn a_painted_notification_center_counts_as_drawn_from_the_end_of_its_paint() {
+    let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
+    let mut client = build_client_viewing(&mouse_frame);
+    client.open_notification_center(Some(&mouse_frame));
+    let mut screen = build_test_screen();
+    screen.pending_snapshot = Some(crate::mouse::tests::build_render_snapshot_from_mouse_frame(
+        &mouse_frame,
+    ));
+    let frame_prepared_at = Instant::now() - Duration::from_secs(60);
+    let paint_started_at = Instant::now();
+
+    screen
+        .commit_pending_snapshot(&mut client, frame_prepared_at)
+        .expect("the frame paints");
+
+    let steady_center_placement = client
+        .steady_center_placement
+        .as_ref()
+        .expect("the painted frame draws the center");
+    assert!(
+        steady_center_placement.drawn_since >= paint_started_at,
+        "the center counts as drawn from {:?} after the paint started",
+        paint_started_at.checked_duration_since(steady_center_placement.drawn_since)
+    );
 }

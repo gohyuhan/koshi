@@ -36,7 +36,7 @@ use crate::autostart;
 use crate::cli::OutputFormat;
 use crate::output::{self, ConfigMismatch};
 use crate::remote_access::is_router_on_named_address;
-use koshi_ipc::router::{RemoteListenSetting, RemotePortClosedReason};
+use koshi_ipc::router::{RemoteAccessStatus, RemoteListenSetting, RemotePortClosedReason};
 use koshi_link::config::{load_remote_listen_setting, AppConfigOutcome, LoadedAppConfig};
 use koshi_link::discovery;
 use koshi_link::error::CliError;
@@ -44,8 +44,7 @@ use koshi_link::in_session::InSessionContext;
 use koshi_link::ipc_client::SERVER_ANSWER_TIMEOUT_DURATION;
 use koshi_link::progress_line::ProgressLine;
 use koshi_link::router_client::{
-    format_router_end_step, query_running_router_remote_status, RemoteAccessStatus,
-    RunningRouterRemoteStatus,
+    format_router_end_step, query_running_router_remote_status, RunningRouterRemoteStatus,
 };
 use koshi_observability::logging::{resolve_log_file_path, LogFileOwner};
 use koshi_paths::RuntimeDirectoryRule;
@@ -1215,7 +1214,7 @@ fn check_remote_connections(doctor_context: &DoctorContext) -> DoctorOutcome {
             DoctorOutcome::build_success_outcome(format!(
                 "this machine holds {} from another machine",
                 format_counted_noun(
-                    remote_access_status.remote_connection_count,
+                    remote_access_status.remote_connection_count as usize,
                     "open connection",
                     "open connections"
                 )

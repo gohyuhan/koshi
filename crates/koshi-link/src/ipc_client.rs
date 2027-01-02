@@ -31,6 +31,7 @@
 //! part by part, on the one connection that [`open_clipboard_copy_exchange`]
 //! opens.
 
+use koshi_core::clipboard::ClipboardTargets;
 #[cfg(unix)]
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -631,7 +632,9 @@ pub fn read_in_session_clipboard(
         |endpoint_file| {
             let clipboard_read_request_kind = IpcRequestKind::ClipboardRead {
                 pane_id,
-                clipboard_targets: clipboard_targets.to_owned(),
+                clipboard_targets: ClipboardTargets::from_target_bytes(
+                    clipboard_targets.as_bytes(),
+                ),
                 is_read_stand_in,
             };
             let prepared_exchange = exchange_prepared_session_request(
@@ -3196,7 +3199,7 @@ fn build_clipboard_copy_request(
     let request_kind = if is_last_part {
         IpcRequestKind::Prepare(Box::new(IpcRequestKind::ClipboardCopy {
             pane_id,
-            clipboard_targets: clipboard_targets.to_string(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(clipboard_targets.as_bytes()),
             copied_bytes,
             has_local_clipboard_tool,
         }))

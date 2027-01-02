@@ -25,16 +25,17 @@
 
 use base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT;
 use base64::Engine as _;
+use koshi_core::clipboard::ClipboardTargets;
 
 /// One finished `OSC 52` copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardCopy {
     /// The targets the copy names, as
-    /// [`push_clipboard_target`](koshi_core::clipboard::push_clipboard_target)
+    /// [`ClipboardTargets::push_target_byte`]
     /// keeps them: each of `c`, `p`, `q`, `s` and `0` to `7`, once, in the
     /// order of its first use. Empty when the targets field names none. The
     /// outer terminal then uses its own default targets.
-    pub clipboard_targets: String,
+    pub clipboard_targets: ClipboardTargets,
     /// The decoded payload. Empty for the empty payload and for a payload that
     /// is not base64: the outer terminal clears the targets.
     pub copied_bytes: Vec<u8>,
@@ -47,9 +48,9 @@ pub struct ClipboardCopy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardRead {
     /// The targets the read names, as
-    /// [`push_clipboard_target`](koshi_core::clipboard::push_clipboard_target)
+    /// [`ClipboardTargets::push_target_byte`]
     /// keeps them. Empty when the targets field names none.
-    pub clipboard_targets: String,
+    pub clipboard_targets: ClipboardTargets,
 }
 
 /// The size limits of the copies an OSC reader keeps.
@@ -78,7 +79,7 @@ impl ClipboardCopyLimit {
     /// bytes are more than `maximum_copy_byte_count`.
     pub(crate) fn parse_clipboard_copy(
         &self,
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         payload_bytes: &[u8],
     ) -> Option<ClipboardCopy> {
         if payload_bytes == b"?" {

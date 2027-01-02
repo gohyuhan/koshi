@@ -78,6 +78,7 @@
 //! frame that client is sent, and [`WriterHandoff::take_host_write_events`]
 //! turns the waiting host writes into the frames that client is sent.
 
+use koshi_core::clipboard::ClipboardTargets;
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -220,7 +221,7 @@ pub(crate) enum HostWrite {
         /// The pane the copy was made in.
         pane_id: PaneId,
         /// The `OSC 52` targets of the copy, in byte order.
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         /// The whole copy.
         copied_bytes: Vec<u8>,
         /// The `copy_request_id` of the client's `Copy` command whose
@@ -245,15 +246,15 @@ impl HostWrite {
     #[must_use]
     pub(crate) fn from_clipboard_copy(
         pane_id: PaneId,
-        clipboard_targets: &str,
+        clipboard_targets: &ClipboardTargets,
         copied_bytes: Vec<u8>,
         copy_request_id: Option<u64>,
     ) -> HostWrite {
-        let mut sorted_targets: Vec<char> = clipboard_targets.chars().collect();
-        sorted_targets.sort_unstable();
+        let mut sorted_target_bytes = clipboard_targets.as_str().as_bytes().to_vec();
+        sorted_target_bytes.sort_unstable();
         HostWrite::ClipboardCopy {
             pane_id,
-            clipboard_targets: sorted_targets.into_iter().collect(),
+            clipboard_targets: ClipboardTargets::from_target_bytes(&sorted_target_bytes),
             copied_bytes,
             copy_request_id,
         }

@@ -476,10 +476,9 @@ fn a_forward_stream_survives_a_cut_link_and_resumes_byte_identical() {
 /// How many remote connections the test router holds admitted now.
 fn remote_connection_count(router_connection: &mut Connection) -> u32 {
     match send_router_request(router_connection, RouterRequestKind::RemoteStatus) {
-        RouterResult::RemoteStatus {
-            remote_connection_count,
-            ..
-        } => remote_connection_count,
+        RouterResult::RemoteStatus(remote_access_status) => {
+            remote_access_status.remote_connection_count
+        }
         other_result => panic!("want a remote status answer, got {other_result:?}"),
     }
 }

@@ -66,6 +66,7 @@
 //! [`IpcRequestKind::FindPaneLink`](crate::protocol::IpcRequestKind::FindPaneLink)
 //! request of the client.
 
+use koshi_core::clipboard::ClipboardTargets;
 use std::time::SystemTime;
 
 use koshi_core::action::ActionReference;
@@ -242,7 +243,7 @@ pub enum SessionEvent {
         /// The `OSC 52` targets of the copy: each of `c`, `p`, `q`, `s` and
         /// `0` to `7` at most once, in byte order. Empty for the default
         /// target of the client's terminal.
-        clipboard_targets: String,
+        clipboard_targets: ClipboardTargets,
         /// The last bytes of the copy, at most
         /// [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`](crate::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT).
         /// Written as one base64 string.

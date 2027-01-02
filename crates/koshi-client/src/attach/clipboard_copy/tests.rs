@@ -8,6 +8,7 @@
 //! No test writes the clipboard of the machine that runs it.
 
 use super::*;
+use koshi_core::clipboard::ClipboardTargets;
 use std::sync::{Condvar, Mutex};
 
 /// The longest a test waits for a worker thread.
@@ -81,22 +82,31 @@ fn fail_every_write(_copied_text: &str, _write_deadline: Instant) -> bool {
 
 #[test]
 fn the_sequence_is_osc_52_targets_base64_bel() {
-    assert_eq!(encode_osc52_copy("c", b"hello"), b"\x1b]52;c;aGVsbG8=\x07");
     assert_eq!(
-        encode_osc52_copy("pq7", b"hello"),
+        encode_osc52_copy(&ClipboardTargets::from_target_bytes(b"c"), b"hello"),
+        b"\x1b]52;c;aGVsbG8=\x07"
+    );
+    assert_eq!(
+        encode_osc52_copy(&ClipboardTargets::from_target_bytes(b"pq7"), b"hello"),
         b"\x1b]52;pq7;aGVsbG8=\x07"
     );
 }
 
 #[test]
 fn empty_targets_leave_the_first_field_empty() {
-    assert_eq!(encode_osc52_copy("", b"hello"), b"\x1b]52;;aGVsbG8=\x07");
+    assert_eq!(
+        encode_osc52_copy(&ClipboardTargets::from_target_bytes(b""), b"hello"),
+        b"\x1b]52;;aGVsbG8=\x07"
+    );
 }
 
 #[test]
 fn bytes_that_are_not_utf8_encode_as_they_are() {
     assert_eq!(
-        encode_osc52_copy("c", &[0xff, 0x00, 0xfe]),
+        encode_osc52_copy(
+            &ClipboardTargets::from_target_bytes(b"c"),
+            &[0xff, 0x00, 0xfe]
+        ),
         b"\x1b]52;c;/wD+\x07"
     );
 }
@@ -104,7 +114,10 @@ fn bytes_that_are_not_utf8_encode_as_they_are() {
 #[test]
 fn the_payload_roundtrips_through_base64() {
     let clipboard_text = "line one\nline two\t– wide 世界";
-    let clipboard_sequence = encode_osc52_copy("c", clipboard_text.as_bytes());
+    let clipboard_sequence = encode_osc52_copy(
+        &ClipboardTargets::from_target_bytes(b"c"),
+        clipboard_text.as_bytes(),
+    );
     let clipboard_payload_bytes =
         &clipboard_sequence[b"\x1b]52;c;".len()..clipboard_sequence.len() - 1];
     let decoded_clipboard_bytes = STANDARD
@@ -118,22 +131,40 @@ fn the_payload_roundtrips_through_base64() {
 
 #[test]
 fn empty_text_encodes_an_empty_payload() {
-    assert_eq!(encode_osc52_copy("c", b""), b"\x1b]52;c;\x07");
-    assert_eq!(encode_osc52_copy("", b""), b"\x1b]52;;\x07");
+    assert_eq!(
+        encode_osc52_copy(&ClipboardTargets::from_target_bytes(b"c"), b""),
+        b"\x1b]52;c;\x07"
+    );
+    assert_eq!(
+        encode_osc52_copy(&ClipboardTargets::from_target_bytes(b""), b""),
+        b"\x1b]52;;\x07"
+    );
 }
 
 #[test]
 fn the_base64_padding_follows_the_text_length() {
-    assert_eq!(encode_osc52_copy("c", b"a"), b"\x1b]52;c;YQ==\x07");
-    assert_eq!(encode_osc52_copy("c", b"ab"), b"\x1b]52;c;YWI=\x07");
-    assert_eq!(encode_osc52_copy("c", b"abc"), b"\x1b]52;c;YWJj\x07");
+    assert_eq!(
+        encode_osc52_copy(&ClipboardTargets::from_target_bytes(b"c"), b"a"),
+        b"\x1b]52;c;YQ==\x07"
+    );
+    assert_eq!(
+        encode_osc52_copy(&ClipboardTargets::from_target_bytes(b"c"), b"ab"),
+        b"\x1b]52;c;YWI=\x07"
+    );
+    assert_eq!(
+        encode_osc52_copy(&ClipboardTargets::from_target_bytes(b"c"), b"abc"),
+        b"\x1b]52;c;YWJj\x07"
+    );
 }
 
 #[test]
 fn an_escape_in_the_text_is_base64_and_cannot_end_the_sequence() {
     let clipboard_text = "\x1b]52;c;x\x07";
 
-    let clipboard_sequence = encode_osc52_copy("c", clipboard_text.as_bytes());
+    let clipboard_sequence = encode_osc52_copy(
+        &ClipboardTargets::from_target_bytes(b"c"),
+        clipboard_text.as_bytes(),
+    );
 
     assert_eq!(clipboard_sequence, b"\x1b]52;c;G101MjtjO3gH\x07");
     let clipboard_payload_bytes =
@@ -152,8 +183,16 @@ fn a_copy_with_no_host_writer_goes_out_as_osc_52_with_its_targets_unchanged() {
     let (mut clipboard_copies, _incoming_receiver) = build_clipboard_copies(None);
     let mut terminal_bytes = Vec::new();
 
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "cp", b"hello".to_vec());
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "", b"hello".to_vec());
+    clipboard_copies.take_clipboard_copy(
+        &mut terminal_bytes,
+        &ClipboardTargets::from_target_bytes(b"cp"),
+        b"hello".to_vec(),
+    );
+    clipboard_copies.take_clipboard_copy(
+        &mut terminal_bytes,
+        &ClipboardTargets::from_target_bytes(b""),
+        b"hello".to_vec(),
+    );
 
     assert_eq!(
         terminal_bytes,
@@ -168,7 +207,11 @@ fn a_copy_for_other_targets_goes_out_as_osc_52_and_starts_no_host_write() {
         build_clipboard_copies(Some(refuse_every_call));
     let mut terminal_bytes = Vec::new();
 
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "07pqs", b"hello".to_vec());
+    clipboard_copies.take_clipboard_copy(
+        &mut terminal_bytes,
+        &ClipboardTargets::from_target_bytes(b"07pqs"),
+        b"hello".to_vec(),
+    );
 
     assert_eq!(terminal_bytes, b"\x1b]52;07pqs;aGVsbG8=\x07");
     assert!(!clipboard_copies.is_writing());
@@ -187,7 +230,7 @@ fn a_copy_that_is_not_utf8_goes_out_as_osc_52_and_starts_no_host_write() {
 
         clipboard_copies.take_clipboard_copy(
             &mut terminal_bytes,
-            clipboard_targets,
+            &ClipboardTargets::from_target_bytes(clipboard_targets.as_bytes()),
             vec![0xff, 0x00, 0xfe],
         );
 
@@ -215,7 +258,7 @@ fn a_copy_for_the_clipboard_or_for_no_named_target_goes_to_the_host_writer() {
     for (clipboard_targets, copied_text) in [("c", "héllo 世界"), ("", "two"), ("c", "")] {
         clipboard_copies.take_clipboard_copy(
             &mut terminal_bytes,
-            clipboard_targets,
+            &ClipboardTargets::from_target_bytes(clipboard_targets.as_bytes()),
             copied_text.as_bytes().to_vec(),
         );
         assert!(clipboard_copies.is_writing());
@@ -247,7 +290,11 @@ fn a_copy_for_the_clipboard_and_other_targets_goes_to_both() {
     let (mut clipboard_copies, _incoming_receiver) = build_clipboard_copies(Some(record_write));
     let mut terminal_bytes = Vec::new();
 
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "cps", b"hello".to_vec());
+    clipboard_copies.take_clipboard_copy(
+        &mut terminal_bytes,
+        &ClipboardTargets::from_target_bytes(b"cps"),
+        b"hello".to_vec(),
+    );
     clipboard_copies.finish_host_writes(&mut terminal_bytes);
 
     assert_eq!(terminal_bytes, b"\x1b]52;ps;aGVsbG8=\x07");
@@ -267,7 +314,7 @@ fn a_write_that_fails_goes_out_as_osc_52_with_the_targets_of_the_copy() {
 
         clipboard_copies.take_clipboard_copy(
             &mut terminal_bytes,
-            clipboard_targets,
+            &ClipboardTargets::from_target_bytes(clipboard_targets.as_bytes()),
             b"hello".to_vec(),
         );
         settle_next_write(
@@ -290,7 +337,7 @@ fn a_worker_that_ends_without_an_answer_counts_as_a_failed_write() {
     let (write_outcome_sender, write_outcome_receiver) = mpsc::channel();
     drop(write_outcome_sender);
     clipboard_copies.running_write = Some(RunningHostWrite {
-        fallback_targets: "",
+        fallback_targets: ClipboardTargets::default(),
         copied_text: Arc::new("hello".to_owned()),
         write_outcome_receiver,
     });
@@ -315,7 +362,11 @@ fn a_write_gets_five_seconds_from_its_own_start() {
     let (mut clipboard_copies, _incoming_receiver) = build_clipboard_copies(Some(record_deadline));
     let started_after = Instant::now();
 
-    clipboard_copies.take_clipboard_copy(&mut Vec::new(), "c", b"hello".to_vec());
+    clipboard_copies.take_clipboard_copy(
+        &mut Vec::new(),
+        &ClipboardTargets::from_target_bytes(b"c"),
+        b"hello".to_vec(),
+    );
     clipboard_copies.finish_host_writes(&mut Vec::new());
 
     let started_before = Instant::now();
@@ -344,7 +395,7 @@ fn only_the_newest_copy_waits_behind_a_running_write() {
     for copied_text in ["one", "two", "three"] {
         clipboard_copies.take_clipboard_copy(
             &mut terminal_bytes,
-            "c",
+            &ClipboardTargets::from_target_bytes(b"c"),
             copied_text.as_bytes().to_vec(),
         );
     }
@@ -378,8 +429,16 @@ fn a_failed_write_with_a_newer_copy_waiting_sends_only_the_newer_one() {
         build_clipboard_copies(Some(fail_behind_the_gate));
     let mut terminal_bytes = Vec::new();
 
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "c", b"old".to_vec());
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "", b"hello".to_vec());
+    clipboard_copies.take_clipboard_copy(
+        &mut terminal_bytes,
+        &ClipboardTargets::from_target_bytes(b"c"),
+        b"old".to_vec(),
+    );
+    clipboard_copies.take_clipboard_copy(
+        &mut terminal_bytes,
+        &ClipboardTargets::from_target_bytes(b""),
+        b"hello".to_vec(),
+    );
     WRITE_GATE.open();
     clipboard_copies.finish_host_writes(&mut terminal_bytes);
 
@@ -397,8 +456,16 @@ fn a_copy_that_is_not_utf8_goes_out_only_after_the_running_write_ended() {
         build_clipboard_copies(Some(write_behind_the_gate));
     let mut terminal_bytes = Vec::new();
 
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "c", b"old".to_vec());
-    clipboard_copies.take_clipboard_copy(&mut terminal_bytes, "c", vec![0xff, 0x00, 0xfe]);
+    clipboard_copies.take_clipboard_copy(
+        &mut terminal_bytes,
+        &ClipboardTargets::from_target_bytes(b"c"),
+        b"old".to_vec(),
+    );
+    clipboard_copies.take_clipboard_copy(
+        &mut terminal_bytes,
+        &ClipboardTargets::from_target_bytes(b"c"),
+        vec![0xff, 0x00, 0xfe],
+    );
     assert_eq!(terminal_bytes, b"");
     WRITE_GATE.open();
     settle_next_write(
@@ -426,11 +493,21 @@ fn settling_and_finishing_with_no_running_write_change_nothing() {
 
 #[test]
 fn only_the_target_c_and_no_named_target_set_the_clipboard() {
-    assert!(has_clipboard_target("c"));
-    assert!(has_clipboard_target("cp"));
-    assert!(has_clipboard_target(""));
-    assert!(!has_clipboard_target("p"));
-    assert!(!has_clipboard_target("01234567pqs"));
+    assert!(has_clipboard_target(&ClipboardTargets::from_target_bytes(
+        b"c"
+    )));
+    assert!(has_clipboard_target(&ClipboardTargets::from_target_bytes(
+        b"cp"
+    )));
+    assert!(has_clipboard_target(&ClipboardTargets::from_target_bytes(
+        b""
+    )));
+    assert!(!has_clipboard_target(&ClipboardTargets::from_target_bytes(
+        b"p"
+    )));
+    assert!(!has_clipboard_target(&ClipboardTargets::from_target_bytes(
+        b"01234567pqs"
+    )));
 }
 
 #[test]
