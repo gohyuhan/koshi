@@ -4411,8 +4411,111 @@ fn an_action_that_answers_a_question_is_refused_from_a_request_in_every_mode() {
 }
 
 #[test]
+fn a_notification_center_action_is_refused_from_a_request_unless_the_viewer_screens_are_requestable(
+) {
+    let mut client = build_test_client();
+    let notification_center_actions = [
+        (
+            ClientActionKind::ToggleNotificationCenter,
+            "toggle-notification-center",
+        ),
+        (
+            ClientActionKind::CloseNotificationCenter,
+            "close-notification-center",
+        ),
+        (ClientActionKind::ClearNotifications, "clear-notifications"),
+        (
+            ClientActionKind::UndoNotificationClear,
+            "undo-notification-clear",
+        ),
+        (
+            ClientActionKind::SelectNewerNotification,
+            "select-newer-notification",
+        ),
+        (
+            ClientActionKind::SelectOlderNotification,
+            "select-older-notification",
+        ),
+        (
+            ClientActionKind::DismissSelectedNotification,
+            "dismiss-selected-notification",
+        ),
+        (
+            ClientActionKind::OpenSelectedNotification,
+            "open-selected-notification",
+        ),
+    ];
+
+    for lock_mode in [
+        LockMode::Normal,
+        LockMode::Locked,
+        LockMode::NotificationCenter,
+    ] {
+        if lock_mode == LockMode::NotificationCenter {
+            client.notification_history.open_notification_center(true);
+        } else {
+            client.set_lock_mode(lock_mode);
+        }
+        assert_eq!(client.get_active_input_mode(), lock_mode);
+        for (client_action_kind, action_name) in notification_center_actions {
+            assert_eq!(
+                client.resolve_requested_client_action_fit(
+                    client_action_kind,
+                    &build_action_reference(action_name),
+                ),
+                RequestedClientActionFit::RunsOnlyFromOwnInput {
+                    refusal_help: format!(
+                        "core:{action_name} shows the questions and notices of this terminal. It runs only from this terminal's own keys in this session."
+                    ),
+                },
+                "{action_name} in {lock_mode:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_session_list_action_is_refused_from_a_request_unless_the_viewer_screens_are_requestable() {
+    let client = build_test_client();
+
+    assert_eq!(
+        client.resolve_requested_client_action_fit(
+            ClientActionKind::ToggleSessionList,
+            &build_action_reference("toggle-session-list"),
+        ),
+        RequestedClientActionFit::RunsOnlyFromOwnInput {
+            refusal_help: "core:toggle-session-list shows the servers of this terminal. It runs only from this terminal's own keys in this session."
+                .to_string(),
+        }
+    );
+}
+
+#[test]
+fn a_notification_center_action_runs_from_a_request_when_the_viewer_screens_are_requestable() {
+    let mut client = build_test_client();
+    client.set_viewer_screen_requestable(true);
+
+    assert_eq!(
+        client.resolve_requested_client_action_fit(
+            ClientActionKind::ToggleNotificationCenter,
+            &build_action_reference("toggle-notification-center"),
+        ),
+        RequestedClientActionFit::Runs
+    );
+    client.notification_history.open_notification_center(true);
+    assert_eq!(
+        client.resolve_requested_client_action_fit(
+            ClientActionKind::SelectOlderNotification,
+            &build_action_reference("select-older-notification"),
+        ),
+        RequestedClientActionFit::Runs
+    );
+}
+
+#[test]
 fn a_mode_opening_action_asked_for_in_locked_mode_runs() {
     let mut client = build_test_client();
+    client.set_viewer_screen_requestable(true);
     client.set_lock_mode(LockMode::Locked);
 
     assert_eq!(
@@ -4426,7 +4529,8 @@ fn a_mode_opening_action_asked_for_in_locked_mode_runs() {
 
 #[test]
 fn a_mode_closing_action_asked_for_while_its_mode_is_off_has_its_result() {
-    let client = build_test_client();
+    let mut client = build_test_client();
+    client.set_viewer_screen_requestable(true);
 
     assert_eq!(
         client.resolve_requested_client_action_fit(

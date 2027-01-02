@@ -2,13 +2,50 @@
 
 use super::*;
 
+#[cfg(target_os = "macos")]
 #[test]
-fn viewer_own_names_are_recognized() {
+fn viewer_own_names_are_the_macos_metadata_names() {
     assert!(is_viewer_own_name(".DS_Store"));
+    assert!(is_viewer_own_name(".ds_store"));
     assert!(is_viewer_own_name("._report.pdf"));
-    assert!(is_viewer_own_name("desktop.ini"));
-    assert!(is_viewer_own_name("Thumbs.db"));
+    assert!(is_viewer_own_name(".metadata_never_index"));
+    assert!(!is_viewer_own_name("desktop.ini"));
+    assert!(!is_viewer_own_name("Thumbs.db"));
     assert!(!is_viewer_own_name("report.pdf"));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn viewer_own_names_are_empty_outside_macos() {
+    for entry_name in [
+        ".DS_Store",
+        "._report.pdf",
+        ".metadata_never_index",
+        "desktop.ini",
+        "Thumbs.db",
+        "report.pdf",
+    ] {
+        assert!(!is_viewer_own_name(entry_name), "{entry_name}");
+    }
+}
+
+#[test]
+fn local_store_lists_every_file_path_in_path_order() {
+    let temp_directory = tempfile::tempdir().expect("the temp folder makes");
+    let local_store = LocalStore::open(temp_directory.path()).expect("the store opens");
+    let later_path_names = vec!["b".to_string(), ".DS_Store".to_string()];
+    let earlier_path_names = vec!["a".to_string(), "._notes".to_string()];
+    local_store
+        .create(&later_path_names, 0o644)
+        .expect("the local file makes");
+    local_store
+        .create(&earlier_path_names, 0o644)
+        .expect("the local file makes");
+
+    assert_eq!(
+        local_store.list_file_paths(),
+        vec![earlier_path_names, later_path_names]
+    );
 }
 
 #[test]

@@ -1275,6 +1275,16 @@ to it runs it:
   permitted`, then `core:toggle-session-list shows the servers of this
   terminal. It runs only from this terminal's own keys in this session.`, and
   exits 1.
+- The notification center actions `core:toggle-notification-center`,
+  `core:close-notification-center`, `core:clear-notifications`,
+  `core:undo-notification-clear`, `core:select-newer-notification`,
+  `core:select-older-notification`, `core:dismiss-selected-notification` and
+  `core:open-selected-notification` also run from `actions run` only in a
+  session of this machine and of your account. Elsewhere `koshi actions run
+  toggle-notification-center` prints `command not permitted`, then
+  `core:toggle-notification-center shows the questions and notices of this
+  terminal. It runs only from this terminal's own keys in this session.`, and
+  exits 1.
 - `core:open-selected-session-list-row` and `core:start-session-from-list` move
   the terminal. The client refuses them from `actions run` in every mode.
 - `core:upload-clipboard-image`, `core:upload-pasted-files` and
@@ -2761,6 +2771,12 @@ fails with that reason while the refused edit waits for your answer.
 - **No extended attributes.** Tags, Finder comments and the like do not reach the
   server. macOS keeps them in a file `._<name>`, which stays on your Mac and which
   the server never gets.
+- **Finder's own files stay on your Mac.** On macOS, a new `._<name>`,
+  `.DS_Store` or `.metadata_never_index` stays on your Mac, and the folder
+  forgets it when it closes. If the server has a file of that name, such as a
+  `.DS_Store` that git tracks, the folder shows the server's file, and your
+  saves go to the server. On Linux, every file goes to the server, whatever its
+  name. `desktop.ini` and `Thumbs.db` go to the server on every system.
 - **Heavy `git` work belongs in a pane.** Each file that `git` reads or writes
   crosses the network. `git status`, `diff` and small commits are fine in the
   folder. Run a clone, a rebase or a build in a pane of the server.

@@ -4992,7 +4992,7 @@ fn attach_terminal(
         );
         client.set_session_id(session_id);
         client.set_session_local(matches!(&home, Home::Local { .. }));
-        client.set_session_list_requestable(
+        client.set_viewer_screen_requestable(
             matches!(&home, Home::Local { .. }) && client_origin.has_session_account_access(),
         );
         client.set_output_terminal(terminal_owner.is_output_terminal());

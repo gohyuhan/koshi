@@ -1058,6 +1058,15 @@ impl ForwardStreamEngine {
         self.shared_table.notify_link_writer();
     }
 
+    /// The round trip of the link: the first estimate that
+    /// [`Self::measure_round_trip`] kept, or the last one that a `LinkProbe`
+    /// measured. `None` before either.
+    #[must_use]
+    pub fn find_round_trip_duration(&self) -> Option<Duration> {
+        let round_trip_duration = lock_stream_table(&self.shared_table).round_trip_duration;
+        (!round_trip_duration.is_zero()).then_some(round_trip_duration)
+    }
+
     /// Whether the last link ended with no byte from the peer, or with its
     /// socket failing with no close from the peer.
     #[must_use]

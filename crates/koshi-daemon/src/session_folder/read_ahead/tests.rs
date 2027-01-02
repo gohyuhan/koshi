@@ -167,3 +167,29 @@ fn a_call_brings_the_blocks_that_the_last_call_moved_in_half_a_second() {
         );
     }
 }
+
+#[test]
+fn the_bytes_of_a_round_trip_come_from_the_rate_of_the_last_call() {
+    let mut read_ahead = ReadAhead::default();
+    let round_trip_duration = Duration::from_millis(100);
+    assert_eq!(
+        read_ahead.compute_round_trip_byte_count(round_trip_duration),
+        None
+    );
+    read_ahead.note_call(0, Duration::from_millis(10));
+    assert_eq!(
+        read_ahead.compute_round_trip_byte_count(round_trip_duration),
+        None
+    );
+    read_ahead.note_call(1024 * 1024, Duration::from_secs(1));
+    assert_eq!(
+        read_ahead.compute_round_trip_byte_count(round_trip_duration),
+        Some(104_857)
+    );
+    // The rate stops at `u64::MAX` bytes per second.
+    read_ahead.note_call(u64::MAX, Duration::from_micros(1));
+    assert_eq!(
+        read_ahead.compute_round_trip_byte_count(round_trip_duration),
+        Some(u64::MAX / 10)
+    );
+}

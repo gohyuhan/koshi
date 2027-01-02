@@ -1858,9 +1858,7 @@ fn local_file_lives_in_local_store_without_desk_and_unmount_clears_mounted_state
     let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
     let folder =
         SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
-    let created = folder
-        .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o644)
-        .expect("the local file creates");
+    let created = folder.create_test_local_file(".DS_Store", 0o644);
     assert_eq!(created.attributes.entry_kind, FileEntryKind::RegularFile);
     assert_eq!(created.attributes.file_length_bytes, 0);
     assert_eq!(created.attributes.unix_mode & 0o111, 0);
@@ -1993,6 +1991,111 @@ fn an_attached_terminal_holds_the_folder_until_it_detaches() {
 }
 
 #[test]
+fn a_local_file_of_a_name_the_viewer_does_not_keep_moves_to_the_outbox_at_the_next_open() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let download_directory = tempfile::tempdir().expect("the download folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let first =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the first folder opens");
+    let created = first.create_test_local_file("desktop.ini", 0o640);
+    first
+        .write_file_range(created.entry_id, 0, b"[.ShellClassInfo]")
+        .expect("the local write lands");
+    first.close();
+
+    let second = SessionFolder::open(state_directory.path(), &saved_server)
+        .expect("the second folder opens");
+    let path_names = vec!["desktop.ini".to_string()];
+
+    assert_eq!(second.shared.local_store.lookup(&path_names), None);
+    let Some(WaitingName::File(waiting_attributes)) =
+        second.shared.outbox.find_waiting_name(&path_names)
+    else {
+        panic!("the outbox holds no new file at desktop.ini");
+    };
+    assert_eq!(waiting_attributes.unix_mode, 0o640);
+    let kept_copies = second.keep_waiting_copies(download_directory.path());
+    assert_eq!(kept_copies.len(), 1);
+    assert_eq!(kept_copies[0].path_names, path_names);
+    let kept_copy_path = kept_copies[0]
+        .copy_result
+        .clone()
+        .expect("the waiting file is kept");
+    assert_eq!(
+        std::fs::read(kept_copy_path).expect("the kept copy reads"),
+        b"[.ShellClassInfo]"
+    );
+    second.close();
+}
+
+#[test]
+fn a_file_that_desk_has_under_a_name_of_the_viewer_s_own_system_looks_up_from_desk() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let fake_desk = spawn_fake_desk_with_path_attributes(
+        "version-1",
+        HashMap::from([
+            (Vec::new(), Some(build_unwatched_folder().folder_attributes)),
+            (
+                vec![".DS_Store".to_string()],
+                Some(make_file_attributes("version-1", 6, "")),
+            ),
+        ]),
+    );
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+
+    let found = folder
+        .lookup_entry(ROOT_ENTRY_ID, ".DS_Store")
+        .expect("the file of desk looks up");
+
+    assert_eq!(found.attributes.file_length_bytes, 6);
+    assert_eq!(
+        folder.shared.local_store.lookup(&[".DS_Store".to_string()]),
+        None
+    );
+    folder.close();
+}
+
+#[test]
+fn a_local_file_whose_name_desk_lists_leaves_the_local_store_and_the_listing_shows_desk_s_file() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
+    let folder =
+        SessionFolder::open(state_directory.path(), &saved_server).expect("the folder opens");
+    folder.create_test_local_file("notes.txt", 0o644);
+    folder.create_test_local_file("._notes.txt", 0o644);
+    let desk_listing = FolderListing {
+        entries: vec![FileServiceEntry {
+            entry_name: "notes.txt".to_string(),
+            attributes: make_file_attributes("version-1", 4, ""),
+        }],
+        unrepresentable_entry_names: Vec::new(),
+        is_partial: false,
+    };
+
+    let listing = folder.present_listing(&[], desk_listing);
+
+    let listed_names_and_lengths: Vec<(&str, u64)> = listing
+        .entries
+        .iter()
+        .map(|folder_entry| {
+            (
+                folder_entry.entry_name.as_str(),
+                folder_entry.attributes.file_length_bytes,
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed_names_and_lengths,
+        [("._notes.txt", 0), ("notes.txt", 4)]
+    );
+    assert_eq!(
+        folder.shared.local_store.lookup(&["notes.txt".to_string()]),
+        None
+    );
+    folder.close();
+}
+
+#[test]
 fn closed_handle_unmount_keeps_the_next_handle_state() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
@@ -2001,9 +2104,7 @@ fn closed_handle_unmount_keeps_the_next_handle_state() {
     first.close();
     let second = SessionFolder::open(state_directory.path(), &saved_server)
         .expect("the second folder opens");
-    let created = second
-        .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o644)
-        .expect("the local file creates");
+    let created = second.create_test_local_file(".DS_Store", 0o644);
     second
         .write_file_range(created.entry_id, 0, b"xy")
         .expect("the local write lands");
@@ -3247,6 +3348,29 @@ fn viewer_link_target_above_root_is_refused() {
 }
 
 #[test]
+fn viewer_link_target_with_a_dotdot_after_a_name_is_refused() {
+    let parent_names = vec!["home".to_string(), "user".to_string(), "esc".to_string()];
+    let target_names = vec![
+        "d".to_string(),
+        "up".to_string(),
+        "..".to_string(),
+        "..".to_string(),
+        "canary.txt".to_string(),
+    ];
+    assert_eq!(
+        contained_viewer_link_target_names(&parent_names, &target_names),
+        None
+    );
+    assert_eq!(
+        contained_viewer_link_target_names(
+            &parent_names,
+            &["a".to_string(), "..".to_string(), "b".to_string()]
+        ),
+        None
+    );
+}
+
+#[test]
 fn viewer_link_target_with_separator_or_dot_is_refused() {
     let parent_names = vec!["folder".to_string()];
     assert_eq!(
@@ -4334,9 +4458,13 @@ fn eighteen_hundred_small_files_arrive_with_at_most_twenty_calls() {
     let folder_names: Vec<String> = (0..100).map(|number| format!("d{number:03}")).collect();
     let file_names: Vec<String> = (0..18).map(|number| format!("{number:02}.txt")).collect();
     let fixture = SmallFileFixture::new(&folder_names, &file_names, None);
+    // Each read starts after every call ended. A read of a file that a running
+    // call still fetches can fetch it alone as well
+    // (`wait_for_claimed_block`).
     for folder_index in 0..folder_names.len() {
         for file_name in &file_names {
             assert_eq!(fixture.read_file(folder_index, file_name), b"bbbb");
+            fixture.wait_for_calls_to_end();
         }
     }
     let small_file_calls = fixture.list_small_file_calls();
@@ -4506,13 +4634,8 @@ fn a_read_raises_the_running_call_that_fetches_its_block_and_leaves_its_claim() 
 }
 
 #[test]
-fn a_read_fetches_its_block_alone_only_while_more_bytes_come_before_it_in_the_call() {
-    let state_directory = tempfile::tempdir().expect("the temp folder makes");
-    let folder = SessionFolder::open(
-        state_directory.path(),
-        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
-    )
-    .expect("the folder opens");
+fn a_read_fetches_its_block_alone_only_while_the_bytes_before_it_take_longer_than_a_round_trip() {
+    let fixture = SmallFileFixture::new(&make_names(&["src"]), &make_names(&["a", "b", "c"]), None);
     let [first_key, second_key, third_key] =
         ["a", "b", "c"].map(|name| build_small_file_key(&make_small_file(&["src", name], 4)));
     let call_urgency = CallUrgency::background();
@@ -4523,28 +4646,64 @@ fn a_read_fetches_its_block_alone_only_while_more_bytes_come_before_it_in_the_ca
         (&third_key, 12, 12),
     ] {
         let claim = build_claim(&call_urgency, 0, answer_byte_offset, block_byte_count);
-        assert!(folder.shared.claim_block_ahead(fetch_key, claim));
+        assert!(fixture.folder.shared.claim_block_ahead(fetch_key, claim));
     }
     // A read that started 10 seconds ago has no wait left.
     let read_start = Instant::now()
         .checked_sub(Duration::from_secs(10))
         .expect("this clock reaches back 10 seconds");
+    let shared = &fixture.folder.shared;
+    let round_trip_duration = match &*lock(&shared.connection_slot) {
+        ConnectionSlot::Live { connection, .. } => connection.find_round_trip_duration(),
+        _ => None,
+    };
+    let round_trip_duration = round_trip_duration.expect("the dial measured a round trip");
+    assert!(
+        round_trip_duration < Duration::from_secs(1),
+        "{round_trip_duration:?}"
+    );
 
+    // 1 byte per second moves no byte in a round trip under 1 second: 8 bytes
+    // before `b` of 4 bytes.
+    lock(&shared.read_ahead).note_call(1, Duration::from_secs(1));
     assert_eq!(
-        folder
-            .shared
-            .wait_for_claimed_block(&second_key, read_start),
+        shared.wait_for_claimed_block(&second_key, read_start),
         ClaimedBlockWait::FetchAlone
     );
     assert_eq!(call_urgency.get_stream_urgency(), StreamUrgency::Background);
-    // 12 bytes of `c` against 12 bytes before it: not fewer, so the read waits.
+    // 12 bytes of `c` against 12 bytes before it: not more, so the read waits.
     assert_eq!(
-        folder.shared.wait_for_claimed_block(&third_key, read_start),
+        shared.wait_for_claimed_block(&third_key, read_start),
         ClaimedBlockWait::Ended
     );
     assert_eq!(call_urgency.get_stream_urgency(), StreamUrgency::Foreground);
-    assert_eq!(lock(&folder.shared.in_flight_range_fetches).len(), 3);
-    folder.close();
+    // A link that moves more than 4 bytes in the round trip: the read waits.
+    lock(&shared.read_ahead).note_call(u64::MAX, Duration::from_micros(1));
+    assert_eq!(
+        shared.wait_for_claimed_block(&second_key, read_start),
+        ClaimedBlockWait::Ended
+    );
+    // No measured rate: the read waits.
+    *lock(&shared.read_ahead) = ReadAhead::default();
+    assert_eq!(
+        shared.wait_for_claimed_block(&second_key, read_start),
+        ClaimedBlockWait::Ended
+    );
+    // No live connection: the read waits.
+    lock(&shared.read_ahead).note_call(1, Duration::from_secs(1));
+    let previous_slot =
+        std::mem::replace(&mut *lock(&shared.connection_slot), ConnectionSlot::Idle);
+    let ConnectionSlot::Live { connection, .. } = previous_slot else {
+        panic!("the connection stands");
+    };
+    connection.close();
+    assert_eq!(
+        shared.wait_for_claimed_block(&second_key, read_start),
+        ClaimedBlockWait::Ended
+    );
+    assert_eq!(lock(&shared.in_flight_range_fetches).len(), 3);
+    lock(&shared.in_flight_range_fetches).clear();
+    fixture.folder.close();
 }
 
 #[test]
@@ -4588,7 +4747,9 @@ fn a_read_of_a_small_file_behind_more_bytes_in_a_call_gets_it_with_its_own_call(
     let [first_key, second_key] =
         ["a", "b"].map(|name| build_small_file_key(&make_small_file(&["src", name], 4)));
     let call_urgency = CallUrgency::background();
-    // A call that no thread runs claims `a` as 8 bytes, then `b`.
+    // A call that no thread runs claims `a` as 8 bytes, then `b`. At 1 byte per
+    // second the link moves no byte in the round trip.
+    lock(&fixture.folder.shared.read_ahead).note_call(1, Duration::from_secs(1));
     assert!(fixture
         .folder
         .shared
@@ -4806,6 +4967,26 @@ fn small_files_split_into_calls_by_answer_bytes_cache_bytes_and_record_length() 
 }
 
 impl SessionFolder {
+    /// Create the empty file `entry_name` with `unix_mode` in the local store,
+    /// at the root, as a macOS viewer creates `.DS_Store` while desk is
+    /// unreachable, and give its entry.
+    pub(crate) fn create_test_local_file(&self, entry_name: &str, unix_mode: u32) -> FoundEntry {
+        let path_names = vec![entry_name.to_string()];
+        let attributes = self
+            .shared
+            .local_store
+            .create(&path_names, unix_mode)
+            .expect("the local file makes");
+        let entry_id = self
+            .shared
+            .assign_entry_id(ROOT_ENTRY_ID, entry_name)
+            .expect("the entry gets an id");
+        FoundEntry {
+            entry_id,
+            attributes: self.present_attributes(&path_names, attributes),
+        }
+    }
+
     /// Give the file `path_names` an edit that no app finished.
     #[cfg(target_os = "macos")]
     pub(crate) fn write_unfinished_test_edit(&self, path_names: &[String]) {

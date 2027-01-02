@@ -67,25 +67,14 @@ struct FollowedFile {
 }
 
 /// The followed reads of one session folder.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct ReadAhead {
     followed_file_by_path: HashMap<Vec<String>, FollowedFile>,
     next_stamp: u64,
     is_link_slow: bool,
-    /// The blocks that one call for blocks or small files ahead brings, from 1
-    /// to [`MAX_CALL_BLOCK_COUNT`].
-    call_block_count: u64,
-}
-
-impl Default for ReadAhead {
-    fn default() -> ReadAhead {
-        ReadAhead {
-            followed_file_by_path: HashMap::new(),
-            next_stamp: 0,
-            is_link_slow: false,
-            call_block_count: 1,
-        }
-    }
+    /// The file bytes per second that the last call for blocks or small files
+    /// ahead moved, or `None` before the first such call.
+    last_call_byte_rate: Option<u64>,
 }
 
 impl ReadAhead {
@@ -156,22 +145,47 @@ impl ReadAhead {
     }
 
     /// Note that one call to desk for blocks or small files ahead brought
-    /// `answer_byte_count` file bytes in `call_duration`, and size the next
-    /// calls to the bytes that rate moves in [`TARGET_CALL_DURATION`].
+    /// `answer_byte_count` file bytes in `call_duration`: the rate of the
+    /// next calls.
     pub(crate) fn note_call(&mut self, answer_byte_count: u64, call_duration: Duration) {
         self.is_link_slow = call_duration > SLOW_CALL_DURATION;
-        let target_byte_count = u128::from(answer_byte_count) * TARGET_CALL_DURATION.as_micros()
-            / call_duration.as_micros().max(1);
-        let target_block_count = target_byte_count / u128::from(RANGE_CACHE_BLOCK_BYTE_COUNT);
-        self.call_block_count = u64::try_from(target_block_count)
-            .unwrap_or(MAX_CALL_BLOCK_COUNT)
-            .clamp(1, MAX_CALL_BLOCK_COUNT);
+        let byte_rate =
+            u128::from(answer_byte_count) * 1_000_000 / call_duration.as_micros().max(1);
+        self.last_call_byte_rate = Some(u64::try_from(byte_rate).unwrap_or(u64::MAX));
     }
 
-    /// The blocks that one call for blocks or small files ahead brings, from 1
-    /// to [`MAX_CALL_BLOCK_COUNT`].
+    /// The blocks that one call for blocks or small files ahead brings: the
+    /// bytes that the rate of the last such call moves in
+    /// [`TARGET_CALL_DURATION`], from 1 to [`MAX_CALL_BLOCK_COUNT`]. 1 before the
+    /// first call.
     pub(crate) fn get_call_block_count(&self) -> u64 {
-        self.call_block_count
+        let Some(last_call_byte_rate) = self.last_call_byte_rate else {
+            return 1;
+        };
+        let target_byte_count =
+            u128::from(last_call_byte_rate) * TARGET_CALL_DURATION.as_micros() / 1_000_000;
+        let target_block_count = target_byte_count / u128::from(RANGE_CACHE_BLOCK_BYTE_COUNT);
+        u64::try_from(target_block_count)
+            .unwrap_or(MAX_CALL_BLOCK_COUNT)
+            .clamp(1, MAX_CALL_BLOCK_COUNT)
+    }
+
+    /// The file bytes that the rate of the last call for blocks or small files
+    /// ahead moves in `round_trip_duration`. `None` before the first call, and
+    /// after a call that moved no byte.
+    ///
+    /// Example: a call that moved 1 MiB in 1 s, and a round trip of 100 ms,
+    /// give `104857`.
+    pub(crate) fn compute_round_trip_byte_count(
+        &self,
+        round_trip_duration: Duration,
+    ) -> Option<u64> {
+        let last_call_byte_rate = self
+            .last_call_byte_rate
+            .filter(|byte_rate| *byte_rate > 0)?;
+        let round_trip_byte_count =
+            u128::from(last_call_byte_rate) * round_trip_duration.as_micros() / 1_000_000;
+        Some(u64::try_from(round_trip_byte_count).unwrap_or(u64::MAX))
     }
 
     /// Whether the last call to desk for blocks ahead took longer than

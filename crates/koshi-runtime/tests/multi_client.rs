@@ -1108,6 +1108,10 @@ fn switching_session_detaches_the_client_here_and_lets_it_join_the_other_session
                 attach_test_client(&mut small_client_connection, 2, SMALL_VIEWPORT_SIZE).client_id;
             let (large_client_connection, joined_frame) =
                 read_next_painted_frame(large_client_connection);
+            // A painted frame reaches the small client only once the session
+            // read its attach answer receipt and its queue is live.
+            let (small_client_connection, _) =
+                read_session_frames_until_painted_frame(small_client_connection, |_| true);
             assert_eq!(
                 joined_frame.painted_frame.session_snapshot.peers,
                 vec![FramePeer {
@@ -1292,6 +1296,10 @@ fn move_the_only_client_away(runtime_directory: PathBuf, session_id: SessionId) 
 
     let mut client_connection = open_session_connection(&runtime_directory, session_id);
     let client_id = attach_test_client(&mut client_connection, 2, SMALL_VIEWPORT_SIZE).client_id;
+    // A painted frame reaches the client only once the session read its attach
+    // answer receipt and its queue is live.
+    let (client_connection, _) =
+        read_session_frames_until_painted_frame(client_connection, |_| true);
 
     let mut caller_connection = open_session_connection(&runtime_directory, session_id);
     let emitted_events = submit_test_command(

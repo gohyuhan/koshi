@@ -641,8 +641,7 @@ fn a_setattr_call_sets_the_time_and_takes_no_owner_but_the_shown_one() {
     let shared = make_shared(&directory, 42);
     let entry_id = shared
         .folder
-        .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o644)
-        .expect("the file is made")
+        .create_test_local_file(".DS_Store", 0o644)
         .entry_id;
     let own_user_id = current_user_id();
     let own_group_id = current_user_group_id();
@@ -799,8 +798,7 @@ fn a_write_and_a_length_change_of_a_file_with_no_write_bit_are_taken() {
     let shared = make_shared(&state_directory, 1);
     let file_entry_id = shared
         .folder
-        .create_file(ROOT_ENTRY_ID, ".DS_Store", 0o444)
-        .expect("the file is made")
+        .create_test_local_file(".DS_Store", 0o444)
         .entry_id;
 
     let write_status = read_call_status(&shared, 7, build_write_arguments(file_entry_id, 2));

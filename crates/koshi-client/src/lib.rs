@@ -656,9 +656,11 @@ pub struct Client {
     session_list_choice: Option<SessionListChoice>,
     /// What the list showed of that row.
     picked_session_list_row: Option<PickedSessionListRow>,
-    /// Whether `koshi actions run` may work the session list: the session runs
-    /// on this machine, and this viewer reaches what its account reaches.
-    is_session_list_requestable: bool,
+    /// Whether `koshi actions run` may open and work the screens that show this
+    /// terminal's own rows and cards, the session list and the notification
+    /// center: the session runs on this machine, and this viewer reaches what
+    /// its account reaches.
+    is_viewer_screen_requestable: bool,
     /// The prompt card this viewer shows at the bottom of its pane area,
     /// or `None` while it shows none. The attachment sets it while a paste
     /// upload asks or runs. It stays while the link to the session drops.
@@ -769,7 +771,7 @@ impl Client {
             session_list: None,
             session_list_choice: None,
             picked_session_list_row: None,
-            is_session_list_requestable: false,
+            is_viewer_screen_requestable: false,
             prompt_card: None,
             notification_history: NotificationHistory::from_client_id(client_id),
             queued_download_answers: Vec::new(),
@@ -1914,9 +1916,10 @@ impl Client {
         &self.notification_history
     }
 
-    /// Record whether `koshi actions run` may work the session list.
-    pub(crate) fn set_session_list_requestable(&mut self, is_requestable: bool) {
-        self.is_session_list_requestable = is_requestable;
+    /// Record whether `koshi actions run` may work the session list and the
+    /// notification center.
+    pub(crate) fn set_viewer_screen_requestable(&mut self, is_requestable: bool) {
+        self.is_viewer_screen_requestable = is_requestable;
     }
 
     /// Record whether the session runs on this viewer's machine

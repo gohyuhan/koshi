@@ -784,6 +784,14 @@ impl FileServiceConnection {
         &self.reached_address
     }
 
+    /// The round trip of the link, from
+    /// [`ForwardStreamEngine::find_round_trip_duration`]. `None` before the
+    /// first measure.
+    #[must_use]
+    pub fn find_round_trip_duration(&self) -> Option<Duration> {
+        self.engine.find_round_trip_duration()
+    }
+
     /// List the roots of the serving machine: one name list per root.
     ///
     /// # Errors

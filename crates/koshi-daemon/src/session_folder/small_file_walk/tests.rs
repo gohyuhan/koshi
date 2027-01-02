@@ -145,7 +145,7 @@ fn the_second_small_file_starts_a_window_with_the_other_small_files_of_the_folde
     assert_eq!(read_paths(&mut walks, &kept_entries, "src/a"), NO_PATHS);
     assert_eq!(
         read_paths(&mut walks, &kept_entries, "src/c"),
-        ["src/d", "src/z", "src/b"]
+        ["src/d", "src/z", "src/._d", "src/b"]
     );
 }
 

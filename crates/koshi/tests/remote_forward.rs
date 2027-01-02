@@ -1469,24 +1469,33 @@ fn format_terminal_output_tail(output_bytes: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&locked_output_bytes[tail_start..]).into_owned()
 }
 
-/// The text of `output_bytes` with no escape sequence, no space and no line
-/// break. A painted line has a cursor move between two words.
-fn read_printed_text(output_bytes: &Arc<Mutex<Vec<u8>>>) -> String {
-    let output_text =
-        String::from_utf8_lossy(&output_bytes.lock().expect("the terminal output lock"))
-            .into_owned();
-    let mut printed_text = String::new();
-    let mut characters = output_text.chars();
-    while let Some(character) = characters.next() {
-        if character == '\u{1b}' {
-            if characters.next() == Some('[') {
-                characters.find(|character| ('@'..='~').contains(character));
+/// The characters on the screen of an 80-column, 24-row terminal that read
+/// every byte of `output_bytes`, row after row from the top, with no space, no
+/// control character and no box-drawing character (U+2500 to U+257F). A line
+/// that wraps inside a pane border reads as one run.
+fn read_screen_text(output_bytes: &Arc<Mutex<Vec<u8>>>) -> String {
+    let mut terminal_engine =
+        koshi_terminal::engine::TerminalEngine::from_pty_size(koshi_core::process::PtySize {
+            column_count: 80,
+            row_count: 24,
+        });
+    let _device_query_replies =
+        terminal_engine.process_pty_output(&output_bytes.lock().expect("the terminal output lock"));
+    let screen_grid = terminal_engine.get_terminal_state().get_active_grid();
+    let mut screen_text = String::new();
+    for row_index in 0..24 {
+        for column_index in 0..80 {
+            let Some(cell) = screen_grid.get_cell(row_index, column_index) else {
+                continue;
+            };
+            let character = cell.get_character();
+            let is_box_drawing = ('\u{2500}'..='\u{257f}').contains(&character);
+            if !character.is_whitespace() && !character.is_control() && !is_box_drawing {
+                screen_text.push(character);
             }
-        } else if !character.is_whitespace() {
-            printed_text.push(character);
         }
     }
-    printed_text
+    screen_text
 }
 
 /// One attach client started on a pseudo terminal: its writer, the
@@ -1755,7 +1764,7 @@ fn a_forward_run_in_a_pane_names_the_terminal_whose_port_is_taken() {
     let refusal_text =
         format!("viewerdidnotstarttheforward:localhost:{taken_port}isinuseonthatmachine");
     let refusal_deadline = Instant::now() + Duration::from_secs(20);
-    while !read_printed_text(&attach_client.output_bytes).contains(&refusal_text) {
+    while !read_screen_text(&attach_client.output_bytes).contains(&refusal_text) {
         assert!(
             Instant::now() < refusal_deadline,
             "the pane never showed the refusal; terminal tail: {}",

@@ -31,7 +31,6 @@ use koshi_ipc::file_service::{
     FileServiceRefusal,
 };
 
-use crate::session_folder::local_store::is_viewer_own_name;
 use crate::session_folder::running_changes::run_without_change_wait;
 use crate::session_folder::write_log::compute_unix_nanoseconds;
 use crate::session_folder::{
@@ -878,14 +877,13 @@ impl SessionFolderFileSystem {
 
     /// Find the entry `entry_name` of the folder `parent_entry_id`. The folder
     /// has to show search access when the viewer can answer with no question to
-    /// desk: for a watched folder, and for a name of the viewer's own system.
-    /// Desk checks each other name itself.
+    /// desk: for a watched folder. Desk checks each other name itself.
     ///
     /// # Errors
     /// `EACCES` when the folder shows no search access, and the errors of the
     /// lookup.
     fn look_up_entry(&self, parent_entry_id: u64, entry_name: &str) -> Result<FoundEntry, Errno> {
-        if is_viewer_own_name(entry_name) || self.folder.is_folder_watched(parent_entry_id) {
+        if self.folder.is_folder_watched(parent_entry_id) {
             self.check_entry_access(parent_entry_id, AccessFlags::X_OK)?;
         }
         self.folder

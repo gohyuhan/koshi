@@ -36,7 +36,6 @@ use koshi_ipc::file_service::{
 use koshi_link::file_service_client::ListedFolder;
 
 use super::change_events::{SessionMachineChange, SessionMachineChangeKind};
-use super::local_store::is_viewer_own_name;
 use super::range_cache::{MIN_BLOCK_COST_BYTES, RANGE_CACHE_BLOCK_BYTE_COUNT};
 
 #[cfg(test)]
@@ -1012,7 +1011,6 @@ impl KeptEntries {
             };
             if attributes.entry_kind != FileEntryKind::RegularFile
                 || !(1..=RANGE_CACHE_BLOCK_BYTE_COUNT).contains(&attributes.file_length_bytes)
-                || is_viewer_own_name(entry_name)
             {
                 continue;
             }
@@ -1713,9 +1711,6 @@ impl KeptEntries {
         else {
             return None;
         };
-        if is_viewer_own_name(entry_name) {
-            return None;
-        }
         if self.is_watch_replaced(folder_path_names, *watch_number) {
             return None;
         }

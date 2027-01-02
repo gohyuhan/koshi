@@ -34,11 +34,13 @@
 //! background call: desk sends its answer only while no foreground answer has
 //! bytes to send. A read that waits for a block that such a call fetches raises
 //! that call to foreground. One such call brings the blocks that the last one
-//! moved in 500 ms, as the `read_ahead` module states. A read whose block has
-//! fewer bytes than the blocks that come before it in the answer of the call
-//! that fetches it fetches that block alone, on a foreground call. Example: on
-//! a link of 16 KiB/s, a read of a 4-byte file behind 200 KiB of other files in
-//! one call fetches its 4 bytes alone, in one round trip.
+//! moved in 500 ms, as the `read_ahead` module states. A read fetches its
+//! block alone, on a foreground call, when the blocks that come before it in
+//! the answer of the call that fetches it have more bytes than the block plus
+//! the bytes that the link moves in one round trip. Example: on a link of
+//! 16 KiB/s with a round trip of 100 ms, a read of a 4-byte file behind
+//! 200 KiB of other files in one call fetches its 4 bytes alone, in one round
+//! trip. A read of a 4-byte file behind 8 bytes waits for the call.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -1115,6 +1117,96 @@ impl SharedSessionFolder {
                 }
                 spool::SpoolFinishError::Finish(session_error) => session_error,
             })
+    }
+
+    /// Move each file of the local store whose name is not one of the viewer's
+    /// own system ([`is_viewer_own_name`]) into the outbox, then remove it from
+    /// the local store. The outbox entry is a new file at the same path with
+    /// the same bytes and mode. An outbox entry that the path already has takes
+    /// the bytes as an edit. Example: `desktop.ini` that a Linux viewer held in
+    /// the local store becomes a new file that waits to be sent to desk.
+    ///
+    /// # Errors
+    /// A local store, outbox or spool file that cannot be read or written. The
+    /// local file stays in the local store then.
+    fn move_local_files_of_desk_names_to_outbox(&self) -> Result<(), SessionFolderError> {
+        for path_names in self.local_store.list_file_paths() {
+            if path_names
+                .last()
+                .is_some_and(|entry_name| is_viewer_own_name(entry_name))
+            {
+                continue;
+            }
+            let Some(local_attributes) = self.local_store.lookup(&path_names) else {
+                continue;
+            };
+            let mut file_bytes = Vec::new();
+            self.local_store
+                .read(
+                    &path_names,
+                    0,
+                    local_attributes.file_length_bytes,
+                    &mut file_bytes,
+                )
+                .map_err(local_store_error_to_session)?;
+            let _path_guard = self.spool.path_guard(&path_names);
+            if self.outbox.entry_meta_for_path(&path_names).is_none() {
+                let _reservation = self
+                    .outbox
+                    .reserve_files(&[&path_names])
+                    .map_err(outbox_error_to_session)?;
+                self.outbox
+                    .create_file(
+                        &path_names,
+                        local_attributes.unix_mode,
+                        waiting_names::read_unix_time(),
+                        false,
+                    )
+                    .map_err(outbox_error_to_session)?;
+            }
+            let queued = self
+                .outbox
+                .entry_meta_for_path(&path_names)
+                .ok_or(SessionFolderError::LocalFileNotFound)?;
+            self.spool
+                .write(
+                    &path_names,
+                    &queued.base_version,
+                    queued.file_length_bytes,
+                    queued.base_unix_mode,
+                    0,
+                    &file_bytes,
+                )
+                .map_err(write_log_error_to_session)?;
+            self.spool
+                .truncate(
+                    &path_names,
+                    &queued.base_version,
+                    queued.file_length_bytes,
+                    queued.base_unix_mode,
+                    file_bytes.len() as u64,
+                )
+                .map_err(write_log_error_to_session)?;
+            self.move_spooled_edit_to_outbox(&path_names)?;
+            self.local_store
+                .remove(&path_names)
+                .map_err(local_store_error_to_session)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the local file at `path_names`, for a name that desk has an
+    /// entry of. A file that cannot be removed stays, and a warning is logged.
+    fn remove_local_file_that_desk_has(&self, path_names: &[String]) {
+        match self.local_store.remove(path_names) {
+            Ok(()) | Err(LocalStoreError::NotFound) => {}
+            Err(remove_error) => {
+                tracing::warn!(
+                    ?remove_error,
+                    "the viewer's own file was not removed for the file of desk"
+                );
+            }
+        }
     }
 
     /// Let the sender finish the edit of the file `entry_id` after
@@ -2594,6 +2686,11 @@ fn send_reported_change(shared: &SharedSessionFolder, reported_change: ReportedC
     if is_folder_kept {
         shared.assign_parent_folder_id(&change.path_names);
     }
+    let is_desk_entry_present =
+        !matches!(change.change_kind, SessionMachineChangeKind::Removed { .. });
+    if is_desk_entry_present && shared.local_store.lookup(&change.path_names).is_some() {
+        shared.remove_local_file_that_desk_has(&change.path_names);
+    }
     let mut change_events = lock(&shared.change_events);
     let has_unsent_edit = shared
         .outbox
@@ -2899,6 +2996,7 @@ impl SessionFolder {
             shared,
         };
         folder.shared.finish_queued_renames()?;
+        folder.shared.move_local_files_of_desk_names_to_outbox()?;
         if open_mode == OpenMode::Resumed {
             folder.shared.resume_unowned_spool_writes()?;
         } else {
@@ -3376,11 +3474,7 @@ impl SessionFolder {
         path_names: &[String],
         call_start: Instant,
     ) -> Result<Option<Vec<String>>, SessionFolderError> {
-        if self.shared.local_store.lookup(path_names).is_some()
-            || path_names
-                .last()
-                .is_some_and(|last_name| is_viewer_own_name(last_name))
-        {
+        if self.shared.local_store.lookup(path_names).is_some() {
             return Err(SessionFolderError::Refused(FileServiceRefusal::NotLink));
         }
         if entry_id == ROOT_ENTRY_ID && self.shared.is_drive_root_kind() {
@@ -3867,8 +3961,8 @@ impl SessionFolder {
     }
 
     /// Create an empty regular file in row `parent_entry_id`.
-    /// Viewer-own names such as `.DS_Store` are created in the
-    /// local store.
+    /// A name of the viewer's own system, such as `.DS_Store` on macOS, is
+    /// created in the local store while desk has no entry of that name.
     ///
     /// # Errors
     /// [`SessionFolderError::StaleEntryId`] for an unknown parent,
@@ -3882,7 +3976,7 @@ impl SessionFolder {
     ) -> Result<FoundEntry, SessionFolderError> {
         let _lease = self.begin_call()?;
         let (path_names, _change_ticket) = self.start_create(parent_entry_id, entry_name)?;
-        if is_viewer_own_name(entry_name) {
+        if self.is_kept_on_viewer(&path_names, Instant::now())? {
             if self.shared.local_store.lookup(&path_names).is_some() {
                 return Err(SessionFolderError::Refused(FileServiceRefusal::Exists));
             }
@@ -3996,11 +4090,6 @@ impl SessionFolder {
     ) -> Result<FoundEntry, SessionFolderError> {
         let _lease = self.begin_call()?;
         let (path_names, _change_ticket) = self.start_create(parent_entry_id, entry_name)?;
-        if is_viewer_own_name(entry_name) {
-            return Err(SessionFolderError::Refused(
-                FileServiceRefusal::PermissionDenied,
-            ));
-        }
         let attributes = self.create_server_folder(&path_names, unix_mode)?;
         let entry_id = self.shared.assign_entry_id(parent_entry_id, entry_name)?;
         Ok(FoundEntry {
@@ -4021,11 +4110,6 @@ impl SessionFolder {
     ) -> Result<FoundEntry, SessionFolderError> {
         let _lease = self.begin_call()?;
         let (path_names, _change_ticket) = self.start_create(parent_entry_id, entry_name)?;
-        if is_viewer_own_name(entry_name) {
-            return Err(SessionFolderError::Refused(
-                FileServiceRefusal::PermissionDenied,
-            ));
-        }
         let attributes = self.create_server_entry(
             &path_names,
             FileEntryKind::SymbolicLink,
@@ -4425,10 +4509,8 @@ impl SessionFolder {
             to_path_names.push(new_entry_name.to_string());
             koshi_ipc::file_service::validate_path_names(&to_path_names, false)
                 .map_err(SessionFolderError::Refused)?;
-            if is_viewer_own_name(new_entry_name)
-                || from_path_names
-                    .last()
-                    .is_some_and(|entry_name| is_viewer_own_name(entry_name))
+            if self.shared.local_store.lookup(&from_path_names).is_some()
+                || self.is_kept_on_viewer(&to_path_names, Instant::now())?
             {
                 return Err(SessionFolderError::Refused(
                     FileServiceRefusal::PermissionDenied,
@@ -5764,8 +5846,11 @@ impl SharedSessionFolder {
     }
 
     /// Choose how a read gets the block `fetch_key` that another call claims.
-    /// Returns `FetchAlone` when the block has fewer bytes than the claimed
-    /// blocks before it in the answer of that call. Otherwise raises that call to
+    /// Returns `FetchAlone` when the claimed blocks before it in the answer of
+    /// that call have more bytes than the block plus the bytes that the link
+    /// moves in one round trip, at the rate of the last read-ahead call and the
+    /// round trip of the live connection. With no live connection, no measured
+    /// round trip or no measured rate, the read waits. Otherwise raises that call to
     /// foreground, then waits until a call ends, until the wait window that
     /// began at `call_start` ends at most, and returns `Ended`. A read-ahead
     /// call that still waits for a thread runs on this thread instead, or gives
@@ -5773,14 +5858,23 @@ impl SharedSessionFolder {
     /// Returns `Ended` at once for a block that no call fetches, and in a closed
     /// folder.
     ///
-    /// Example: a call of small files claims `a` of 200 KiB, then `b` of 4
-    /// bytes. A read of `b` returns `FetchAlone`. After `a` arrives, a read of
-    /// `b` raises the call and waits.
+    /// Example: a link that moves 1 MiB per second with a round trip of 100 ms
+    /// moves 104857 bytes in one round trip. A call of small files claims `a` of
+    /// 200 KiB, then `b` of 4 bytes. A read of `b` returns `FetchAlone`. A call
+    /// that claims `a` of 8 bytes, then `b` of 4 bytes, makes a read of `b`
+    /// raise the call and wait.
     fn wait_for_claimed_block(
         self: &Arc<Self>,
         fetch_key: &RangeFetchKey,
         call_start: Instant,
     ) -> ClaimedBlockWait {
+        let round_trip_duration = match &*lock(&self.connection_slot) {
+            ConnectionSlot::Live { connection, .. } => connection.find_round_trip_duration(),
+            _ => None,
+        };
+        let round_trip_byte_count = round_trip_duration.and_then(|round_trip_duration| {
+            lock(&self.read_ahead).compute_round_trip_byte_count(round_trip_duration)
+        });
         let call_urgency = {
             let claims = lock(&self.in_flight_range_fetches);
             let Some(claim) = claims.get(fetch_key) else {
@@ -5794,7 +5888,12 @@ impl SharedSessionFolder {
                 })
                 .map(|other_claim| other_claim.block_byte_count)
                 .sum();
-            if claim.block_byte_count < byte_count_before_block {
+            let is_fetch_alone_sooner =
+                round_trip_byte_count.is_some_and(|round_trip_byte_count| {
+                    byte_count_before_block
+                        > claim.block_byte_count.saturating_add(round_trip_byte_count)
+                });
+            if is_fetch_alone_sooner {
                 return ClaimedBlockWait::FetchAlone;
             }
             claim.call_urgency.clone()
@@ -6620,6 +6719,38 @@ impl SessionFolder {
         }
     }
 
+    /// Whether the file at `path_names` is one that the viewer keeps in its local
+    /// store: a name of the viewer's own system ([`is_viewer_own_name`]) that
+    /// the local store holds, that no entry has on desk or in the outbox, or
+    /// that the viewer cannot look up while desk is unreachable. Example on
+    /// macOS: `.DS_Store` in a folder of desk that has none gives `true`, and
+    /// in a folder whose `.DS_Store` git tracks gives `false`.
+    ///
+    /// # Errors
+    /// The errors of [`Self::read_path_attributes`] other than `NotFound` and
+    /// [`SessionFolderError::Unreachable`].
+    fn is_kept_on_viewer(
+        &self,
+        path_names: &[String],
+        call_start: Instant,
+    ) -> Result<bool, SessionFolderError> {
+        let is_own_name = path_names
+            .last()
+            .is_some_and(|entry_name| is_viewer_own_name(entry_name));
+        if !is_own_name {
+            return Ok(false);
+        }
+        if self.shared.local_store.lookup(path_names).is_some() {
+            return Ok(true);
+        }
+        match self.read_path_attributes(path_names, call_start) {
+            Ok(_) => Ok(false),
+            Err(SessionFolderError::Refused(FileServiceRefusal::NotFound))
+            | Err(SessionFolderError::Unreachable) => Ok(true),
+            Err(folder_error) => Err(folder_error),
+        }
+    }
+
     /// The stored name and the attributes of the entry at `path`: a file of the
     /// viewer's own, a name that the outbox changes, or else the entry on desk.
     /// While no connection stands, the last known state of the entry answers.
@@ -6635,12 +6766,6 @@ impl SessionFolder {
         let name = path.last().cloned().unwrap_or_default();
         if let Some(local_attributes) = self.shared.local_store.lookup(path) {
             return Ok((name, local_attributes));
-        }
-        if path
-            .last()
-            .is_some_and(|last_name| is_viewer_own_name(last_name))
-        {
-            return Err(SessionFolderError::Refused(FileServiceRefusal::NotFound));
         }
         if let Some(refusal) = self.shared.grant_refusal_error() {
             return Err(refusal);
@@ -7045,7 +7170,9 @@ impl SessionFolder {
     }
 
     /// Present a folder listing with the viewer's own files merged in, and with
-    /// each name as the outbox leaves it.
+    /// each name as the outbox leaves it. A file of the local store whose name
+    /// the listing or the outbox has leaves the local store, and the listing
+    /// shows that entry instead.
     fn present_listing(
         &self,
         folder_path_names: &[String],
@@ -7070,7 +7197,6 @@ impl SessionFolder {
                     .any(|(entry_name, _)| *entry_name == folder_entry.entry_name)
             })
             .chain(waiting_files)
-            .filter(|folder_entry| !is_viewer_own_name(&folder_entry.entry_name))
             .map(|mut folder_entry| {
                 let mut entry_path = folder_path_names.to_vec();
                 entry_path.push(folder_entry.entry_name.clone());
@@ -7082,6 +7208,13 @@ impl SessionFolder {
         for mut local_entry in self.shared.local_store.list_children(folder_path_names) {
             let mut entry_path = folder_path_names.to_vec();
             entry_path.push(local_entry.entry_name.clone());
+            let has_desk_entry = entries
+                .iter()
+                .any(|folder_entry| folder_entry.entry_name == local_entry.entry_name);
+            if has_desk_entry {
+                self.shared.remove_local_file_that_desk_has(&entry_path);
+                continue;
+            }
             local_entry.attributes = self.present_attributes(&entry_path, local_entry.attributes);
             entries.push(local_entry);
         }
@@ -8613,11 +8746,19 @@ impl ComparingRangeWriter<'_> {
     }
 }
 
+/// `target_names`, the link target that desk answered for a link in the
+/// folder `parent_path_names`, when every `..` in it stands before its first
+/// name and the `..` entries climb at most to the session folder root. `None`
+/// for every other target, and for a target with an empty name, a `.`, or a
+/// name that holds `/`, `\` or NUL. Example: parent names `["esc"]` with
+/// `["..", "lib", "x"]` answer the same names, and `["d", "up", "..", "x"]`
+/// answers `None`.
 fn contained_viewer_link_target_names(
     parent_path_names: &[String],
     target_names: &[String],
 ) -> Option<Vec<String>> {
-    let mut depth = parent_path_names.len() as i64;
+    let mut climb_count = 0usize;
+    let mut has_name = false;
     for name in target_names {
         if name.is_empty()
             || name == "."
@@ -8627,13 +8768,16 @@ fn contained_viewer_link_target_names(
         {
             return None;
         }
-        if name == ".." {
-            depth -= 1;
-            if depth < 0 {
-                return None;
-            }
-        } else {
-            depth += 1;
+        if name != ".." {
+            has_name = true;
+            continue;
+        }
+        if has_name {
+            return None;
+        }
+        climb_count += 1;
+        if climb_count > parent_path_names.len() {
+            return None;
         }
     }
     Some(target_names.to_vec())

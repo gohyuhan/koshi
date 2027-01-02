@@ -21086,6 +21086,7 @@ fn the_toast_clock_stops_while_no_frame_shows() {
 fn a_requested_notification_center_toggle_opens_the_center_and_answers_ok() {
     let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
     let mut client = build_client_viewing(&mouse_frame);
+    client.set_viewer_screen_requestable(true);
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
 
@@ -21107,10 +21108,44 @@ fn a_requested_notification_center_toggle_opens_the_center_and_answers_ok() {
 }
 
 #[test]
+fn a_requested_notification_center_toggle_in_a_session_on_another_machine_is_unauthorized_and_leaves_the_keys_to_the_pane(
+) {
+    let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
+    let mut client = build_client_viewing(&mouse_frame);
+    client.set_viewer_screen_requestable(false);
+    let (request_sender, request_receiver) = mpsc::channel();
+    let mut uplink = build_test_uplink(request_sender);
+
+    assert_eq!(
+        uplink.run_requested_client_action(
+            &mut client,
+            &ActionReference::from_core_action_name("toggle-notification-center")
+                .expect("valid name"),
+            Some(&mouse_frame),
+        ),
+        Some(ClientActionRefusal {
+            reject_reason: RejectReason::Unauthorized,
+            help: "core:toggle-notification-center shows the questions and notices of this terminal. It runs only from this terminal's own keys in this session."
+                .to_string(),
+        })
+    );
+
+    assert_eq!(client.get_active_input_mode(), LockMode::Normal);
+    assert!(!client
+        .get_notification_history()
+        .is_notification_center_open());
+    assert_eq!(
+        request_receiver.try_recv().err(),
+        Some(mpsc::TryRecvError::Empty)
+    );
+}
+
+#[test]
 fn a_requested_notification_center_toggle_over_the_keybinding_hint_popup_closes_it_and_opens_the_center(
 ) {
     let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
     let mut client = build_client_viewing(&mouse_frame);
+    client.set_viewer_screen_requestable(true);
     client.open_keybinding_hint_popup(false);
     assert!(client.get_keybinding_hint_popup_content().is_some());
     let (request_sender, request_receiver) = mpsc::channel();
@@ -21236,6 +21271,7 @@ fn a_requested_placement_action_in_normal_mode_is_refused_and_changes_nothing() 
 fn a_requested_close_of_a_center_that_is_closed_answers_ok_and_changes_nothing() {
     let (mouse_frame, _floating_slot_pane_ids) = build_tray_mouse_frame(&[true]);
     let mut client = build_client_viewing(&mouse_frame);
+    client.set_viewer_screen_requestable(true);
     let (request_sender, request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
 

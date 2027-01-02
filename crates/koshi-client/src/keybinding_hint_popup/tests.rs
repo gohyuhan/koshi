@@ -668,7 +668,8 @@ fn koshi_actions_run_toggles_in_every_mode_scrolls_only_in_the_popup_and_close_h
 #[test]
 fn koshi_actions_run_over_the_popup_checks_any_other_action_against_the_mode_under_it() {
     let mouse_frame = build_one_pane_frame();
-    let client = build_client_with_open_popup(&mouse_frame);
+    let mut client = build_client_with_open_popup(&mouse_frame);
+    client.set_viewer_screen_requestable(true);
     let fit = |client_action_kind, action_name| {
         client.resolve_requested_client_action_fit(
             client_action_kind,

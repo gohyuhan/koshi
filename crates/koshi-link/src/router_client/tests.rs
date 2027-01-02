@@ -1513,7 +1513,8 @@ fn a_claimed_create_the_router_refused_is_not_sent_again_after_a_stop() {
 /// advertising it, and serve one caller on a thread of its own: answer its
 /// Hello with `hello_result`, answer a `CreateSession` with `Created` naming
 /// `created_session_id`, answer nothing else, and read every request until the
-/// caller closes the connection. Hands back the kind of each request read.
+/// caller closes the connection or an answer cannot be written to it. Hands
+/// back the kind of each request read.
 fn spawn_router_answering_create(
     runtime_directory: &Path,
     hello_result: RouterResult,
@@ -1538,15 +1539,17 @@ fn spawn_router_answering_create(
                 }
                 _ => None,
             };
-            if let Some(answer_result) = answer_result {
-                router_connection
-                    .send(&RouterResponse {
-                        request_id: Some(router_request.request_id),
-                        answer_result,
-                    })
-                    .expect("send the reply");
-            }
             request_kinds.push(router_request.request_kind);
+            let Some(answer_result) = answer_result else {
+                continue;
+            };
+            let send_result = router_connection.send(&RouterResponse {
+                request_id: Some(router_request.request_id),
+                answer_result,
+            });
+            if send_result.is_err() {
+                break;
+            }
         }
         request_kinds
     })
