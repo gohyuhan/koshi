@@ -73,7 +73,6 @@ use koshi_link::file_service_client::{
     ListedFolder,
 };
 use koshi_link::remote_client::{prepare_saved_server, SavedServerHandle};
-use koshi_observability::repeated_warning::WarningRateLimiter;
 use koshi_paths::file_lock::LockedFile;
 use koshi_storage::disk_sync::{sync_file, SyncStrength};
 use serde::{Deserialize, Serialize};
@@ -101,7 +100,7 @@ use change_events::ChangeEvents;
 pub use change_events::{SessionMachineChange, SessionMachineChangeKind};
 use change_queue::ChangeQueue;
 use folder_walk::FolderWalks;
-use id_table::{IdTable, ServedFile};
+use id_table::{IdTable, IdTableStore, ServedFile};
 use kept_entries::{
     KeptEntries, KeptEntryPlan, KeptListPlan, SmallFile, MAX_LISTED_ENTRY_COUNT_ON_MISS,
 };
@@ -782,39 +781,6 @@ struct ReadAheadCalls {
     thread_handles: Vec<JoinHandle<()>>,
 }
 
-/// The append side of the `served-versions` file.
-struct ServedVersionsWriter {
-    /// The append handle, or `None` before the first append and after a
-    /// rewrite or a failed write.
-    append_file: Option<std::fs::File>,
-    /// Whether the file misses a line that a failed write dropped. The next
-    /// write then rewrites the file whole.
-    is_file_behind: bool,
-    /// The limit on warnings about failed writes.
-    write_failure_warning: WarningRateLimiter,
-}
-
-/// Mark the served versions file behind and log the failed write at most once
-/// per warning interval.
-fn record_served_write_failure(writer: &mut ServedVersionsWriter, write_error: io::Error) {
-    writer.is_file_behind = true;
-    writer.append_file = None;
-    if writer
-        .write_failure_warning
-        .record_warning_if_due(Instant::now())
-    {
-        tracing::warn!(%write_error, "the session folder served versions were not written");
-    }
-}
-
-/// The append handles and lock of the `ids` and `served-versions` files.
-struct IdFileWriters {
-    /// The append handle of the `ids` file, or `None` before the first append
-    /// and after a failed write or a rewrite.
-    ids_append_file: Option<std::fs::File>,
-    served_versions: ServedVersionsWriter,
-}
-
 /// The shared state of one `SessionFolder`.
 struct SharedSessionFolder {
     saved_server_handle: SavedServerHandle,
@@ -826,14 +792,9 @@ struct SharedSessionFolder {
     connection_generation_counter: Mutex<u64>,
     kept_entries: Mutex<KeptEntries>,
     id_table: Arc<Mutex<IdTable>>,
-    /// Serializes changes of the id table and the served versions with their
-    /// file writes.
-    id_file_writers: Mutex<IdFileWriters>,
+    id_table_store: Arc<IdTableStore>,
     /// The path of the `ids` file.
     ids_file_path: PathBuf,
-    /// The path of the `served-versions` file.
-    served_versions_file_path: PathBuf,
-    id_state_error: Mutex<Option<String>>,
     range_cache: RangeCache,
     /// Each block that a call fetches, with the claim of that call.
     in_flight_range_fetches: Mutex<HashMap<RangeFetchKey, RangeFetchClaim>>,
@@ -1497,7 +1458,6 @@ impl SharedSessionFolder {
         self.local_store.clear();
         for state_file_path in [
             self.ids_file_path.clone(),
-            self.served_versions_file_path.clone(),
             self.state_folder_path.join(UNOWNED_SPOOL_WRITES_FILE_NAME),
         ] {
             match std::fs::remove_file(&state_file_path) {
@@ -3034,10 +2994,9 @@ impl SessionFolder {
         remove_folder_if_present(&state_folder_path.join(WHOLE_EDITS_FOLDER_NAME))
             .map_err(SessionFolderError::StateFolder)?;
         let ids_file_path = state_folder_path.join("ids");
-        let served_versions_file_path = id_table::resolve_served_versions_file_path(&ids_file_path);
-        let id_table = IdTable::open(&ids_file_path).map_err(SessionFolderError::StateFolder)?;
-        let ids_append_file =
-            id_table::open_append_file(&ids_file_path).map_err(SessionFolderError::StateFolder)?;
+        let id_table_store =
+            IdTableStore::open(&ids_file_path).map_err(SessionFolderError::StateFolder)?;
+        let id_table = id_table_store.shared_table();
         let range_cache =
             RangeCache::open(&state_folder_path.join("cache"), MAX_RANGE_CACHE_BYTE_COUNT)
                 .map_err(SessionFolderError::StateFolder)?;
@@ -3055,7 +3014,6 @@ impl SessionFolder {
             .map_err(SessionFolderError::StateFolder)?;
         let pending_renames = read_pending_renames(&pending_renames_folder_path)
             .map_err(SessionFolderError::StateFolder)?;
-        let id_table = Arc::new(Mutex::new(id_table));
         let change_queue = Arc::new(ChangeQueue::from_id_table(Arc::clone(&id_table)));
         let shared = Arc::new(SharedSessionFolder {
             saved_server_handle: SavedServerHandle::from_store_directory(
@@ -3070,17 +3028,8 @@ impl SessionFolder {
             connection_generation_counter: Mutex::new(0),
             kept_entries: Mutex::new(KeptEntries::new()),
             id_table: Arc::clone(&id_table),
-            id_file_writers: Mutex::new(IdFileWriters {
-                ids_append_file: Some(ids_append_file),
-                served_versions: ServedVersionsWriter {
-                    append_file: None,
-                    is_file_behind: false,
-                    write_failure_warning: WarningRateLimiter::new(),
-                },
-            }),
+            id_table_store,
             ids_file_path,
-            served_versions_file_path,
-            id_state_error: Mutex::new(None),
             range_cache,
             in_flight_range_fetches: Mutex::new(HashMap::new()),
             next_range_fetch_call_number: AtomicU64::new(0),
@@ -3729,30 +3678,21 @@ impl SessionFolder {
         self.shared.change_queue.close();
     }
 
-    /// Join background threads and compact the `served-versions` file and the
-    /// id file. The caller holds the state lease write guard.
+    /// Join background threads and compact the `ids` journal. The caller holds
+    /// the state lease write guard.
     fn finish_stopping_handles(&self) {
         self.shared.join_watch_reader();
         self.shared.join_read_ahead_threads();
         if let Some(sender_handle) = lock(&self.shared.sender_thread_handle).take() {
             let _ = sender_handle.join();
         }
-        let mut id_file_writers = lock(&self.shared.id_file_writers);
-        if let Err(write_error) = self
-            .shared
-            .rewrite_served_versions_file(&mut id_file_writers.served_versions)
-        {
-            tracing::warn!("the session folder served versions did not compact: {write_error}");
-        }
-        id_file_writers.ids_append_file = None;
-        if lock(&self.shared.id_state_error).is_some() {
-            tracing::warn!("the session folder ids remain untouched after a failed restore");
+        if let Some(error_detail) = self.shared.id_table_store.state_error() {
+            tracing::warn!(
+                "the session folder ids remain untouched after a failed restore: {error_detail}"
+            );
             return;
         }
-        let (snapshot, _) = lock(&self.shared.id_table).render_rewrite_text();
-        if let Err(write_error) =
-            id_table::write_rewritten_file(&self.shared.ids_file_path, &snapshot)
-        {
+        if let Err(write_error) = self.shared.id_table_store.compact() {
             tracing::warn!("the session folder ids did not compact: {write_error}");
         }
     }
@@ -6368,18 +6308,14 @@ impl SharedSessionFolder {
     }
 
     /// Remove `entry_id` and every descendant from the id table, delete
-    /// their exclusive-create verifiers, and persist the leave lines.
+    /// their exclusive-create verifiers, and persist the leave operations.
     fn remove_entry_subtree_id(&self, entry_id: u64) -> Result<(), SessionFolderError> {
-        self.check_id_state()?;
-        let mut id_file_writers = lock(&self.id_file_writers);
-        let removed_entry_ids = lock(&self.id_table).remove_entry_subtree(entry_id);
-        if removed_entry_ids.is_empty() {
-            return Err(SessionFolderError::StaleEntryId);
-        }
-        for removed_entry_id in removed_entry_ids {
-            self.remove_exclusive_create_verifier(removed_entry_id);
-        }
-        self.persist_pending_id_lines_locked(&mut id_file_writers)
+        self.id_table_store
+            .remove_entry_subtree(entry_id, |removed_entry_ids| {
+                for removed_entry_id in removed_entry_ids {
+                    self.remove_exclusive_create_verifier(*removed_entry_id);
+                }
+            })
     }
 
     /// Apply one remote-completed rename to the kept entries and local state.
@@ -6521,7 +6457,7 @@ impl SharedSessionFolder {
 
     /// Move `entry_id` in the id table, remove a replaced id with its
     /// descendants, delete their exclusive-create verifiers, and persist
-    /// the lines.
+    /// the operations.
     fn move_entry_id(
         &self,
         entry_id: u64,
@@ -6529,72 +6465,45 @@ impl SharedSessionFolder {
         new_entry_name: &str,
         replaced_entry_id: Option<u64>,
     ) -> Result<(), SessionFolderError> {
-        self.check_id_state()?;
-        let mut id_file_writers = lock(&self.id_file_writers);
-        let removed_entry_ids = {
-            let mut table = lock(&self.id_table);
-            if table.find_entry_id(new_parent_entry_id, new_entry_name) == Some(entry_id) {
-                return Ok(());
-            }
-            let mut removed_entry_ids = match replaced_entry_id {
-                Some(replaced) if replaced != entry_id => table.remove_entry_subtree(replaced),
-                _ => Vec::new(),
-            };
-            let Some(standing_replaced_entry_ids) =
-                table.move_entry_id(entry_id, new_parent_entry_id, new_entry_name)
-            else {
-                return Err(SessionFolderError::StaleEntryId);
-            };
-            removed_entry_ids.extend(standing_replaced_entry_ids);
-            removed_entry_ids
-        };
-        for removed_entry_id in removed_entry_ids {
-            self.remove_exclusive_create_verifier(removed_entry_id);
-        }
-        self.persist_pending_id_lines_locked(&mut id_file_writers)
+        self.id_table_store.move_entry_id(
+            entry_id,
+            new_parent_entry_id,
+            new_entry_name,
+            replaced_entry_id,
+            |removed_entry_ids| {
+                for removed_entry_id in removed_entry_ids {
+                    self.remove_exclusive_create_verifier(*removed_entry_id);
+                }
+            },
+        )
     }
 
-    /// The served version of the file at `path_names`
-    /// ([`IdTable::find_served_file`]).
+    /// The served version of the file at `path_names`.
     fn find_served_file(&self, path_names: &[String]) -> Option<ServedFile> {
-        lock(&self.id_table).find_served_file(path_names).cloned()
+        self.id_table_store.find_served_file(path_names)
     }
 
-    /// Keep `attributes` as the served version of the file at `path_names`
-    /// ([`IdTable::record_served_file`]), and write the change to the
-    /// `served-versions` file ([`persist_served_lines_locked`](Self::persist_served_lines_locked)).
+    /// Keep `attributes` as the served version of the file at `path_names`.
     fn record_served_file(&self, path_names: &[String], attributes: &FileServiceAttributes) {
-        let mut id_file_writers = lock(&self.id_file_writers);
-        lock(&self.id_table).record_served_file(path_names, attributes);
-        self.persist_served_lines_locked(&mut id_file_writers);
+        self.id_table_store
+            .record_served_file(path_names, attributes);
     }
 
     /// Keep `attributes` as the served version of the file at `path_names`
-    /// only when its served version is `served_version`
-    /// ([`IdTable::record_served_file_if_served_at`]), and write the change to
-    /// the `served-versions` file.
+    /// only when its served version is `served_version`.
     fn record_served_file_if_served_at(
         &self,
         path_names: &[String],
         attributes: &FileServiceAttributes,
         served_version: &str,
     ) {
-        let mut id_file_writers = lock(&self.id_file_writers);
-        lock(&self.id_table).record_served_file_if_served_at(
-            path_names,
-            attributes,
-            served_version,
-        );
-        self.persist_served_lines_locked(&mut id_file_writers);
+        self.id_table_store
+            .record_served_file_if_served_at(path_names, attributes, served_version);
     }
 
-    /// Forget the served version of the file at `path_names`
-    /// ([`IdTable::forget_served_file`]), and write the change to the
-    /// `served-versions` file.
+    /// Forget the served version of the file at `path_names`.
     fn forget_served_file(&self, path_names: &[String]) {
-        let mut id_file_writers = lock(&self.id_file_writers);
-        lock(&self.id_table).forget_served_file(path_names);
-        self.persist_served_lines_locked(&mut id_file_writers);
+        self.id_table_store.forget_served_file(path_names);
     }
 
     /// Settle the served version of the file that the viewer's own rename put
@@ -6623,180 +6532,10 @@ impl SharedSessionFolder {
         }
     }
 
-    /// Append the queued lines of the `served-versions` file, with no disk
-    /// sync, and rewrite the file whole when it grows past its limit or when a
-    /// failed write left it behind. The caller holds `id_file_writers`. A
-    /// failed write goes to the log at most once per warning interval. The
-    /// served versions stay in memory, and the next write rewrites the file
-    /// whole.
-    fn persist_served_lines_locked(&self, id_file_writers: &mut IdFileWriters) {
-        let lines = lock(&self.id_table).take_pending_served_lines();
-        let writer = &mut id_file_writers.served_versions;
-        if lines.is_empty() && !writer.is_file_behind {
-            return;
-        }
-        if let Err(write_error) = self.write_served_lines(writer, &lines) {
-            record_served_write_failure(writer, write_error);
-        }
-    }
-
-    /// Append `lines` to the `served-versions` file through `writer`, or
-    /// rewrite the file whole when it is behind or grows past its limit.
-    ///
-    /// # Errors
-    /// The `io` error of opening, writing or rewriting the file.
-    fn write_served_lines(
-        &self,
-        writer: &mut ServedVersionsWriter,
-        lines: &[String],
-    ) -> io::Result<()> {
-        if !writer.is_file_behind {
-            if writer.append_file.is_none() {
-                writer.append_file =
-                    Some(id_table::open_append_file(&self.served_versions_file_path)?);
-            }
-            let append_file = writer
-                .append_file
-                .as_mut()
-                .expect("the served versions append file is open");
-            append_file.write_all(lines.concat().as_bytes())?;
-            let needs_rewrite = lock(&self.id_table).note_served_lines_appended(lines.len());
-            if !needs_rewrite {
-                return Ok(());
-            }
-        }
-        self.rewrite_served_versions_file(writer)
-    }
-
-    /// Rewrite the `served-versions` file whole from the served versions in
-    /// the id table ([`IdTable::render_served_rewrite_text`]). The next append
-    /// opens the new file.
-    ///
-    /// # Errors
-    /// The `io` error of writing or renaming the file.
-    fn rewrite_served_versions_file(&self, writer: &mut ServedVersionsWriter) -> io::Result<()> {
-        writer.append_file = None;
-        let (file_text, line_count) = lock(&self.id_table).render_served_rewrite_text();
-        id_table::write_rewritten_file(&self.served_versions_file_path, &file_text)?;
-        lock(&self.id_table).note_served_rewritten(line_count);
-        writer.is_file_behind = false;
-        Ok(())
-    }
-
-    /// Restore the id table from the durable file after a failed id write,
-    /// keep the served versions of entry ids that the durable table still
-    /// holds, and write them to the `served-versions` file.
-    fn restore_id_table_after_write_failure(
-        &self,
-        id_file_writers: &mut IdFileWriters,
-    ) -> Result<(), SessionFolderError> {
-        match IdTable::open(&self.ids_file_path) {
-            Ok(durable_table) => {
-                lock(&self.id_table).replace_with_durable_table_keeping_served_files(durable_table);
-                if let Err(write_error) =
-                    self.rewrite_served_versions_file(&mut id_file_writers.served_versions)
-                {
-                    record_served_write_failure(&mut id_file_writers.served_versions, write_error);
-                }
-                Ok(())
-            }
-            Err(restore_error) => {
-                let detail = format!(
-                    "the id table could not be restored after append and rewrite failures: {restore_error}"
-                );
-                tracing::error!("{detail}");
-                *lock(&self.id_state_error) = Some(detail.clone());
-                Err(SessionFolderError::StateFolder(io::Error::other(detail)))
-            }
-        }
-    }
-
-    /// Append `lines` through the `ids` writer and compact when the file
-    /// grows past its limit. Restores the id table and keeps the previous
-    /// writer when the id file cannot be written. The caller holds
-    /// `id_file_writers`.
-    fn write_id_lines(
-        &self,
-        id_file_writers: &mut IdFileWriters,
-        lines: Vec<String>,
-    ) -> Result<(), SessionFolderError> {
-        if id_file_writers.ids_append_file.is_none() {
-            match id_table::open_append_file(&self.ids_file_path) {
-                Ok(append_file) => id_file_writers.ids_append_file = Some(append_file),
-                Err(open_error) => {
-                    self.restore_id_table_after_write_failure(id_file_writers)?;
-                    return Err(SessionFolderError::StateFolder(open_error));
-                }
-            }
-        }
-        let append_file = id_file_writers
-            .ids_append_file
-            .as_mut()
-            .expect("the id append file is open");
-        let append_result = append_file
-            .write_all(lines.concat().as_bytes())
-            .and_then(|()| sync_file(append_file, SyncStrength::Ordered));
-        let mut table = lock(&self.id_table);
-        let needs_rewrite = append_result.is_ok() && table.note_lines_appended(lines.len());
-        if append_result.is_ok() && !needs_rewrite {
-            return Ok(());
-        }
-        let (snapshot, line_count) = table.render_rewrite_text();
-        drop(table);
-        let previous_writer = id_file_writers.ids_append_file.take();
-        let rewrite_result = id_table::write_rewritten_file(&self.ids_file_path, &snapshot);
-        if rewrite_result.is_ok() {
-            lock(&self.id_table).note_rewritten(line_count);
-            return Ok(());
-        }
-        if append_result.is_err() {
-            self.restore_id_table_after_write_failure(id_file_writers)?;
-        }
-        if append_result.is_ok() {
-            if let Ok(append_file) = id_table::open_append_file(&self.ids_file_path) {
-                id_file_writers.ids_append_file = Some(append_file);
-            }
-            return Ok(());
-        }
-        id_file_writers.ids_append_file = previous_writer;
-        Err(SessionFolderError::StateFolder(io::Error::other(
-            "the id table could not be written",
-        )))
-    }
-
-    /// Persist queued id lines while the caller holds `id_file_writers`.
-    fn persist_pending_id_lines_locked(
-        &self,
-        id_file_writers: &mut IdFileWriters,
-    ) -> Result<(), SessionFolderError> {
-        let lines = lock(&self.id_table).take_pending_append_lines();
-        if lines.is_empty() {
-            return Ok(());
-        }
-        self.write_id_lines(id_file_writers, lines)
-    }
-
-    /// Resolve `entry_id` to its path names, touching the id and
-    /// every ancestor.
-    fn check_id_state(&self) -> Result<(), SessionFolderError> {
-        match lock(&self.id_state_error).as_deref() {
-            Some(error_detail) => Err(SessionFolderError::StateFolder(io::Error::other(
-                error_detail.to_owned(),
-            ))),
-            None => Ok(()),
-        }
-    }
-
     /// Resolve `entry_id` to its path names, touching the id and
     /// every ancestor.
     fn resolve_entry_path_names(&self, entry_id: u64) -> Result<Vec<String>, SessionFolderError> {
-        self.check_id_state()?;
-        let mut id_table = lock(&self.id_table);
-        let path_names = id_table.get_path_names(entry_id);
-        if path_names.is_some() {
-            id_table.touch_entry(entry_id);
-        }
-        path_names.ok_or(SessionFolderError::StaleEntryId)
+        self.id_table_store.resolve_entry_path_names(entry_id)
     }
 
     /// Publish an id only after the complete assignment reaches the file.
@@ -6815,21 +6554,7 @@ impl SharedSessionFolder {
     /// Give an id to each folder above the entry `path_names` that has none. A
     /// failure goes to the log at debug level.
     fn assign_parent_folder_id(&self, path_names: &[String]) {
-        let folder_path_names = &path_names[..path_names.len().saturating_sub(1)];
-        let has_folder_id = lock(&self.id_table)
-            .find_entry_id_by_path(folder_path_names)
-            .is_some();
-        if has_folder_id {
-            return;
-        }
-        let assign_result = folder_path_names
-            .iter()
-            .try_fold(ROOT_ENTRY_ID, |parent_entry_id, folder_name| {
-                self.assign_entry_id(parent_entry_id, folder_name)
-            });
-        if let Err(assign_error) = assign_result {
-            tracing::debug!(%assign_error, "a changed folder got no id");
-        }
+        self.id_table_store.assign_parent_folder_id(path_names);
     }
 
     fn assign_entry_ids(
@@ -6837,45 +6562,8 @@ impl SharedSessionFolder {
         parent_entry_id: u64,
         entry_names: &[String],
     ) -> Result<Vec<u64>, SessionFolderError> {
-        self.check_id_state()?;
-        let mut id_file_writers = lock(&self.id_file_writers);
-        {
-            let mut table = lock(&self.id_table);
-            let has_new_entry = entry_names
-                .iter()
-                .any(|entry_name| table.find_entry_id(parent_entry_id, entry_name).is_none());
-            if has_new_entry && !table.can_assign(parent_entry_id) {
-                return Err(SessionFolderError::StaleEntryId);
-            }
-            if !has_new_entry {
-                let mut entry_ids = Vec::with_capacity(entry_names.len());
-                for entry_name in entry_names {
-                    entry_ids.push(table.assign_entry_id(parent_entry_id, entry_name));
-                }
-                return Ok(entry_ids);
-            }
-        }
-        if id_file_writers.ids_append_file.is_none() {
-            match id_table::open_append_file(&self.ids_file_path) {
-                Ok(append_file) => id_file_writers.ids_append_file = Some(append_file),
-                Err(open_error) => return Err(SessionFolderError::StateFolder(open_error)),
-            }
-        }
-        let (entry_ids, lines) = {
-            let mut table = lock(&self.id_table);
-            if !table.can_assign(parent_entry_id) {
-                return Err(SessionFolderError::StaleEntryId);
-            }
-            let mut entry_ids = Vec::with_capacity(entry_names.len());
-            for entry_name in entry_names {
-                entry_ids.push(table.assign_entry_id(parent_entry_id, entry_name));
-            }
-            (entry_ids, table.take_pending_append_lines())
-        };
-        if !lines.is_empty() {
-            self.write_id_lines(&mut id_file_writers, lines)?;
-        }
-        Ok(entry_ids)
+        self.id_table_store
+            .assign_entry_ids(parent_entry_id, entry_names)
     }
 
     fn exclusive_create_verifier_path(&self, entry_id: u64) -> PathBuf {

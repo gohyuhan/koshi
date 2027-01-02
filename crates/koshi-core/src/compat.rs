@@ -644,10 +644,9 @@ pub const FILE_SERVICE_WRITE_JOURNAL_FORMAT: Surface = Surface {
 
 /// The session folder state: `session-folders/<server key>` under the
 /// per-user state folder, mode 0700. The folder holds a `format` file
-/// whose text is the format number and a newline, an `ids` file with
-/// one entry id per reached session machine path, a `served-versions` file
-/// with the version of each file with an id that a read or an own change left
-/// (JSON lines, one per change), a `cache` folder
+/// whose text is the format number and a newline, a framed binary `ids`
+/// journal with one entry id per reached session machine path and the served
+/// version of each file entry that a read or an own change left, a `cache` folder
 /// with the read byte ranges, a `spool` folder and an `outbox` folder,
 /// each holding numbered `<n>.meta` (JSON) and `<n>.data` (write log)
 /// pairs, a `local-store` folder for viewer-own files, and an
