@@ -36,6 +36,41 @@ fn has_stored_edits_finds_a_meta_file_in_the_outbox_or_the_spool() {
 }
 
 #[test]
+fn a_saved_server_has_stored_edits_only_with_a_fingerprint_whose_state_folder_holds_one() {
+    let data_directory = tempfile::tempdir().expect("the temp folder makes");
+    let mut saved_server = crate::remote_servers::SavedServer {
+        server_name: Some("desk".to_string()),
+        server_addresses: crate::remote_servers::ServerAddresses::from_single_address(
+            "192.0.2.20:7654".to_string(),
+        ),
+        last_reached_address: None,
+        connection_token: crate::protocol::ConnectionToken::from_secret("a secret"),
+        certificate_fingerprint: Some("ab".repeat(32)),
+        added_at: std::time::SystemTime::UNIX_EPOCH,
+        last_used_at: None,
+        access_end: None,
+        pending_join: None,
+    };
+    assert!(!has_saved_server_stored_edits(
+        data_directory.path(),
+        &saved_server
+    ));
+    let outbox_path =
+        resolve_session_folder_state_path(data_directory.path(), &"ab".repeat(32)).join("outbox");
+    std::fs::create_dir_all(&outbox_path).expect("the outbox makes");
+    std::fs::write(outbox_path.join("1.meta"), b"").expect("the meta file writes");
+    assert!(has_saved_server_stored_edits(
+        data_directory.path(),
+        &saved_server
+    ));
+    saved_server.certificate_fingerprint = None;
+    assert!(!has_saved_server_stored_edits(
+        data_directory.path(),
+        &saved_server
+    ));
+}
+
+#[test]
 fn has_stored_edits_is_true_for_a_folder_that_does_not_read() {
     let state_folder = tempfile::tempdir().expect("the temp folder makes");
     std::fs::write(state_folder.path().join("outbox"), b"").expect("the file writes");

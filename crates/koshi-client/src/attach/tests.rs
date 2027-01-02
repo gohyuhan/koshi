@@ -710,7 +710,7 @@ fn every_other_frame_keeps_the_stream_reading() {
             pane_id: PaneId::new(),
             clipboard_targets: "c".to_string(),
             copied_bytes: b"b".to_vec(),
-            is_program_copy: true,
+            copy_request_id: None,
         },
         SessionEvent::CommandRejected {
             command_id: CommandId::new(),
@@ -11674,10 +11674,32 @@ fn run_attachment_for_clipboard_copies(
     incoming_events: Vec<Incoming>,
     host_clipboard_writer: Option<clipboard_copy::HostClipboardWriter>,
 ) -> Vec<u8> {
-    let mut client = build_test_client();
+    let (request_sender, _request_receiver) = mpsc::channel();
+    let viewer_consent = build_test_uplink(request_sender).sent_viewer_consent;
+    run_attachment_for_host_writes(
+        incoming_events,
+        host_clipboard_writer,
+        &build_local_home(),
+        viewer_consent,
+        build_test_client(),
+    )
+}
+
+/// Run an attachment to the session of `home` with `client`, whose uplink
+/// last sent `viewer_consent`, while the loop reads `incoming_events` and
+/// then a detach, on a machine whose clipboard `host_clipboard_writer` writes.
+/// Returns the bytes written to the terminal.
+fn run_attachment_for_host_writes(
+    incoming_events: Vec<Incoming>,
+    host_clipboard_writer: Option<clipboard_copy::HostClipboardWriter>,
+    home: &Home,
+    viewer_consent: ViewerConsent,
+    mut client: Client,
+) -> Vec<u8> {
     let client_id = client.get_client_id();
     let (request_sender, _request_receiver) = mpsc::channel();
     let mut uplink = build_test_uplink(request_sender);
+    uplink.sent_viewer_consent = viewer_consent;
     let (incoming_sender, incoming_receiver) = build_incoming_channel();
     for incoming_event in incoming_events {
         incoming_sender
@@ -11690,7 +11712,7 @@ fn run_attachment_for_clipboard_copies(
     let mut terminal_bytes = Vec::new();
 
     let attachment_ending = run_attachment_with_host_tools(
-        &build_local_home(),
+        home,
         SessionId::new(),
         client_id,
         ConnectionToken::generate(),
@@ -11713,13 +11735,128 @@ fn run_attachment_for_clipboard_copies(
     terminal_bytes
 }
 
+/// The consent of a terminal that shows system notifications, lets the
+/// server act on its machine when `can_server_act_on_viewer`, and takes the
+/// copies of programs when `can_server_write_clipboard`.
+fn build_host_write_consent(
+    can_server_act_on_viewer: bool,
+    can_server_write_clipboard: bool,
+) -> ViewerConsent {
+    ViewerConsent {
+        can_server_act_on_viewer,
+        should_auto_forward_ports: false,
+        can_server_write_clipboard,
+        should_show_system_notifications: true,
+    }
+}
+
+/// The event of the host write `host_write_bytes`.
+fn build_host_write_incoming(host_write_bytes: &[u8]) -> Incoming {
+    build_session_event_incoming(SessionEvent::HostWrite {
+        host_write_bytes: host_write_bytes.to_vec(),
+    })
+}
+
+/// The event of the person's copy of `copied_bytes` for the `Copy` command
+/// `copy_request_id`, to the clipboard `c`.
+fn build_own_copy_incoming(copied_bytes: &[u8], copy_request_id: u64) -> Incoming {
+    build_session_event_incoming(SessionEvent::ClipboardCopyRequested {
+        pane_id: PaneId::new(),
+        clipboard_targets: "c".to_string(),
+        copied_bytes: copied_bytes.to_vec(),
+        copy_request_id: Some(copy_request_id),
+    })
+}
+
+#[test]
+fn a_host_write_that_is_no_relayed_notification_reaches_no_terminal() {
+    let terminal_bytes = run_attachment_for_host_writes(
+        vec![
+            build_host_write_incoming(b"\x1b]52;c;aGk=\x1b\\"),
+            build_host_write_incoming(b"\x1b]9;done\x07"),
+            build_host_write_incoming(b"\x1b[2J"),
+        ],
+        None,
+        &build_remote_home(),
+        build_host_write_consent(true, true),
+        build_test_client(),
+    );
+
+    assert_eq!(terminal_bytes, b"");
+}
+
+#[test]
+fn a_relayed_notification_from_another_machine_needs_allow_remote_actions_and_a_withdrawal_does_not(
+) {
+    let notification_bytes = b"\x1b]9;done\x1b\\";
+    let withdrawal_bytes = b"\x1b]99;i=koshi-1:p=close;\x1b\\";
+    let host_write_events = || {
+        vec![
+            build_host_write_incoming(notification_bytes),
+            build_host_write_incoming(withdrawal_bytes),
+        ]
+    };
+
+    let denied_bytes = run_attachment_for_host_writes(
+        host_write_events(),
+        None,
+        &build_remote_home(),
+        build_host_write_consent(false, true),
+        build_test_client(),
+    );
+    let allowed_bytes = run_attachment_for_host_writes(
+        host_write_events(),
+        None,
+        &build_remote_home(),
+        build_host_write_consent(true, true),
+        build_test_client(),
+    );
+    let mut notifications_off_consent = build_host_write_consent(true, true);
+    notifications_off_consent.should_show_system_notifications = false;
+    let notifications_off_bytes = run_attachment_for_host_writes(
+        host_write_events(),
+        None,
+        &build_local_home(),
+        notifications_off_consent,
+        build_test_client(),
+    );
+
+    assert_eq!(denied_bytes, withdrawal_bytes);
+    assert_eq!(
+        allowed_bytes,
+        [&notification_bytes[..], withdrawal_bytes].concat()
+    );
+    assert_eq!(notifications_off_bytes, withdrawal_bytes);
+}
+
+#[test]
+fn a_copy_that_names_no_copy_command_of_this_terminal_follows_allow_clipboard_writes() {
+    let mut client = build_test_client();
+    let copy_request_id = client.create_copy_request_id();
+
+    let terminal_bytes = run_attachment_for_host_writes(
+        vec![
+            build_own_copy_incoming(b"mine", copy_request_id),
+            build_own_copy_incoming(b"again", copy_request_id),
+            build_own_copy_incoming(b"never", copy_request_id + 5),
+            build_clipboard_copy_incoming("c", b"program"),
+        ],
+        None,
+        &build_remote_home(),
+        build_host_write_consent(true, false),
+        client,
+    );
+
+    assert_eq!(terminal_bytes, b"\x1b]52;c;bWluZQ==\x07");
+}
+
 /// The event of a copy of `copied_bytes` for `clipboard_targets`.
 fn build_clipboard_copy_incoming(clipboard_targets: &str, copied_bytes: &[u8]) -> Incoming {
     build_session_event_incoming(SessionEvent::ClipboardCopyRequested {
         pane_id: PaneId::new(),
         clipboard_targets: clipboard_targets.to_string(),
         copied_bytes: copied_bytes.to_vec(),
-        is_program_copy: true,
+        copy_request_id: None,
     })
 }
 
@@ -11750,18 +11887,19 @@ fn copy_parts_and_the_copy_that_ends_them_go_out_as_one_osc_52() {
 
 #[test]
 fn a_host_write_reaches_the_terminal_unchanged_and_leaves_the_held_copy_parts() {
-    let terminal_bytes = run_attachment_for_clipboard_copies(
+    let terminal_bytes = run_attachment_for_host_writes(
         vec![
             build_clipboard_copy_part_incoming(b"hel"),
-            build_session_event_incoming(SessionEvent::HostWrite {
-                host_write_bytes: b"\x1b]9;done\x07".to_vec(),
-            }),
+            build_host_write_incoming(b"\x1b]9;done\x1b\\"),
             build_clipboard_copy_incoming("c", b"lo"),
         ],
         None,
+        &build_local_home(),
+        build_host_write_consent(false, true),
+        build_test_client(),
     );
 
-    assert_eq!(terminal_bytes, b"\x1b]9;done\x07\x1b]52;c;aGVsbG8=\x07");
+    assert_eq!(terminal_bytes, b"\x1b]9;done\x1b\\\x1b]52;c;aGVsbG8=\x07");
 }
 
 #[test]
@@ -11916,7 +12054,7 @@ fn a_new_connection_drops_the_copy_parts_of_the_connection_before_it() {
             pane_id: PaneId::new(),
             clipboard_targets: "c".to_string(),
             copied_bytes: b"hello".to_vec(),
-            is_program_copy: true,
+            copy_request_id: None,
         },
         SessionEvent::Detached,
     ] {

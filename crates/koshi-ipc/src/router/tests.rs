@@ -329,10 +329,16 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                 address_watch_error: None,
                 certificate_fingerprint: Some("ab".repeat(32).into()),
                 remote_connection_count: 2,
+                waiting_edit_counts: Some(Box::new([
+                    crate::session_folder::FolderWaitingEditCount {
+                        folder_name: "desk".to_string(),
+                        waiting_edit_count: 31,
+                    },
+                ])),
             },
         }),
         format!(
-            r#"{{"request_id":9,"answer_result":{{"RemoteStatus":{{"remote_listen_address":"0.0.0.0:7654","config_file_path":"/home/user/.config/koshi/koshi.kdl","is_remote_access_enabled":true,"is_listening":false,"closed_reason":"AddressAbsent","address_watch_error":null,"certificate_fingerprint":"{}","remote_connection_count":2}}}}}}"#,
+            r#"{{"request_id":9,"answer_result":{{"RemoteStatus":{{"remote_listen_address":"0.0.0.0:7654","config_file_path":"/home/user/.config/koshi/koshi.kdl","is_remote_access_enabled":true,"is_listening":false,"closed_reason":"AddressAbsent","address_watch_error":null,"certificate_fingerprint":"{}","remote_connection_count":2,"waiting_edit_counts":[{{"folder_name":"desk","waiting_edit_count":31}}]}}}}}}"#,
             "ab".repeat(32)
         )
     );
@@ -348,9 +354,10 @@ fn the_remote_access_answers_keep_their_wire_bytes() {
                 address_watch_error: None,
                 certificate_fingerprint: None,
                 remote_connection_count: 0,
+                waiting_edit_counts: Some(Box::new([])),
             },
         }),
-        r#"{"request_id":9,"answer_result":{"RemoteStatus":{"remote_listen_address":null,"config_file_path":null,"is_remote_access_enabled":false,"is_listening":false,"closed_reason":null,"address_watch_error":null,"certificate_fingerprint":null,"remote_connection_count":0}}}"#
+        r#"{"request_id":9,"answer_result":{"RemoteStatus":{"remote_listen_address":null,"config_file_path":null,"is_remote_access_enabled":false,"is_listening":false,"closed_reason":null,"address_watch_error":null,"certificate_fingerprint":null,"remote_connection_count":0,"waiting_edit_counts":[]}}}"#
     );
     for (closed_reason, expected_reason_text) in [
         (
@@ -546,6 +553,7 @@ fn a_remote_status_answer_of_koshi_0_5_0_reads_with_no_file_and_no_reason() {
             address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 1,
+            waiting_edit_counts: None,
         }
     );
 }
@@ -857,6 +865,7 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
                 address_watch_error: None,
                 certificate_fingerprint: Some("ab".repeat(32).into()),
                 remote_connection_count: 2,
+                waiting_edit_counts: Some(Box::new([])),
             },
             "RemoteStatus",
         ),
@@ -901,6 +910,7 @@ fn every_answer_names_itself_and_both_wire_lists_are_complete() {
         (
             RouterResult::SessionFolderOpened {
                 mount_path: std::path::PathBuf::new(),
+                waiting_edit_count: 0,
             },
             "SessionFolderOpened",
         ),

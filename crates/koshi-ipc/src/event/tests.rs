@@ -644,14 +644,14 @@ fn the_payload_frames_wire_shape_belongs_to_this_protocol_version() {
             pane_id: PaneId::from_uuid(build_fixed_test_uuid()),
             clipboard_targets: "cp".to_string(),
             copied_bytes: b"hi".to_vec(),
-            is_program_copy: true,
+            copy_request_id: None,
         })
         .expect("event encodes"),
         json!({ "ClipboardCopyRequested": {
             "pane_id": build_fixed_test_uuid().to_string(),
             "clipboard_targets": "cp",
             "copied_bytes": "aGk=",
-            "is_program_copy": true
+            "copy_request_id": null
         } })
     );
 }
@@ -785,7 +785,7 @@ fn numeric_fields_round_trip_at_their_extremes() {
             pane_id: PaneId::new(),
             clipboard_targets: String::new(),
             copied_bytes: vec![0, 255],
-            is_program_copy: true,
+            copy_request_id: None,
         },
     ];
 
@@ -934,7 +934,7 @@ fn clipboard_copy_events_of_the_largest_size_fit_one_frame() {
         pane_id: PaneId::new(),
         clipboard_targets: "01234567cpqs".to_string(),
         copied_bytes: vec![0xff; MAX_CLIPBOARD_COPY_PART_BYTE_COUNT],
-        is_program_copy: true,
+        copy_request_id: None,
     };
 
     assert_eq!(

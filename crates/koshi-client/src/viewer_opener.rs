@@ -908,7 +908,7 @@ fn resolve_viewer_session_folder_mount_path(
     )
     .map_err(|_| ViewerOpenRefusal::SessionFolderUnavailable)?;
     match router_result {
-        RouterResult::SessionFolderOpened { mount_path } => Ok(mount_path),
+        RouterResult::SessionFolderOpened { mount_path, .. } => Ok(mount_path),
         _ => Err(ViewerOpenRefusal::SessionFolderUnavailable),
     }
 }

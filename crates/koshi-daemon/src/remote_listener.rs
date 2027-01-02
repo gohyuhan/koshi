@@ -189,6 +189,14 @@ pub(crate) enum AdmissionAsk {
         /// Where the answer goes.
         response_sender: Sender<Result<RemoteConnectionAdmission, AdmissionRefusal>>,
     },
+    /// Whether a presented secret reaches a grant. Nothing registers, and no
+    /// use of the secret is recorded.
+    CheckSecret {
+        /// The secret the caller presented.
+        connection_token: ConnectionToken,
+        /// Where the answer goes.
+        response_sender: Sender<bool>,
+    },
     /// List the sessions an admitted scope reaches.
     ListRows {
         /// How far the admitting grant reaches.
@@ -1369,17 +1377,30 @@ fn serve_remote_connection(
         RemoteClientFrameRead::HungUp | RemoteClientFrameRead::Closed => return,
     };
 
-    // The version is checked before the secret. The version refusal names both
-    // version ranges.
+    // The version is checked before the secret is admitted. The version refusal
+    // names both version ranges. A refused caller whose secret reaches a grant
+    // counts as a verified caller, and every other one as a version refusal.
     let Some(agreed_remote_protocol_version) = compute_agreed_protocol_version(
         minimum_remote_version,
         maximum_remote_version,
         MIN_REMOTE_PROTOCOL_VERSION,
         REMOTE_PROTOCOL_VERSION,
     ) else {
-        send_version_refusal(
+        let is_granted_secret =
+            ask_router_dispatcher(dispatcher_events_sender, |response_sender| {
+                AdmissionAsk::CheckSecret {
+                    connection_token,
+                    response_sender,
+                }
+            })
+            .unwrap_or(false);
+        if is_granted_secret {
+            counted_attempt.record_verified_caller();
+        } else {
+            counted_attempt.mark_version_refused();
+        }
+        write_version_refusal(
             &mut writer,
-            counted_attempt,
             minimum_remote_version,
             maximum_remote_version,
             admission_deadline,
@@ -2952,12 +2973,8 @@ fn send_refusal_message(
     );
 }
 
-/// Write one [`RemoteServerFrame::Refused`] frame carrying
-/// [`format_version_refusal`] for the caller's range and this build's range
-/// as `server_remote_protocol_versions`, giving the write until
-/// `refusal_deadline`. `counted_attempt`, which
-/// [`CountedAttempt::mark_failed`] counted, is counted as a version refusal
-/// before the write.
+/// Count `counted_attempt`, which [`CountedAttempt::mark_failed`] counted, as
+/// a version refusal, then [`write_version_refusal`].
 fn send_version_refusal(
     writer: &mut (impl Write + Deadlined),
     counted_attempt: CountedAttempt,
@@ -2966,6 +2983,24 @@ fn send_version_refusal(
     refusal_deadline: Instant,
 ) {
     counted_attempt.mark_version_refused();
+    write_version_refusal(
+        writer,
+        caller_minimum_remote_version,
+        caller_maximum_remote_version,
+        refusal_deadline,
+    );
+}
+
+/// Write one [`RemoteServerFrame::Refused`] frame carrying
+/// [`format_version_refusal`] for the caller's range and this build's range
+/// as `server_remote_protocol_versions`, giving the write until
+/// `refusal_deadline`.
+fn write_version_refusal(
+    writer: &mut (impl Write + Deadlined),
+    caller_minimum_remote_version: u32,
+    caller_maximum_remote_version: u32,
+    refusal_deadline: Instant,
+) {
     writer.set_deadline(Some(refusal_deadline));
     let _ = send_remote_frame(
         writer,

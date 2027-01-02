@@ -636,7 +636,10 @@ forward stays on port 3001 when port 3000 becomes free. Two sessions that both
 forward port 3000 use 3000 and 3001. A terminal on another machine shows a program's notification only when
 `allow-remote-actions #true` for that server and `system-notifications #true`
 ([`notifications`](#notifications)) are both set. A terminal on the session
-machine needs `system-notifications #true` alone.
+machine needs `system-notifications #true` alone. The terminal checks this
+itself, and writes a relayed notification only in the shapes that koshi relays:
+`OSC 9`, `OSC 777` `notify`, and `OSC 99`. Any other bytes that a server
+sends for the terminal, such as `OSC 52`, reach nothing.
 `session-folder-idle-minutes` is an integer from `1` to `10080`. It sets the
 minutes without an attached terminal before the session folder unmounts. The
 default is `10`.
@@ -645,7 +648,8 @@ that server makes to the clipboard of this machine. The program gets no answer
 from `OSC 52`, and a clipboard tool such as `xclip` prints `client-<id> takes no
 copies from this machine; allow-clipboard-writes`. The key does not depend on
 `allow-remote-actions`. Text that you select and copy yourself still reaches
-your clipboard. A value that is not a boolean is ignored with a warning, and
+your clipboard. The terminal checks this itself: a copy counts as yours only
+when it answers a copy of a highlight that this terminal sent. A value that is not a boolean is ignored with a warning, and
 copies stay allowed.
 
 ```kdl
@@ -788,7 +792,11 @@ question waits until you answer it. It goes when the program that asked ends,
 and when this terminal's connection to the session ends. At most 255 questions
 wait at once. The next request that asks is refused, and a notification says
 so: `pane …a1b2 on desk asks to open zoommtg://join?id=1 … koshi could not ask
-you, because 255 questions wait in this terminal`.
+you, because 255 questions wait in this terminal`. A question longer than one
+notification holds, 4096 bytes, is never cut: the request is refused, and a
+notification starts with `koshi could not ask you a question longer than one
+notice holds:`. `koshi open` in the pane then says to open fewer targets at
+once.
 
 Before an `http` or `https` link opens, each port it names on `localhost`,
 `127.0.0.1` or `[::1]` is forwarded from this machine to the same port on

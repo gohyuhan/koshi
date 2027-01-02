@@ -2586,6 +2586,31 @@ fn the_drag_anchor_only_walks_over_the_cells_the_session_accepted() {
 }
 
 #[test]
+fn a_copy_request_id_is_taken_once_and_takes_every_older_id_with_it() {
+    let mut client = build_test_client();
+    let copy_request_ids: Vec<u64> = (0..3).map(|_| client.create_copy_request_id()).collect();
+
+    assert_eq!(copy_request_ids, [0, 1, 2]);
+    assert!(client.take_sent_copy_request_id(1));
+    assert!(!client.take_sent_copy_request_id(1));
+    assert!(!client.take_sent_copy_request_id(0));
+    assert!(client.take_sent_copy_request_id(2));
+    assert!(!client.take_sent_copy_request_id(3));
+}
+
+#[test]
+fn a_viewer_keeps_only_the_newest_sixteen_copy_request_ids() {
+    let mut client = build_test_client();
+    for _ in 0..=MAX_SENT_COPY_REQUEST_COUNT {
+        client.create_copy_request_id();
+    }
+
+    assert!(!client.take_sent_copy_request_id(0));
+    assert!(client.take_sent_copy_request_id(1));
+    assert!(client.take_sent_copy_request_id(16));
+}
+
+#[test]
 fn releasing_a_highlight_copies_it_with_the_viewers_own_trim_setting() {
     let pane_id = PaneId::new();
     let mouse_frame = build_one_pane_mouse_frame(build_plain_mouse_pane(pane_id));
@@ -2623,6 +2648,7 @@ fn releasing_a_highlight_copies_it_with_the_viewers_own_trim_setting() {
             CopyArgs {
                 pane_id,
                 should_trim_trailing_whitespace,
+                copy_request_id: 0,
             },
             "trim {should_trim_trailing_whitespace}"
         );
@@ -2753,6 +2779,7 @@ fn another_buttons_release_during_a_highlight_drag_copies_nothing_and_leaves_the
                 .client_config
                 .copy
                 .should_trim_trailing_whitespace,
+            copy_request_id: 0,
         })
     );
 }

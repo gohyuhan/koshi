@@ -15,10 +15,11 @@ use std::time::Instant;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use koshi_ipc::router::RouterResult;
+use koshi_ipc::session_folder::FolderWaitingEditCount;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use koshi_ipc::session_folder::{
-    compute_fnv1a_64_hex, has_stored_edits, resolve_session_folder_state_path, SessionFolderChange,
-    SessionFolderEvent, WaitingEdit, WaitingEditAnswer, WaitingEditOutcome, WaitingEditsChange,
+    compute_fnv1a_64_hex, has_saved_server_stored_edits, SessionFolderChange, SessionFolderEvent,
+    WaitingEdit, WaitingEditAnswer, WaitingEditOutcome, WaitingEditsChange,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use koshi_ipc::transport::ConnectionCloser;
@@ -61,6 +62,14 @@ struct MountedFolderRecord {
     mounted_folder: crate::session_folder_mount::MountedSessionFolder,
 }
 
+impl MountedFolderRecord {
+    /// How many edits of the folder's outbox wait for an answer, at most
+    /// `u32::MAX`.
+    fn count_waiting_edits(&self) -> u32 {
+        u32::try_from(self.waiting_edit_by_entry_number.len()).unwrap_or(u32::MAX)
+    }
+}
+
 /// One terminal that follows the session folder of one server.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct FolderFollower {
@@ -97,8 +106,13 @@ pub struct SessionFolderService {
 /// What opening a saved server's session folder does next.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub enum FolderOpenPlan {
-    /// The folder is already mounted at this path.
-    AlreadyMounted(PathBuf),
+    /// The folder is already mounted.
+    AlreadyMounted {
+        /// Where the folder is mounted.
+        mount_path: PathBuf,
+        /// How many edits of the folder's outbox wait for an answer.
+        waiting_edit_count: u32,
+    },
     /// The folder opens on a worker thread.
     Start(Box<PreparedFolderMount>),
 }
@@ -138,9 +152,10 @@ impl SessionFolderService {
                         mounted_folder_record.server_identity == server_identity
                     })
             {
-                return Ok(FolderOpenPlan::AlreadyMounted(
-                    mounted_folder_record.mounted_folder.mount_path.clone(),
-                ));
+                return Ok(FolderOpenPlan::AlreadyMounted {
+                    mount_path: mounted_folder_record.mounted_folder.mount_path.clone(),
+                    waiting_edit_count: mounted_folder_record.count_waiting_edits(),
+                });
             }
             if !crate::session_folder_mount::has_mount_tool() {
                 return Err(missing_mount_tool_message(&mount_key));
@@ -225,15 +240,7 @@ impl SessionFolderService {
             }
         };
         for saved_server in &server_store.saved_servers {
-            let has_waiting_edits = saved_server.certificate_fingerprint.as_deref().is_some_and(
-                |certificate_fingerprint| {
-                    has_stored_edits(&resolve_session_folder_state_path(
-                        data_directory,
-                        certificate_fingerprint,
-                    ))
-                },
-            );
-            if !has_waiting_edits {
+            if !has_saved_server_stored_edits(data_directory, saved_server) {
                 continue;
             }
             match self.plan_open_folder(data_directory, saved_server.get_server_reference()) {
@@ -248,7 +255,7 @@ impl SessionFolderService {
                         response_sender,
                     );
                 }
-                Ok(FolderOpenPlan::AlreadyMounted(_)) => {}
+                Ok(FolderOpenPlan::AlreadyMounted { .. }) => {}
                 Err(open_error) => {
                     tracing::warn!(%open_error, "a session folder with waiting edits did not open");
                 }
@@ -296,6 +303,42 @@ impl SessionFolderService {
         );
         self.update_attached_terminal_count(&server_identity, Instant::now());
         self.send_whole_folder_state(&server_identity, None);
+    }
+
+    /// How many edits wait in the folder mounted under `mount_key`: `0` when no
+    /// folder is mounted under it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn count_waiting_edits(&self, mount_key: &str) -> u32 {
+        self.mounted_folder_by_mount_key
+            .get(mount_key)
+            .map_or(0, MountedFolderRecord::count_waiting_edits)
+    }
+
+    /// One item per mounted folder in which edits wait, in the order of the
+    /// folder names under `~/koshi`.
+    pub fn list_waiting_edit_counts(&self) -> Vec<FolderWaitingEditCount> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut waiting_edit_counts: Vec<FolderWaitingEditCount> = self
+                .mounted_folder_by_mount_key
+                .values()
+                .filter(|mounted_folder_record| {
+                    !mounted_folder_record
+                        .waiting_edit_by_entry_number
+                        .is_empty()
+                })
+                .map(|mounted_folder_record| FolderWaitingEditCount {
+                    folder_name: mounted_folder_record.mount_key.clone(),
+                    waiting_edit_count: mounted_folder_record.count_waiting_edits(),
+                })
+                .collect();
+            waiting_edit_counts.sort_by(|first_count, second_count| {
+                first_count.folder_name.cmp(&second_count.folder_name)
+            });
+            waiting_edit_counts
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Vec::new()
     }
 
     /// Add a terminal that follows the folder of `server_reference`, and send

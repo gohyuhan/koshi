@@ -80,7 +80,10 @@ use koshi_renderer::{
 
 use crate::input::is_same_tab_placement_noop;
 use crate::terminal::project_core_rect;
-use crate::{Client, FloatingPaneMoveSelection, PaneMoveMode, PlacementInputAction, PointerHover};
+use crate::{
+    Client, FloatingPaneMoveSelection, PaneMoveMode, PlacementInputAction, PointerHover,
+    MAX_SENT_COPY_REQUEST_COUNT,
+};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -340,6 +343,37 @@ pub(crate) struct TablinePeek {
 }
 
 impl Client {
+    /// Give the next `Copy` command of this viewer its number, and keep the
+    /// number until its copy arrives. With [`MAX_SENT_COPY_REQUEST_COUNT`]
+    /// numbers kept, the oldest goes.
+    pub(crate) fn create_copy_request_id(&mut self) -> u64 {
+        let copy_request_id = self.next_copy_request_id;
+        self.next_copy_request_id = self.next_copy_request_id.wrapping_add(1);
+        if self.sent_copy_request_ids.len() == MAX_SENT_COPY_REQUEST_COUNT {
+            self.sent_copy_request_ids.pop_front();
+        }
+        self.sent_copy_request_ids.push_back(copy_request_id);
+        copy_request_id
+    }
+
+    /// Whether `copy_request_id` is the number of a `Copy` command this viewer
+    /// sent and whose copy had not arrived. It and every number kept before it
+    /// are forgotten: the session copies in the order of the commands.
+    ///
+    /// Example: with `3`, `4` and `5` kept, `4` gives `true` and keeps
+    /// `5`. A second `4` then gives `false`.
+    pub(crate) fn take_sent_copy_request_id(&mut self, copy_request_id: u64) -> bool {
+        let Some(kept_index) = self
+            .sent_copy_request_ids
+            .iter()
+            .position(|sent_copy_request_id| *sent_copy_request_id == copy_request_id)
+        else {
+            return false;
+        };
+        self.sent_copy_request_ids.drain(..=kept_index);
+        true
+    }
+
     /// The pane this viewer's pointer is over, the placement handle it shows or
     /// marks, its input mode, its pane placement preview, where its tab
     /// strip is scrolled, whether it holds a link to its session, and where it
@@ -1640,6 +1674,7 @@ impl Client {
                             .client_config
                             .copy
                             .should_trim_trailing_whitespace,
+                        copy_request_id: self.create_copy_request_id(),
                     }),
                 )))]
             }

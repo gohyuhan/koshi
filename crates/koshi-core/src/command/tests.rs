@@ -371,6 +371,7 @@ fn visual_command_variants_round_trip_through_json() {
     assert_json_roundtrip(&Command::Visual(VisualCommand::Copy(CopyArgs {
         pane_id: PaneId::new(),
         should_trim_trailing_whitespace: true,
+        copy_request_id: 0,
     })));
 }
 
@@ -549,6 +550,7 @@ fn visual_variant_names_are_canonical() {
             VisualCommand::Copy(CopyArgs {
                 pane_id: PaneId::new(),
                 should_trim_trailing_whitespace: true,
+                copy_request_id: 0,
             }),
             "Copy",
         ),

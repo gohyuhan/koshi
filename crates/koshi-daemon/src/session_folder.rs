@@ -8290,7 +8290,12 @@ fn send_one_outbox_entry(
             }
         };
     }
-    let is_known_at_base_version = snapshot.meta.moved_from.is_none()
+    let is_renamed_by_desk = snapshot
+        .meta
+        .moved_from
+        .as_ref()
+        .is_some_and(|moved_file| moved_file.desk_move == outbox::DeskMove::Rename);
+    let is_known_at_base_version = !is_renamed_by_desk
         && shared
             .find_kept_attributes(&path_names)
             .is_some_and(|attributes| attributes.file_version == snapshot.meta.base_version);
@@ -8362,11 +8367,10 @@ fn send_one_outbox_entry(
             return Ok(());
         };
         let desk_attributes = &desk_file.attributes;
-        let renamed_file = snapshot
-            .meta
-            .moved_from
-            .as_ref()
-            .filter(|moved_file| waiting_names::is_moved_entry(moved_file, desk_attributes));
+        let renamed_file = snapshot.meta.moved_from.as_ref().filter(|moved_file| {
+            moved_file.desk_move == outbox::DeskMove::Rename
+                && waiting_names::is_moved_entry(moved_file, desk_attributes)
+        });
         if let Some(moved_file) = renamed_file {
             waiting_names::settle_moved_file(
                 shared,

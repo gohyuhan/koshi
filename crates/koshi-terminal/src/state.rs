@@ -46,6 +46,8 @@ pub(crate) mod images;
 mod keyboard;
 mod modes;
 mod perform;
+
+pub use perform::notification::names_conemu_osc9_subcommand;
 mod reflow;
 mod render;
 mod screen;

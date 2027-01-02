@@ -164,7 +164,9 @@ pub const RATE_WINDOW_DURATION: Duration = Duration::from_secs(60);
 /// server closes the rest of that address before their TLS handshake: 60. An
 /// address with more than 60 such refusals is closed, whatever it presents.
 ///
-/// Such a refusal does not count against [`MAX_UNADMITTED_ATTEMPT_COUNT`].
+/// Such a refusal does not count against [`MAX_UNADMITTED_ATTEMPT_COUNT`]. A
+/// refused connection whose secret reaches a grant counts as a verified
+/// caller, and not as such a refusal.
 pub const MAX_VERSION_REFUSAL_COUNT: u32 = 60;
 
 /// How many connections from one address may be inside the admission window,

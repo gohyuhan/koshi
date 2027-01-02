@@ -171,7 +171,8 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// `FollowSessionFolder` gets one `SessionFolderChanged` at once and one per
 /// change. A change with more waiting edits than one answer takes has
 /// `WaitingEditsPart` answers before it. `SendWaitingEdits` is answered with
-/// `WaitingEditAnswered`.
+/// `WaitingEditAnswered`. `SessionFolderOpened` carries the count of the edits
+/// that wait in the folder.
 ///
 /// The `Hello` answer carries `process_image_id`: the id of the answering
 /// router's process image, which a restart into a new image changes. A
@@ -184,7 +185,9 @@ pub const SESSION_PROTOCOL: Surface = Surface {
 /// the answering router read when it started. A `v0.5.0` router leaves it out,
 /// which reads as `None`, and a `v0.5.0` caller ignores it. `closed_reason`
 /// says why the port is closed, and `address_watch_error` why the port does not
-/// follow its address. A router that leaves them out reads as `None`.
+/// follow its address. `waiting_edit_counts` counts the edits that wait in each
+/// session folder of a router speaking 4. A router that leaves them out reads as
+/// `None`.
 ///
 /// A request the router reads and refuses, other than one naming a session it
 /// does not have, is answered with the `RequestFailed` code. A `v0.5.0-pr.1`

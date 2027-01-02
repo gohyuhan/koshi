@@ -776,7 +776,7 @@ fn sample_events() -> Vec<SessionEvent> {
             pane_id: PaneId::new(),
             clipboard_targets: String::new(),
             copied_bytes: Vec::new(),
-            is_program_copy: true,
+            copy_request_id: None,
         },
         SessionEvent::ClipboardCopyPart {
             copied_bytes: Vec::new(),
@@ -980,6 +980,7 @@ fn sample_router_results() -> Vec<RouterResult> {
             address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 0,
+            waiting_edit_counts: Some(Box::new([])),
         },
         RouterResult::RemotePortOpen {
             remote_port: crate::router::RemotePort {
@@ -1006,6 +1007,7 @@ fn sample_router_results() -> Vec<RouterResult> {
         },
         RouterResult::SessionFolderOpened {
             mount_path: std::path::PathBuf::new(),
+            waiting_edit_count: 0,
         },
         RouterResult::SessionFolderClosed,
         RouterResult::SessionFolderChanged(Box::new(crate::session_folder::SessionFolderChange {

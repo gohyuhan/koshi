@@ -20,7 +20,8 @@ use koshi_core::constant::compute_frame_interval;
 use koshi_core::ids::{CommandId, PaneId, SessionId};
 use koshi_core::mouse::{MouseButton, MouseInput, MouseKind, ScrollDirection};
 use koshi_core::notification::{
-    NotificationEntry, NotificationId, NotificationQueue, NotificationSeverity, WaitingEditQuestion,
+    is_whole_notification_text, NotificationEntry, NotificationId, NotificationQueue,
+    NotificationSeverity, WaitingEditQuestion,
 };
 use koshi_ipc::transfer::TransferId;
 use koshi_renderer::notification::{
@@ -488,17 +489,29 @@ impl Client {
     }
 
     /// Post a warning, arriving at `created_at`, that the question
-    /// `question_text` found no place.
+    /// `question_text` found no place. A `question_text` that one entry does
+    /// not hold whole ([`is_whole_notification_text`]) is named after the
+    /// reason, and the warning ends in `…` where its entry cuts it.
     ///
-    /// Example: `p3 on desk asks to read your clipboard koshi could not ask
-    /// you, because 255 questions wait in this terminal`.
+    /// Examples:
+    /// - `p3 on desk asks to read your clipboard koshi could not ask you,
+    ///   because 255 questions wait in this terminal.`
+    /// - `koshi could not ask you a question longer than one notice holds:
+    ///   p3 on desk asks to open https://a.test/…`
     pub(crate) fn post_unasked_question(&mut self, question_text: &str, created_at: SystemTime) {
-        self.post_core_notification(
-            NotificationSeverity::Warning,
-            &format!(
+        let warning_text = if is_whole_notification_text(question_text) {
+            format!(
                 "{question_text} koshi could not ask you, because {}.",
                 format_waiting_questions_text()
-            ),
+            )
+        } else {
+            format!(
+                "koshi could not ask you a question longer than one notice holds: {question_text}"
+            )
+        };
+        self.post_core_notification(
+            NotificationSeverity::Warning,
+            &warning_text,
             NonZeroU32::MIN,
             created_at,
         );
@@ -514,7 +527,8 @@ impl Client {
     /// Returns `false`, and posts that koshi could not ask
     /// ([`post_unasked_question`](Self::post_unasked_question)), while
     /// [`MAX_QUESTION_ENTRY_COUNT`](crate::notification_history::MAX_QUESTION_ENTRY_COUNT)
-    /// entries ask a question.
+    /// entries ask a question, and for a `text` that one entry does not hold
+    /// whole.
     #[must_use]
     pub(crate) fn post_open_request_notification(
         &mut self,

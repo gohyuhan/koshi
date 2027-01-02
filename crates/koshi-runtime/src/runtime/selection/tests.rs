@@ -2692,7 +2692,7 @@ fn releasing_the_gesture_is_the_copy() {
 
     assert_eq!(
         server.take_host_writes(client_id, &outer_terminal_receiver),
-        Some(vec![build_person_copy_event(pane_id, b"hello")])
+        Some(vec![build_person_copy_event(pane_id, b"hello", 0)])
     );
     let retained_selection = get_selection(&mut server, client_id, pane_id)
         .expect("the highlight stays; the exit rules end it as usual");
@@ -2749,7 +2749,7 @@ fn copy_release_obeys_disabled_trailing_whitespace_trimming() {
 
     assert_eq!(
         server.take_host_writes(client_id, &outer_terminal_receiver),
-        Some(vec![build_person_copy_event(pane_id, b"a  ")])
+        Some(vec![build_person_copy_event(pane_id, b"a  ", 0)])
     );
 }
 
@@ -3176,7 +3176,7 @@ fn a_press_on_a_scrolled_view_highlights_the_history_line_the_user_saw() {
 
     assert_eq!(
         server.take_host_writes(client_id, &outer_terminal_receiver),
-        Some(vec![build_person_copy_event(pane_id, b"line31")]),
+        Some(vec![build_person_copy_event(pane_id, b"line31", 0)]),
         "the highlight is on `line31`, the line the frame's top row showed, and \
          not on the live line that draws there when the view is at the bottom"
     );
@@ -3255,6 +3255,7 @@ fn copying_a_highlight_reaching_past_the_last_line_reads_the_lines_that_are_ther
             Command::Visual(VisualCommand::Copy(CopyArgs {
                 pane_id,
                 should_trim_trailing_whitespace: true,
+                copy_request_id: 3,
             })),
         ),
         CommandResult::Ok {
@@ -3275,7 +3276,8 @@ fn copying_a_highlight_reaching_past_the_last_line_reads_the_lines_that_are_ther
         server.take_host_writes(client_id, &outer_terminal_receiver),
         Some(vec![build_person_copy_event(
             pane_id,
-            expected_clipboard_text.as_bytes()
+            expected_clipboard_text.as_bytes(),
+            3
         )])
     );
 }
@@ -3328,6 +3330,7 @@ fn a_copy_writes_the_highlighted_text_to_the_outer_terminal_as_osc52() {
             Command::Visual(VisualCommand::Copy(CopyArgs {
                 pane_id,
                 should_trim_trailing_whitespace: true,
+                copy_request_id: 3,
             })),
         ),
         CommandResult::Ok {
@@ -3337,7 +3340,7 @@ fn a_copy_writes_the_highlighted_text_to_the_outer_terminal_as_osc52() {
     );
     assert_eq!(
         server.take_host_writes(client_id, &outer_terminal_receiver),
-        Some(vec![build_person_copy_event(pane_id, b"hello")]),
+        Some(vec![build_person_copy_event(pane_id, b"hello", 3)]),
         "the same highlight copied to the clipboard reaches the client"
     );
 }

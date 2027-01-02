@@ -280,8 +280,13 @@ fn find_version_refusal(
     }
 }
 
+/// The top folder of the fake desk that is on another disk: a rename into it
+/// is refused with `CrossDevice`.
+const OTHER_DISK_FOLDER_NAME: &str = "other-disk";
+
 /// Why the fake desk refuses a rename to `to_path_names` that replaces the entry
-/// at `replaced_version`.
+/// at `replaced_version`. A rename into [`OTHER_DISK_FOLDER_NAME`] gets
+/// `CrossDevice`.
 fn find_rename_refusal(
     path_attributes: &Mutex<HashMap<Vec<String>, Option<FileServiceAttributes>>>,
     from_path_names: &[String],
@@ -296,6 +301,9 @@ fn find_rename_refusal(
     let source_attributes = path_attributes.get(from_path_names)?.as_ref()?;
     if source_identity_key.is_some_and(|key| key != source_attributes.entry_identity_key) {
         return Some(FileServiceRefusal::Changed);
+    }
+    if to_path_names.first().map(String::as_str) == Some(OTHER_DISK_FOLDER_NAME) {
+        return Some(FileServiceRefusal::CrossDevice);
     }
     let replaced_attributes = path_attributes.get(to_path_names).cloned().flatten();
     match (replaced_attributes, replaced_version) {
@@ -7279,6 +7287,110 @@ fn a_rename_of_a_new_file_that_desk_does_not_have_waits_for_its_send() {
     assert!(
         matches!(rename_result, Err(SessionFolderError::OutboxEntrySending)),
         "{rename_result:?}"
+    );
+    folder.close();
+}
+
+#[test]
+fn a_move_that_desk_cannot_rename_keeps_the_old_file_until_desk_saved_the_whole_copy() {
+    let state_directory = tempfile::tempdir().expect("the temp folder makes");
+    let old_path_names = vec!["notes.txt".to_string()];
+    let new_path_names = vec![OTHER_DISK_FOLDER_NAME.to_string(), "notes.txt".to_string()];
+    let desk_attributes = make_file_attributes("version-1", 0, "notes.txt");
+    let fake_desk = spawn_fake_desk_with_path_attributes(
+        "version-1",
+        HashMap::from([(old_path_names.clone(), Some(desk_attributes.clone()))]),
+    );
+    let folder = open_folder_without_sender(state_directory.path(), &fake_desk);
+    let outbox = &folder.shared.outbox;
+    outbox
+        .set_file_attributes(
+            &old_path_names,
+            &desk_attributes,
+            None,
+            EntryTimes::default(),
+        )
+        .expect("the file gets an entry");
+    outbox
+        .rename_file(
+            &old_path_names,
+            &new_path_names,
+            &desk_attributes,
+            None,
+            1,
+            false,
+        )
+        .expect("the move is stored");
+    let (copy_number, _) = outbox
+        .find_entry_meta(&new_path_names)
+        .expect("the moved file waits");
+    let (deletion_number, _) = outbox
+        .find_entry_meta(&old_path_names)
+        .expect("the deletion waits");
+
+    send_one_outbox_entry(&folder.shared, copy_number).expect("the rename is refused");
+    send_one_outbox_entry(&folder.shared, copy_number).expect("the copy is created");
+    send_one_outbox_entry(&folder.shared, deletion_number).expect("the deletion waits");
+
+    let (_, copy_meta) = outbox
+        .find_entry_meta(&new_path_names)
+        .expect("the copy waits");
+    assert_eq!(copy_meta.entry_kind, OutboxEntryKind::Edit);
+    assert_eq!(copy_meta.base_version, "created-version");
+    assert_eq!(
+        copy_meta
+            .moved_from
+            .map(|moved_file| (moved_file.path_names, moved_file.desk_move)),
+        Some((old_path_names.clone(), outbox::DeskMove::Copy))
+    );
+    let (_, deletion_meta) = outbox
+        .find_entry_meta(&old_path_names)
+        .expect("the deletion still waits");
+    assert_eq!(
+        deletion_meta.entry_kind,
+        OutboxEntryKind::Deletion {
+            name_time_unix_ns: 1
+        }
+    );
+    assert_eq!(
+        *lock(&fake_desk.file_changes.calls),
+        [
+            "rename notes.txt",
+            "read notes.txt",
+            "read other-disk/notes.txt",
+            "create other-disk/notes.txt"
+        ]
+    );
+
+    let copy_revision = outbox
+        .snapshot(copy_number)
+        .expect("the copy reads")
+        .revision;
+    let is_copy_done = outbox
+        .finish_save(
+            copy_number,
+            copy_revision,
+            &outbox::SavedEdit {
+                file_version: "version-2",
+                file_length_bytes: 0,
+                changed_unix_mode: None,
+                is_mode_saved: true,
+            },
+        )
+        .expect("the copy is saved");
+    send_one_outbox_entry(&folder.shared, deletion_number).expect("the deletion is sent");
+
+    assert!(is_copy_done);
+    assert!(outbox.is_empty());
+    assert_eq!(
+        *lock(&fake_desk.file_changes.calls),
+        [
+            "rename notes.txt",
+            "read notes.txt",
+            "read other-disk/notes.txt",
+            "create other-disk/notes.txt",
+            "delete notes.txt"
+        ]
     );
     folder.close();
 }

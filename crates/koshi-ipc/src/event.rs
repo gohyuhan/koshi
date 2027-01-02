@@ -248,9 +248,10 @@ pub enum SessionEvent {
         /// Written as one base64 string.
         #[serde(with = "crate::bytes")]
         copied_bytes: Vec<u8>,
-        /// Whether a program in the pane made the copy, and not the person at
-        /// this client.
-        is_program_copy: bool,
+        /// The `copy_request_id` of the `Copy` command of this client whose
+        /// highlight the copy is. `None` for a copy that a program in the pane
+        /// made.
+        copy_request_id: Option<u64>,
     },
     /// The first bytes of a copy longer than
     /// [`MAX_CLIPBOARD_COPY_PART_BYTE_COUNT`](crate::protocol::MAX_CLIPBOARD_COPY_PART_BYTE_COUNT).

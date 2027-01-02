@@ -25,8 +25,8 @@ use koshi_link::file_service_client::FileServiceCallError;
 
 use super::kept_entries::KeptEntryPlan;
 use super::outbox::{
-    DeskMayHold, MovedFile, OutboxClaim, OutboxEntryKind, OutboxMeta, OutboxSnapshot, ReplacedFile,
-    WaitingName, NEW_FILE_BASE_VERSION,
+    DeskMayHold, DeskMove, MovedFile, OutboxClaim, OutboxEntryKind, OutboxMeta, OutboxSnapshot,
+    ReplacedFile, WaitingName, NEW_FILE_BASE_VERSION,
 };
 use super::write_log::compute_unix_nanoseconds;
 use super::{
@@ -57,10 +57,13 @@ enum KnownName {
 enum MoveOutcome {
     /// Desk has the file at its new path, with these attributes.
     Moved(FileServiceAttributes),
-    /// Desk cannot move the file: it is gone from its old path, another file
-    /// stands there, or the file system does not rename it. The viewer's bytes
-    /// make a new file.
+    /// The file is gone from its old path on desk. The viewer's bytes make a
+    /// new file.
     NeedsNewFile,
+    /// The file stays at its old path, and desk does not rename it, such as
+    /// across two disks. The viewer's bytes make a new file, and the file at
+    /// the old path stays until desk has the new one whole.
+    NeedsCopy,
     /// The person decides.
     Stopped(OutboxEntryState),
 }
@@ -540,7 +543,12 @@ pub(super) fn send_new_file(
     call_start: Instant,
 ) -> Result<(), SessionFolderError> {
     let path_names = &snapshot.meta.path_names;
-    if let Some(moved_file) = &snapshot.meta.moved_from {
+    let renamed_file = snapshot
+        .meta
+        .moved_from
+        .as_ref()
+        .filter(|moved_file| moved_file.desk_move == DeskMove::Rename);
+    if let Some(moved_file) = renamed_file {
         match move_file_on_desk(
             shared,
             moved_file,
@@ -554,6 +562,10 @@ pub(super) fn send_new_file(
             MoveOutcome::NeedsNewFile => shared
                 .outbox
                 .clear_moved_from(entry_number)
+                .map_err(outbox_error_to_session)?,
+            MoveOutcome::NeedsCopy => shared
+                .outbox
+                .mark_moved_file_copied(entry_number)
                 .map_err(outbox_error_to_session)?,
             MoveOutcome::Stopped(outbox_state) => {
                 return set_outbox_entry_state_if_revision(
@@ -751,7 +763,7 @@ fn move_file_on_desk(
                         return Ok(match refusal {
                             FileServiceRefusal::CrossDevice
                             | FileServiceRefusal::RenameUnsupportedByFileSystem => {
-                                MoveOutcome::NeedsNewFile
+                                MoveOutcome::NeedsCopy
                             }
                             refusal => MoveOutcome::Stopped(build_refused_entry_state(refusal)),
                         })

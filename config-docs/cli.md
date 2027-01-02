@@ -1942,7 +1942,7 @@ these cases apart, nor tell them from another program on that port that closes t
 connection. The refusal names all of them:
 
 ```text
-koshi: IPC unavailable: the connection to laptop.local:7654 closed during the TLS handshake. a koshi server closes a connection this way when it restarts or stops, when 64 others wait to present a secret, and when the address it comes from opened, in 60 seconds, 10 that were not admitted or more than 60 from another koshi release. dial again in 60 seconds. if it keeps happening, run `koshi doctor` on that machine to check that koshi serves that port
+koshi: IPC unavailable: the connection to laptop.local:7654 closed during the TLS handshake. a koshi server closes a connection this way when it restarts or stops, when 64 others wait to present a secret, and when the address it comes from opened, in 60 seconds, 10 that were not admitted or more than 60 from another koshi release with no valid secret. dial again in 60 seconds. if it keeps happening, run `koshi doctor` on that machine to check that koshi serves that port
 ```
 
 The store lives on the connecting machine and is readable only by its owner.
@@ -2251,7 +2251,11 @@ reads as ssh reads it:
 
 The access that `koshi forward` uses must open the whole server. When the
 connection drops, the command dials again and each forward stays. Ctrl+C,
-`kill` and a terminal that closes end the command and its forwards. The forwards
+`kill` and a terminal that closes end the command and its forwards. If
+`koshi forward close` ends the last forward of the command, the command prints
+`koshi forward: every forward of this command ended` and ends. If the server no
+longer admits the secret, as after `koshi invite --revoke`, the command prints
+the refusal, ends its forwards, and dials no more. The forwards
 of a machine that is gone, such as one that lost its power, read `away` in the
 list. They end after 24 hours, or when the same machine starts them again.
 
@@ -2488,7 +2492,13 @@ download folder, or into `--to`. It runs in any shell. Each saved file carries
 the download mark of the OS ([koshi.md](koshi.md#file-transfer)).
 
 1. A relative remote path starts in the home folder of the account that runs
-   the server's sessions.
+   the server's sessions. A path that ends in no name, such as `.` or
+   `docs/..`, is refused before the request: `docs/.. ends in no file or
+   folder name. Name the file or folder itself, such as docs/report.pdf.`.
+   Each top-level entry that the server lists carries the last name of its
+   path, or the numbered name of a repeated one. A list with any other name
+   ends the run before the first byte: `the session sent files that were not
+   asked for: .bash_profile`.
 2. An entry of the same name in the destination folder is refused before the
    first byte: `/home/user/Downloads/db.dump exists. Add --replace to replace
    it.`. `--replace` replaces it. A folder is replaced whole.
@@ -2555,8 +2565,10 @@ your own machine. Every app opens, edits and saves them there. Example: on your
 laptop, `~/koshi/desk/home/user/report.md` is `/home/user/report.md` of
 `desk`.
 
-`koshi folder <server>` mounts the folder and prints its path. `koshi folder
-<server> --close` unmounts it. The system refuses the unmount while an app
+`koshi folder <server>` mounts the folder and prints its path. If edits wait in
+the folder, it also prints how many on stderr:
+`31 edits wait for desk. Each terminal attached to desk shows a card for them.`
+`koshi folder <server> --close` unmounts it. The system refuses the unmount while an app
 holds a file of the folder open. A Ctrl+click on a file path
 ([koshi.md](koshi.md#opening-a-link-a-file-or-a-folder-with-ctrlclick)) mounts the folder by
 itself.
@@ -2942,6 +2954,7 @@ The checks run in this order:
 | `autostart` | The program that the `koshi autostart` registration names: it fails when that program is gone or is another koshi, and warns when the system cannot say |
 | `uploads` | How many finished and unfinished uploads the uploads folder of this machine holds, their sizes, and `koshi.kdl`'s `file-transfer.upload-cleanup-days` |
 | `session folder` | On Linux only: whether `PATH` holds the `fusermount3` program of the `fuse3` package, which `koshi folder` mounts with |
+| `session folder edits` | On Linux and macOS: how many edits wait in each session folder that the running router holds, such as `31 edits wait for desk`. With no router running, each saved server whose folder keeps an edit that the server does not have. One `warn` row per folder, or one `ok` row when no edit waits |
 | `terminal focus` | The terminal focus each attached client last reported, and whether a client sends no focus reports |
 | `viewer socket path` | The fixed socket path each `viewer-socket-variables` name gives to a new pane, and whether it fits the operating system limit |
 

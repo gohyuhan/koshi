@@ -25,6 +25,7 @@ fn a_moved_file_is_found_by_its_identity_key_and_never_by_an_empty_one() {
         let moved_file = MovedFile {
             path_names: vec!["notes.md".to_string()],
             attributes: make_file_attributes(moved_key),
+            desk_move: DeskMove::Rename,
         };
         assert_eq!(
             is_moved_entry(&moved_file, &make_file_attributes(found_key)),

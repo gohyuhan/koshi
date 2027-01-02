@@ -298,6 +298,7 @@ mod clipboard_copy;
 mod clipboard_read_request;
 mod forward_start_request;
 mod forward_worker;
+mod host_write_check;
 mod link_check;
 mod local_echo;
 /// Rebuilding the snapshot this terminal paints from the frame the session
@@ -5979,11 +5980,32 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                 tracing::warn!(%take_error, "the session's held command rejections were not taken");
                             }
                         }
-                        // Bytes a pane aimed at this terminal, such as an OSC 9
-                        // notification, go to it verbatim.
+                        // A relayed program notification goes to the terminal
+                        // verbatim while this terminal shows them
+                        // (`can_show_relayed_notification`). A withdrawal always
+                        // goes. Bytes of any other shape go nowhere.
                         Ok(SessionEvent::HostWrite { host_write_bytes }) => {
-                            let _ = terminal_writer.write_all(&host_write_bytes);
-                            let _ = terminal_writer.flush();
+                            let is_written =
+                                match host_write_check::find_host_write_kind(&host_write_bytes) {
+                                    Some(host_write_check::HostWriteKind::Withdrawal) => true,
+                                    Some(host_write_check::HostWriteKind::Notification) => {
+                                        can_show_relayed_notification(
+                                            home,
+                                            &uplink.sent_viewer_consent,
+                                        )
+                                    }
+                                    None => {
+                                        tracing::warn!(
+                                        byte_count = host_write_bytes.len(),
+                                        "a host write that is no relayed notification was dropped"
+                                    );
+                                        false
+                                    }
+                                };
+                            if is_written {
+                                let _ = terminal_writer.write_all(&host_write_bytes);
+                                let _ = terminal_writer.flush();
+                            }
                         }
                         // The first bytes of a long copy wait for the
                         // `ClipboardCopyRequested` that ends it.
@@ -5993,7 +6015,7 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                         Ok(SessionEvent::ClipboardCopyRequested {
                             clipboard_targets,
                             copied_bytes,
-                            is_program_copy,
+                            copy_request_id,
                             ..
                         }) => {
                             // A copy that came in one event moves on as it is.
@@ -6003,7 +6025,10 @@ fn run_attachment_with_host_tools<B: Backend, W: Write>(
                                 held_copy_bytes.extend_from_slice(&copied_bytes);
                                 std::mem::take(&mut held_copy_bytes)
                             };
-                            let is_copy_allowed = !is_program_copy
+                            let is_own_copy = copy_request_id.is_some_and(|copy_request_id| {
+                                client.take_sent_copy_request_id(copy_request_id)
+                            });
+                            let is_copy_allowed = is_own_copy
                                 || uplink.sent_viewer_consent.can_server_write_clipboard;
                             if is_copy_allowed {
                                 clipboard_read_requests.record_session_clipboard_copy(
@@ -7164,6 +7189,20 @@ fn resolve_config_server_reference(
 /// The saved server of `home` as the store holds it now
 /// ([`SavedServerHandle::refresh_saved_server`]). `None` for a local home and
 /// for a store that gives no such server.
+/// Whether this terminal shows a program notification that the session of
+/// `home` relays, as `viewer_consent` says: with
+/// `should_show_system_notifications`, and for a session on another machine
+/// with `can_server_act_on_viewer` too.
+fn can_show_relayed_notification(home: &Home, viewer_consent: &ViewerConsent) -> bool {
+    if !viewer_consent.should_show_system_notifications {
+        return false;
+    }
+    match home {
+        Home::Local { .. } => true,
+        Home::Remote { .. } => viewer_consent.can_server_act_on_viewer,
+    }
+}
+
 fn find_home_saved_server(home: &Home) -> Option<SavedServer> {
     match home {
         Home::Remote {

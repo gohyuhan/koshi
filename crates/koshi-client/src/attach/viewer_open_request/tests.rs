@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use koshi_core::notification::{NotificationSeverity, NotificationSubject};
+use koshi_core::notification::{fit_notification_text, NotificationSeverity, NotificationSubject};
 use koshi_ipc::protocol::IpcRequest;
 
 use super::*;
@@ -894,6 +894,47 @@ fn a_question_while_255_questions_wait_is_refused_at_once() {
         .viewer_open_requests
         .waiting_open_by_request_id
         .is_empty());
+}
+
+#[test]
+fn a_request_whose_question_is_longer_than_one_notice_is_refused_and_named_in_a_warning() {
+    let mut test_viewer_open = TestViewerOpen::new(None);
+    let targets: Vec<ViewerOpenTarget> = (0..300)
+        .map(|page_number| build_url_target(&format!("https://a.test/page-{page_number}")))
+        .collect();
+    let first_target = targets[0].clone();
+
+    test_viewer_open.take_open_request(&build_local_home(), 7, targets);
+
+    assert_eq!(
+        test_viewer_open.take_sent_request_kinds(),
+        vec![build_refusal_kind(
+            7,
+            first_target,
+            ViewerOpenRefusal::QuestionTooLong
+        )]
+    );
+    assert!(test_viewer_open
+        .viewer_open_requests
+        .waiting_open_by_request_id
+        .is_empty());
+    let target_texts: Vec<String> = (0..300)
+        .map(|page_number| format!("https://a.test/page-{page_number}"))
+        .collect();
+    let question_text = format!(
+        "pane …a1b2 asks to open {}. That makes more than 5 in 10 seconds",
+        target_texts.join(", ")
+    );
+    assert_eq!(
+        test_viewer_open.list_entries(),
+        vec![(
+            NotificationSeverity::Warning,
+            fit_notification_text(&format!(
+                "koshi could not ask you a question longer than one notice holds: {question_text}"
+            )),
+            None
+        )]
+    );
 }
 
 #[test]

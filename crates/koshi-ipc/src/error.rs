@@ -216,7 +216,7 @@ pub enum IpcError {
         "the connection to {server_address} closed during the TLS handshake. a koshi server \
          closes a connection this way when it restarts or stops, when {} others wait to \
          present a secret, and when the address it comes from opened, in {} seconds, {} that \
-         were not admitted or more than {} from another koshi release. dial again in {} seconds. if it keeps happening, run `koshi \
+         were not admitted or more than {} from another koshi release with no valid secret. dial again in {} seconds. if it keeps happening, run `koshi \
          doctor` on that machine to check that koshi serves that port",
         MAX_ADMISSION_COUNT,
         RATE_WINDOW_DURATION.as_secs(),

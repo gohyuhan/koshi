@@ -96,11 +96,11 @@ fn copying_queues_one_copy_of_the_pane_for_the_client() {
     let (delivery_receiver, _) = server.subscribe(client_id, 60, None);
     server.handle_attach_answer_received(client_id);
 
-    server.copy_to_clipboard(client_id, pane_id, "hello".to_owned());
+    server.copy_to_clipboard(client_id, pane_id, "hello".to_owned(), 0);
 
     assert_eq!(
         server.take_host_writes(client_id, &delivery_receiver),
-        Some(vec![build_person_copy_event(pane_id, b"hello")])
+        Some(vec![build_person_copy_event(pane_id, b"hello", 0)])
     );
     // The queue is drained by the take, so a second take finds nothing.
     assert_eq!(server.take_host_writes(client_id, &delivery_receiver), None);
@@ -114,12 +114,12 @@ fn a_second_copy_to_one_client_replaces_the_first_while_it_waits() {
     let (delivery_receiver, _) = server.subscribe(client_id, 60, None);
     server.handle_attach_answer_received(client_id);
 
-    server.copy_to_clipboard(client_id, pane_id, "one".to_owned());
-    server.copy_to_clipboard(client_id, pane_id, "two".to_owned());
+    server.copy_to_clipboard(client_id, pane_id, "one".to_owned(), 0);
+    server.copy_to_clipboard(client_id, pane_id, "two".to_owned(), 0);
 
     assert_eq!(
         server.take_host_writes(client_id, &delivery_receiver),
-        Some(vec![build_person_copy_event(pane_id, b"two")])
+        Some(vec![build_person_copy_event(pane_id, b"two", 0)])
     );
 }
 
@@ -133,7 +133,7 @@ fn a_copy_that_the_waiting_host_writes_refuse_is_skipped_and_they_stay_whole() {
     let waiting_copied_bytes = vec![b'a'; MAX_WAITING_HOST_WRITE_BYTE_COUNT];
     assert!(server.queue_host_write(client_id, build_test_copy("p", &waiting_copied_bytes)));
 
-    server.copy_to_clipboard(client_id, pane_id, "hello".to_owned());
+    server.copy_to_clipboard(client_id, pane_id, "hello".to_owned(), 0);
 
     assert_eq!(
         server.take_host_writes(client_id, &delivery_receiver),
@@ -152,11 +152,11 @@ fn copying_an_empty_selection_queues_an_empty_copy() {
     let (delivery_receiver, _) = server.subscribe(client_id, 60, None);
     server.handle_attach_answer_received(client_id);
 
-    server.copy_to_clipboard(client_id, pane_id, "".to_owned());
+    server.copy_to_clipboard(client_id, pane_id, "".to_owned(), 0);
 
     assert_eq!(
         server.take_host_writes(client_id, &delivery_receiver),
-        Some(vec![build_person_copy_event(pane_id, b"")])
+        Some(vec![build_person_copy_event(pane_id, b"", 0)])
     );
 }
 
@@ -171,16 +171,16 @@ fn each_client_takes_only_the_copy_made_for_it() {
     let (second_receiver, _) = server.subscribe(client_with_second_copy, 60, None);
     server.handle_attach_answer_received(client_with_second_copy);
 
-    server.copy_to_clipboard(client_with_first_copy, pane_id, "one".to_owned());
-    server.copy_to_clipboard(client_with_second_copy, pane_id, "two".to_owned());
+    server.copy_to_clipboard(client_with_first_copy, pane_id, "one".to_owned(), 0);
+    server.copy_to_clipboard(client_with_second_copy, pane_id, "two".to_owned(), 0);
 
     assert_eq!(
         server.take_host_writes(client_with_first_copy, &first_receiver),
-        Some(vec![build_person_copy_event(pane_id, b"one")])
+        Some(vec![build_person_copy_event(pane_id, b"one", 0)])
     );
     assert_eq!(
         server.take_host_writes(client_with_second_copy, &second_receiver),
-        Some(vec![build_person_copy_event(pane_id, b"two")])
+        Some(vec![build_person_copy_event(pane_id, b"two", 0)])
     );
 }
 
@@ -1196,12 +1196,13 @@ fn a_persons_own_copy_reaches_a_terminal_that_refuses_copies_of_programs() {
         fixture.remote_client_id,
         fixture.pane_id,
         "hello".to_owned(),
+        0,
     );
 
     assert_eq!(
         fixture
             .server
             .take_host_writes(fixture.remote_client_id, &fixture.remote_receiver),
-        Some(vec![build_person_copy_event(fixture.pane_id, b"hello")])
+        Some(vec![build_person_copy_event(fixture.pane_id, b"hello", 0)])
     );
 }

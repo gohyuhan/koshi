@@ -1797,6 +1797,9 @@ pub enum ViewerOpenRefusal {
     /// The receiving terminal holds the most questions it keeps, and could not
     /// ask one more.
     QuestionLimitReached,
+    /// The question about the request is longer than one notification of the
+    /// receiving terminal holds, 4096 bytes, so the terminal did not ask it.
+    QuestionTooLong,
 }
 
 /// The scheme of `url_text`: the text before its first `:`, when that text

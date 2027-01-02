@@ -77,10 +77,17 @@ impl Laptop {
     }
 
     fn assert_folder_opens(&self) {
+        self.assert_folder_opens_with_waiting_edits(0);
+    }
+
+    /// Ask the router to open the folder of desk, and check that it answers
+    /// with the mount path and `waiting_edit_count`.
+    fn assert_folder_opens_with_waiting_edits(&self, waiting_edit_count: u32) {
         assert_eq!(
             self.open_folder(),
             RouterResult::SessionFolderOpened {
-                mount_path: self.get_mount_path()
+                mount_path: self.get_mount_path(),
+                waiting_edit_count,
             }
         );
     }
@@ -1904,6 +1911,41 @@ fn a_new_router_opens_the_folder_of_a_saved_file_that_waits_with_desk_away() {
     wait_for_value(&Some(b"saved with desk away".to_vec()), || {
         std::fs::read(&mounted_file).ok()
     });
+    laptop.assert_folder_opens_with_waiting_edits(1);
+    let RouterResult::RemoteStatus {
+        waiting_edit_counts,
+        ..
+    } = send_router_request(
+        &mut connect_to_router(&laptop.runtime_directory),
+        RouterRequestKind::RemoteStatus,
+    )
+    else {
+        panic!("the router answers its remote status");
+    };
+    assert_eq!(
+        waiting_edit_counts,
+        Some(Box::from([
+            koshi_ipc::session_folder::FolderWaitingEditCount {
+                folder_name: "desk".to_string(),
+                waiting_edit_count: 1,
+            }
+        ]))
+    );
+    let folder_output = build_koshi_command_at(
+        Path::new(env!("CARGO_BIN_EXE_koshi")),
+        &laptop.home_directory,
+    )
+    .args(["folder", "desk"])
+    .output()
+    .expect("koshi runs");
+    assert_eq!(
+        String::from_utf8_lossy(&folder_output.stdout),
+        format!("{}\n", laptop.get_mount_path().display())
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&folder_output.stderr),
+        "1 edit waits for desk. Each terminal attached to desk shows a card for it.\n"
+    );
 }
 
 /// The names of `folder_path` are refused when the folder opens.

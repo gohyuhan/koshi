@@ -1396,19 +1396,17 @@ impl RemoteState {
         is_whole_machine_required: bool,
         is_restart_pending: bool,
     ) -> Result<(String, AdmittedGrant), AdmissionRefusal> {
-        let token_store = require_token_store_path(token_store_path)
-            .and_then(load_token_store)
-            .map_err(|refusal_result| {
-                tracing::warn!(?refusal_result, "a remote secret could not be checked");
-                AdmissionRefusal::NotChecked
-            })?;
         let used_at = SystemTime::now();
-        let admitted_grant = token_store
-            .find_token_grant(connection_token, used_at)
-            .filter(|admitted_grant| {
-                !is_whole_machine_required || admitted_grant.token_scope == TokenScope::HostWide
-            })
-            .ok_or(AdmissionRefusal::NotAdmitted)?;
+        let admitted_grant = find_secret_grant(token_store_path, connection_token, used_at)
+            .and_then(|admitted_grant| {
+                let is_scope_enough = !is_whole_machine_required
+                    || admitted_grant.token_scope == TokenScope::HostWide;
+                if is_scope_enough {
+                    Ok(admitted_grant)
+                } else {
+                    Err(AdmissionRefusal::NotAdmitted)
+                }
+            })?;
         self.check_can_register(is_restart_pending)?;
         let token_hash = hash_connection_token(connection_token);
         if let Some(token_use_writer) = &self.token_use_writer {
@@ -3959,9 +3957,13 @@ fn finish_session_folder_open(
                 remote_state
                     .session_folder_service
                     .register_mounted_folder(mount_key.to_string(), mounted_folder);
+                let waiting_edit_count = remote_state
+                    .session_folder_service
+                    .count_waiting_edits(mount_key);
                 for response_sender in open_waiters {
                     let _ = response_sender.send(RouterResult::SessionFolderOpened {
                         mount_path: mount_path.clone(),
+                        waiting_edit_count,
                     });
                 }
                 return;
@@ -3996,9 +3998,13 @@ fn finish_session_folder_open(
                     remote_state
                         .session_folder_service
                         .register_mounted_folder(mount_key.to_string(), mounted_folder);
+                    let waiting_edit_count = remote_state
+                        .session_folder_service
+                        .count_waiting_edits(mount_key);
                     for response_sender in open_waiters {
                         let _ = response_sender.send(RouterResult::SessionFolderOpened {
                             mount_path: mount_path.clone(),
+                            waiting_edit_count,
                         });
                     }
                     for response_sender in close_waiters {
@@ -4191,11 +4197,14 @@ fn serve_router_request(
                     .session_folder_service
                     .plan_open_folder(&data_directory, &server_reference)
                 {
-                    Ok(crate::session_folder_service::FolderOpenPlan::AlreadyMounted(
+                    Ok(crate::session_folder_service::FolderOpenPlan::AlreadyMounted {
                         mount_path,
-                    )) => {
-                        let _ =
-                            response_sender.send(RouterResult::SessionFolderOpened { mount_path });
+                        waiting_edit_count,
+                    }) => {
+                        let _ = response_sender.send(RouterResult::SessionFolderOpened {
+                            mount_path,
+                            waiting_edit_count,
+                        });
                     }
                     Ok(crate::session_folder_service::FolderOpenPlan::Start(
                         prepared_folder_mount,
@@ -4402,6 +4411,14 @@ fn serve_remote_admission(
                 &connection_token,
                 remote_connection_stream,
             ));
+        }
+        AdmissionAsk::CheckSecret {
+            connection_token,
+            response_sender,
+        } => {
+            let is_granted_secret =
+                find_secret_grant(token_store_path, &connection_token, SystemTime::now()).is_ok();
+            let _ = response_sender.send(is_granted_secret);
         }
         AdmissionAsk::ListRows {
             scope,
@@ -4622,6 +4639,30 @@ fn serve_remote_admission(
 /// # Errors
 /// What [`RemoteState::admit_grant_secret`] gives with no restart pending: a
 /// secret is admitted while a restart waits.
+/// The grant that `connection_token` reaches at `used_at` in the token store at
+/// `token_store_path`. The store is read and not written, and no use is
+/// recorded.
+///
+/// # Errors
+/// [`AdmissionRefusal::NotChecked`] for a store that cannot be read, with the
+/// reason in the log, and [`AdmissionRefusal::NotAdmitted`] for a secret that
+/// reaches no grant.
+fn find_secret_grant(
+    token_store_path: Option<&Path>,
+    connection_token: &ConnectionToken,
+    used_at: SystemTime,
+) -> Result<AdmittedGrant, AdmissionRefusal> {
+    let token_store = require_token_store_path(token_store_path)
+        .and_then(load_token_store)
+        .map_err(|refusal_result| {
+            tracing::warn!(?refusal_result, "a remote secret could not be checked");
+            AdmissionRefusal::NotChecked
+        })?;
+    token_store
+        .find_token_grant(connection_token, used_at)
+        .ok_or(AdmissionRefusal::NotAdmitted)
+}
+
 fn admit_remote_token(
     token_store_path: Option<&Path>,
     remote_state: &mut RemoteState,
@@ -4772,6 +4813,12 @@ fn build_remote_status_result(
     config_directory: Option<&Path>,
 ) -> RouterResult {
     let serving_remote_listener = remote_state.remote_port_state.get_open_listener();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let waiting_edit_counts = remote_state
+        .session_folder_service
+        .list_waiting_edit_counts();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let waiting_edit_counts = Vec::new();
     RouterResult::RemoteStatus {
         remote_listen_address: remote_state.remote_port_state.get_listen_address(),
         config_file_path: config_directory
@@ -4798,6 +4845,7 @@ fn build_remote_status_result(
         }),
         remote_connection_count: u32::try_from(remote_state.admitted_remote_connections.len())
             .unwrap_or(u32::MAX),
+        waiting_edit_counts: Some(waiting_edit_counts.into_boxed_slice()),
     }
 }
 

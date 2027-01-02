@@ -40,9 +40,9 @@ use std::path::{Path, PathBuf};
 use koshi_core::text::sanitize_reported_text;
 use koshi_ipc::protocol::{IncomingResponse, IpcRequest, IpcRequestKind, IpcResult};
 use koshi_ipc::transfer::{
-    format_copy_name, start_transfer_keepalives, validate_transfer_entries, DownloadRefusal,
-    HeldPrefix, OsFamily, TransferEntry, TransferEntryKind, TransferFailure, TransferId,
-    TransferReceiverFrame, TransferSenderFrame,
+    format_copy_name, pick_free_name, start_transfer_keepalives, validate_transfer_entries,
+    DownloadRefusal, HeldPrefix, OsFamily, TransferEntry, TransferEntryKind, TransferFailure,
+    TransferId, TransferReceiverFrame, TransferSenderFrame,
 };
 use koshi_ipc::transport::{FrameReader, FrameWriter, WorkProgress};
 use koshi_paths::name_lock::NameLockFile;
@@ -138,6 +138,29 @@ pub enum DownloadReceiveError {
     /// attempt of the same run.
     #[error("the connection to the session ended")]
     LinkEnded,
+    /// A partial file or folder of this download, left by an earlier run, belongs
+    /// to another account. Nothing is written.
+    #[error("{partial_path} belongs to another account. Move it, or download to another folder.")]
+    PartialOwnedByOtherAccount {
+        /// The partial entry, filtered by [`sanitize_reported_text`].
+        partial_path: String,
+    },
+    /// A partial file of this download, left by an earlier run, has another
+    /// name on the same disk: a hard link. Nothing is written.
+    #[error(
+        "{partial_path} has another name on the disk. Move it, or download to another folder."
+    )]
+    PartialLinkedElsewhere {
+        /// The partial file, filtered by [`sanitize_reported_text`].
+        partial_path: String,
+    },
+    /// A requested path ends in no name of a file or folder, such as `.` or
+    /// `docs/..`. Nothing is requested.
+    #[error("{remote_path} ends in no file or folder name. Name the file or folder itself, such as docs/report.pdf.")]
+    UnnamedPath {
+        /// The path, filtered by [`sanitize_reported_text`].
+        remote_path: String,
+    },
 }
 
 /// Where the partial entries of a download sit in its download folder.
@@ -554,12 +577,18 @@ impl DownloadReceiving {
     /// partial entry is read without following a link. Each regular file at
     /// the partial path of a file entry is opened without following a link
     /// and hashed once per run: the run keeps it until the partial files are
-    /// made ([`Self::create_partial_files`]).
+    /// made ([`Self::create_partial_files`]). A top-level partial file or
+    /// folder is used only when this process's user owns it, and, on Unix, a
+    /// partial file only when it has no other name on the disk.
     ///
     /// # Errors
+    /// [`DownloadReceiveError::PartialOwnedByOtherAccount`] for a top-level
+    /// partial entry of another account, and
+    /// [`DownloadReceiveError::PartialLinkedElsewhere`] for a top-level partial
+    /// file with more than one link, each with nothing written.
     /// [`DownloadReceiveError::Failed`] with [`TransferFailure::WriteFailed`]
-    /// for a partial folder that cannot be listed and a partial file that
-    /// cannot be opened or read.
+    /// for a partial folder that cannot be listed, a partial entry whose owner
+    /// cannot be read, and a partial file that cannot be opened or read.
     fn collect_held_prefixes(
         &mut self,
         checked_listing: &CheckedListing,
@@ -591,6 +620,24 @@ impl DownloadReceiving {
             let Ok(root_metadata) = partial_root_path.symlink_metadata() else {
                 continue;
             };
+            if !root_metadata.is_file() && !root_metadata.is_dir() {
+                continue;
+            }
+            let is_own_partial_entry =
+                koshi_ipc::transport::is_entry_owned_by_own_user(&partial_root_path)
+                    .map_err(|owner_error| build_failed(build_write_failure(&owner_error)))?;
+            if !is_own_partial_entry {
+                return Err(DownloadReceiveError::PartialOwnedByOtherAccount {
+                    partial_path: sanitize_reported_text(&partial_root_path.display().to_string()),
+                });
+            }
+            #[cfg(unix)]
+            if root_metadata.is_file() && std::os::unix::fs::MetadataExt::nlink(&root_metadata) != 1
+            {
+                return Err(DownloadReceiveError::PartialLinkedElsewhere {
+                    partial_path: sanitize_reported_text(&partial_root_path.display().to_string()),
+                });
+            }
             if root_metadata.is_file() {
                 partial_file_paths.insert(partial_root_path);
             } else if root_metadata.is_dir() {
@@ -1104,6 +1151,14 @@ pub fn receive_requested_download(
     link_timeout_ms: Option<u32>,
     report_held_byte_count: impl FnMut(u64),
 ) -> Result<Vec<String>, DownloadReceiveError> {
+    if let Some(unnamed_path) = remote_paths
+        .iter()
+        .find(|remote_path| list_requested_names(remote_path).is_empty())
+    {
+        return Err(DownloadReceiveError::UnnamedPath {
+            remote_path: sanitize_reported_text(unnamed_path),
+        });
+    }
     let mut frame_writer = send_download_request(
         frame_reader,
         frame_writer,
@@ -1119,6 +1174,16 @@ pub fn receive_requested_download(
     let IpcResult::DownloadListed { transfer_entries } = download_answer else {
         return Err(build_unexpected_answer_error(&download_answer));
     };
+    if let Some(unrequested_text) =
+        find_unrequested_top_level_entry(remote_paths, &transfer_entries)
+    {
+        return Err(fail_transfer(
+            &mut frame_writer,
+            build_malformed_failure(&format!(
+                "the session sent files that were not asked for: {unrequested_text}"
+            )),
+        ));
+    }
     let checked_listing = download_receiving.check_listing(&mut frame_writer, transfer_entries)?;
     let held_prefixes = download_receiving.collect_held_prefixes(&checked_listing)?;
     frame_writer
@@ -1152,6 +1217,82 @@ pub fn receive_requested_download(
         saved_names: saved_names.clone(),
     });
     Ok(saved_names)
+}
+
+/// The names that the session may give the top-level entry of `remote_path`:
+/// its last name after the last `/`, and its last name after the last `/` or
+/// `\`, once each. Trailing separators and trailing `.` names are dropped
+/// first. Empty for a path that ends in no name, or in `..`.
+///
+/// Example: `docs/report.pdf/` gives `["report.pdf"]`, `C:\Users\a\x.txt`
+/// gives `["C:\Users\a\x.txt", "x.txt"]`, and `.` gives `[]`.
+fn list_requested_names(remote_path: &str) -> Vec<&str> {
+    let mut named_path = remote_path;
+    loop {
+        let trimmed_path = named_path.trim_end_matches(['/', '\\']);
+        let without_dot_name = trimmed_path
+            .strip_suffix("/.")
+            .or_else(|| trimmed_path.strip_suffix("\\."));
+        match without_dot_name {
+            Some(shorter_path) => named_path = shorter_path,
+            None => {
+                named_path = trimmed_path;
+                break;
+            }
+        }
+    }
+    let mut requested_names = Vec::new();
+    for separators in [&['/'][..], &['/', '\\'][..]] {
+        let last_name = match named_path.rfind(separators) {
+            Some(separator_index) => &named_path[separator_index + 1..],
+            None => named_path,
+        };
+        let is_name = !last_name.is_empty() && last_name != "." && last_name != "..";
+        if is_name && !requested_names.contains(&last_name) {
+            requested_names.push(last_name);
+        }
+    }
+    requested_names
+}
+
+/// A text that names what the top-level entries of `transfer_entries` hold
+/// and `remote_paths` did not ask for, or `None` when they match. The entries
+/// match when the `n`-th top-level entry is named for the `n`-th path
+/// ([`list_requested_names`]), or carries the free name
+/// ([`pick_free_name`]) of one of those names after the top-level names
+/// before it, and there are as many top-level entries as paths.
+///
+/// Example: `["report.pdf"]` with the top-level entry `.bash_profile` gives
+/// `Some(".bash_profile")`.
+fn find_unrequested_top_level_entry(
+    remote_paths: &[String],
+    transfer_entries: &[TransferEntry],
+) -> Option<String> {
+    let top_level_names: Vec<&str> = transfer_entries
+        .iter()
+        .map(|transfer_entry| transfer_entry.relative_path.as_str())
+        .filter(|relative_path| !relative_path.contains('/'))
+        .collect();
+    if top_level_names.len() != remote_paths.len() {
+        return Some(format!(
+            "{} top-level entries for {} paths",
+            top_level_names.len(),
+            remote_paths.len()
+        ));
+    }
+    let mut taken_lowercase_names: HashSet<String> = HashSet::new();
+    for (top_level_name, remote_path) in top_level_names.iter().zip(remote_paths) {
+        let is_requested = list_requested_names(remote_path)
+            .into_iter()
+            .any(|requested_name| {
+                pick_free_name(requested_name, &taken_lowercase_names) == *top_level_name
+            });
+        if !is_requested {
+            return Some(sanitize_reported_text(top_level_name));
+        }
+        taken_lowercase_names.insert(top_level_name.to_lowercase());
+    }
+    None
 }
 
 /// Send `request_kind`, which names `link_timeout_ms`, and hand back the

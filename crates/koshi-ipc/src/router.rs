@@ -604,6 +604,10 @@ pub enum RouterResult {
         /// admitted right now, whether they have attached to a session or
         /// not.
         remote_connection_count: u32,
+        /// One item per mounted session folder in which edits wait, in the
+        /// order of the folder names. `None` from a koshi 0.5.0 to 0.7.0
+        /// router, which leaves the field out.
+        waiting_edit_counts: Option<Box<[crate::session_folder::FolderWaitingEditCount]>>,
     },
     /// Answers [`RouterRequestKind::OpenConfiguredRemotePort`]: the remote port
     /// is open.
@@ -656,6 +660,8 @@ pub enum RouterResult {
     SessionFolderOpened {
         /// Where the session folder is mounted.
         mount_path: PathBuf,
+        /// How many edits of the folder's outbox wait for an answer.
+        waiting_edit_count: u32,
     },
     /// Answers [`RouterRequestKind::CloseSessionFolder`]: the folder is unmounted.
     SessionFolderClosed,

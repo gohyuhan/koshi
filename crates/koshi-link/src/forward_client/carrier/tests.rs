@@ -169,3 +169,26 @@ fn a_grant_secret_is_given_again_with_no_attach_link_and_no_ticket_pause() {
         Ok(Some(generation))
     );
 }
+
+#[test]
+fn a_carrier_that_holds_no_forward_reports_it_when_the_empty_reporter_is_installed() {
+    let data_directory = tempfile::tempdir().expect("a test folder");
+    let forward_carrier = AttachedForwardCarrier::new(
+        SavedServerHandle::from_store_directory(
+            data_directory.path().to_path_buf(),
+            koshi_ipc::remote_servers::ServerAddresses::from_single_address(
+                "127.0.0.1:9".to_string(),
+            ),
+            None,
+        ),
+        String::new(),
+        data_directory.path().join("forward-ports"),
+    );
+    let (empty_sender, empty_receiver) = mpsc::channel();
+    forward_carrier.set_empty_reporter(Arc::new(move || {
+        let _ = empty_sender.send(());
+    }));
+    assert_eq!(empty_receiver.try_recv(), Ok(()));
+    assert_eq!(empty_receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert!(forward_carrier.take_lasting_refusal().is_none());
+}

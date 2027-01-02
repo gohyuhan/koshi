@@ -625,6 +625,9 @@ pub struct RemoteAccessStatus {
     /// How many connections from another machine the router holds admitted,
     /// whether they have attached to a session or not.
     pub remote_connection_count: usize,
+    /// One item per mounted session folder in which edits wait, in the order
+    /// of the folder names, or `None` from a koshi 0.5.0 to 0.7.0 router.
+    pub waiting_edit_counts: Option<Vec<koshi_ipc::session_folder::FolderWaitingEditCount>>,
 }
 
 /// What asking the running router for its remote access status produced.
@@ -690,6 +693,7 @@ pub fn query_running_router_remote_status(
             address_watch_error,
             certificate_fingerprint,
             remote_connection_count,
+            waiting_edit_counts,
         })) => {
             return RunningRouterRemoteStatus::Answered(RemoteAccessStatus {
                 remote_listen_address,
@@ -700,6 +704,7 @@ pub fn query_running_router_remote_status(
                 address_watch_error: address_watch_error.map(String::from),
                 certificate_fingerprint: certificate_fingerprint.map(String::from),
                 remote_connection_count: remote_connection_count as usize,
+                waiting_edit_counts: waiting_edit_counts.map(Vec::from),
             })
         }
         Ok(Some(RouterResult::Error(refusal))) => refusal.message,

@@ -165,6 +165,14 @@ pub type CarrierLinkRestoredReporter = Arc<dyn Fn() + Send + Sync>;
 /// reporter returned. The reporter must not call the carrier.
 pub type CarrierRecordEndedReporter = Arc<dyn Fn(ForwardDirection, ForwardListenEnd) + Send + Sync>;
 
+/// A reporter of a carrier that holds no forward any more after a change its
+/// owner did not ask for: a record-ended frame from the router, a registration
+/// the router refused, a resume after which the router lists no held forward,
+/// or a grant secret the server refused for good
+/// ([`take_lasting_refusal`](AttachedForwardCarrier::take_lasting_refusal)).
+/// It runs with no listener lock held. The reporter must not call the carrier.
+pub type CarrierEmptyReporter = Arc<dyn Fn() + Send + Sync>;
+
 /// The lock-held credential slot state.
 #[derive(Debug)]
 struct CredentialSlotState {
@@ -353,6 +361,11 @@ struct CarrierInner {
     report_line: Mutex<Option<CarrierReportLine>>,
     /// The reporter of each forward that a record-ended frame stopped.
     record_ended_reporter: Arc<Mutex<Option<CarrierRecordEndedReporter>>>,
+    /// The reporter of a carrier left with no forward.
+    empty_reporter: Arc<Mutex<Option<CarrierEmptyReporter>>>,
+    /// The refusal of a grant secret that ended the carrier, until its owner
+    /// takes it.
+    lasting_refusal: Mutex<Option<CarrierForwardError>>,
     /// The reporter of each forward link the drop watcher brought back.
     link_restored_reporter: Mutex<Option<CarrierLinkRestoredReporter>>,
     /// The saved server every dial reaches.
@@ -375,6 +388,22 @@ impl CarrierInner {
         if let Some(report_line) = report_line {
             report_line(line);
         }
+    }
+
+    /// Report through the empty reporter, if any, when the carrier holds no
+    /// forward.
+    fn report_empty_if_no_forward_left(&self) {
+        if self.lock_listeners().is_empty() {
+            report_carrier_empty(&self.empty_reporter);
+        }
+    }
+
+    /// Stop the watcher, drop the connection, and stop every forward.
+    fn end_all(&self) {
+        self.slot.stop();
+        let mut listeners = self.lock_listeners();
+        listeners.clear_connection();
+        listeners.close_all_listeners();
     }
 
     fn lock_operation(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -419,6 +448,7 @@ impl CarrierInner {
         let listeners_for_handler: Weak<Mutex<ActiveForwardListeners>> =
             Arc::downgrade(&self.listeners);
         let record_ended_reporter = Arc::clone(&self.record_ended_reporter);
+        let empty_reporter = Arc::clone(&self.empty_reporter);
         connection.set_forward_record_ended_handler(Arc::new(move |forward_id| {
             let Some(listeners) = listeners_for_handler.upgrade() else {
                 return;
@@ -431,10 +461,15 @@ impl CarrierInner {
                 .lock()
                 .unwrap_or_else(|poison_error| poison_error.into_inner())
                 .clone();
+            let is_carrier_empty = !closed_listener_specs.is_empty() && listeners_guard.is_empty();
             if let Some(reporter) = reporter {
                 for (direction, bound_listen_end) in closed_listener_specs {
                     reporter(direction, bound_listen_end);
                 }
+            }
+            drop(listeners_guard);
+            if is_carrier_empty {
+                report_carrier_empty(&empty_reporter);
             }
         }));
         {
@@ -470,6 +505,7 @@ impl CarrierInner {
                             "koshi forward: forward {} ended as it registered again",
                             registered.forward_id
                         ));
+                        self.report_empty_if_no_forward_left();
                     }
                 }
                 Err(ForwardRegisterError::Refused(refusal)) => {
@@ -478,6 +514,7 @@ impl CarrierInner {
                         "koshi forward: a forward stopped: {}",
                         StartForwardError::RegisterRefused(refusal)
                     ));
+                    self.report_empty_if_no_forward_left();
                 }
                 Err(ForwardRegisterError::LinkDropped | ForwardRegisterError::Closed) => return,
             }
@@ -577,27 +614,35 @@ impl CarrierInner {
     /// Match the held forwards to the router's list after a resume:
     /// close each local forward the router no longer lists, and end
     /// each record this connection carries that no local forward holds.
-    /// A list or close that fails leaves the rest for the next resume.
+    /// A list or close that fails leaves the rest for the next resume. A
+    /// carrier that held forwards and holds none after the match reports
+    /// through the empty reporter.
     fn reconcile_after_resume(&self, connection: &ForwardConnection) {
         let Ok(router_rows) = connection.list_forwards() else {
             return;
         };
         let standing_forward_ids: HashSet<u64> =
             router_rows.iter().map(|row| row.forward_id).collect();
-        let unheld_carried_forward_ids: Vec<u64> = {
+        let (unheld_carried_forward_ids, is_carrier_empty): (Vec<u64>, bool) = {
             let mut listeners = self.lock_listeners();
+            let had_forwards = !listeners.is_empty();
             listeners.reconcile_with_router_rows(&standing_forward_ids);
+            let is_carrier_empty = had_forwards && listeners.is_empty();
             let held_forward_ids: HashSet<u64> = listeners
                 .list_registered_forward_ids()
                 .into_iter()
                 .collect();
-            router_rows
+            let unheld_carried_forward_ids = router_rows
                 .iter()
                 .filter(|row| row.is_carried_by_this_connection)
                 .map(|row| row.forward_id)
                 .filter(|forward_id| !held_forward_ids.contains(forward_id))
-                .collect()
+                .collect();
+            (unheld_carried_forward_ids, is_carrier_empty)
         };
+        if is_carrier_empty {
+            report_carrier_empty(&self.empty_reporter);
+        }
         for unheld_forward_id in unheld_carried_forward_ids {
             if connection.close_forward(Some(unheld_forward_id)).is_err() {
                 return;
@@ -613,6 +658,12 @@ impl CarrierInner {
 /// a restore that landed and after the first failure of a new ticket, then
 /// twice the last pause, at most [`MAX_LINK_RETRY_DELAY`]. A failure that is not
 /// retryable ([`CarrierForwardError::is_retryable`]) waits for a new ticket.
+///
+/// A grant secret is presented again after
+/// [`REMOTE_RESTART_POLL_INTERVAL_DURATION`]. A failure of a grant secret that
+/// is not retryable ends the carrier: the watcher keeps the failure for
+/// [`take_lasting_refusal`](AttachedForwardCarrier::take_lasting_refusal), stops
+/// every forward, reports through the empty reporter, and dials no more.
 fn run_link_watcher(inner: Arc<CarrierInner>) {
     let mut last_engaged_generation: u64 = 0;
     let mut ticket_retry_delay = Some(FIRST_LINK_RETRY_DELAY);
@@ -640,6 +691,7 @@ fn run_link_watcher(inner: Arc<CarrierInner>) {
             return;
         };
         let credential = inner.refresh_grant_secret(credential);
+        let is_grant_secret = matches!(credential, ForwardCredential::GrantSecret(_));
         match inner.restore_with_credential(credential, generation) {
             Ok(RestoreOutcome::Restored) => {
                 last_engaged_generation = generation;
@@ -658,6 +710,15 @@ fn run_link_watcher(inner: Arc<CarrierInner>) {
                 }
             }
             Ok(RestoreOutcome::AlreadyLive) => {}
+            Err(carrier_error) if is_grant_secret && !carrier_error.is_retryable() => {
+                *inner
+                    .lasting_refusal
+                    .lock()
+                    .unwrap_or_else(|poison_error| poison_error.into_inner()) = Some(carrier_error);
+                inner.end_all();
+                report_carrier_empty(&inner.empty_reporter);
+                return;
+            }
             Err(carrier_error) => {
                 ticket_retry_delay = if !carrier_error.is_retryable() {
                     None
@@ -674,6 +735,17 @@ fn run_link_watcher(inner: Arc<CarrierInner>) {
                 }
             }
         }
+    }
+}
+
+/// Call the reporter `empty_reporter` holds, if any.
+fn report_carrier_empty(empty_reporter: &Mutex<Option<CarrierEmptyReporter>>) {
+    let reporter = empty_reporter
+        .lock()
+        .unwrap_or_else(|poison_error| poison_error.into_inner())
+        .clone();
+    if let Some(reporter) = reporter {
+        reporter();
     }
 }
 
@@ -737,6 +809,8 @@ impl AttachedForwardCarrier {
                 is_watcher_started: Mutex::new(false),
                 report_line: Mutex::new(None),
                 record_ended_reporter: Arc::new(Mutex::new(None)),
+                empty_reporter: Arc::new(Mutex::new(None)),
+                lasting_refusal: Mutex::new(None),
                 link_restored_reporter: Mutex::new(None),
                 saved_server_handle,
                 expected_certificate_fingerprint,
@@ -757,6 +831,33 @@ impl AttachedForwardCarrier {
             .unwrap_or_else(|poison_error| poison_error.into_inner()) = Some(reporter);
     }
 
+    /// Install the reporter of a carrier left with no forward
+    /// ([`CarrierEmptyReporter`]). When the carrier holds no forward at the
+    /// install, the reporter runs once before this returns.
+    pub fn set_empty_reporter(&self, reporter: CarrierEmptyReporter) {
+        let listeners = self.inner.lock_listeners();
+        *self
+            .inner
+            .empty_reporter
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner()) = Some(Arc::clone(&reporter));
+        let is_carrier_empty = listeners.is_empty();
+        drop(listeners);
+        if is_carrier_empty {
+            reporter();
+        }
+    }
+
+    /// Take the refusal of the grant secret that ended this carrier, or `None`
+    /// while no such refusal ended it. A second call gives `None`.
+    pub fn take_lasting_refusal(&self) -> Option<CarrierForwardError> {
+        self.inner
+            .lasting_refusal
+            .lock()
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
+            .take()
+    }
+
     /// Install the reporter of the forward links that the drop watcher
     /// brings back. The reporter runs on the watcher thread after each
     /// restore that landed, once the held forwards registered again.
@@ -770,7 +871,9 @@ impl AttachedForwardCarrier {
 
     /// Install the reporter a viewer shell command reads its state
     /// lines through: one line when a restore first fails, one when
-    /// the link comes back, and one per forward that stops.
+    /// the link comes back, and one per forward that stops. A grant secret
+    /// that the server refuses for good gives no line:
+    /// [`take_lasting_refusal`](Self::take_lasting_refusal) gives the refusal.
     pub fn set_report_line(&self, report_line: CarrierReportLine) {
         *self
             .inner
@@ -951,10 +1054,7 @@ impl AttachedForwardCarrier {
     /// End the carrier on purpose: the watcher stops, the goodbye
     /// goes out when the connection drops, and every forward stops.
     pub fn end_all(&self) {
-        self.inner.slot.stop();
-        let mut listeners = self.inner.lock_listeners();
-        listeners.clear_connection();
-        listeners.close_all_listeners();
+        self.inner.end_all();
     }
 }
 

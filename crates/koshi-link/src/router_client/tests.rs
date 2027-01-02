@@ -853,6 +853,7 @@ fn build_remote_status_result(remote_connection_count: u32) -> RouterResult {
         address_watch_error: None,
         certificate_fingerprint: Some("aa".repeat(32).into()),
         remote_connection_count,
+        waiting_edit_counts: Some(Box::new([])),
     }
 }
 
@@ -868,6 +869,7 @@ fn build_expected_remote_access_status(remote_connection_count: usize) -> Remote
         address_watch_error: None,
         certificate_fingerprint: Some("aa".repeat(32)),
         remote_connection_count,
+        waiting_edit_counts: Some(Vec::new()),
     }
 }
 

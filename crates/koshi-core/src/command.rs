@@ -837,6 +837,9 @@ pub struct CopyArgs {
     /// highlight over `hello` in an 80-column pane covers 75 trailing blanks.
     /// `true` copies `hello`; `false` copies `hello` followed by those blanks.
     pub should_trim_trailing_whitespace: bool,
+    /// The number the client gave this copy. The copy that the session sends
+    /// the client names it.
+    pub copy_request_id: u64,
 }
 
 // === Command envelope and source metadata ===

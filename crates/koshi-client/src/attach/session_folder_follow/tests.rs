@@ -1279,6 +1279,7 @@ fn stored_edits_open_the_folder_first_and_a_folder_that_does_not_open_is_reporte
             "outbox",
             RouterResult::SessionFolderOpened {
                 mount_path: PathBuf::from("/home/user/koshi/desk"),
+                waiting_edit_count: 0,
             },
             None,
         ),

@@ -490,6 +490,7 @@ fn a_copy_applied_while_the_swap_runs_reaches_the_clients_own_terminal() {
         Command::Visual(VisualCommand::Copy(CopyArgs {
             pane_id,
             should_trim_trailing_whitespace: true,
+            copy_request_id: 7,
         })),
     );
 
@@ -506,7 +507,7 @@ fn a_copy_applied_while_the_swap_runs_reaches_the_clients_own_terminal() {
             pane_id,
             clipboard_targets: "c".to_string(),
             copied_bytes: b"hello".to_vec(),
-            is_program_copy: false,
+            copy_request_id: Some(7),
         }]
     );
 }

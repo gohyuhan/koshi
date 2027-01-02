@@ -4035,6 +4035,7 @@ fn viewer_open_refusal_reasons_all_survive_a_round_trip() {
         ViewerOpenRefusal::ForwardUnavailable,
         ViewerOpenRefusal::InvalidPathNames,
         ViewerOpenRefusal::QuestionLimitReached,
+        ViewerOpenRefusal::QuestionTooLong,
     ];
 
     for refusal in refusal_reasons {

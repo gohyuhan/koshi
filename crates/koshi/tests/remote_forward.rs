@@ -1337,17 +1337,30 @@ fn ending_koshi_forward_removes_its_records_from_the_list() {
     check_ending_koshi_forward("BREAK");
 }
 
-/// Start `koshi forward`, send a connection through it, end it with
-/// `signal_name`, and check that the server lists no forward.
-fn check_ending_koshi_forward(signal_name: &str) {
+/// A running `koshi forward -L 0:127.0.0.1:<echo port> --remote desk` under a
+/// viewer test home that saves the test session as `desk`.
+struct KoshiForwardChild {
+    child: std::process::Child,
+    /// Gives the child's whole stderr once the child ends.
+    stderr_receiver: mpsc::Receiver<String>,
+    /// The port of this machine that the started line names.
+    bound_port: u16,
+    /// The viewer test home, kept while the child runs.
+    _viewer_home_directory: tempfile::TempDir,
+}
+
+/// Start `koshi forward` to `echo_port` of the session machine under
+/// `granted_token`, and read the port its started line names.
+fn start_koshi_forward_child(
+    test_session: &ForwardTestSession,
+    granted_token: &ConnectionToken,
+    echo_port: u16,
+) -> KoshiForwardChild {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
 
-    let mut test_session = start_forward_test_session();
-    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
-    let echo_port = start_echo_server();
     let viewer_home_directory = build_short_test_directory();
-    let saved_server = build_test_session_saved_server(&test_session, &granted_token);
+    let saved_server = build_test_session_saved_server(test_session, granted_token);
     write_saved_server_store(viewer_home_directory.path(), vec![saved_server]);
     let spec_text = format!("0:127.0.0.1:{echo_port}");
     let mut child_command = build_koshi_command_under_home(viewer_home_directory.path());
@@ -1395,6 +1408,143 @@ fn check_ending_koshi_forward(signal_name: &str) {
                 })
             )
         });
+    KoshiForwardChild {
+        child,
+        stderr_receiver,
+        bound_port,
+        _viewer_home_directory: viewer_home_directory,
+    }
+}
+
+/// Wait up to 15 seconds for `koshi_forward_child` to end, and hand back its
+/// exit code and its whole stderr. A child still running then is killed, and
+/// the test fails.
+fn wait_for_koshi_forward_end(mut koshi_forward_child: KoshiForwardChild) -> (Option<i32>, String) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let exit_status = loop {
+        if let Some(exit_status) = koshi_forward_child
+            .child
+            .try_wait()
+            .expect("the child status reads")
+        {
+            break exit_status;
+        }
+        if Instant::now() >= deadline {
+            let _ = koshi_forward_child.child.kill();
+            let _ = koshi_forward_child.child.wait();
+            panic!(
+                "koshi forward still runs, stderr: {:?}",
+                koshi_forward_child
+                    .stderr_receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let stderr_text = koshi_forward_child
+        .stderr_receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the child stderr arrives");
+    (exit_status.code(), stderr_text)
+}
+
+#[test]
+fn koshi_forward_ends_once_another_command_closed_its_forward() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let koshi_forward_child = start_koshi_forward_child(&test_session, &granted_token, echo_port);
+    let closing_connection = dial_forward_connection(
+        &[test_session.listener_address.to_string()],
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    )
+    .expect("the closing connection dials");
+    let forward_ids: Vec<u64> = closing_connection
+        .list_forwards()
+        .expect("list the forwards")
+        .iter()
+        .map(|row| row.forward_id)
+        .collect();
+    assert_eq!(forward_ids.len(), 1, "rows: {forward_ids:?}");
+    assert_eq!(
+        closing_connection
+            .close_forward(Some(forward_ids[0]))
+            .expect("close the forward"),
+        forward_ids
+    );
+
+    let (exit_code, stderr_text) = wait_for_koshi_forward_end(koshi_forward_child);
+    assert_eq!(exit_code, Some(0), "stderr: {stderr_text:?}");
+    assert_eq!(
+        stderr_text.lines().last(),
+        Some("koshi forward: every forward of this command ended")
+    );
+}
+
+#[test]
+fn koshi_forward_ends_with_the_refusal_once_its_grant_is_revoked_and_dials_no_more() {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let koshi_forward_child = start_koshi_forward_child(&test_session, &granted_token, echo_port);
+    let bound_port = koshi_forward_child.bound_port;
+    assert_eq!(
+        send_router_request(
+            &mut test_session.router_connection,
+            RouterRequestKind::RevokeToken {
+                identity: "viewer".to_string(),
+                scope: None,
+            },
+        ),
+        RouterResult::Revoked(vec![TokenScope::HostWide])
+    );
+
+    let (exit_code, stderr_text) = wait_for_koshi_forward_end(koshi_forward_child);
+    let Err(ForwardDialError::NotAdmitted(revoked_refusal)) = dial_forward_connection(
+        &[test_session.listener_address.to_string()],
+        &test_session.certificate_fingerprint,
+        grant_credential(&granted_token),
+    ) else {
+        panic!("a dial with the revoked secret is refused");
+    };
+    assert_eq!(
+        exit_code,
+        Some(koshi_core::command::CliExitCode::RuntimeAction.get_exit_code()),
+        "stderr: {stderr_text:?}"
+    );
+    let expected_last_line = format!(
+        "koshi: {}",
+        koshi_core::notification::end_sentence(&revoked_refusal.to_string())
+    );
+    assert_eq!(
+        stderr_text.lines().last(),
+        Some(expected_last_line.as_str())
+    );
+    assert!(TcpStream::connect(("127.0.0.1", bound_port)).is_err());
+
+    let replacement_token = grant_whole_machine_token(&mut test_session.router_connection);
+    dial_forward_connection(
+        &[test_session.listener_address.to_string()],
+        &test_session.certificate_fingerprint,
+        grant_credential(&replacement_token),
+    )
+    .expect("a new grant dials from the same address");
+}
+
+/// Start `koshi forward`, send a connection through it, end it with
+/// `signal_name`, and check that the server lists no forward.
+fn check_ending_koshi_forward(signal_name: &str) {
+    let mut test_session = start_forward_test_session();
+    let granted_token = grant_whole_machine_token(&mut test_session.router_connection);
+    let echo_port = start_echo_server();
+    let KoshiForwardChild {
+        mut child,
+        stderr_receiver,
+        bound_port,
+        _viewer_home_directory,
+    } = start_koshi_forward_child(&test_session, &granted_token, echo_port);
     let mut client_stream =
         TcpStream::connect(("127.0.0.1", bound_port)).expect("connect to the child listener");
     client_stream

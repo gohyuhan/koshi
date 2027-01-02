@@ -44,20 +44,26 @@ use crate::runtime::bus::HostWrite;
 use crate::server::Server;
 
 impl Server {
-    /// Queue `copied_text`, copied in `pane_id`, for the target `c`, the
-    /// clipboard, for `client_id`, as
-    /// [`queue_host_write`](Self::queue_host_write) states. An empty
-    /// `copied_text` still queues the copy. A copy that the client's waiting
-    /// host writes refuse is skipped.
+    /// Queue `copied_text`, copied in `pane_id` for the `Copy` command
+    /// `copy_request_id` of `client_id`, for the target `c`, the clipboard,
+    /// for that client, as [`queue_host_write`](Self::queue_host_write)
+    /// states. An empty `copied_text` still queues the copy. A copy that the
+    /// client's waiting host writes refuse is skipped.
     pub(crate) fn copy_to_clipboard(
         &mut self,
         client_id: ClientId,
         pane_id: PaneId,
         copied_text: String,
+        copy_request_id: u64,
     ) {
         self.queue_host_write(
             client_id,
-            HostWrite::from_clipboard_copy(pane_id, "c", copied_text.into_bytes(), false),
+            HostWrite::from_clipboard_copy(
+                pane_id,
+                "c",
+                copied_text.into_bytes(),
+                Some(copy_request_id),
+            ),
         );
     }
 
@@ -113,7 +119,7 @@ impl Server {
                 pane_id,
                 &clipboard_copy.clipboard_targets,
                 clipboard_copy.copied_bytes,
-                true,
+                None,
             );
             self.queue_host_write(client_id, host_write);
         }
@@ -171,7 +177,7 @@ impl Server {
             pane_id,
             &filter_clipboard_targets(clipboard_targets.as_bytes()),
             copied_bytes,
-            true,
+            None,
         );
         if self.queue_host_write(client_id, host_write) {
             Ok(true)

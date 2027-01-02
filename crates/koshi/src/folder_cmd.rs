@@ -13,6 +13,7 @@ use koshi_link::router_client::submit_router_request;
 /// Mount or unmount the session folder of the saved server `server_reference`.
 pub fn run_folder_command(server_reference: &str, should_close: bool) -> Result<(), CliError> {
     let runtime_directory = ipc_client::resolve_runtime_directory()?;
+    let server_name = format_printed_text(server_reference);
     let request_kind = if should_close {
         RouterRequestKind::CloseSessionFolder {
             server_reference: server_reference.to_string(),
@@ -23,8 +24,20 @@ pub fn run_folder_command(server_reference: &str, should_close: bool) -> Result<
         }
     };
     match submit_router_request(&runtime_directory, request_kind)? {
-        RouterResult::SessionFolderOpened { mount_path } => {
+        RouterResult::SessionFolderOpened {
+            mount_path,
+            waiting_edit_count,
+        } => {
             println!("{}", mount_path.display());
+            match waiting_edit_count {
+                0 => {}
+                1 => eprintln!(
+                    "1 edit waits for {server_name}. Each terminal attached to {server_name} shows a card for it."
+                ),
+                _ => eprintln!(
+                    "{waiting_edit_count} edits wait for {server_name}. Each terminal attached to {server_name} shows a card for them."
+                ),
+            }
             Ok(())
         }
         RouterResult::SessionFolderClosed => Ok(()),

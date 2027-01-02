@@ -224,6 +224,10 @@ pub fn format_viewer_open_refusal(refusal: &ViewerOpenRefusal) -> String {
         ViewerOpenRefusal::QuestionLimitReached => {
             "too many questions wait in the receiving terminal to ask for the open".to_string()
         }
+        ViewerOpenRefusal::QuestionTooLong => {
+            "the question about the open is longer than the receiving terminal shows in one notice, 4096 bytes. Open fewer targets at once"
+                .to_string()
+        }
     }
 }
 

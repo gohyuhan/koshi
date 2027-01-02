@@ -45,6 +45,7 @@ fn build_doctor_context(root_directory: &Path) -> DoctorContext {
         is_logging_enabled: false,
         standing_grant_count: Ok(0),
         router_remote_status: RunningRouterRemoteStatus::NotRunning,
+        stored_edit_server_names: Ok(Vec::new()),
         remote_config_mismatch: None,
         other_router_file_fact: None,
         upload_folders: Some(Ok(UploadFolderUse {
@@ -101,6 +102,7 @@ fn build_remote_access_status(remote_connection_count: usize) -> RemoteAccessSta
         address_watch_error: None,
         certificate_fingerprint: Some("a".repeat(64)),
         remote_connection_count,
+        waiting_edit_counts: Some(Vec::new()),
     }
 }
 
@@ -2054,6 +2056,8 @@ fn build_doctor_check_rows_runs_every_check_in_print_order() {
             "uploads",
             #[cfg(target_os = "linux")]
             "session folder",
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            "session folder edits",
             "terminal focus",
         ]
     );
@@ -2838,4 +2842,126 @@ fn the_waiting_line_counts_the_sessions_it_waits_for() {
         format_waiting_line_text(3),
         "waiting for 3 sessions to answer…"
     );
+}
+
+// ---------------------------------------------------- session folder edits
+
+#[test]
+fn session_folder_edits_warns_once_per_folder_that_the_router_counts() {
+    let test_directory = TempDir::new().unwrap();
+    let mut doctor_context = build_doctor_context(test_directory.path());
+    let mut remote_access_status = build_remote_access_status(0);
+    doctor_context.router_remote_status =
+        RunningRouterRemoteStatus::Answered(remote_access_status.clone());
+    assert_eq!(
+        check_session_folder_edits(&doctor_context),
+        vec![DoctorOutcome {
+            verdict: Verdict::Ok,
+            reason: "no edit waits in a session folder".to_string(),
+            help: None,
+            detail: None,
+        }]
+    );
+
+    remote_access_status.waiting_edit_counts = Some(vec![
+        koshi_ipc::session_folder::FolderWaitingEditCount {
+            folder_name: "desk".to_string(),
+            waiting_edit_count: 31,
+        },
+        koshi_ipc::session_folder::FolderWaitingEditCount {
+            folder_name: "lab".to_string(),
+            waiting_edit_count: 1,
+        },
+    ]);
+    doctor_context.router_remote_status = RunningRouterRemoteStatus::Answered(remote_access_status);
+    assert_eq!(
+        check_session_folder_edits(&doctor_context),
+        vec![
+            DoctorOutcome {
+                verdict: Verdict::Warn,
+                reason: "31 edits wait for desk".to_string(),
+                help: Some("attach a terminal to desk. It shows a card for them".to_string()),
+                detail: None,
+            },
+            DoctorOutcome {
+                verdict: Verdict::Warn,
+                reason: "1 edit waits for lab".to_string(),
+                help: Some("attach a terminal to lab. It shows a card for it".to_string()),
+                detail: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn session_folder_edits_names_each_server_with_stored_edits_while_no_router_runs() {
+    let test_directory = TempDir::new().unwrap();
+    let mut doctor_context = build_doctor_context(test_directory.path());
+    assert_eq!(
+        check_session_folder_edits(&doctor_context),
+        vec![DoctorOutcome {
+            verdict: Verdict::Ok,
+            reason: "no edit waits in a session folder".to_string(),
+            help: None,
+            detail: None,
+        }]
+    );
+
+    doctor_context.stored_edit_server_names = Ok(vec!["desk".to_string()]);
+    assert_eq!(
+        check_session_folder_edits(&doctor_context),
+        vec![DoctorOutcome {
+            verdict: Verdict::Warn,
+            reason: "edits wait for desk, and no router runs to send them".to_string(),
+            help: Some("run `koshi folder desk`".to_string()),
+            detail: None,
+        }]
+    );
+
+    doctor_context.stored_edit_server_names = Err("permission denied".to_string());
+    assert_eq!(
+        check_session_folder_edits(&doctor_context),
+        vec![DoctorOutcome {
+            verdict: Verdict::Warn,
+            reason: "the saved servers could not be read, so the waiting edits are not known: permission denied".to_string(),
+            help: Some("fix that, then run `koshi doctor`".to_string()),
+            detail: None,
+        }]
+    );
+}
+
+#[test]
+fn session_folder_edits_warns_that_the_count_is_not_known_without_an_answer() {
+    let test_directory = TempDir::new().unwrap();
+    let mut doctor_context = build_doctor_context(test_directory.path());
+    let mut older_router_status = build_remote_access_status(0);
+    older_router_status.waiting_edit_counts = None;
+    doctor_context.router_remote_status = RunningRouterRemoteStatus::Answered(older_router_status);
+    assert_eq!(
+        check_session_folder_edits(&doctor_context),
+        vec![DoctorOutcome {
+            verdict: Verdict::Warn,
+            reason: "the running router is from an older koshi, so this is not known".to_string(),
+            help: Some("follow the router row's help, then run `koshi doctor`".to_string()),
+            detail: None,
+        }]
+    );
+    for router_remote_status in [
+        RunningRouterRemoteStatus::PreviousRelease,
+        RunningRouterRemoteStatus::NoAnswer {
+            error_detail: "connection refused".to_string(),
+            router_process_id: Some(5000),
+        },
+    ] {
+        doctor_context.router_remote_status = router_remote_status;
+        assert_eq!(
+            check_session_folder_edits(&doctor_context),
+            vec![DoctorOutcome {
+                verdict: Verdict::Warn,
+                reason: "the running router did not answer, so this is not known".to_string(),
+                help: Some("follow the router row's help, then run `koshi doctor`".to_string()),
+                detail: None,
+            }]
+        );
+    }
 }

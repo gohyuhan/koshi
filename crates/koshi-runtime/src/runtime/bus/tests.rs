@@ -1505,18 +1505,22 @@ pub(crate) fn build_test_copy(clipboard_targets: &str, copied_bytes: &[u8]) -> H
         build_test_copy_pane_id(),
         clipboard_targets,
         copied_bytes.to_vec(),
-        true,
+        None,
     )
 }
 
 /// The copy of `copied_bytes` that the person made in `pane_id` with koshi's
-/// own copy action, to the clipboard `c`.
-pub(crate) fn build_person_copy_event(pane_id: PaneId, copied_bytes: &[u8]) -> SessionEvent {
+/// own `Copy` command `copy_request_id`, to the clipboard `c`.
+pub(crate) fn build_person_copy_event(
+    pane_id: PaneId,
+    copied_bytes: &[u8],
+    copy_request_id: u64,
+) -> SessionEvent {
     SessionEvent::ClipboardCopyRequested {
         pane_id,
         clipboard_targets: "c".to_owned(),
         copied_bytes: copied_bytes.to_vec(),
-        is_program_copy: false,
+        copy_request_id: Some(copy_request_id),
     }
 }
 
@@ -1531,7 +1535,7 @@ pub(crate) fn build_copy_event(
         pane_id,
         clipboard_targets: clipboard_targets.to_string(),
         copied_bytes: copied_bytes.to_vec(),
-        is_program_copy: true,
+        copy_request_id: None,
     }
 }
 
@@ -1568,7 +1572,7 @@ fn a_clipboard_copy_keeps_its_pane_and_bytes_and_its_targets_in_byte_order() {
             pane_id: build_test_copy_pane_id(),
             clipboard_targets: "cp".to_string(),
             copied_bytes: b"hello".to_vec(),
-            is_program_copy: true,
+            copy_request_id: None,
         }
     );
 }

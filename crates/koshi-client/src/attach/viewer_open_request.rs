@@ -42,7 +42,7 @@ use std::thread;
 use std::time::{Instant, SystemTime};
 
 use koshi_core::ids::PaneId;
-use koshi_core::notification::NotificationSeverity;
+use koshi_core::notification::{is_whole_notification_text, NotificationSeverity};
 use koshi_ipc::event::ViewerRequest;
 use koshi_ipc::forward_stream::{find_loopback_url_port, replace_loopback_url_port};
 use koshi_ipc::protocol::{
@@ -562,9 +562,11 @@ impl ViewerOpenRequests {
     }
 
     /// Post `question_text` and hold `viewer_open_job` in `waiting_step`. Only
-    /// an `Asking` step with a trusted scheme offers `Always`. With no room
-    /// for the question, a request of a pane's program is refused with
-    /// [`ViewerOpenRefusal::QuestionLimitReached`].
+    /// an `Asking` step with a trusted scheme offers `Always`. A request of a
+    /// pane's program that finds no room for the question is refused with
+    /// [`ViewerOpenRefusal::QuestionLimitReached`], and one whose question one
+    /// notification does not hold whole with
+    /// [`ViewerOpenRefusal::QuestionTooLong`].
     fn post_open_question(
         &mut self,
         uplink: &mut Uplink,
@@ -590,12 +592,12 @@ impl ViewerOpenRequests {
         if !is_question_posted {
             // A click's notice that koshi could not ask already stands.
             if viewer_open_job.clicked_target.is_none() {
-                refuse_viewer_open_job(
-                    uplink,
-                    client,
-                    &viewer_open_job,
-                    ViewerOpenRefusal::QuestionLimitReached,
-                );
+                let refusal = if is_whole_notification_text(question_text) {
+                    ViewerOpenRefusal::QuestionLimitReached
+                } else {
+                    ViewerOpenRefusal::QuestionTooLong
+                };
+                refuse_viewer_open_job(uplink, client, &viewer_open_job, refusal);
             }
             return;
         }

@@ -2083,6 +2083,7 @@ fn a_due_restart_answers_each_request_already_queued_and_refuses_the_next_ones()
             address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 0,
+            waiting_edit_counts: Some(Box::new([])),
         })
     );
     assert_eq!(
@@ -2227,6 +2228,7 @@ fn a_lookup_waiting_on_a_silent_session_leaves_the_loop_serving_other_requests()
             address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 0,
+            waiting_edit_counts: Some(Box::new([])),
         }
     );
     assert_eq!(
@@ -8252,15 +8254,25 @@ fn the_report_that_one_connection_ended_drops_that_registration_and_no_other() {
 
 #[test]
 fn a_caller_speaking_no_remote_protocol_version_this_build_has_is_told_both_ranges() {
-    // The listener checks the version before the secret: no grant and no
-    // dispatcher take part. The refusal names both version ranges and differs
-    // from `REMOTE_REFUSED`.
+    // The listener checks the version before it admits the secret: the
+    // dispatcher answers only whether the secret reaches a grant. The refusal
+    // names both version ranges and differs from `REMOTE_REFUSED`.
     let runtime_directory = build_test_runtime_directory();
     let data_directory = runtime_directory.path().join("data");
     let (certificate_file, certificate_fingerprint) =
         load_or_create_certificate(&data_directory).expect("this machine's certificate");
 
-    let (router_events_sender, _router_events_receiver) = mpsc::channel();
+    let (router_events_sender, router_events_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for router_event in router_events_receiver {
+            if let RouterEvent::Admission(AdmissionAsk::CheckSecret {
+                response_sender, ..
+            }) = router_event
+            {
+                let _ = response_sender.send(false);
+            }
+        }
+    });
     let serving_listener = open_test_remote_listener(&certificate_file, &router_events_sender);
     let remote_listen_address = serving_listener.listen_address;
 
@@ -8412,6 +8424,40 @@ fn a_caller_whose_remote_protocol_range_covers_this_build_settles_on_what_both_s
     );
 
     drop(loop_thread);
+}
+
+#[test]
+fn a_checked_secret_finds_its_grant_and_leaves_the_store_as_it_was() {
+    let runtime_directory = build_test_runtime_directory();
+    let token_store_path = resolve_token_store_path(&runtime_directory.path().join("data"));
+    let connection_token = build_token_store_with_alice_grant(&token_store_path);
+    let store_bytes_before = std::fs::read(&token_store_path).expect("the store reads");
+
+    let granted_secret = find_secret_grant(
+        Some(&token_store_path),
+        &connection_token,
+        SystemTime::now(),
+    );
+    let unknown_secret = find_secret_grant(
+        Some(&token_store_path),
+        &ConnectionToken::from_secret("unknownSecret"),
+        SystemTime::now(),
+    );
+    let missing_store = find_secret_grant(None, &connection_token, SystemTime::now());
+
+    assert_eq!(
+        granted_secret.map(|admitted_grant| admitted_grant.granted_identity),
+        Ok("alice".to_string())
+    );
+    assert_eq!(
+        unknown_secret.map(|_| ()),
+        Err(AdmissionRefusal::NotAdmitted)
+    );
+    assert_eq!(missing_store.map(|_| ()), Err(AdmissionRefusal::NotChecked));
+    assert_eq!(
+        std::fs::read(&token_store_path).expect("the store reads again"),
+        store_bytes_before
+    );
 }
 
 #[test]
@@ -10178,6 +10224,7 @@ fn the_start_up_open_on_an_absent_address_waits_for_it() {
             address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 0,
+            waiting_edit_counts: Some(Box::new([])),
         }
     );
     assert!(remote_state.should_remote_port_keep_router_running());
@@ -10381,6 +10428,7 @@ fn the_status_separates_the_answer_given_from_the_port_being_open() {
             address_watch_error: None,
             certificate_fingerprint: None,
             remote_connection_count: 0,
+            waiting_edit_counts: Some(Box::new([])),
         }
     );
 }
@@ -10435,6 +10483,7 @@ fn the_status_names_the_open_address_the_connection_count_and_the_config_file() 
             address_watch_error: None,
             certificate_fingerprint: Some(certificate_fingerprint.into()),
             remote_connection_count: 3,
+            waiting_edit_counts: Some(Box::new([])),
         }
     );
     assert!(
@@ -13553,6 +13602,7 @@ fn session_folder_open_completion_answers_every_open_waiter() {
     finish_session_folder_open(&mut remote_state, "desk", Ok(mounted_folder));
     let expected = RouterResult::SessionFolderOpened {
         mount_path: mount_path.clone(),
+        waiting_edit_count: 0,
     };
     assert_eq!(
         first_receiver

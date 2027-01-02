@@ -1751,8 +1751,10 @@ mod admission_answers {
     /// [`AdmissionAsk::Admit`] with: a host-wide scope numbered 7 when it is
     /// true, and a refusal when it is false. An [`AdmissionAsk::RedeemInvite`]
     /// gets a grant when it is true, and [`InviteRefusal::UnknownCode`] when it
-    /// is false. No invite for a Tailscale device waits. Every listing is empty
-    /// and every locate is refused.
+    /// is false. An [`AdmissionAsk::CheckSecret`] gets `true` for the secret
+    /// `testSecret` when it is true, and `false` otherwise. No invite for a
+    /// Tailscale device waits. Every listing is empty and every locate is
+    /// refused.
     fn spawn_test_admission_dispatcher(should_admit_connection: bool) -> Sender<RouterEvent> {
         let (dispatcher_events_sender, dispatcher_events_receiver) = mpsc::channel::<RouterEvent>();
         std::thread::spawn(move || {
@@ -1761,6 +1763,15 @@ mod admission_answers {
                 match admission_ask {
                     AdmissionAsk::StartSession { start_waiter, .. } => {
                         let _ = start_waiter.send(Err(LocateRefusal::ConnectionDropped));
+                    }
+                    AdmissionAsk::CheckSecret {
+                        connection_token,
+                        response_sender,
+                    } => {
+                        let _ = response_sender.send(
+                            should_admit_connection
+                                && connection_token == ConnectionToken::from_secret("testSecret"),
+                        );
                     }
                     AdmissionAsk::Admit {
                         response_sender, ..
@@ -2315,6 +2326,11 @@ mod admission_answers {
                 match admission_ask {
                     AdmissionAsk::StartSession { start_waiter, .. } => {
                         let _ = start_waiter.send(Err(LocateRefusal::ConnectionDropped));
+                    }
+                    AdmissionAsk::CheckSecret {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(false);
                     }
                     AdmissionAsk::StartRequest {
                         response_sender, ..
@@ -3261,7 +3277,7 @@ mod admission_answers {
 
     /// A Hello of a koshi that speaks only remote protocol version 1.
     fn build_old_release_hello() -> RemoteClientFrame {
-        build_remote_hello(1, 1, "testSecret")
+        build_remote_hello(1, 1, "unknownSecret")
     }
 
     /// Dial with a version range this build does not speak, and check that the
@@ -3302,6 +3318,63 @@ mod admission_answers {
         request_version_refusal(&test_remote_listener);
 
         assert_dial_is_dropped(&test_remote_listener, &good_hello);
+    }
+
+    #[test]
+    fn a_terminal_of_an_older_version_with_a_good_secret_never_drops_its_address() {
+        let test_remote_listener = start_test_remote_accept_loop(true);
+        let older_version = MIN_REMOTE_PROTOCOL_VERSION - 1;
+        let older_hello = build_remote_hello(older_version, older_version, "testSecret");
+        let good_hello = build_remote_hello(
+            MIN_REMOTE_PROTOCOL_VERSION,
+            REMOTE_PROTOCOL_VERSION,
+            "testSecret",
+        );
+
+        for _ in 1..=3 * MAX_VERSION_REFUSAL_COUNT {
+            assert_eq!(
+                request_test_remote_listener(&test_remote_listener, &older_hello),
+                RemoteServerFrame::Refused {
+                    message: format_version_refusal(older_version, older_version),
+                    remote_protocol_version: None,
+                    server_remote_protocol_versions: Some((
+                        MIN_REMOTE_PROTOCOL_VERSION,
+                        REMOTE_PROTOCOL_VERSION,
+                    )),
+                }
+            );
+        }
+
+        assert_eq!(
+            request_test_remote_listener(&test_remote_listener, &good_hello),
+            RemoteServerFrame::Welcome {
+                remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+                access_term: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_terminal_of_an_older_version_with_a_wrong_secret_counts_as_a_version_refusal() {
+        let test_remote_listener = start_test_remote_accept_loop(false);
+        let older_version = MIN_REMOTE_PROTOCOL_VERSION - 1;
+        let older_hello = build_remote_hello(older_version, older_version, "wrongSecret");
+
+        for _ in 1..=MAX_VERSION_REFUSAL_COUNT + 1 {
+            assert_eq!(
+                request_test_remote_listener(&test_remote_listener, &older_hello),
+                RemoteServerFrame::Refused {
+                    message: format_version_refusal(older_version, older_version),
+                    remote_protocol_version: None,
+                    server_remote_protocol_versions: Some((
+                        MIN_REMOTE_PROTOCOL_VERSION,
+                        REMOTE_PROTOCOL_VERSION,
+                    )),
+                }
+            );
+        }
+
+        assert_dial_is_dropped(&test_remote_listener, &older_hello);
     }
 
     #[test]
@@ -3862,6 +3935,11 @@ mod bridge_round_trip {
                 match admission_ask {
                     AdmissionAsk::StartSession { start_waiter, .. } => {
                         let _ = start_waiter.send(Err(LocateRefusal::ConnectionDropped));
+                    }
+                    AdmissionAsk::CheckSecret {
+                        response_sender, ..
+                    } => {
+                        let _ = response_sender.send(true);
                     }
                     AdmissionAsk::Admit {
                         response_sender, ..

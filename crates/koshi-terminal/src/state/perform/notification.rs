@@ -82,8 +82,7 @@ struct Osc99Metadata {
 /// - `\u{202E}4;1;40` → `None`
 pub(super) fn parse_osc9_notification(argument_bytes: &[u8]) -> Option<ProgramFact> {
     let body = sanitize_notification_text(argument_bytes);
-    let (first_field_bytes, _) = split_first_osc_field(body.as_bytes());
-    if CONEMU_OSC9_SUBCOMMAND_NUMBERS.contains(&first_field_bytes) {
+    if names_conemu_osc9_subcommand(body.as_bytes()) {
         return None;
     }
     Some(ProgramFact::Notify {
@@ -92,6 +91,18 @@ pub(super) fn parse_osc9_notification(argument_bytes: &[u8]) -> Option<ProgramFa
         notification_id: None,
         notification_sequence: NotificationSequence::Osc9,
     })
+}
+
+/// Whether the OSC 9 text `argument_bytes`, the text after `9 ;`, names a
+/// ConEmu subcommand: its first field, up to the first `;`, is a number from
+/// `1` to `12`. Such a text carries no notification.
+///
+/// Example: `4;1;40` and `12` give `true`, and `hello` and `13;a` give
+/// `false`.
+#[must_use]
+pub fn names_conemu_osc9_subcommand(argument_bytes: &[u8]) -> bool {
+    let (first_field_bytes, _) = split_first_osc_field(argument_bytes);
+    CONEMU_OSC9_SUBCOMMAND_NUMBERS.contains(&first_field_bytes)
 }
 
 /// The notification an OSC 777 sequence carries, or `None` when its

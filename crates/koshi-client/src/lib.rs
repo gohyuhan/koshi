@@ -52,6 +52,7 @@ pub use terminal::{probe_terminal_pictures, TerminalPictures};
 
 pub mod theme;
 
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -118,6 +119,10 @@ pub(crate) fn compute_core_pane_area(viewport_size: Size) -> PaneArea {
 
 /// How long the pointer must remain over a placement tab before it is previewed.
 pub(crate) const PLACEMENT_TAB_HOVER_DELAY_DURATION: Duration = Duration::from_millis(200);
+
+/// The most `Copy` command numbers a viewer keeps while their copies have not
+/// arrived: 16. A seventeenth takes the place of the oldest.
+pub(crate) const MAX_SENT_COPY_REQUEST_COUNT: usize = 16;
 
 /// How long the tabline draws `RECONNECTED` after a redial joins the
 /// session again: 2 seconds.
@@ -581,6 +586,12 @@ pub struct Client {
     /// begins it sets it. Its release, the next left press, and every event
     /// that ends held gestures clear it.
     left_button_gesture: Option<LeftButtonGesture>,
+    /// The numbers of the `Copy` commands this viewer sent whose copy has not
+    /// arrived, oldest first, at most [`MAX_SENT_COPY_REQUEST_COUNT`]. A copy
+    /// that names one of them is the person's own copy.
+    sent_copy_request_ids: VecDeque<u64>,
+    /// The number the next `Copy` command of this viewer takes.
+    next_copy_request_id: u64,
     /// The floating pane move a grab-handle release sent, drawn ahead of the
     /// session until an applied frame names it, the session rejects it, or
     /// the session drops events.
@@ -749,6 +760,8 @@ impl Client {
             mouse_capture: None,
             unreleased_mouse_capture: None,
             left_button_gesture: None,
+            sent_copy_request_ids: VecDeque::new(),
+            next_copy_request_id: 0,
             sent_floating_pane_move: None,
             tabline_peek: None,
             server_label: None,
