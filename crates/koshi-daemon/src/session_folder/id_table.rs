@@ -748,14 +748,18 @@ impl IdTable {
         self.pending_append_lines.clear();
     }
 
-    /// Replace this table with `durable_table`, keeping the served version of
-    /// each entry id that both tables hold. The durable table's served
-    /// versions and pending served lines drop.
+    /// Replace this table with `durable_table`. Each entry id that this table
+    /// still holds takes its served version from this table, or has none when
+    /// this table has none. Each entry id that only `durable_table` holds keeps
+    /// the served version `durable_table` loaded. The durable table's pending
+    /// served lines drop.
     pub(crate) fn replace_with_durable_table_keeping_served_files(
         &mut self,
         mut durable_table: IdTable,
     ) {
-        durable_table.served_file_by_entry_id.clear();
+        durable_table
+            .served_file_by_entry_id
+            .retain(|entry_id, _| !self.record_by_entry_id.contains_key(entry_id));
         for (&entry_id, served_file) in &self.served_file_by_entry_id {
             if durable_table.record_by_entry_id.contains_key(&entry_id) {
                 durable_table

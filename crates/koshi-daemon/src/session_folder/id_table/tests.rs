@@ -748,3 +748,49 @@ fn a_served_versions_file_rewrites_whole_past_twice_its_served_count_and_the_sla
     assert!(test_table.table.take_pending_served_lines().is_empty());
     assert_eq!(test_table.table.served_line_count_in_file, 1);
 }
+
+#[test]
+fn replacing_with_a_durable_table_keeps_served_versions_of_ids_it_restores() {
+    let mut test_table = open_test_table();
+    let notes_path = build_path_names(&["notes.txt"]);
+    let notes_entry_id = test_table.table.assign_entry_id(ROOT_ENTRY_ID, "notes.txt");
+    test_table
+        .table
+        .record_served_file(&notes_path, &build_file_attributes("v1"));
+    append_every_pending_line(&mut test_table);
+    let durable_table = IdTable::open(&test_table.ids_file_path).expect("the durable table opens");
+
+    test_table.table.remove_entry_subtree(notes_entry_id);
+    assert_eq!(test_table.table.find_served_file(&notes_path), None);
+    test_table
+        .table
+        .replace_with_durable_table_keeping_served_files(durable_table);
+
+    assert_eq!(
+        test_table.table.find_entry_id_by_path(&notes_path),
+        Some(notes_entry_id)
+    );
+    assert_eq!(
+        test_table.table.find_served_file(&notes_path),
+        Some(&build_served_file("v1"))
+    );
+}
+
+#[test]
+fn replacing_with_a_durable_table_drops_a_served_version_this_table_forgot() {
+    let mut test_table = open_test_table();
+    let notes_path = build_path_names(&["notes.txt"]);
+    test_table.table.assign_entry_id(ROOT_ENTRY_ID, "notes.txt");
+    test_table
+        .table
+        .record_served_file(&notes_path, &build_file_attributes("v1"));
+    append_every_pending_line(&mut test_table);
+    let durable_table = IdTable::open(&test_table.ids_file_path).expect("the durable table opens");
+
+    test_table.table.forget_served_file(&notes_path);
+    test_table
+        .table
+        .replace_with_durable_table_keeping_served_files(durable_table);
+
+    assert_eq!(test_table.table.find_served_file(&notes_path), None);
+}

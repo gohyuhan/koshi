@@ -2039,6 +2039,58 @@ fn failed_id_write_restores_the_id_table_and_keeps_served_versions() {
 }
 
 #[test]
+fn failed_id_write_restores_the_served_version_of_a_removed_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = SessionFolder::open(
+        directory.path(),
+        &make_saved_server(Some(TEST_FINGERPRINT.to_string())),
+    )
+    .unwrap();
+    let notes_path_names = vec!["notes.txt".to_string()];
+    let notes_entry_id = folder
+        .shared
+        .assign_entry_id(ROOT_ENTRY_ID, "notes.txt")
+        .unwrap();
+    folder
+        .shared
+        .record_served_file(&notes_path_names, &make_file_attributes("version-1", 4, ""));
+    lock(&folder.shared.id_table).remove_entry_subtree(notes_entry_id);
+    assert_eq!(folder.shared.find_served_file(&notes_path_names), None);
+    let ids_path = folder.shared.ids_file_path.clone();
+    lock(&folder.shared.id_file_writers).ids_append_file =
+        Some(std::fs::File::open(&ids_path).unwrap());
+    let blocked_path = ids_path.with_extension("new");
+    std::fs::create_dir(&blocked_path).unwrap();
+    assert!(matches!(
+        folder.shared.assign_entry_id(ROOT_ENTRY_ID, "other.txt"),
+        Err(SessionFolderError::StateFolder(_))
+    ));
+    std::fs::remove_dir(&blocked_path).unwrap();
+    let expected_served_file = ServedFile {
+        file_version: "version-1".to_string(),
+        file_length_bytes: 4,
+        unix_mode: 0o644,
+    };
+    assert_eq!(
+        lock(&folder.shared.id_table).find_entry_id(ROOT_ENTRY_ID, "notes.txt"),
+        Some(notes_entry_id)
+    );
+    assert_eq!(
+        folder.shared.find_served_file(&notes_path_names),
+        Some(expected_served_file.clone())
+    );
+    let reopened_table = IdTable::open(&ids_path).unwrap();
+    assert_eq!(
+        reopened_table.find_entry_id(ROOT_ENTRY_ID, "notes.txt"),
+        Some(notes_entry_id)
+    );
+    assert_eq!(
+        reopened_table.find_served_file(&notes_path_names),
+        Some(&expected_served_file)
+    );
+}
+
+#[test]
 fn local_file_lives_in_local_store_without_desk_and_unmount_clears_mounted_state() {
     let state_directory = tempfile::tempdir().expect("the temp folder makes");
     let saved_server = make_saved_server(Some(TEST_FINGERPRINT.to_string()));
